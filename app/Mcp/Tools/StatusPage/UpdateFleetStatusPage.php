@@ -9,12 +9,12 @@ use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Mcp\Tools\Monitor\Monitors;
-use App\Models\MachineGroup;
 use App\Models\StatusPage;
 use App\Models\WorkspaceStatusPage;
 use App\Support\Audit\AuditContext;
 use App\Support\Edition;
 use App\Support\StatusPages\FleetStatusReport;
+use App\Support\Tags\Tags;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
@@ -61,7 +61,8 @@ final class UpdateFleetStatusPage extends Tool
             'remove_machines' => $machines('Machines to take off the page.'),
             'monitors' => Schema::array(Schema::string('An uptime monitor on no machine: its id or name.', maxLength: 120), 'Exactly the uptime monitors on no machine to show (empty: none).', 200),
             'new_machines' => Schema::string('How a covered machine with no status page of its own shows: machine (one row for the server, the default) or services (its running services).', ['machine', 'services']),
-            'machine_groups' => Schema::array(Schema::string('A machine group: its id or name.', maxLength: 120), 'Machine groups whose machines it also covers, including ones added to them later (empty: none). Only matters when not every_machine.', 100),
+            'tags' => Schema::array(Schema::string('A tag: its id or name.', maxLength: 120), 'Tags whose machines it also covers, including ones tagged later (empty: none). Only matters when not every_machine.', 100),
+            'machine_groups' => Schema::array(Schema::string('Deprecated: a tag’s id or name. Use tags.', maxLength: 120), 'Deprecated, use tags. Machine groups are tags now.', 100),
             'layout' => Schema::object([
                 'sections' => Schema::array(Schema::object([
                     'name' => Schema::string('The section’s heading (≤60).', maxLength: 60),
@@ -104,12 +105,18 @@ final class UpdateFleetStatusPage extends Tool
             'monitors' => ['sometimes', 'array', 'list', 'max:200'],
             'monitors.*' => [StatusPages::reference()],
             'new_machines' => ['sometimes', 'in:machine,services'],
+            'tags' => ['sometimes', 'array', 'list', 'max:100'],
+            'tags.*' => [StatusPages::reference()],
             'machine_groups' => ['sometimes', 'array', 'list', 'max:100'],
             'machine_groups.*' => [StatusPages::reference()],
             'layout' => ['sometimes', 'array'],
         ]);
         $workspace = $context->workspace;
         $page = StatusPages::fleetPage($context);
+        if (array_key_exists('machine_groups', $args) && ! array_key_exists('tags', $args)) {
+            $args['tags'] = $args['machine_groups'];
+        }
+        unset($args['machine_groups']);
 
         $changes = array_intersect_key($args, array_flip(self::FIELDS));
         foreach (['enabled', 'public', 'show_uptime'] as $flag) {
@@ -122,7 +129,7 @@ final class UpdateFleetStatusPage extends Tool
         }
 
         $listed = array_key_exists('machines', $args) || array_key_exists('add_machines', $args) || array_key_exists('remove_machines', $args);
-        $arranged = array_key_exists('new_machines', $args) || array_key_exists('machine_groups', $args) || array_key_exists('layout', $args);
+        $arranged = array_key_exists('new_machines', $args) || array_key_exists('tags', $args) || array_key_exists('layout', $args);
         if ($changes === [] && ! array_key_exists('every_machine', $args) && ! $listed && ! array_key_exists('monitors', $args) && ! $arranged) {
             throw new ToolError('Nothing to change: give at least one setting, machines or monitors. get_fleet_status_page shows the page as it is.');
         }
@@ -200,9 +207,9 @@ final class UpdateFleetStatusPage extends Tool
         if (array_key_exists('new_machines', $args)) {
             $page->new_machines = $args['new_machines'];
         }
-        if (array_key_exists('machine_groups', $args)) {
-            $groups = array_map(fn ($ref) => $this->group($context, (string) $ref), $args['machine_groups']);
-            $page->machine_groups = $groups === [] ? null : array_values(array_unique($groups));
+        if (array_key_exists('tags', $args)) {
+            $tags = array_map(fn ($ref) => $this->tag($context, (string) $ref), $args['tags']);
+            $page->tags = $tags === [] ? null : array_values(array_unique($tags));
         }
         if (array_key_exists('layout', $args)) {
             $page->layout = WorkspaceStatusPageController::cleanLayout($args['layout']);
@@ -259,21 +266,19 @@ final class UpdateFleetStatusPage extends Tool
             'show_uptime' => (bool) $page->show_uptime,
             'machines' => $page->machines,
             'monitors' => $page->monitors,
-            'machine_groups' => $page->machine_groups,
+            'tags' => $page->tags,
             'new_machines' => $page->new_machines ?? 'machine',
             'layout' => $page->layout,
         ];
     }
 
-    private function group(McpContext $context, string $reference): int
+    private function tag(McpContext $context, string $reference): int
     {
-        $group = MachineGroup::query()->where('workspace_id', $context->workspace->id)
-            ->where(fn ($q) => $q->where('name', $reference)->when(ctype_digit($reference), fn ($q) => $q->orWhere('id', (int) $reference)))
-            ->first();
-        if ($group === null) {
-            throw new ToolError("No machine group “{$reference}” here. list_machine_groups shows them.");
+        $tag = Tags::find($context->workspace, $reference);
+        if ($tag === null) {
+            throw new ToolError("No tag “{$reference}” here. list_tags shows them.");
         }
 
-        return $group->id;
+        return $tag->id;
     }
 }

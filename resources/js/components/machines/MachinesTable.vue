@@ -11,7 +11,6 @@ type Props = {
     interactive?: boolean;
     dashboard?: boolean;
     deletable?: boolean;
-    groups?: MachineGroup[];
     canManage?: boolean;
     filtering?: boolean;
     groupBy?: ((machine: Machine) => string | null) | null;
@@ -23,7 +22,6 @@ const props = withDefaults(defineProps<Props>(), {
     interactive: false,
     dashboard: false,
     deletable: false,
-    groups: () => [],
     canManage: false,
     filtering: false,
     groupBy: null,
@@ -62,26 +60,12 @@ function hash(text: string): number {
     return h;
 }
 
-const groupRows = computed(
-    () =>
-        fieldGroups.value ??
-        props.groups
-            .map((group) => ({
-                group,
-                machines: props.machines.filter((m) => m.groupId === group.id),
-            }))
-            .filter((row) => row.machines.length > 0 || !props.filtering),
-);
+const groupRows = computed(() => fieldGroups.value ?? []);
 
 const loose = computed(() => {
-    if (props.groupBy) {
-        const groupBy = props.groupBy;
+    const groupBy = props.groupBy;
 
-        return props.machines.filter((m) => !groupBy(m));
-    }
-    const ids = new Set(props.groups.map((group) => group.id));
-
-    return props.machines.filter((m) => !m.groupId || !ids.has(m.groupId));
+    return groupBy ? props.machines.filter((m) => !groupBy(m)) : props.machines;
 });
 
 const storageKey = 'serveros:open-machine-groups';

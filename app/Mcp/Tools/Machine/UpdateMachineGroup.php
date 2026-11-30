@@ -7,8 +7,8 @@ use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
-use App\Models\Machine;
 use App\Support\Audit\AuditContext;
+use App\Support\Tags\Tags;
 
 final class UpdateMachineGroup extends Tool
 {
@@ -24,7 +24,7 @@ final class UpdateMachineGroup extends Tool
 
     public function description(): string
     {
-        return 'Renames a machine group and/or changes its machines. machines replaces the whole membership (an empty list empties it); add and remove change it a few at a time (applied after machines, if both are given). Leave out what shouldn’t change. A machine is in one group at most, so adding one that is in another group moves it here; removed machines go back to no group. Returns the group as it is now and which machines moved in from other groups.';
+        return MachineGroups::DEPRECATED.'Renames a tag and/or changes which machines have it. machines replaces the whole membership (an empty list empties it); add and remove change it a few at a time (applied after machines, if both are given). policy gives that policy a rule for the tag (or "default" takes the rules off). Leave out what shouldn’t change. A machine can have many tags, so nothing moves out of another group.';
     }
 
     public function inputSchema(): array
@@ -32,7 +32,7 @@ final class UpdateMachineGroup extends Tool
         $machine = Schema::machine('A machine: its id or name.');
 
         return Schema::object([
-            'group' => Schema::string('The group: its id or name (as list_machine_groups shows).', maxLength: 120),
+            'group' => Schema::string('The group: its id or name (the tag’s).', maxLength: 120),
             'name' => Schema::string('A new name for it (up to 60 characters).', maxLength: 60),
             'machines' => Schema::array($machine, 'Exactly the machines it should have.', 500),
             'add' => Schema::array($machine, 'Machines to put in it.', 500),
@@ -68,45 +68,37 @@ final class UpdateMachineGroup extends Tool
             throw new ToolError('Give a new name, machines, add, remove or policy: there’s nothing to change.');
         }
 
-        $group = MachineGroups::find($context, $data['group']);
-        $current = $context->workspace->machines()->where('machine_group_id', $group->id)->pluck('id')->all();
-
+        $tag = MachineGroups::find($context, $data['group']);
+        $current = $tag->machines()->pluck('machines.id')->map(fn ($id) => (int) $id)->all();
         $ids = isset($data['machines']) ? MachineGroups::machines($context, $data['machines'])->pluck('id')->all() : $current;
-        $added = MachineGroups::machines($context, $data['add'] ?? []);
+        $added = MachineGroups::machines($context, $data['add'] ?? [])->pluck('id')->all();
         $removed = MachineGroups::machines($context, $data['remove'] ?? [])->pluck('id')->all();
-        $ids = array_values(array_diff(array_unique([...$ids, ...$added->pluck('id')->all()]), $removed));
+        $ids = array_values(array_diff(array_unique([...$ids, ...$added]), $removed));
 
-        $moved = $context->workspace->machines()->whereIn('id', $ids)
-            ->whereNotNull('machine_group_id')->where('machine_group_id', '!=', $group->id)
-            ->get();
-        $from = $context->workspace->machineGroups()->whereIn('id', $moved->pluck('machine_group_id'))->pluck('name', 'id');
-
-        $name = isset($data['name']) ? trim($data['name']) : $group->name;
-        $before = $group->name;
-        $policyBefore = $group->machine_policy_id;
+        $before = $tag->name;
+        $renamed = isset($data['name']) && Tags::update($tag, ['name' => $data['name']]) !== [];
+        $policyBefore = MachineGroups::policyOf($tag)?->id;
         $policy = array_key_exists('policy', $data) ? MachineGroups::policy($context, $data['policy']) : false;
-        MachineGroups::save($context, $group, $name, $ids, $policy);
+        MachineGroups::save($context, $tag, $ids, $policy);
 
         $sorted = fn (array $list): array => collect($list)->map(fn ($id) => (int) $id)->sort()->values()->all();
         $regrouped = $sorted($current) !== $sorted($ids);
         $repolicied = $policy !== false && $policy !== $policyBefore;
-        if ($before !== $name || $regrouped) {
-            $context->record('machine_group.update', $name, meta: array_filter([
-                'from' => $before !== $name ? $before : null,
-                'machines' => $regrouped ? count($ids) : null,
-            ], fn ($v) => $v !== null));
+        if ($renamed) {
+            $context->record('tag.update', $tag->name, meta: ['from' => $before]);
         }
-        if ($repolicied) {
-            $context->record('machine_group.update', $name, meta: ['policy' => $policy === null ? __('the default') : $group->policy()->value('name')]);
+        if ($regrouped) {
+            $context->record('tags.assign', null, meta: ['type' => 'machine', 'count' => count(array_merge(array_diff($current, $ids), array_diff($ids, $current)))]);
         }
-        if ($before === $name && ! $regrouped && ! $repolicied) {
+        if (! $renamed && ! $regrouped && ! $repolicied) {
             AuditContext::nothingChanged();
         }
 
         return [
-            'group' => MachineGroups::present($group->refresh(), $context),
-            'moved' => $moved->map(fn (Machine $m) => ['id' => $m->id, 'name' => $m->name, 'fromGroup' => $from[$m->machine_group_id] ?? null])->values()->all(),
+            'group' => MachineGroups::present($tag->refresh(), $context),
+            'moved' => [],
             'removed' => count(array_diff($current, $ids)),
+            'deprecated' => 'Machine groups are tags now. Use update_tag, tag_resources and untag_resources.',
         ];
     }
 }

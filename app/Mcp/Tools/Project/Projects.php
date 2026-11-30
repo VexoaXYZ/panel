@@ -78,6 +78,7 @@ final class Projects
         return [
             'id' => $project->uid,
             'name' => $project->name,
+            'tags' => $project->tags()->pluck('name')->all(),
             'url' => $context->url("/projects/{$project->uid}"),
             'environments' => $project->environments->map(fn (ProjectEnvironment $e) => ['id' => $e->id, 'name' => $e->name])->values()->all(),
             'parts' => $project->nodes->map(fn (ProjectNode $node) => [

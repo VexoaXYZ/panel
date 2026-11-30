@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Activity;
 use App\Models\DaemonEnrolment;
 use App\Models\Machine;
+use App\Models\Tag;
 use App\Models\Workspace;
 use App\Support\DaemonCertificateAuthority;
 use App\Support\DaemonFacts;
@@ -124,10 +125,18 @@ class DaemonEnrolController extends Controller
                 'daemon_version' => $data['daemon_version'],
                 'facts' => $data['facts'],
                 'machine_policy_id' => $enrolment->machine_policy_id !== null && $workspace->machinePolicies()->whereKey($enrolment->machine_policy_id)->exists() ? $enrolment->machine_policy_id : null,
-                'machine_group_id' => $enrolment->machine_group_id !== null && $workspace->machineGroups()->whereKey($enrolment->machine_group_id)->exists() ? $enrolment->machine_group_id : null,
             ]);
             $machine->forceFill(['region' => MachineMetadata::detectedRegion($machine, $data['facts'])]);
-            MachineMetadata::apply($machine, $enrolment->metadata ?? []);
+            MachineMetadata::apply($machine, array_intersect_key($enrolment->metadata ?? [], array_flip(MachineMetadata::BUILT_IN)));
+            $machine->save();
+            // One tag per scope, even if a tag was renamed or merged into a scope since the command was made.
+            $tags = $workspace->tags()->whereIn('id', $enrolment->metadata['tags'] ?? [])->get()
+                ->unique(fn (Tag $tag) => $tag->scope() === null ? 'id:'.$tag->id : 'scope:'.mb_strtolower($tag->scope()))
+                ->pluck('id')->all();
+            if ($tags !== []) {
+                $machine->tags()->syncWithoutDetaching($tags);
+                $machine->unsetRelation('tags');
+            }
             $machine->forceFill(['log_ip_masking' => MachinePolicies::for($machine)->log_ip_masking])->save();
             $enrolment->update(['used_at' => now(), 'machine_id' => $machine->id]);
             app(CloudServers::class)->claim($enrolment, $machine);

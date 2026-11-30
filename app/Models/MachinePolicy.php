@@ -21,7 +21,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property bool $status_page_new
  * @property string $updates
  * @property string|null $pinned_version
- * @property list<array{field: string, value: string}>|null $applies_to
+ * @property list<array{field: string, value: string}>|null $applies_to rules: provider, region or tier by value, or tag by its id
+ * @property int $position ruled policies are tried in this order; the first that matches a machine wins
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
@@ -67,6 +68,7 @@ class MachinePolicy extends Model
             'error_reports' => 'boolean',
             'status_page_new' => 'boolean',
             'applies_to' => 'array',
+            'position' => 'integer',
         ];
     }
 
@@ -80,12 +82,6 @@ class MachinePolicy extends Model
     public function machines(): HasMany
     {
         return $this->hasMany(Machine::class);
-    }
-
-    /** @return HasMany<MachineGroup, $this> */
-    public function groups(): HasMany
-    {
-        return $this->hasMany(MachineGroup::class);
     }
 
     /** @return array<string, bool|string|null> */
@@ -143,6 +139,7 @@ class MachinePolicy extends Model
             'isDefault' => $this->is_default,
             ...$this->settings(),
             'appliesTo' => $this->applies_to ?? [],
+            'position' => $this->position,
         ];
     }
 }

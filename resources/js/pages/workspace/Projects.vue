@@ -24,6 +24,16 @@ import { ago, logoName, stackLabel } from '@/components/projects/format';
 import type { DashStatus, Summary } from '@/components/projects/types';
 import SavedViewCreate from '@/components/saved-views/SavedViewCreate.vue';
 import SavedViewTab from '@/components/saved-views/SavedViewTab.vue';
+import TagChip from '@/components/tags/TagChip.vue';
+import TagFilter from '@/components/tags/TagFilter.vue';
+import TagPicker from '@/components/tags/TagPicker.vue';
+import {
+    matchesTags,
+    sameTag,
+    tagFilterFromUrl,
+    tagFilterToUrl,
+} from '@/components/tags/tags';
+import type { Tag, TagMatch } from '@/components/tags/tags';
 import {
     Dialog,
     DialogContent,
@@ -48,6 +58,7 @@ import { toast } from '@/lib/toast';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import machineRoutes from '@/routes/workspace/machines';
 import projectRoutes from '@/routes/workspace/projects';
+import tagRoutes from '@/routes/workspace/tags';
 import type { Workspace, WorkspaceAccess } from '@/types';
 
 type EnvironmentRow = Summary & {
@@ -56,11 +67,13 @@ type EnvironmentRow = Summary & {
     preview: boolean;
 };
 type ProjectRow = {
+    id: number;
     uid: string;
     name: string;
     network: 'none' | 'pending' | 'up' | 'failed';
     createdAt: string | null;
     environments: EnvironmentRow[];
+    tags: Tag[];
 };
 type Row = { project: ProjectRow; env: EnvironmentRow };
 type SortKey = 'newest' | 'updated' | 'name' | 'status';
@@ -70,11 +83,14 @@ type ProjectView = {
     machines: string[];
     sort: SortKey;
     env: string | null;
+    tags: string[];
+    match: TagMatch;
 };
 
 const props = defineProps<{
     workspace: Workspace;
     projects: ProjectRow[];
+    tags: Tag[];
     savedViews: SavedView<ProjectView>[];
     activeView: number | null;
 }>();
@@ -122,6 +138,8 @@ const query = ref('');
 const statuses = ref<DashStatus[]>([]);
 const machineFilter = ref<string[]>([]);
 const sort = ref<SortKey>('newest');
+const tagFilter = ref<number[]>([]);
+const tagMatch = ref<TagMatch>('any');
 
 const statusOptions: { value: DashStatus; label: string }[] = [
     { value: 'live', label: 'Live' },
@@ -149,13 +167,23 @@ const views = useSavedViews<ProjectView>({
     workspace: () => props.workspace.slug,
     views: () => props.savedViews,
     active: () => props.activeView,
-    defaults: { q: null, status: [], machines: [], sort: 'newest', env: null },
+    defaults: {
+        q: null,
+        status: [],
+        machines: [],
+        sort: 'newest',
+        env: null,
+        tags: [],
+        match: 'any',
+    },
     current: () => ({
         q: query.value.trim() || null,
         status: [...statuses.value],
         machines: [...machineFilter.value],
         sort: sort.value,
         env: tab.value,
+        tags: tagFilter.value.map(String),
+        match: tagMatch.value,
     }),
     apply: (filters) => {
         query.value = filters.q ?? '';
@@ -167,7 +195,32 @@ const views = useSavedViews<ProjectView>({
             ? filters.sort
             : 'newest';
         tab.value = filters.env;
+        tagFilter.value = (filters.tags ?? [])
+            .map(Number)
+            .filter((id) => props.tags.some((tag) => tag.id === id));
+        tagMatch.value = filters.match === 'all' ? 'all' : 'any';
     },
+});
+
+if (!views.active) {
+    const fromUrl = tagFilterFromUrl(props.tags);
+    tagFilter.value = fromUrl.tags;
+    tagMatch.value = fromUrl.match;
+}
+
+watch([tagFilter, tagMatch, () => views.active], () =>
+    tagFilterToUrl(views.active ? [] : tagFilter.value, tagMatch.value),
+);
+
+const tagCounts = computed<Record<number, number>>(() => {
+    const counts: Record<number, number> = {};
+    for (const project of props.projects) {
+        for (const tag of project.tags) {
+            counts[tag.id] = (counts[tag.id] ?? 0) + 1;
+        }
+    }
+
+    return counts;
 });
 
 function pickTab(env: string | null): void {
@@ -202,7 +255,13 @@ const rows = computed<Row[]>(() => {
     const shown = tabRows.value.filter(({ project, env }) => {
         if (
             needle &&
-            ![project.name, env.domain, env.machine?.name, env.kind?.name]
+            ![
+                project.name,
+                env.domain,
+                env.machine?.name,
+                env.kind?.name,
+                ...project.tags.map((tag) => tag.name),
+            ]
                 .filter(Boolean)
                 .some((text) => String(text).toLowerCase().includes(needle))
         ) {
@@ -211,6 +270,16 @@ const rows = computed<Row[]>(() => {
         if (
             statuses.value.length &&
             !(env.state && statuses.value.includes(env.state))
+        ) {
+            return false;
+        }
+
+        if (
+            !matchesTags(
+                project.tags.map((tag) => tag.id),
+                tagFilter.value,
+                tagMatch.value,
+            )
         ) {
             return false;
         }
@@ -349,6 +418,65 @@ function removePicked(): void {
     next();
 }
 
+const tagging = ref(false);
+const taggingBusy = ref(false);
+const tagsToAdd = ref<string[]>([]);
+const tagsToRemove = ref<number[]>([]);
+
+const pickedProjects = computed(() =>
+    props.projects.filter((project) => pickedUids.value.includes(project.uid)),
+);
+const pickedTags = computed(() => {
+    const seen = new Map<number, Tag>();
+    for (const project of pickedProjects.value) {
+        for (const tag of project.tags) seen.set(tag.id, tag);
+    }
+
+    return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+});
+
+function openTagging(): void {
+    tagsToAdd.value = [];
+    tagsToRemove.value = [];
+    tagging.value = true;
+}
+
+function applyTags(): void {
+    const add = tagsToAdd.value;
+    const remove = tagsToRemove.value.filter(
+        (id) => !add.some((name) => sameTag(name, tagName(id))),
+    );
+    if (!add.length && !remove.length) {
+        tagging.value = false;
+
+        return;
+    }
+    taggingBusy.value = true;
+    router.post(
+        onWorkspace(tagRoutes.assign(props.workspace.slug)).url,
+        {
+            type: 'project',
+            ids: pickedProjects.value.map((project) => project.id),
+            add,
+            remove,
+        },
+        {
+            preserveScroll: true,
+            preserveState: true,
+            onSuccess: () => (tagging.value = false),
+            onError: (errors) =>
+                toast.error(
+                    Object.values(errors)[0] ?? trans('That didn’t work.'),
+                ),
+            onFinish: () => (taggingBusy.value = false),
+        },
+    );
+}
+
+function tagName(id: number): string {
+    return props.tags.find((tag) => tag.id === id)?.name ?? '';
+}
+
 function stackText(env: EnvironmentRow): string {
     const labels = env.stack.map(stackLabel);
     const unique = [...new Set(labels)];
@@ -401,6 +529,12 @@ const sortLabel = computed(() =>
     ),
 );
 
+const pickedTagNames = computed(() =>
+    props.tags
+        .filter((tag) => tagFilter.value.includes(tag.id))
+        .map((tag) => tag.name),
+);
+
 const viewName = computed(() => {
     const parts: string[] = [];
     if (pickedStatuses.value.length) {
@@ -413,6 +547,21 @@ const viewName = computed(() => {
                     count: String(pickedStatuses.value.length),
                 }),
             ),
+        );
+    }
+    if (pickedTagNames.value.length) {
+        const names = pickedTagNames.value;
+        parts.push(
+            names.length > 2
+                ? trans('tagged with :count tags', {
+                      count: String(names.length),
+                  })
+                : names.length === 2 && tagMatch.value === 'all'
+                  ? trans('tagged :first and :second', {
+                        first: names[0],
+                        second: names[1],
+                    })
+                  : trans('tagged :tags', { tags: either(names, '') }),
         );
     }
     if (machineFilter.value.length) {
@@ -466,6 +615,18 @@ const viewSummary = computed<SavedViewSummaryRow[]>(() => {
             label: trans('Status'),
             value: pickedStatuses.value.join(', ') || trans('Any'),
             empty: !pickedStatuses.value.length,
+        },
+        {
+            icon: 'tag-fill',
+            label: trans('Tags'),
+            value: pickedTagNames.value.length
+                ? pickedTagNames.value.length > 1 && tagMatch.value === 'all'
+                    ? trans('All of :tags', {
+                          tags: pickedTagNames.value.join(', '),
+                      })
+                    : pickedTagNames.value.join(', ')
+                : trans('Any'),
+            empty: !pickedTagNames.value.length,
         },
         {
             icon: 'machines-fill',
@@ -538,11 +699,11 @@ const countLabel = computed(() => {
 
         <div
             v-if="projects.length"
-            class="flex h-14 shrink-0 items-center gap-2 px-5"
+            class="flex min-h-14 shrink-0 flex-wrap items-center gap-2 px-5 py-3"
         >
             <SearchWell
                 v-model="query"
-                class="w-full max-w-[300px]"
+                class="w-full max-w-[300px] max-sm:max-w-none"
                 :placeholder="$t('Search by name, domain…')"
             />
             <DropdownMenu>
@@ -627,6 +788,13 @@ const countLabel = computed(() => {
                     </template>
                 </DropdownMenuContent>
             </DropdownMenu>
+            <TagFilter
+                v-if="tags.length"
+                v-model="tagFilter"
+                v-model:match="tagMatch"
+                :tags="tags"
+                :counts="tagCounts"
+            />
             <DropdownMenu>
                 <DropdownMenuTrigger as-child>
                     <ToolbarButton
@@ -667,6 +835,12 @@ const countLabel = computed(() => {
                               count: String(pickedUids.length),
                           })
                 }}</span>
+                <DashButton
+                    size="sm"
+                    icon="tag-fill"
+                    :label="$t('Tag')"
+                    @click="openTagging"
+                />
                 <DashButton
                     size="sm"
                     :icon="Trash2"
@@ -730,6 +904,9 @@ const countLabel = computed(() => {
                             </button>
                         </template>
                     </DashTh>
+                    <DashTh icon="tag-fill" :width="184">{{
+                        $t('Tags')
+                    }}</DashTh>
                     <DashTh icon="layers-fill" :width="216">{{
                         $t('Stack')
                     }}</DashTh>
@@ -779,6 +956,31 @@ const countLabel = computed(() => {
                                 >{{ row.project.name }}</a
                             >
                         </span>
+                    </DashTd>
+                    <DashTd>
+                        <span
+                            v-if="row.project.tags.length"
+                            class="flex min-w-0 items-center gap-1 overflow-hidden"
+                            :title="
+                                row.project.tags
+                                    .map((tag) => tag.name)
+                                    .join(', ')
+                            "
+                        >
+                            <TagChip
+                                v-for="tag in row.project.tags.slice(0, 2)"
+                                :key="tag.id"
+                                :name="tag.name"
+                                :color="tag.color"
+                                size="sm"
+                            />
+                            <span
+                                v-if="row.project.tags.length > 2"
+                                class="shrink-0 text-[11.5px]/4 text-fg-muted tabular-nums"
+                                >+{{ row.project.tags.length - 2 }}</span
+                            >
+                        </span>
+                        <span v-else class="text-fg-faint">–</span>
                     </DashTd>
                     <DashTd>
                         <template v-if="row.env.stack.length">
@@ -842,7 +1044,7 @@ const countLabel = computed(() => {
                 </DashTr>
 
                 <tr v-if="!rows.length">
-                    <td colspan="7" class="px-5 py-10 text-center">
+                    <td colspan="8" class="px-5 py-10 text-center">
                         <p class="text-[13px]/5 text-fg-tertiary">
                             {{
                                 tab && !tabRows.length
@@ -894,6 +1096,97 @@ const countLabel = computed(() => {
                             variant="primary"
                             :label="$t('Create project')"
                             :disabled="saving || !name.trim()"
+                        />
+                    </div>
+                </form>
+            </DialogContent>
+        </Dialog>
+
+        <Dialog v-model:open="tagging">
+            <DialogContent
+                class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
+            >
+                <form
+                    class="flex flex-col gap-4 p-5"
+                    @submit.prevent="applyTags"
+                >
+                    <div class="flex flex-col gap-1">
+                        <DialogTitle class="text-base/6 font-semibold">{{
+                            pickedUids.length === 1
+                                ? $t('Tag 1 project')
+                                : $t('Tag :count projects', {
+                                      count: String(pickedUids.length),
+                                  })
+                        }}</DialogTitle>
+                        <DialogDescription
+                            class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
+                        >
+                            {{
+                                $t(
+                                    'Add tags to all of them, or take tags off. Their other tags stay.',
+                                )
+                            }}
+                        </DialogDescription>
+                    </div>
+                    <div class="flex flex-col gap-1.5">
+                        <span
+                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
+                            >{{ $t('Add') }}</span
+                        >
+                        <TagPicker v-model="tagsToAdd" :tags="tags" />
+                    </div>
+                    <div v-if="pickedTags.length" class="flex flex-col gap-1.5">
+                        <span
+                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
+                            >{{ $t('On them now') }}</span
+                        >
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <TagChip
+                                v-for="tag in pickedTags.filter(
+                                    (tag) => !tagsToRemove.includes(tag.id),
+                                )"
+                                :key="tag.id"
+                                :name="tag.name"
+                                :color="tag.color"
+                                removable
+                                @remove="
+                                    tagsToRemove = [...tagsToRemove, tag.id]
+                                "
+                            />
+                        </div>
+                        <p
+                            v-if="tagsToRemove.length"
+                            class="flex flex-wrap items-center gap-1.5 text-[12.5px]/5 text-(--ds-text-muted)"
+                        >
+                            {{ $t('Taking off:') }}
+                            <span
+                                v-for="id in tagsToRemove"
+                                :key="id"
+                                class="line-through"
+                                >{{ tagName(id) }}</span
+                            >
+                            <button
+                                type="button"
+                                class="cursor-pointer underline-offset-2 hover:text-(--ds-text) hover:underline"
+                                @click="tagsToRemove = []"
+                            >
+                                {{ $t('Undo') }}
+                            </button>
+                        </p>
+                    </div>
+                    <div class="flex justify-end gap-2">
+                        <DashButton
+                            :label="$t('Cancel')"
+                            @click="tagging = false"
+                        />
+                        <DashButton
+                            type="submit"
+                            variant="primary"
+                            :label="$t('Save tags')"
+                            :loading="taggingBusy"
+                            :disabled="
+                                !tagsToAdd.length && !tagsToRemove.length
+                            "
                         />
                     </div>
                 </form>

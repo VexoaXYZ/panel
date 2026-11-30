@@ -7,13 +7,13 @@ use App\Exceptions\MachineLimitReached;
 use App\Models\DaemonEnrolment;
 use App\Models\Integration;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MachinePolicy;
 use App\Models\Workspace;
 use App\Support\Audit\NotAudited;
 use App\Support\Integrations\Capability;
 use App\Support\Integrations\IntegrationProviders;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -32,8 +32,7 @@ class DaemonConnectController extends Controller
         return response()->json([
             'defaultPolicyId' => $default->id,
             'policies' => $policies->map(fn (MachinePolicy $policy) => $policy->toPageProps())->values(),
-            'groups' => $workspace->machineGroups()->orderBy('name')->get()
-                ->map(fn (MachineGroup $group) => ['id' => $group->id, 'name' => $group->name, 'policyId' => $group->machine_policy_id])->values(),
+            'tags' => Tags::forPage($workspace),
             'clouds' => $workspace->integrations()->orderBy('label')->get()
                 ->filter(fn (Integration $integration) => app(IntegrationProviders::class)->find($integration->provider)?->can(Capability::Servers) === true)
                 ->map(fn (Integration $integration) => [
@@ -53,7 +52,8 @@ class DaemonConnectController extends Controller
         $data = $request->validate([
             'replace' => ['sometimes', 'boolean'],
             'policy' => ['nullable', 'integer', Rule::exists('machine_policies', 'id')->where('workspace_id', $workspace->id)],
-            'group' => ['nullable', 'integer', Rule::exists('machine_groups', 'id')->where('workspace_id', $workspace->id)],
+            'tags' => ['sometimes', 'nullable', 'array', 'max:'.Tags::MAX_PER_RESOURCE],
+            'tags.*' => ['required'],
         ]);
 
         try {
@@ -62,7 +62,7 @@ class DaemonConnectController extends Controller
                 $request->user(),
                 replace: (bool) ($data['replace'] ?? false),
                 policy: isset($data['policy']) ? $workspace->machinePolicies()->find($request->integer('policy')) : null,
-                group: isset($data['group']) ? $workspace->machineGroups()->find($request->integer('group')) : null,
+                tags: array_values(Tags::resolve($workspace, $data['tags'] ?? [], create: true)->all()),
             );
         } catch (RuntimeException $e) {
             return response()->json(['error' => $e->getMessage()], 503);

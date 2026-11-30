@@ -7,6 +7,7 @@ use App\Models\Machine;
 use App\Support\Deploys\AppReleases;
 use App\Support\Machines\MachineDisks;
 use App\Support\SecurityScan;
+use App\Support\Tags\Tags;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -32,14 +33,13 @@ class MachineResource extends JsonResource
             'region' => $this->region,
             'regionManual' => (bool) $this->region_manual,
             'tier' => $this->tier,
-            'labels' => (object) ($this->labels ?? []),
+            'tags' => Tags::of(tap($this->resource, fn ($m) => $m->loadMissing('tags'))),
             'services' => $this->services_count,
             'memory' => ! $now || $this->memory_used_mb === null
                 ? '–'
                 : number_format($this->memory_used_mb / 1024, 1).' GiB',
             'memoryMb' => $now ? $this->memory_used_mb : null,
             'cpu' => $now ? $this->cpu_percent : null,
-            'groupId' => $this->machine_group_id,
             'lastBackup' => $this->last_backup_at?->diffForHumans(['short' => true]) ?? __('Never'),
             'lastBackupAt' => $this->last_backup_at?->toIso8601String(),
             'uid' => $this->uid,

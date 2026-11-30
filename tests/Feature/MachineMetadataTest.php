@@ -5,7 +5,7 @@ use App\Models\Activity;
 use App\Models\DaemonEnrolment;
 use App\Models\DaemonRelease;
 use App\Models\Machine;
-use App\Models\MachineGroup;
+use App\Models\Tag;
 use App\Models\Workspace;
 use App\Notifications\MonitorAlert;
 use App\Support\Activity\ActivityLine;
@@ -61,28 +61,28 @@ test('a provider or region set by hand stays; emptied, detection fills it in aga
 
     $this->actingAs($workspace->owner)->patch($url, [
         'name' => 'node-1', 'environment' => 'production', 'provider' => 'OVH', 'region' => 'lon1', 'tier' => 'performance',
-        'labels' => [['key' => 'customer', 'value' => 'acme'], ['key' => 'rack', 'value' => 'b2']],
+        'tags' => ['customer:acme', 'rack:b2'],
     ])->assertSessionHasNoErrors();
     detailsHello($machine, ['facts' => $hetzner]);
     expect($machine->fresh())
         ->provider->toBe('OVH')->provider_manual->toBeTrue()
         ->region->toBe('lon1')->tier->toBe('performance')
-        ->labels->toBe(['customer' => 'acme', 'rack' => 'b2']);
+        ->and($machine->fresh()->tags->pluck('name')->all())->toBe(['customer:acme', 'rack:b2']);
     expect(ActivityLine::sentence(Activity::query()->where('action', 'machine.metadata')->sole()))
         ->toContain('changed the details of node-1');
 
-    $this->actingAs($workspace->owner)->patch($url, ['name' => 'node-1', 'environment' => 'production', 'provider' => '', 'region' => '', 'tier' => '', 'labels' => []])->assertSessionHasNoErrors();
-    expect($machine->fresh())->provider->toBe('Hetzner')->provider_manual->toBeFalse()->region->toBe('eu-central')->tier->toBeNull()->labels->toBeNull();
+    $this->actingAs($workspace->owner)->patch($url, ['name' => 'node-1', 'environment' => 'production', 'provider' => '', 'region' => '', 'tier' => '', 'tags' => []])->assertSessionHasNoErrors();
+    expect($machine->fresh())->provider->toBe('Hetzner')->provider_manual->toBeFalse()->region->toBe('eu-central')->tier->toBeNull()
+        ->and($machine->fresh()->tagIds())->toBe([]);
 
-    $this->actingAs($workspace->owner)->patch($url, ['name' => 'node-1', 'environment' => 'production', 'labels' => [['key' => '!!', 'value' => 'x']]])
-        ->assertSessionHasErrors('labels');
+    $this->actingAs($workspace->owner)->patch($url, ['name' => 'node-1', 'environment' => 'production', 'tags' => ['a,b']])
+        ->assertSessionHasErrors('tags');
 });
 
 test('details can be set on many machines at once', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
     $a = detailsMachine($workspace, 'a');
     $b = detailsMachine($workspace, 'b');
-    $b->forceFill(['labels' => ['old' => 'yes', 'customer' => 'zed']])->save();
     $other = detailsMachine(Workspace::factory()->create(), 'theirs');
     $url = $workspace->url().'/machines/metadata';
 
@@ -90,21 +90,21 @@ test('details can be set on many machines at once', function () {
 
     $this->actingAs($workspace->owner)->post($url, [
         'machines' => [$a->id, $b->id], 'region' => 'lon1', 'tier' => 'budget',
-        'labels' => [['key' => 'customer', 'value' => 'acme']], 'remove_labels' => ['old'],
     ])->assertSessionHasNoErrors();
 
-    expect($a->fresh())->region->toBe('lon1')->tier->toBe('budget')->labels->toBe(['customer' => 'acme'])
-        ->and($b->fresh()->labels)->toBe(['customer' => 'acme'])
+    expect($a->fresh())->region->toBe('lon1')->tier->toBe('budget')
+        ->and($b->fresh())->region->toBe('lon1')->tier->toBe('budget')
         ->and($b->fresh()->provider)->toBe('Other');
     expect(Activity::query()->where('action', 'machines.metadata')->sole()->meta)->toMatchArray(['machines' => 2]);
 });
 
-test('a policy can apply by machine details, after a machine’s own pick and its group’s', function () {
+test('a policy can apply by machine details or a tag, and the first in order wins', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
     $fast = detailsMachine($workspace, 'fast');
     $cheap = detailsMachine($workspace, 'cheap');
     $url = $workspace->url();
     $default = MachinePolicies::defaultFor($workspace);
+    $acme = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'customer:acme', 'key' => 'customer:acme']);
 
     $this->actingAs($workspace->owner)->post($url.'/settings/machine-policies', [
         'name' => 'Performance', ...$default->settings(), 'logs' => false,
@@ -112,10 +112,11 @@ test('a policy can apply by machine details, after a machine’s own pick and it
     ])->assertSessionHasErrors('applies_to.1.field');
     $this->actingAs($workspace->owner)->post($url.'/settings/machine-policies', [
         'name' => 'Performance', ...$default->settings(), 'logs' => false,
-        'applies_to' => [['field' => 'tier', 'value' => 'performance'], ['field' => 'label:customer', 'value' => 'Acme']],
+        'applies_to' => [['field' => 'tier', 'value' => 'performance'], ['field' => 'tag', 'value' => 'Customer:Acme']],
     ])->assertSessionHasNoErrors();
     $performance = $workspace->machinePolicies()->where('name', 'Performance')->sole();
-    expect(detailsControls())->toBe([]);
+    expect($performance->applies_to)->toBe([['field' => 'tier', 'value' => 'performance'], ['field' => 'tag', 'value' => (string) $acme->id]])
+        ->and(detailsControls())->toBe([]);
 
     $this->actingAs($workspace->owner)->post($url.'/machines/metadata', ['machines' => [$fast->id], 'tier' => 'Performance'])->assertSessionHasNoErrors();
     expect(MachinePolicies::resolve($fast->fresh()))->toMatchArray(['from' => 'rule'])
@@ -123,12 +124,14 @@ test('a policy can apply by machine details, after a machine’s own pick and it
         ->and(detailsControls())->toHaveCount(1)
         ->and(detailsControls()[0])->toMatchArray(['uid' => $fast->uid, 'logs' => false]);
 
-    $cheap->forceFill(['labels' => ['customer' => 'acme']])->save();
+    $cheap->tags()->attach($acme);
     expect(MachinePolicies::for($cheap->fresh())->id)->toBe($performance->id);
 
-    $loud = $workspace->machinePolicies()->create(['name' => 'Loud']);
-    MachineGroup::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Racks', 'machine_policy_id' => $loud->id]);
-    $fast->forceFill(['machine_group_id' => MachineGroup::query()->sole()->id])->save();
+    $racks = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Racks', 'key' => 'racks']);
+    $loud = $workspace->machinePolicies()->create(['name' => 'Loud', 'applies_to' => [['field' => 'tag', 'value' => (string) $racks->id]], 'position' => 10]);
+    $fast->tags()->attach($racks);
+    expect(MachinePolicies::for($fast->fresh())->id)->toBe($performance->id);
+    $this->actingAs($workspace->owner)->post($url.'/settings/machine-policies/order', ['policies' => [$loud->id]])->assertSessionHasNoErrors();
     expect(MachinePolicies::for($fast->fresh())->id)->toBe($loud->id);
 
     $this->actingAs($workspace->owner)->get($url.'/settings/machine-policies')->assertOk();
@@ -143,12 +146,13 @@ test('provisioning scripts tag a machine as it connects, and find machines by th
 
     $added = mcpCall($workspace, $key, 'add_machine', ['region' => 'lon1', 'tier' => 'budget', 'labels' => ['customer' => 'acme']]);
     expect($added['error'])->toBeFalse()
-        ->and(DaemonEnrolment::query()->sole()->metadata)->toBe(['region' => 'lon1', 'tier' => 'budget', 'labels' => ['customer' => 'acme']]);
-    expect(mcpCall($workspace, $key, 'add_machine', ['labels' => ['bad key!' => 'x']])['error'])->toBeTrue();
+        ->and(DaemonEnrolment::query()->sole()->metadata)->toBe(['region' => 'lon1', 'tier' => 'budget', 'tags' => [Tag::query()->where('key', 'customer:acme')->sole()->id]]);
+    expect(mcpCall($workspace, $key, 'add_machine', ['labels' => ['bad,key' => 'x']])['error'])->toBeTrue();
 
     $machine = detailsMachine($workspace, 'tagged');
     mcpCall($workspace, $key, 'update_machine', ['machine' => $machine->id, 'tier' => 'performance', 'labels' => ['customer' => 'acme', 'rack' => 'b2']]);
     detailsMachine($workspace, 'plain');
+    expect($machine->fresh()->tags->pluck('name')->all())->toBe(['customer:acme', 'rack:b2']);
 
     expect(collect(mcpCall($workspace, $key, 'list_machines', ['tier' => 'PERFORMANCE'])['data']['machines'])->pluck('name')->all())->toBe(['tagged'])
         ->and(collect(mcpCall($workspace, $key, 'list_machines', ['label' => 'rack'])['data']['machines'])->pluck('name')->all())->toBe(['tagged'])

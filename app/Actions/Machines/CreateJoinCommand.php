@@ -4,8 +4,8 @@ namespace App\Actions\Machines;
 
 use App\Models\DaemonEnrolment;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MachinePolicy;
+use App\Models\Tag;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Audit\AuditContext;
@@ -19,7 +19,8 @@ final class CreateJoinCommand
      * allowance, and can join as a machine record that's already there
      * (machine), keeping its history: a fresh server takes its place.
      *
-     * @param  array{provider?: string, region?: string, tier?: string, labels?: array<string, string>}  $metadata
+     * @param  list<Tag>  $tags  put on the machine as it joins
+     * @param  array{provider?: string, region?: string, tier?: string}  $metadata
      * @return array{command: string, token: string, enrolment: DaemonEnrolment}|null
      *
      * @throws RuntimeException
@@ -30,7 +31,7 @@ final class CreateJoinCommand
         int $minutes = 15,
         bool $replace = false,
         ?MachinePolicy $policy = null,
-        ?MachineGroup $group = null,
+        array $tags = [],
         array $metadata = [],
         ?string $hostedBy = null,
         ?Machine $machine = null,
@@ -48,13 +49,17 @@ final class CreateJoinCommand
         if ($machine !== null && ($machine->workspace_id !== $workspace->id || $machine->hosted_by === null || $machine->hosted_by !== $hostedBy)) {
             throw new RuntimeException('Only a package’s own machine can be joined as again.');
         }
-        foreach ([$policy, $group] as $chosen) {
+        foreach ([$policy, ...$tags] as $chosen) {
             if ($chosen !== null && $chosen->workspace_id !== $workspace->id) {
                 throw new RuntimeException('That belongs to another workspace.');
             }
         }
 
-        $created = DB::transaction(function () use ($workspace, $user, $minutes, $replace, $policy, $group, $metadata, $hostedBy, $machine): ?array {
+        if ($tags !== []) {
+            $metadata['tags'] = array_values(array_unique(array_map(fn (Tag $tag) => $tag->id, $tags)));
+        }
+
+        $created = DB::transaction(function () use ($workspace, $user, $minutes, $replace, $policy, $metadata, $hostedBy, $machine): ?array {
             $locked = Workspace::query()->lockForUpdate()->findOrFail($workspace->id);
             if ($replace) {
                 DaemonEnrolment::query()
@@ -85,7 +90,6 @@ final class CreateJoinCommand
                 'token_hash' => hash('sha256', $plain),
                 'expires_at' => now()->addMinutes($minutes),
                 'machine_policy_id' => $policy?->id,
-                'machine_group_id' => $group?->id,
                 'metadata' => $metadata === [] ? null : $metadata,
                 'hosted_by' => $hostedBy,
                 'machine_id' => $machine?->id,

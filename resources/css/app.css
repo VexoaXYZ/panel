@@ -3389,3 +3389,30 @@ html.dark
         flex-grow: 0;
     }
 }
+
+/* Tag colors: one per Tags::COLORS, readable on light and dark surfaces. */
+:root {
+    --tag-gray: #6b7280;
+    --tag-red: #dc2626;
+    --tag-orange: #ea580c;
+    --tag-amber: #b45309;
+    --tag-green: #15803d;
+    --tag-teal: #0f766e;
+    --tag-blue: #1d4ed8;
+    --tag-indigo: #4338ca;
+    --tag-purple: #7e22ce;
+    --tag-pink: #be185d;
+}
+
+html.dark {
+    --tag-gray: #a1a1aa;
+    --tag-red: #f87171;
+    --tag-orange: #fb923c;
+    --tag-amber: #fbbf24;
+    --tag-green: #4ade80;
+    --tag-teal: #2dd4bf;
+    --tag-blue: #60a5fa;
+    --tag-indigo: #a5b4fc;
+    --tag-purple: #c084fc;
+    --tag-pink: #f472b6;
+}

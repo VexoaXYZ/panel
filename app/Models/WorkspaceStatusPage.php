@@ -26,7 +26,7 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
  * @property bool $show_uptime
  * @property list<int>|null $machines
  * @property list<int>|null $monitors
- * @property list<int>|null $machine_groups
+ * @property list<int>|null $tags machines with any of these tags are covered too, including ones tagged later
  * @property array{sections?: list<array{name: string, components: list<string>}>, headings?: array<int|string, string>, order?: list<int>}|null $layout
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
@@ -55,7 +55,7 @@ class WorkspaceStatusPage extends Model
             'show_uptime' => 'boolean',
             'machines' => 'array',
             'monitors' => 'array',
-            'machine_groups' => 'array',
+            'tags' => 'array',
             'layout' => 'array',
         ];
     }
@@ -82,7 +82,7 @@ class WorkspaceStatusPage extends Model
         return $machine->workspace_id === $this->workspace_id
             && ($this->machines === null
                 || in_array($machine->id, $this->machines, true)
-                || ($machine->machine_group_id !== null && in_array($machine->machine_group_id, $this->machine_groups ?? [], true)));
+                || array_intersect($machine->tagIds(), $this->tags ?? []) !== []);
     }
 
     /** @return Collection<int, Monitor> */
@@ -108,7 +108,7 @@ class WorkspaceStatusPage extends Model
             ->whereNotNull('uid')
             ->when($this->machines !== null, fn ($q) => $q->where(fn ($q) => $q
                 ->whereIn('id', $this->machines)
-                ->orWhereIn('machine_group_id', $this->machine_groups ?? [])))
+                ->orWhereHas('tags', fn ($q) => $q->whereIn('tags.id', $this->tags ?? []))))
             ->with(['statusPage', 'serviceGroups', 'workspace'])
             ->orderBy('name')
             ->get();

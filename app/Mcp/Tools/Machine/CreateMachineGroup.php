@@ -7,7 +7,7 @@ use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Models\Machine;
-use App\Models\MachineGroup;
+use App\Support\Tags\Tags;
 
 final class CreateMachineGroup extends Tool
 {
@@ -23,7 +23,7 @@ final class CreateMachineGroup extends Tool
 
     public function description(): string
     {
-        return 'Creates a machine group: a name (up to 60 characters) and the machines in it (ids or names; may be empty). A machine is in one group at most, so any machine you list that is already in another group moves to this one; the answer says which moved. Give policy (a machine policy’s id or name) to have its machines follow that policy, unless one picked its own; without it they follow the workspace’s default. Returns the group with its id.';
+        return MachineGroups::DEPRECATED.'Creates a tag with this name and puts it on the machines given (ids or names; may be empty). Give policy (a machine policy’s id or name) to give that policy a rule for the tag, so its machines follow it unless one picked its own. Returns the group with its id, which is the tag’s id.';
     }
 
     public function inputSchema(): array
@@ -50,17 +50,15 @@ final class CreateMachineGroup extends Tool
         ]);
 
         $machines = MachineGroups::machines($context, $data['machines'] ?? []);
-        $moved = $machines->filter(fn (Machine $m) => $m->machine_group_id !== null);
-        $from = $context->workspace->machineGroups()->whereIn('id', $moved->pluck('machine_group_id'))->pluck('name', 'id');
-
-        $group = new MachineGroup;
+        $tag = Tags::create($context->workspace, $data['name']);
         $policy = MachineGroups::policy($context, $data['policy'] ?? null);
-        MachineGroups::save($context, $group, trim($data['name']), array_values($machines->map(fn (Machine $m) => $m->id)->all()), $policy);
-        $context->record('machine_group.create', $group->name, meta: ['machines' => $machines->count()]);
+        MachineGroups::save($context, $tag, array_values($machines->map(fn (Machine $m) => $m->id)->all()), $policy);
+        $context->record('tag.create', $tag->name);
 
         return [
-            'group' => MachineGroups::present($group, $context),
-            'moved' => $moved->map(fn (Machine $m) => ['id' => $m->id, 'name' => $m->name, 'fromGroup' => $from[$m->machine_group_id] ?? null])->values()->all(),
+            'group' => MachineGroups::present($tag, $context),
+            'moved' => [],
+            'deprecated' => 'Machine groups are tags now. Use create_tag and tag_resources.',
         ];
     }
 }

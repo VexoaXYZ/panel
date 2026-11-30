@@ -1,4 +1,5 @@
 import { trans } from 'laravel-vue-i18n';
+import type { Tag } from '@/components/tags/tags';
 export type Environment = 'production' | 'staging' | 'development';
 
 export type Machine = {
@@ -11,12 +12,11 @@ export type Machine = {
     region?: string | null;
     regionManual?: boolean;
     tier?: string | null;
-    labels?: Record<string, string>;
+    tags?: Tag[];
     services: number;
     memory: string;
     memoryMb?: number | null;
     cpu: number | null;
-    groupId?: number | null;
     lastBackup: string;
     lastBackupAt?: string | null;
     installing?: boolean;

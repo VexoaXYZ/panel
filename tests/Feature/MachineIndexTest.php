@@ -25,6 +25,7 @@ test('the machines page lists only the workspace machines', function () {
         ->assertInertia(fn (Assert $page) => $page
             ->component('workspace/Machines')
             ->has('machines', 1)
+            ->where('tags', [])
             ->where('machines.0', [
                 'id' => $workspace->machines()->first()->id,
                 'name' => 'staging-01',
@@ -35,12 +36,11 @@ test('the machines page lists only the workspace machines', function () {
                 'region' => null,
                 'regionManual' => false,
                 'tier' => null,
-                'labels' => [],
+                'tags' => [],
                 'services' => 2,
                 'memory' => '1.4 GiB',
                 'memoryMb' => 1434,
                 'cpu' => 38,
-                'groupId' => null,
                 'iconUrl' => null,
                 'lastBackup' => '21m ago',
                 'lastBackupAt' => $workspace->machines()->first()->last_backup_at->toIso8601String(),

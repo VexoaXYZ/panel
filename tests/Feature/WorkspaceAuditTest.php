@@ -4,9 +4,9 @@ use App\Models\Activity;
 use App\Models\AdminAction;
 use App\Models\BackupDestination;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\McpToken;
 use App\Models\ServiceGroup;
+use App\Models\Tag;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceInvitation;
@@ -66,19 +66,20 @@ test('a workspace deleted while viewing as its owner stays in the admin log', fu
         ->and($staff->target_label)->toBe('Acme');
 });
 
-test('machine and service groups say who made, changed and removed them', function () {
+test('tags and service groups say who made, changed and removed them', function () {
     $workspace = Workspace::factory()->create();
     $workspace->owner->forceFill(['name' => 'Sam'])->save();
     $owner = $workspace->owner;
     [$a, $b] = Machine::factory()->count(2)->for($workspace)->create();
     $a->forceFill(['name' => 'web-1'])->save();
 
-    $this->actingAs($owner)->post(auditHost($workspace).'/machine-groups', ['name' => 'Web', 'machines' => [$a->id]]);
-    $group = MachineGroup::query()->sole();
-    $this->actingAs($owner)->put(auditHost($workspace)."/machine-groups/{$group->id}", ['name' => 'Web', 'machines' => [$a->id]]);
-    $this->actingAs($owner)->put(auditHost($workspace)."/machine-groups/{$group->id}", ['name' => 'Web', 'machines' => [$a->id, $b->id]]);
-    $this->actingAs($owner)->put(auditHost($workspace)."/machine-groups/{$group->id}", ['name' => 'Frontend', 'machines' => [$a->id, $b->id]]);
-    $this->actingAs($owner)->delete(auditHost($workspace)."/machine-groups/{$group->id}");
+    $this->actingAs($owner)->post(auditHost($workspace).'/tags', ['name' => 'Web']);
+    $tag = Tag::query()->sole();
+    $this->actingAs($owner)->post(auditHost($workspace).'/tags/assign', ['type' => 'machine', 'ids' => [$a->id, $b->id], 'add' => [$tag->id]]);
+    $this->actingAs($owner)->post(auditHost($workspace).'/tags/assign', ['type' => 'machine', 'ids' => [$a->id, $b->id], 'add' => [$tag->id]]);
+    $this->actingAs($owner)->patch(auditHost($workspace)."/tags/{$tag->id}", ['name' => 'Web']);
+    $this->actingAs($owner)->patch(auditHost($workspace)."/tags/{$tag->id}", ['name' => 'Frontend']);
+    $this->actingAs($owner)->delete(auditHost($workspace)."/tags/{$tag->id}");
 
     $services = auditHost($workspace)."/machines/{$a->id}/service-groups";
     $this->actingAs($owner)->post($services, ['name' => 'Data', 'services' => ['docker:aaa']]);
@@ -88,10 +89,10 @@ test('machine and service groups say who made, changed and removed them', functi
     $this->actingAs($owner)->delete("{$services}/{$data->id}");
 
     expect(activitySentences($workspace))->toBe([
-        'Sam created the machine group Web',
-        'Sam changed which machines are in the group Web',
-        'Sam renamed a machine group to Frontend (was Web)',
-        'Sam deleted the machine group Frontend',
+        'Sam created the tag Web',
+        'Sam changed the tags of 2 machines',
+        'Sam renamed a tag to Frontend (was Web)',
+        'Sam deleted the tag Frontend',
         'Sam created the service group Data on web-1',
         'Sam renamed a service group to Databases (was Data) on web-1',
         'Sam deleted the service group Databases on web-1',

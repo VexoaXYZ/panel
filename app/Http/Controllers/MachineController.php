@@ -7,9 +7,7 @@ use App\Models\Activity;
 use App\Models\Backup;
 use App\Models\DaemonJob;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MachinePackageUpdate;
-use App\Models\MachinePolicy;
 use App\Models\MachineSample;
 use App\Models\MaintenanceWindow;
 use App\Models\ProjectNode;
@@ -23,11 +21,11 @@ use App\Support\Firewall;
 use App\Support\Health\WorkspaceHealth;
 use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Integrations\Tailscale\TailscaleDevices;
-use App\Support\Machines\MachinePolicies;
 use App\Support\Machines\Readme\MachineReadmes;
 use App\Support\Machines\SshAccess;
 use App\Support\ScheduledTasks;
 use App\Support\ServiceTemplates\ServiceTemplateCatalog;
+use App\Support\Tags\Tags;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -45,14 +43,9 @@ class MachineController extends Controller
             'workspace' => $workspace->toPageProps(),
             // ServerOS's agent machines live on the Agents side.
             'machines' => MachineResource::collection(
-                $workspace->countedMachines()->orderBy('name')->get(),
+                $workspace->countedMachines()->with('tags')->orderBy('name')->get(),
             )->resolve(),
-            'machineGroups' => $workspace->machineGroups()->orderBy('name')->get()
-                ->map(fn (MachineGroup $group) => ['id' => $group->id, 'name' => $group->name, 'policyId' => $group->machine_policy_id])
-                ->all(),
-            'machinePolicies' => tap($workspace->machinePolicies(), fn () => MachinePolicies::defaultFor($workspace))->orderByDesc('is_default')->orderBy('name')->get(['id', 'name', 'is_default'])
-                ->map(fn (MachinePolicy $policy) => ['id' => $policy->id, 'name' => $policy->name, 'isDefault' => $policy->is_default])
-                ->all(),
+            'tags' => Tags::forPage($workspace),
             'fleetStatus' => ['live' => (bool) $workspace->fleetStatusPage?->live()],
         ]);
     }

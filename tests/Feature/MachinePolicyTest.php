@@ -7,10 +7,10 @@ use App\Models\DaemonEnrolment;
 use App\Models\DaemonRelease;
 use App\Models\LogEntry;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MachinePolicy;
 use App\Models\McpToken;
 use App\Models\StatusPage;
+use App\Models\Tag;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
@@ -66,7 +66,7 @@ function policyCsr(): string
     return $pem;
 }
 
-test('a machine follows its own policy, else its group’s, else the default', function () {
+test('a machine follows its own policy, else the first policy its tags match, else the default', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Pro)->create(['welcome' => ['segment' => 'hosting']]);
     $machine = policyMachine($workspace);
 
@@ -75,10 +75,10 @@ test('a machine follows its own policy, else its group’s, else the default', f
         ->and($default->settings())->toBe(MachinePolicy::PRESETS['own'])
         ->and(MachinePolicies::resolve($machine)['from'])->toBe('default');
 
-    $quiet = $workspace->machinePolicies()->create(['name' => 'Quiet', 'discovery' => false]);
-    $group = MachineGroup::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Game nodes', 'machine_policy_id' => $quiet->id]);
-    $machine->forceFill(['machine_group_id' => $group->id])->save();
-    expect(MachinePolicies::resolve($machine->fresh()))->toMatchArray(['policy' => $quiet->fresh(), 'from' => 'group']);
+    $tag = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Game nodes', 'key' => 'game nodes']);
+    $quiet = $workspace->machinePolicies()->create(['name' => 'Quiet', 'discovery' => false, 'applies_to' => [['field' => 'tag', 'value' => (string) $tag->id]]]);
+    $machine->tags()->attach($tag);
+    expect(MachinePolicies::resolve($machine->fresh()))->toMatchArray(['policy' => $quiet->fresh(), 'from' => 'rule']);
 
     $own = $workspace->machinePolicies()->create(['name' => 'Loud']);
     $machine->forceFill(['machine_policy_id' => $own->id])->save();
@@ -88,11 +88,11 @@ test('a machine follows its own policy, else its group’s, else the default', f
         ->and(MachinePolicies::following($own)->pluck('id')->all())->toBe([$machine->id]);
 });
 
-test('a join command can carry a policy and a group, and the daemon gets the settings with its enrolment', function () {
+test('a join command can carry a policy and tags, and the daemon gets the settings with its enrolment', function () {
     config()->set('daemon.install_ready', true);
     $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
     $quiet = $workspace->machinePolicies()->create(['name' => 'Quiet', 'discovery' => false, 'logs' => false, 'updates' => 'approve']);
-    $group = MachineGroup::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'London']);
+    $london = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'London', 'key' => 'london']);
     $dir = sys_get_temp_dir().'/serveros-ca-test-'.bin2hex(random_bytes(5));
     config()->set('daemon.ca_cert', $dir.'/ca.crt');
     config()->set('daemon.ca_key', $dir.'/ca.key');
@@ -103,10 +103,11 @@ test('a join command can carry a policy and a group, and the daemon gets the set
 
     try {
         $command = $this->actingAs($workspace->owner)
-            ->postJson($workspace->url().'/machines/connect', ['policy' => $quiet->id, 'group' => $group->id])
+            ->postJson($workspace->url().'/machines/connect', ['policy' => $quiet->id, 'tags' => [$london->id, 'env:prod']])
             ->assertOk()->json('command');
         preg_match('/--token=\x27([a-f0-9]{64})\x27/', $command, $match);
-        expect(DaemonEnrolment::query()->sole())->machine_policy_id->toBe($quiet->id)->machine_group_id->toBe($group->id);
+        $prod = Tag::query()->where('key', 'env:prod')->sole();
+        expect(DaemonEnrolment::query()->sole())->machine_policy_id->toBe($quiet->id)->metadata->toBe(['tags' => [$london->id, $prod->id]]);
 
         $this->app['auth']->forgetGuards();
         $enrol = $this->postJson('/api/daemon/enrol', [
@@ -117,7 +118,7 @@ test('a join command can carry a policy and a group, and the daemon gets the set
         expect($enrol->json('settings'))->toBe(['discovery' => false, 'logs' => false, 'log_ip_masking' => 'off', 'security_watch' => true, 'error_reports' => true, 'updates_automatic' => false, 'pinned_version' => null]);
         $machine = Machine::query()->where('uid', $enrol->json('machine_id'))->sole();
         expect($machine->machine_policy_id)->toBe($quiet->id)
-            ->and($machine->machine_group_id)->toBe($group->id);
+            ->and($machine->tags->pluck('name')->all())->toBe(['env:prod', 'London']);
     } finally {
         @unlink($dir.'/ca.crt');
         @unlink($dir.'/ca.key');
@@ -203,24 +204,23 @@ test('managers create, change, make default and delete policies; changes reach t
     $this->actingAs($viewer)->put(policyUrl($workspace, '/'.$hosting->id), policyForm($hosting, ['logs' => true]))->assertForbidden();
 });
 
-test('a group’s policy reaches its machines that didn’t pick their own', function () {
+test('a tag rule’s policy reaches the tagged machines that didn’t pick their own', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
     $a = policyMachine($workspace, 'node-a');
     $b = policyMachine($workspace, 'node-b');
-    $quiet = $workspace->machinePolicies()->create(['name' => 'Quiet', 'logs' => false]);
+    $tag = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Nodes', 'key' => 'nodes']);
+    $workspace->machinePolicies()->create(['name' => 'Quiet', 'logs' => false, 'applies_to' => [['field' => 'tag', 'value' => (string) $tag->id]]]);
     $own = $workspace->machinePolicies()->create(['name' => 'Own']);
     $b->forceFill(['machine_policy_id' => $own->id])->save();
-    $url = $workspace->url().'/machine-groups';
+    $url = $workspace->url().'/tags';
 
-    $this->actingAs($workspace->owner)->post($url, ['name' => 'Nodes', 'machines' => [$a->id, $b->id], 'policy' => $quiet->id])->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->post($url.'/assign', ['type' => 'machine', 'ids' => [$a->id, $b->id], 'add' => [$tag->id]])->assertSessionHasNoErrors();
     expect(collect(policyControls())->pluck('uid')->all())->toBe([$a->uid]);
 
-    $group = MachineGroup::query()->sole();
-    $this->actingAs($workspace->owner)->put($url.'/'.$group->id, ['name' => 'Game nodes', 'machines' => [$a->id, $b->id]])->assertSessionHasNoErrors();
-    expect($group->fresh()->machine_policy_id)->toBe($quiet->id)
-        ->and(policyControls())->toHaveCount(1);
+    $this->actingAs($workspace->owner)->patch($url.'/'.$tag->id, ['name' => 'Game nodes'])->assertSessionHasNoErrors();
+    expect(policyControls())->toHaveCount(1);
 
-    $this->actingAs($workspace->owner)->delete($url.'/'.$group->id)->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->delete($url.'/'.$tag->id)->assertSessionHasNoErrors();
     expect(policyControls())->toHaveCount(2)
         ->and(policyControls()[1])->toMatchArray(['uid' => $a->uid, 'logs' => true]);
 });
@@ -296,17 +296,18 @@ test('the API and AI apps can list, create and change policies, and connect or m
     config()->set('daemon.install_ready', true);
     $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
     $machine = policyMachine($workspace);
-    $group = MachineGroup::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'London']);
+    $london = Tag::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'London', 'key' => 'london']);
     $key = mcpKey($workspace);
 
     $created = mcpCall($workspace, $key, 'create_machine_policy', ['name' => 'Hosting', 'logs' => false, 'updates' => 'approve']);
     expect($created['error'])->toBeFalse()
         ->and($created['data']['policy'])->toMatchArray(['name' => 'Hosting', 'logs' => false, 'discovery' => true, 'updates' => 'approve']);
 
-    $added = mcpCall($workspace, $key, 'add_machine', ['policy' => 'hosting', 'group' => 'London']);
+    $added = mcpCall($workspace, $key, 'add_machine', ['policy' => 'hosting', 'tags' => ['London']]);
     expect($added['error'])->toBeFalse()
         ->and($added['data']['policy']['name'])->toBe('Hosting')
-        ->and(DaemonEnrolment::query()->sole())->machine_group_id->toBe($group->id);
+        ->and($added['data']['tags'])->toBe(['London'])
+        ->and(DaemonEnrolment::query()->sole()->metadata)->toBe(['tags' => [$london->id]]);
     expect(mcpCall($workspace, $key, 'add_machine', ['policy' => 'Nope'])['error'])->toBeTrue();
 
     $moved = mcpCall($workspace, $key, 'update_machine', ['machine' => $machine->id, 'policy' => 'Hosting']);

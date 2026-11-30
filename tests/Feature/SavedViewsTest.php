@@ -26,7 +26,7 @@ test('anyone in the workspace can save a view of the projects list, and it opens
     $response = $this->actingAs($viewer)->post($workspace->url('/saved-views'), [
         'page' => 'projects',
         'name' => '  Down on web-1 ',
-        'filters' => ['q' => ' shop ', 'status' => ['down', 'pending', 'down'], 'machines' => ['web-1'], 'sort' => 'name', 'env' => 'Staging'],
+        'filters' => ['q' => ' shop ', 'status' => ['down', 'pending', 'down'], 'machines' => ['web-1'], 'sort' => 'name', 'env' => 'Staging', 'tags' => ['team:web', 'team:web'], 'match' => 'all'],
     ]);
 
     $view = SavedView::query()->sole();
@@ -34,7 +34,7 @@ test('anyone in the workspace can save a view of the projects list, and it opens
     expect($view->user_id)->toBe($viewer->id)
         ->and($view->workspace_id)->toBe($workspace->id)
         ->and($view->name)->toBe('Down on web-1')
-        ->and($view->filters)->toBe(['q' => 'shop', 'status' => ['down', 'pending'], 'machines' => ['web-1'], 'sort' => 'name', 'env' => 'Staging']);
+        ->and($view->filters)->toBe(['q' => 'shop', 'status' => ['down', 'pending'], 'machines' => ['web-1'], 'sort' => 'name', 'env' => 'Staging', 'tags' => ['team:web'], 'match' => 'all']);
 });
 
 test('a view saved with no filters keeps the defaults', function () {
@@ -42,7 +42,7 @@ test('a view saved with no filters keeps the defaults', function () {
 
     $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), ['page' => 'projects', 'name' => 'New view', 'filters' => []])->assertRedirect();
 
-    expect(SavedView::query()->sole()->filters)->toBe(['q' => null, 'status' => [], 'machines' => [], 'sort' => 'newest', 'env' => null]);
+    expect(SavedView::query()->sole()->filters)->toBe(['q' => null, 'status' => [], 'machines' => [], 'sort' => 'newest', 'env' => null, 'tags' => [], 'match' => 'any']);
 });
 
 test('the projects list shows only your own views, in order, and opens the one in the address', function () {
@@ -63,7 +63,7 @@ test('the projects list shows only your own views, in order, and opens the one i
             ->where('savedViews.0.id', $first->id)
             ->where('savedViews.0.name', 'First')
             ->where('savedViews.1.id', $second->id)
-            ->where('savedViews.1.filters', ['q' => null, 'status' => ['down'], 'machines' => ['web-1'], 'sort' => 'newest', 'env' => null]));
+            ->where('savedViews.1.filters', ['q' => null, 'status' => ['down'], 'machines' => ['web-1'], 'sort' => 'newest', 'env' => null, 'tags' => [], 'match' => 'any']));
 
     $this->actingAs($workspace->owner)->get($workspace->url("/projects?view={$theirs->id}"))
         ->assertInertia(fn (Assert $page) => $page->where('activeView', null)->has('savedViews', 2));
@@ -83,7 +83,7 @@ test('you can rename a view and update it with the current filters', function ()
 
     $this->actingAs($workspace->owner)->patch($workspace->url("/saved-views/{$view->id}"), ['filters' => ['status' => ['stopped'], 'sort' => 'status']])->assertRedirect();
     expect($view->fresh()->name)->toBe('Broken')
-        ->and($view->fresh()->filters)->toBe(['q' => null, 'status' => ['stopped'], 'machines' => [], 'sort' => 'status', 'env' => null]);
+        ->and($view->fresh()->filters)->toBe(['q' => null, 'status' => ['stopped'], 'machines' => [], 'sort' => 'status', 'env' => null, 'tags' => [], 'match' => 'any']);
 });
 
 test('duplicating a view puts the copy right after it and opens it', function () {

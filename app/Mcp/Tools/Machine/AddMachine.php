@@ -10,8 +10,8 @@ use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Support\Audit\NotAudited;
-use App\Support\Machines\MachineMetadata;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 use RuntimeException;
 
 final class AddMachine extends Tool
@@ -33,7 +33,7 @@ final class AddMachine extends Tool
     public function description(): string
     {
         return 'Starts connecting a new machine (Linux, with root access) to this workspace. Returns a one-line install command to run on that machine as root: it installs the ServerOS daemon, which enrols the machine here. The command works once, within 15 minutes (or expiresInMinutes, up to 1440, for a server that is still being provisioned), and holds a secret: give it to the person to run (or run it there only if they ask you to), and don’t store or share it elsewhere. '
-            .'Give policy (a machine policy’s id or name, from list_machine_policies) to choose what the machine collects and sends from its first start: whether services are discovered, logs are sent, IPs are masked and the daemon updates itself. Without one it follows its group’s policy, else the workspace’s default. Give group (a machine group’s id or name) to put it in that group as it joins, and provider, region, tier and labels ({"customer": "acme"}) to tag it as it joins; policies can apply by those. '
+            .'Give policy (a machine policy’s id or name, from list_machine_policies) to choose what the machine collects and sends from its first start: whether services are discovered, logs are sent, IPs are masked and the daemon updates itself. Without one it follows the first policy whose rules match it, else the workspace’s default. Give tags (ids or names; names that aren’t tags yet are made) to put them on it as it joins, and provider, region and tier; policies can apply by those. '
             .'Then call get_machine_connection_status with the enrolmentId to see it arrive (waiting → enrolled → connected → discovered). Refused when the workspace has reached its plan’s machine limit (machines waiting to connect count, until their command expires). '
             .'Also returns the bare token, for provisioning scripts that run the installer themselves: curl -fsSL '.config('daemon.install_url').' | sudo bash -s -- --token=TOKEN.';
     }
@@ -42,12 +42,13 @@ final class AddMachine extends Tool
     {
         return Schema::object([
             'expiresInMinutes' => Schema::integer('How long the command works for, in minutes: 15 by default, up to 1440 (a day). Until it’s used or expires, it holds one of the plan’s machine places.', 1, self::MAX_EXPIRES_MINUTES),
-            'policy' => Schema::string('The machine policy it follows: an id or name from list_machine_policies, or "default". Leave it out to follow its group’s policy, else the workspace’s default.', maxLength: 60),
-            'group' => Schema::string('A machine group to put it in as it joins: an id or name from list_machine_groups.', maxLength: 60),
+            'policy' => Schema::string('The machine policy it follows: an id or name from list_machine_policies, or "default". Leave it out to follow the first policy whose rules match it, else the workspace’s default.', maxLength: 60),
+            'tags' => Schema::array(Schema::string('A tag: its id or name.', maxLength: 100), 'Tags to put on it as it joins.', 30),
+            'group' => Schema::string('Deprecated, use tags: a tag to put on it as it joins.', maxLength: 60),
             'provider' => Schema::string('Its provider, as you call it (detection fills it in when left out).', maxLength: 60),
             'region' => Schema::string('Its region, like lon1 or eu-west.', maxLength: 60),
             'tier' => Schema::string('Its tier, like performance or budget.', maxLength: 60),
-            'labels' => ['type' => 'object', 'description' => 'Labels of your own, like {"customer": "acme"}. Up to 20.', 'additionalProperties' => ['type' => ['string', 'null']]],
+            'labels' => ['type' => 'object', 'description' => 'Deprecated, use tags: {"customer": "acme"} puts the tag customer:acme on it.', 'additionalProperties' => ['type' => ['string', 'null']]],
         ]);
     }
 
@@ -62,6 +63,7 @@ final class AddMachine extends Tool
         $data = $this->validate($arguments, [
             'expiresInMinutes' => ['sometimes', 'integer', 'min:1', 'max:'.self::MAX_EXPIRES_MINUTES],
             'policy' => ['sometimes', 'nullable'],
+            'tags' => ['sometimes', 'array', 'list', 'max:30'],
             'group' => ['sometimes', 'nullable'],
             'provider' => ['sometimes', 'nullable', 'string', 'max:60'],
             'region' => ['sometimes', 'nullable', 'string', 'max:60'],
@@ -73,18 +75,24 @@ final class AddMachine extends Tool
             'region' => trim((string) ($data['region'] ?? '')) ?: null,
             'tier' => trim((string) ($data['tier'] ?? '')) ?: null,
         ]);
-        if (filled($data['labels'] ?? null)) {
-            $metadata['labels'] = MachineMetadata::labels($data['labels']);
+        $workspace = $context->workspace;
+        $names = $data['tags'] ?? [];
+        if (filled($data['group'] ?? null)) {
+            $names[] = MachineGroups::find($context, $data['group'])->id;
+        }
+        foreach (is_array($data['labels'] ?? null) ? $data['labels'] : [] as $key => $value) {
+            if (trim((string) $value) !== '') {
+                $names[] = trim((string) $key).':'.trim((string) $value);
+            }
         }
         $minutes = (int) ($data['expiresInMinutes'] ?? self::EXPIRES_MINUTES);
         ServerWork::throttle($context, 'connect', 10);
 
-        $group = filled($data['group'] ?? null) ? MachineGroups::find($context, $data['group']) : null;
+        $tags = Tags::resolve($workspace, $names, create: true);
         $policy = filled($data['policy'] ?? null) ? MachinePolicyRefs::find($context, $data['policy']) : null;
 
-        $workspace = $context->workspace;
         try {
-            $created = app(CreateJoinCommand::class)->create($workspace, $context->user, $minutes, policy: $policy, group: $group, metadata: $metadata);
+            $created = app(CreateJoinCommand::class)->create($workspace, $context->user, $minutes, policy: $policy, tags: array_values($tags->all()), metadata: $metadata);
         } catch (RuntimeException $e) {
             throw new ToolError($e->getMessage());
         }
@@ -93,7 +101,7 @@ final class AddMachine extends Tool
             throw new ToolError(MachineLimitReached::selfHostedMessage($workspace) ?? 'This workspace has reached its machine limit.'.($workspace->machineLimit() === 0 ? ' It has no plan: choose one in Billing to connect machines.' : ' Remove a machine, or move to a bigger plan in Billing.'));
         }
 
-        $follows = $policy ?? $group->policy ?? MachinePolicies::defaultFor($workspace);
+        $follows = $policy ?? MachinePolicies::ruled($workspace->id)->first(fn ($p) => collect($p->applies_to ?? [])->contains(fn (array $rule) => $rule['field'] === 'tag' && $tags->contains('id', (int) $rule['value']))) ?? MachinePolicies::defaultFor($workspace);
 
         return [
             'command' => $created['command'],
@@ -101,7 +109,7 @@ final class AddMachine extends Tool
             'expiresAt' => $created['enrolment']->expires_at->toIso8601String(),
             'enrolmentId' => $created['enrolment']->id,
             'policy' => MachinePolicyRefs::present($follows),
-            'group' => $group === null ? null : ['id' => $group->id, 'name' => $group->name],
+            'tags' => $tags->pluck('name')->all(),
             'details' => $metadata === [] ? null : $metadata,
             'next' => 'Run the command on the new machine as root. Then call get_machine_connection_status with this enrolmentId.',
         ];
