@@ -7258,5 +7258,6 @@
     "tagged with :count tags": "mit :count Tags",
     "to :tags": "auf :tags",
     "to none": "auf keine",
-    "“:first” and “:second” are both :scope tags. Something can have one of them.": "„:first“ und „:second“ sind beide :scope-Tags. Etwas kann nur eines davon haben."
+    "“:first” and “:second” are both :scope tags. Something can have one of them.": "„:first“ und „:second“ sind beide :scope-Tags. Etwas kann nur eines davon haben.",
+    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "Etwas mit diesem Tag hat bereits :other und kann nur ein :scope-Tag haben. Führen Sie sie stattdessen zusammen."
 }

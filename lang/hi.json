@@ -7258,5 +7258,6 @@
     "tagged with :count tags": ":count टैग वाले",
     "to :tags": ":tags पर",
     "to none": "किसी पर नहीं",
-    "“:first” and “:second” are both :scope tags. Something can have one of them.": "“:first” और “:second” दोनों :scope टैग हैं। किसी चीज़ पर इनमें से एक ही हो सकता है।"
+    "“:first” and “:second” are both :scope tags. Something can have one of them.": "“:first” और “:second” दोनों :scope टैग हैं। किसी चीज़ पर इनमें से एक ही हो सकता है।",
+    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "इस टैग वाली किसी चीज़ पर पहले से :other है, और उस पर एक ही :scope टैग हो सकता है। इसकी जगह दोनों को मर्ज करें।"
 }

@@ -363,6 +363,28 @@ test('merging a tag moves its machines, projects, policy rules, status pages and
     $this->actingAs($workspace->owner)->post(tagsUrl($workspace, '/'.$into->id.'/merge'), ['into' => $into->id])->assertSessionHasErrors('into');
 });
 
+test('merging and renaming keep one tag per scope, and a merge sends the policy to machines that only had the target', function () {
+    Queue::fake([ApplyMachinePolicy::class]);
+    $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
+    [$a, $b] = Machine::factory()->count(2)->for($workspace)->create();
+    $old = aTag($workspace, 'old');
+    $infra = aTag($workspace, 'team:infra');
+    $web = aTag($workspace, 'team:web');
+    $plain = aTag($workspace, 'plain');
+    $a->tags()->attach([$old->id, $web->id, $plain->id]);
+    $b->tags()->attach($infra);
+    $quiet = $workspace->machinePolicies()->create(['name' => 'Quiet', 'applies_to' => [['field' => 'tag', 'value' => (string) $old->id]]]);
+
+    $this->actingAs($workspace->owner)->patch(tagsUrl($workspace, '/'.$plain->id), ['name' => 'team:ops'])->assertSessionHasErrors('name');
+    expect($plain->fresh()->name)->toBe('plain');
+
+    $this->actingAs($workspace->owner)->post(tagsUrl($workspace, '/'.$old->id.'/merge'), ['into' => $infra->id])->assertSessionHasNoErrors();
+
+    expect(tagNames($a))->toBe(['plain', 'team:infra'])
+        ->and(MachinePolicies::for($b->fresh())->id)->toBe($quiet->id)
+        ->and(policyPushes())->toContain($b->id);
+});
+
 test('deleting a tag takes it off everything and out of policy rules and status pages', function () {
     Queue::fake([ApplyMachinePolicy::class]);
     $workspace = Workspace::factory()->onPlan(Plan::Business)->create();

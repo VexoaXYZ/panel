@@ -225,6 +225,7 @@ final class Tags
             if ($clash) {
                 throw ValidationException::withMessages(['name' => __('There’s already a tag called “:name”. Merge them instead.', ['name' => $name])]);
             }
+            self::scopeFree($tag, self::scopeOf($name), [$tag->id], 'name');
             $tag->forceFill(['name' => $name, 'key' => self::key($name)]);
         }
         if (array_key_exists('color', $changes) && in_array($changes['color'], self::COLORS, true)) {
@@ -250,10 +251,21 @@ final class Tags
             throw ValidationException::withMessages(['into' => __('Pick another tag in this workspace.')]);
         }
         $workspace = $from->workspace;
-        $machines = $from->machines()->pluck('machines.id')->map(fn ($id) => (int) $id)->all();
+        // Repointed rules change the policy of machines that only had $into, too.
+        $machines = DB::table('taggables')->whereIn('tag_id', [$from->id, $into->id])->where('taggable_type', 'machine')
+            ->pluck('taggable_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
 
         MachinePolicies::whileChanging($workspace, $machines, fn () => DB::transaction(function () use ($from, $into) {
+            // Like adding a scoped tag: $into takes the place of the one in its scope.
+            $sameScope = $into->scope() === null ? [] : Tag::query()->where('workspace_id', $into->workspace_id)
+                ->whereKeyNot([$from->id, $into->id])->get()
+                ->filter(fn (Tag $tag) => $tag->scope() !== null && mb_strtolower((string) $tag->scope()) === mb_strtolower((string) $into->scope()))
+                ->pluck('id')->all();
             foreach (DB::table('taggables')->where('tag_id', $from->id)->get() as $row) {
+                if ($sameScope !== []) {
+                    DB::table('taggables')->whereIn('tag_id', $sameScope)
+                        ->where('taggable_type', $row->taggable_type)->where('taggable_id', $row->taggable_id)->delete();
+                }
                 DB::table('taggables')->insertOrIgnore(['tag_id' => $into->id, 'taggable_type' => $row->taggable_type, 'taggable_id' => $row->taggable_id]);
             }
             self::repoint($from, $into);
@@ -327,6 +339,32 @@ final class Tags
                 throw ValidationException::withMessages([$errorKey => __('“:first” and “:second” are both :scope tags. Something can have one of them.', ['first' => $seen[$scope], 'second' => $name, 'scope' => $scope])]);
             }
             $seen[$scope] = $name;
+        }
+    }
+
+    /**
+     * Refuses a rename into $scope when something with $tag also has another
+     * tag in that scope.
+     *
+     * @param  list<int>  $ignore
+     */
+    private static function scopeFree(Tag $tag, ?string $scope, array $ignore, string $errorKey): void
+    {
+        if ($scope === null || mb_strtolower((string) $tag->scope()) === mb_strtolower($scope)) {
+            return;
+        }
+        $siblings = Tag::query()->where('workspace_id', $tag->workspace_id)->whereKeyNot($ignore)->get()
+            ->filter(fn (Tag $other) => $other->scope() !== null && mb_strtolower((string) $other->scope()) === mb_strtolower($scope));
+        if ($siblings->isEmpty()) {
+            return;
+        }
+        $mine = DB::table('taggables')->where('tag_id', $tag->id)->get(['taggable_type', 'taggable_id']);
+        foreach ($mine as $row) {
+            $clash = DB::table('taggables')->whereIn('tag_id', $siblings->pluck('id'))
+                ->where('taggable_type', $row->taggable_type)->where('taggable_id', $row->taggable_id)->value('tag_id');
+            if ($clash !== null) {
+                throw ValidationException::withMessages([$errorKey => __('Something with this tag already has :other, and can have one :scope tag. Merge them instead.', ['other' => (string) $siblings->firstWhere('id', $clash)?->name, 'scope' => $scope])]);
+            }
         }
     }
 
