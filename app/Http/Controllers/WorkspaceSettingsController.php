@@ -19,6 +19,7 @@ use App\Support\Audit\NotAudited;
 use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Health\PanelHealth;
 use App\Support\Mail\MailHealth;
 use App\Support\Monitors\AlertKinds;
 use App\Support\Updates\PanelUpdates;
@@ -66,6 +67,7 @@ class WorkspaceSettingsController extends Controller
             ] : null,
             'panelUpdate' => fn () => Edition::installAdmin($request->user(), $workspace) ? PanelUpdates::props() : null,
             'mailHealth' => fn () => Edition::installAdmin($request->user(), $workspace) ? MailHealth::props() : null,
+            'panelHealth' => fn () => Edition::installAdmin($request->user(), $workspace) ? PanelHealth::props() : null,
         ]);
     }
 
