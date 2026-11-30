@@ -261,6 +261,13 @@ function ownGroups(
                     'daemon updates releases collect metrics defaults groups',
                 ),
                 item(
+                    trans('Tags'),
+                    'tag-fill',
+                    onWorkspace(settings.tags(slug)).url,
+                    'Tags',
+                    'labels groups clients teams colors merge filter',
+                ),
+                item(
                     trans('Log storage'),
                     'database-fill',
                     onWorkspace(settings.logStorage(slug)).url,

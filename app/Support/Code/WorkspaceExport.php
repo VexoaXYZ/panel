@@ -32,7 +32,7 @@ final class WorkspaceExport
      */
     public static function build(Workspace $workspace, array $notes = []): array
     {
-        $machines = $workspace->countedMachines()->with(['policy', 'group', 'backupDestination'])->orderByRaw('lower(name)')->get();
+        $machines = $workspace->countedMachines()->with(['policy', 'tags', 'backupDestination'])->orderByRaw('lower(name)')->get();
         $projects = self::projects($workspace);
         $monitors = $workspace->monitors()->orderBy('name')->get();
         $policies = $workspace->machinePolicies()->orderByDesc('is_default')->orderBy('name')->get();
@@ -316,8 +316,8 @@ final class WorkspaceExport
             $lines[] = 'region: '.self::scalar((string) $machine->region);
         }
         $lines[] = 'environment: '.$machine->environment->value;
-        if ($machine->group !== null) {
-            $lines[] = 'group: '.self::scalar($machine->group->name);
+        if ($machine->tags->isNotEmpty()) {
+            $lines[] = 'tags: ['.$machine->tags->map(fn ($tag) => self::scalar($tag->name))->implode(', ').']';
         }
         $policy = $machine->policy ?? $default;
         if ($policy !== null) {

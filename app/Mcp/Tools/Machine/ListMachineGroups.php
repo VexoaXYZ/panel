@@ -4,7 +4,7 @@ namespace App\Mcp\Tools\Machine;
 
 use App\Mcp\McpContext;
 use App\Mcp\Tool;
-use App\Models\MachineGroup;
+use App\Models\Tag;
 
 final class ListMachineGroups extends Tool
 {
@@ -20,17 +20,18 @@ final class ListMachineGroups extends Tool
 
     public function description(): string
     {
-        return 'Lists the workspace’s machine groups (named sets of machines, shown as one row on the machines page) with each group’s id, name and machines (id, name, environment, status), and how many machines are in no group. A machine is in one group at most.';
+        return MachineGroups::DEPRECATED.'Lists the workspace’s tags that are on machines, as groups: each with its id, name, the policy its machines follow and its machines (id, name, environment, status), and how many machines have no tag.';
     }
 
     public function handle(McpContext $context, array $arguments): array
     {
-        $groups = $context->workspace->machineGroups()->orderBy('name')->get();
+        $tags = $context->workspace->tags()->whereHas('machines')->get();
 
         return [
-            'groups' => $groups->map(fn (MachineGroup $group) => MachineGroups::present($group, $context))->all(),
-            'ungroupedMachines' => $context->workspace->machines()->whereNull('machine_group_id')->count(),
-            'url' => $context->url('/machines'),
+            'groups' => $tags->map(fn (Tag $tag) => MachineGroups::present($tag, $context))->all(),
+            'ungroupedMachines' => $context->workspace->machines()->whereDoesntHave('tags')->count(),
+            'url' => $context->url('/settings/tags'),
+            'deprecated' => 'Machine groups are tags now. Use list_tags.',
         ];
     }
 }

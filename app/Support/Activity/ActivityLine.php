@@ -234,6 +234,16 @@ final class ActivityLine
             'machine_policy.create' => $set('created the machine policy'),
             'machine_policy.update' => $set('changed the machine policy', isset($meta['machines']) ? $t((int) $meta['machines'] === 1 ? '1 machine follows it' : ':count machines follow it', ['count' => (string) $meta['machines']]) : null),
             'machine_policy.default' => $set('made the default machine policy'),
+            'machine_policy.reorder' => $set('changed which machine policy comes first'),
+            'tag.create' => $set('created the tag'),
+            'tag.update' => isset($meta['from'])
+                ? $set('renamed a tag to', $t('(was :name)', ['name' => $meta['from']]))
+                : $set('changed the tag'),
+            'tag.merge' => $set('merged a tag into', isset($meta['from']) ? $t('(was :name)', ['name' => $meta['from']]) : null),
+            'tag.delete' => $set('deleted the tag', null, 'warn'),
+            'tags.assign' => $set('changed the tags of', $t(($meta['type'] ?? '') === 'project'
+                ? ((int) ($meta['count'] ?? 0) === 1 ? '1 project' : ':count projects')
+                : ((int) ($meta['count'] ?? 0) === 1 ? '1 machine' : ':count machines'), ['count' => (string) ($meta['count'] ?? 0)])),
             'machine_policy.delete' => $set('deleted the machine policy', null, 'warn'),
             'machine_group.delete' => $set('deleted the machine group', null, 'warn'),
             'service_group.create' => $set('created the service group'),

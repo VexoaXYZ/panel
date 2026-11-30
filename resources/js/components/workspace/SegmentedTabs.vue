@@ -24,6 +24,7 @@ defineProps<Props>();
                 v-for="tab in tabs"
                 :key="tab.label"
                 :href="tab.href"
+                :prefetch="tab.external ? undefined : true"
                 :aria-current="tab.current ? 'page' : undefined"
                 class="shrink-0 gap-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--ds-ring)"
             >

@@ -8,6 +8,8 @@ import BrandLogo from '@/components/dash/BrandLogo.vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import ExtensionSlot from '@/components/ExtensionSlot.vue';
 import FilledIcon from '@/components/icons/FilledIcon.vue';
+import TagPicker from '@/components/tags/TagPicker.vue';
+import type { Tag } from '@/components/tags/tags';
 import type { FilledIconName } from '@/components/icons/filledIcons';
 import {
     Dialog,
@@ -32,7 +34,6 @@ import type { MachinePolicy } from '@/lib/machinePolicies';
 import type { LockedPlan } from '@/lib/planLocks';
 import { toast } from '@/lib/toast';
 import { onWorkspace } from '@/lib/workspaceRoute';
-import machineGroupRoutes from '@/routes/workspace/machine-groups';
 import {
     options as connectOptions,
     status as connectStatus,
@@ -91,7 +92,7 @@ type State = 'waiting' | 'expired' | 'enrolled' | 'connected' | 'discovered';
 type Options = {
     defaultPolicyId: number;
     policies: MachinePolicy[];
-    groups: { id: number; name: string; policyId: number | null }[];
+    tags: Tag[];
     clouds?: {
         id: number;
         provider: string;
@@ -118,9 +119,10 @@ let clock: ReturnType<typeof setInterval> | null = null;
 const options = ref<Options | null>(null);
 const optionsError = ref('');
 const policyId = ref<number | null>(null);
-const groupId = ref<number | null>(null);
+const tagNames = ref<string[]>([]);
+let tagsChanged: ReturnType<typeof setTimeout> | null = null;
 
-const view = ref<'pick' | 'policy' | 'group'>('pick');
+const view = ref<'pick' | 'policy'>('pick');
 const saving = ref(false);
 const formError = ref('');
 const newPolicy = ref({
@@ -128,10 +130,6 @@ const newPolicy = ref({
     discovery: true,
     logs: true,
     security_watch: true,
-});
-const newGroup = ref<{ name: string; policy: number | null }>({
-    name: '',
-    policy: null,
 });
 
 const methods: { value: Method; label: string; icon: FilledIconName }[] = [
@@ -143,12 +141,7 @@ const methods: { value: Method; label: string; icon: FilledIconName }[] = [
 const chosenPolicy = computed(
     () => options.value?.policies.find((p) => p.id === policyId.value) ?? null,
 );
-const chosenGroup = computed(
-    () => options.value?.groups.find((g) => g.id === groupId.value) ?? null,
-);
-const inherited = computed(
-    () => chosenGroup.value?.policyId ?? options.value?.defaultPolicyId ?? null,
-);
+const inherited = computed(() => options.value?.defaultPolicyId ?? null);
 
 const sends = computed(() => {
     const policy = chosenPolicy.value;
@@ -296,7 +289,7 @@ async function makeCommand(): Promise<void> {
                         policyId.value !== inherited.value
                             ? policyId.value
                             : null,
-                    group: groupId.value,
+                    tags: tagNames.value,
                 }),
             },
         );
@@ -343,12 +336,11 @@ function pickPolicy(id: number): void {
     void makeCommand();
 }
 
-function pickGroup(id: number | null): void {
-    if (id === groupId.value) return;
-    groupId.value = id;
-    if (inherited.value !== null) policyId.value = inherited.value;
-    void makeCommand();
-}
+watch(tagNames, () => {
+    if (tagsChanged) clearTimeout(tagsChanged);
+    if (!open.value || !madeHere.value) return;
+    tagsChanged = setTimeout(() => void makeCommand(), 500);
+});
 
 function startPolicy(): void {
     const base = chosenPolicy.value ?? policyBaseline;
@@ -360,12 +352,6 @@ function startPolicy(): void {
     };
     formError.value = '';
     view.value = 'policy';
-}
-
-function startGroup(): void {
-    newGroup.value = { name: '', policy: policyId.value };
-    formError.value = '';
-    view.value = 'group';
 }
 
 async function create(
@@ -418,22 +404,6 @@ function savePolicy(): Promise<void> {
     );
 }
 
-function saveGroup(): Promise<void> {
-    return create(
-        onWorkspace(machineGroupRoutes.store(slug.value)).url,
-        {
-            name: newGroup.value.name,
-            machines: [],
-            policy: newGroup.value.policy,
-        },
-        (fresh, created) => {
-            groupId.value =
-                fresh.groups.find((g) => g.name === created)?.id ??
-                groupId.value;
-        },
-    );
-}
-
 const policiesUrl = computed(
     () => onWorkspace(settingsRoutes.machinePolicies(slug.value)).url,
 );
@@ -455,7 +425,9 @@ watch(open, (value) => {
     method.value = 'command';
     view.value = 'pick';
     madeHere.value = false;
-    groupId.value = null;
+    if (tagsChanged) clearTimeout(tagsChanged);
+    tagsChanged = null;
+    tagNames.value = [];
     policyId.value = options.value?.defaultPolicyId ?? null;
 });
 
@@ -468,6 +440,7 @@ watch(countdown, (value) => {
 
 onBeforeUnmount(() => {
     stopPolling();
+    if (tagsChanged) clearTimeout(tagsChanged);
     if (clock) clearInterval(clock);
 });
 
@@ -785,75 +758,6 @@ const fieldClass =
                     </div>
                 </form>
 
-                <form
-                    v-else-if="view === 'group'"
-                    class="flex flex-col gap-4 p-5"
-                    @submit.prevent="saveGroup"
-                >
-                    <button
-                        type="button"
-                        class="flex w-fit cursor-pointer items-center gap-1.5 rounded-sm text-[13px]/5 text-fg-muted hover:text-fg-primary focus-visible:outline-2 focus-visible:outline-(--ds-ring)"
-                        @click="view = 'pick'"
-                    >
-                        <ArrowLeft class="size-3.5" :stroke-width="1.75" />
-                        {{ $t('New group') }}
-                    </button>
-                    <div class="grid gap-3 sm:grid-cols-2">
-                        <label class="flex flex-col gap-1.5">
-                            <span class="text-[12.5px]/4 text-fg-tertiary">{{
-                                $t('Name')
-                            }}</span>
-                            <input
-                                v-model="newGroup.name"
-                                type="text"
-                                maxlength="60"
-                                required
-                                autofocus
-                                :placeholder="$t('e.g. Web servers')"
-                                :class="fieldClass"
-                            />
-                        </label>
-                        <label class="flex flex-col gap-1.5">
-                            <span class="text-[12.5px]/4 text-fg-tertiary">{{
-                                $t('Its machines follow')
-                            }}</span>
-                            <select
-                                v-model="newGroup.policy"
-                                :class="fieldClass"
-                            >
-                                <option
-                                    v-for="policy in options?.policies ?? []"
-                                    :key="policy.id"
-                                    :value="policy.id"
-                                >
-                                    {{ policy.name }}
-                                </option>
-                            </select>
-                        </label>
-                    </div>
-                    <p
-                        v-if="formError"
-                        role="alert"
-                        class="text-[13px]/5 text-status-down"
-                    >
-                        {{ formError }}
-                    </p>
-                    <div class="flex justify-end gap-2">
-                        <DashButton
-                            size="sm"
-                            :label="$t('Cancel')"
-                            @click="view = 'pick'"
-                        />
-                        <DashButton
-                            size="sm"
-                            type="submit"
-                            :label="$t('Create group')"
-                            :loading="saving"
-                            :disabled="!newGroup.name.trim()"
-                        />
-                    </div>
-                </form>
-
                 <ol v-else class="flex flex-col gap-[18px] p-5">
                     <li class="flex gap-3">
                         <span
@@ -1128,59 +1032,13 @@ const fieldClass =
                     </DropdownMenuContent>
                 </DropdownMenu>
                 <span class="text-[12.5px]/[18px] text-fg-tertiary">{{
-                    $t('in')
+                    $t('Tags')
                 }}</span>
-                <DropdownMenu>
-                    <DropdownMenuTrigger as-child>
-                        <button
-                            type="button"
-                            class="flex h-[26px] max-w-48 cursor-pointer items-center gap-1.5 rounded-[6px] border-[0.5px] border-[#d4d4d4] bg-white pr-[7px] pl-[9px] text-[12.5px]/[18px] font-medium text-fg-primary shadow-card focus-visible:outline-2 focus-visible:outline-(--ds-ring) disabled:opacity-60 dark:border-[#333] dark:bg-[#1f1f1f]"
-                            :disabled="!options"
-                        >
-                            <FilledIcon
-                                name="folder-fill"
-                                :size="13"
-                                class="text-fg-muted"
-                            />
-                            <span class="truncate">{{
-                                chosenGroup?.name ?? $t('No group')
-                            }}</span>
-                            <FilledIcon
-                                name="chevrons-up-down"
-                                :size="12"
-                                class="text-fg-muted"
-                            />
-                        </button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent
-                        class="ds-modal min-w-52 font-ui"
-                        align="start"
-                    >
-                        <DropdownMenuItem @select="pickGroup(null)">
-                            {{ $t('No group') }}
-                            <Check
-                                v-if="groupId === null"
-                                class="ml-auto size-3.5"
-                            />
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                            v-for="group in options?.groups ?? []"
-                            :key="group.id"
-                            @select="pickGroup(group.id)"
-                        >
-                            {{ group.name }}
-                            <Check
-                                v-if="group.id === groupId"
-                                class="ml-auto size-3.5"
-                            />
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem @select="startGroup">
-                            <Plus class="size-4" :stroke-width="1.75" />
-                            {{ $t('New group…') }}
-                        </DropdownMenuItem>
-                    </DropdownMenuContent>
-                </DropdownMenu>
+                <TagPicker
+                    v-model="tagNames"
+                    :tags="options?.tags ?? []"
+                    :disabled="!options"
+                />
                 <span class="grow" />
                 <span
                     v-if="optionsError"

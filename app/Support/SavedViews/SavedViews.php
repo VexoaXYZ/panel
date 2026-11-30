@@ -21,6 +21,8 @@ final class SavedViews
                 'machines' => ['type' => 'list', 'in' => null, 'max' => 255],
                 'sort' => ['type' => 'choice', 'in' => ['newest', 'updated', 'name', 'status'], 'default' => 'newest'],
                 'env' => ['type' => 'text', 'max' => 40],
+                'tags' => ['type' => 'list', 'in' => null, 'max' => 20],
+                'match' => ['type' => 'choice', 'in' => ['any', 'all'], 'default' => 'any'],
             ],
         ],
     ];

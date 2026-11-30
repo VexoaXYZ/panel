@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Enums\MachineEnvironment;
 use App\Exceptions\MachineLimitReached;
+use App\Models\Concerns\HasTags;
 use App\Support\Machines\MachineDisks;
 use Carbon\CarbonImmutable;
 use Database\Factories\MachineFactory;
@@ -25,7 +26,6 @@ use Illuminate\Support\Facades\Storage;
  * @property string|null $region
  * @property bool $region_manual set by hand: detection leaves it alone
  * @property string|null $tier
- * @property array<string, string>|null $labels the workspace's own key/value labels
  * @property MachineEnvironment $environment
  * @property int $services_count
  * @property int|null $memory_used_mb
@@ -39,8 +39,7 @@ use Illuminate\Support\Facades\Storage;
  * @property CarbonImmutable|null $connected_at when the daemon last said hello (connected)
  * @property CarbonImmutable|null $disconnected_at
  * @property CarbonImmutable|null $inventory_scanned_at
- * @property int|null $machine_group_id
- * @property int|null $machine_policy_id the policy it picked itself; null follows its group's, else the workspace's default
+ * @property int|null $machine_policy_id the policy it picked itself; null follows the first policy whose rules match it, else the workspace's default
  * @property bool $policy_pending its policy couldn't reach the daemon yet: sent when it next says hello
  * @property int|null $backup_destination_id
  * @property string $backup_schedule off, daily or weekly
@@ -95,6 +94,8 @@ class Machine extends Model
     /** @use HasFactory<MachineFactory> */
     use HasFactory;
 
+    use HasTags;
+
     protected static function booted(): void
     {
         static::creating(function (Machine $machine) {
@@ -143,7 +144,6 @@ class Machine extends Model
             'policy_pending' => 'boolean',
             'provider_manual' => 'boolean',
             'region_manual' => 'boolean',
-            'labels' => 'array',
             'updates_checked_at' => 'datetime',
             'reboot_required' => 'boolean',
             'held_packages' => 'array',
@@ -193,12 +193,6 @@ class Machine extends Model
     public function imageVulnerabilities(): HasMany
     {
         return $this->hasMany(ImageVulnerability::class);
-    }
-
-    /** @return BelongsTo<MachineGroup, $this> */
-    public function group(): BelongsTo
-    {
-        return $this->belongsTo(MachineGroup::class, 'machine_group_id');
     }
 
     /**

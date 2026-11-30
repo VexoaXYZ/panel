@@ -11,6 +11,7 @@ use App\Models\MachinePolicy;
 use App\Support\Audit\AuditContext;
 use App\Support\Machines\MachineMetadata;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 use Illuminate\Validation\Rule;
 
 abstract class SaveMachinePolicy extends Tool
@@ -29,10 +30,10 @@ abstract class SaveMachinePolicy extends Tool
 
     public function description(): string
     {
-        $what = 'discovery (true: the daemon finds running services on its own), logs (true: service logs are sent), logIpMasking (off, partial: the last part of each IP removed, or hash: each IP swapped for a code), securityWatch (true: SSH settings and failed sign-ins are read), errorReports (true: the daemon sends its crash and error reports to ServerOS, scrubbed of secrets, hostnames and IPs), statusPageNewServices (true: a machine’s new status page shows services as they’re found) updates (automatic; approve: each daemon update waits for someone to install it; or pinned, with pinnedVersion, to stay on one release), and appliesTo: rules picking machines by their details, a list like [{"field": "tier", "value": "performance"}] with field provider, region, tier or label:<name> (a machine with any of them follows the policy unless it or its group picked one; not on the default).';
+        $what = 'discovery (true: the daemon finds running services on its own), logs (true: service logs are sent), logIpMasking (off, partial: the last part of each IP removed, or hash: each IP swapped for a code), securityWatch (true: SSH settings and failed sign-ins are read), errorReports (true: the daemon sends its crash and error reports to ServerOS, scrubbed of secrets, hostnames and IPs), statusPageNewServices (true: a machine’s new status page shows services as they’re found) updates (automatic; approve: each daemon update waits for someone to install it; or pinned, with pinnedVersion, to stay on one release), and appliesTo: rules picking machines by their details, a list like [{"field": "tier", "value": "performance"}] with field provider, region, tier or tag (value: the tag’s id or name; a machine with any of them follows the policy unless it picked one itself; not on the default), and position: when a machine matches more than one policy, it follows the one with the lowest position.';
 
         return $this->creating
-            ? 'Creates a machine policy: a name (up to 60 characters) and any of '.$what.' What you leave out starts as the workspace’s default policy has it. Give it to machines with add_machine, update_machine or a machine group’s policy. Returns the policy.'
+            ? 'Creates a machine policy: a name (up to 60 characters) and any of '.$what.' What you leave out starts as the workspace’s default policy has it. Give it to machines with add_machine or update_machine, or by its rules. Returns the policy.'
             : 'Changes a machine policy (by id, name or "default"): its name and any of '.$what.' What you leave out stays as it is. The change is sent to every machine that follows it (machines that are offline get it when they reconnect). Returns the policy and how many machines follow it.';
     }
 
@@ -49,9 +50,10 @@ abstract class SaveMachinePolicy extends Tool
             'updates' => Schema::string('automatic; approve to wait for someone to install each daemon update; pinned to stay on pinnedVersion.', MachinePolicy::UPDATES),
             'pinnedVersion' => Schema::string('With updates pinned: the release to stay on, like v0.1.1-pre.24.', maxLength: 40),
             'appliesTo' => Schema::array(Schema::object([
-                'field' => Schema::string('provider, region, tier, or label:<name>.', maxLength: 50),
-                'value' => Schema::string('The value, any case.', maxLength: 100),
-            ], ['field', 'value']), 'Rules: machines with any of these details follow it. An empty list removes them.', 10),
+                'field' => Schema::string('provider, region, tier or tag.', maxLength: 50),
+                'value' => Schema::string('The value, any case; for tag, the tag’s id or name.', maxLength: 100),
+            ], ['field', 'value']), 'Rules: machines with any of these details follow it. An empty list removes them.', 20),
+            'position' => Schema::integer('Where it comes when a machine matches more than one policy: lower comes first.', 0, 10000),
         ];
 
         return $this->creating
@@ -83,9 +85,10 @@ abstract class SaveMachinePolicy extends Tool
             'statusPageNewServices' => ['sometimes', 'boolean'],
             'updates' => ['sometimes', Rule::in(MachinePolicy::UPDATES)],
             'pinnedVersion' => ['sometimes', 'nullable', 'string', Rule::exists('daemon_releases', 'version')->where('channel', 'stable')],
-            'appliesTo' => ['sometimes', 'nullable', 'array', 'max:10'],
-            'appliesTo.*.field' => ['required', 'string', fn ($attribute, $value, $fail) => MachineMetadata::validField((string) $value) || $fail('Fields are provider, region, tier or label:<name>.')],
+            'appliesTo' => ['sometimes', 'nullable', 'array', 'max:20'],
+            'appliesTo.*.field' => ['required', 'string', fn ($attribute, $value, $fail) => MachineMetadata::validField((string) $value) || str_starts_with((string) $value, 'label:') || $fail('Fields are provider, region, tier or tag.')],
             'appliesTo.*.value' => ['required', 'string', 'max:'.MachineMetadata::MAX_VALUE],
+            'position' => ['sometimes', 'integer', 'min:0', 'max:10000'],
         ], ['name.unique' => 'There’s already a policy with that name.', 'pinnedVersion.exists' => 'That isn’t a released version.']);
 
         $settings = array_filter([
@@ -98,6 +101,7 @@ abstract class SaveMachinePolicy extends Tool
             'status_page_new' => $data['statusPageNewServices'] ?? null,
             'updates' => $data['updates'] ?? null,
             'pinned_version' => $data['pinnedVersion'] ?? null,
+            'position' => $data['position'] ?? null,
         ], fn ($value) => $value !== null);
         if (array_key_exists('appliesTo', $data)) {
             if ($policy?->is_default) {
@@ -105,7 +109,11 @@ abstract class SaveMachinePolicy extends Tool
             }
             /** @var list<array{field: string, value: string}> $given */
             $given = $data['appliesTo'] ?? [];
-            $rules = collect($given)->map(fn (array $rule) => ['field' => $rule['field'], 'value' => trim($rule['value'])])->values()->all();
+            // label:<name> = value is the tag name:value, from before labels were tags.
+            $given = array_map(fn (array $rule) => str_starts_with($rule['field'], 'label:')
+                ? ['field' => 'tag', 'value' => (string) Tags::findOrCreate($workspace, substr($rule['field'], 6).':'.trim($rule['value']), 'appliesTo')->id]
+                : $rule, $given);
+            $rules = MachinePolicies::rules($workspace, $given);
             $settings['applies_to'] = $rules === [] ? null : $rules;
         }
         $updates = $settings['updates'] ?? $policy->updates ?? 'automatic';
@@ -118,7 +126,7 @@ abstract class SaveMachinePolicy extends Tool
 
         if ($this->creating) {
             $policy = MachinePolicies::whileChanging($workspace, $workspace->machines()->pluck('id'),
-                fn () => $workspace->machinePolicies()->create([...MachinePolicies::defaultFor($workspace)->settings(), ...$settings]));
+                fn () => $workspace->machinePolicies()->create([...MachinePolicies::defaultFor($workspace)->settings(), 'position' => (int) $workspace->machinePolicies()->max('position') + 1, ...$settings]));
             $context->record('machine_policy.create', $policy->name);
 
             return ['policy' => MachinePolicyRefs::present($policy, 0), 'url' => $context->url('/settings/machine-policies')];

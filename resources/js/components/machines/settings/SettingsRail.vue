@@ -28,8 +28,7 @@ import settingsRoutes from '@/routes/workspace/settings';
 
 export type PolicyProps = {
     current: MachinePolicy;
-    from: 'machine' | 'group' | 'rule' | 'default';
-    group: { id: number; name: string } | null;
+    from: 'machine' | 'rule' | 'default';
     rule: PolicyRule | null;
     choice: number | null;
     options: PolicyChoice[];
@@ -112,13 +111,15 @@ const policyOptions = computed<FieldOption<number | null>[]>(() => [
     {
         value: null,
         label:
-            props.machine.groupId && props.policy.group
-                ? trans('Follow its group, :group', {
-                      group: props.policy.group.name,
+            props.policy.from === 'rule'
+                ? trans('Follow its tags or details, :name', {
+                      name: props.policy.current.name,
                   })
-                : trans('Follow the default, :name', {
-                      name: defaultName.value,
-                  }),
+                : props.policy.from === 'default'
+                  ? trans('Follow the default, :name', {
+                        name: defaultName.value,
+                    })
+                  : trans('Follow its tags or details, else the default'),
     },
     ...props.policy.options.map((option) => ({
         value: option.id,
@@ -133,16 +134,17 @@ const policyFollows = computed(() => {
         return trans('Follows :name, picked for this machine.', { name });
     }
     if (props.policy.from === 'rule' && props.policy.rule) {
+        if (props.policy.rule.field === 'tag') {
+            return trans('Follows :name, by its tag :tag.', {
+                name,
+                tag: props.policy.rule.value,
+            });
+        }
+
         return trans('Follows :name, because its :field is :value.', {
             name,
             field: fieldLabel(props.policy.rule.field).toLowerCase(),
             value: props.policy.rule.value,
-        });
-    }
-    if (props.policy.from === 'group') {
-        return trans('Follows :name, its group :group’s policy.', {
-            name,
-            group: props.policy.group?.name ?? '',
         });
     }
 
@@ -569,7 +571,7 @@ const rowLabel =
                 <DialogDescription>
                     {{
                         $t(
-                            'It leaves :workspace with its deploy history, groups and status page. The server keeps running, and nothing on it is touched.',
+                            'It leaves :workspace with its deploy history and status page. The server keeps running, and nothing on it is touched.',
                             { workspace: workspaceName },
                         )
                     }}

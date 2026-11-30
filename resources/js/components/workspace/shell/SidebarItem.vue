@@ -41,6 +41,7 @@ const emit = defineEmits<{ toggle: [] }>();
         <component
             :is="external ? 'a' : Link"
             :href="href"
+            :prefetch="external ? undefined : true"
             :target="external ? '_blank' : undefined"
             :rel="external ? 'noopener' : undefined"
             class="flex h-full min-w-0 flex-1 items-center gap-[11px] rounded-[8px] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--ds-ring)"

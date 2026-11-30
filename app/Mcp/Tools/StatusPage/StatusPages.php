@@ -117,7 +117,7 @@ final class StatusPages
             'subscribers' => $page->exists ? $page->subscribers()->whereNotNull('confirmed_at')->count() : 0,
             'everyMachine' => $page->machines === null,
             'machines' => $page->machines,
-            'machineGroups' => $page->machine_groups ?? [],
+            'tags' => $page->tags === null ? [] : array_values($page->workspace->tags()->whereIn('id', $page->tags)->pluck('name')->all()),
             'newMachines' => $page->new_machines ?? 'machine',
             'layout' => $page->layout,
             'monitors' => $page->monitors ?? [],

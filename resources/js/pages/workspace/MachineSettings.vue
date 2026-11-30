@@ -34,6 +34,7 @@ import StatusPageSettings from '@/components/machines/settings/StatusPageSetting
 import type { StatusPageProps } from '@/components/machines/settings/StatusPageSettings.vue';
 import TrafficSettings from '@/components/machines/TrafficSettings.vue';
 import type { TrafficSettingsProps } from '@/components/machines/TrafficSettings.vue';
+import type { Tag } from '@/components/tags/tags';
 import TailnetTray from '@/components/machines/TailnetTray.vue';
 import TunnelSettings from '@/components/machines/TunnelSettings.vue';
 import type { TunnelSettingsProps } from '@/components/machines/TunnelSettings.vue';
@@ -53,6 +54,7 @@ const props = defineProps<{
         tier: string | null;
     };
     providers: string[];
+    tags: Tag[];
     updatesWaiting: number;
     statusPage: StatusPageProps;
     policy: PolicyProps;
@@ -245,6 +247,7 @@ onBeforeUnmount(() => {
                         :environments="environments"
                         :detected="detected"
                         :providers="providers"
+                        :tags="tags"
                         :can-manage="canManage"
                         @saved="markSaved"
                     />

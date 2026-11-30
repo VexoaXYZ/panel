@@ -27,23 +27,9 @@ class MachineMetadataController extends Controller
             'provider' => ['sometimes', 'nullable', 'string', 'max:60'],
             'region' => ['sometimes', 'nullable', 'string', 'max:60'],
             'tier' => ['sometimes', 'nullable', 'string', 'max:60'],
-            'labels' => ['sometimes', 'array', 'max:'.MachineMetadata::MAX_LABELS],
-            'labels.*.key' => ['required', 'string'],
-            'labels.*.value' => ['required', 'string'],
-            'remove_labels' => ['sometimes', 'array', 'max:'.MachineMetadata::MAX_LABELS],
-            'remove_labels.*' => ['string'],
         ]);
 
         $changes = array_intersect_key($data, array_flip(['provider', 'region', 'tier']));
-        /** @var list<array{key: string, value: string}> $set */
-        $set = $data['labels'] ?? [];
-        /** @var list<string> $remove */
-        $remove = $data['remove_labels'] ?? [];
-        $labels = collect($set)->mapWithKeys(fn (array $label) => [trim($label['key']) => $label['value']])
-            ->merge(collect($remove)->mapWithKeys(fn (string $key) => [trim($key) => null]))->all();
-        if ($labels !== []) {
-            $changes['labels'] = $labels;
-        }
         $ids = array_values(array_unique(array_map('intval', $data['machines'])));
 
         $changed = MachinePolicies::whileChanging($workspace, $ids, fn () => DB::transaction(function () use ($workspace, $ids, $changes) {

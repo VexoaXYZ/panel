@@ -4,7 +4,6 @@ namespace App\Http\Controllers;
 
 use App\Models\Activity;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\Monitor;
 use App\Models\StatusPage;
 use App\Models\Workspace;
@@ -13,6 +12,7 @@ use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
 use App\Support\Edition;
 use App\Support\StatusPages\FleetStatusReport;
+use App\Support\Tags\Tags;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -46,7 +46,7 @@ class WorkspaceStatusPageController extends Controller
                 'noticeKind' => $page->notice_kind ?? 'info',
                 'showUptime' => $page->show_uptime,
                 'machines' => $page->machines,
-                'machineGroups' => $page->machine_groups ?? [],
+                'tags' => $page->tags ?? [],
                 'newMachines' => $page->new_machines ?? 'machine',
                 'layout' => [
                     'sections' => $page->layout['sections'] ?? [],
@@ -64,8 +64,7 @@ class WorkspaceStatusPageController extends Controller
                     'online' => $machine->isOnline(),
                     'hasOwnSettings' => $machine->statusPage !== null,
                 ])->values(),
-            'groups' => MachineGroup::query()->where('workspace_id', $workspace->id)->orderBy('name')->get(['id', 'name'])
-                ->map(fn (MachineGroup $group) => ['id' => $group->id, 'name' => $group->name])->values(),
+            'tags' => Tags::forPage($workspace),
             'components' => $page->exists ? FleetStatusReport::components($page) : [],
             'monitors' => Monitor::query()->where('workspace_id', $workspace->id)->whereNull('machine_id')->orderBy('name')->get()
                 ->map(fn (Monitor $monitor) => [
@@ -98,8 +97,8 @@ class WorkspaceStatusPageController extends Controller
             'machines.*' => ['integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
             'monitors' => ['nullable', 'array', 'max:200'],
             'monitors.*' => ['integer', Rule::exists('monitors', 'id')->where('workspace_id', $workspace->id)->whereNull('machine_id')],
-            'machine_groups' => ['nullable', 'array', 'max:100'],
-            'machine_groups.*' => ['integer', Rule::exists('machine_groups', 'id')->where('workspace_id', $workspace->id)],
+            'tags' => ['nullable', 'array', 'max:100'],
+            'tags.*' => ['integer', Rule::exists('tags', 'id')->where('workspace_id', $workspace->id)],
             'new_machines' => ['sometimes', Rule::in(['machine', 'services'])],
             'layout' => ['sometimes', 'nullable', 'array'],
             'layout.sections' => ['sometimes', 'array', 'max:50'],
@@ -131,7 +130,7 @@ class WorkspaceStatusPageController extends Controller
             'show_uptime' => $data['show_uptime'],
             'machines' => isset($data['machines']) ? array_values(array_unique(array_map('intval', $data['machines']))) : null,
             'monitors' => ! empty($data['monitors']) ? array_values(array_unique(array_map('intval', $data['monitors']))) : null,
-            'machine_groups' => ! empty($data['machine_groups']) ? array_values(array_unique(array_map('intval', $data['machine_groups']))) : null,
+            'tags' => ! empty($data['tags']) ? array_values(array_unique(array_map('intval', $data['tags']))) : null,
             'new_machines' => $data['new_machines'] ?? $page->new_machines ?? 'machine',
             'layout' => array_key_exists('layout', $data) ? self::cleanLayout($data['layout'] ?? []) : $page->layout,
         ]);

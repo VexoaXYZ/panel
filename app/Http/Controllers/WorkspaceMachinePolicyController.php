@@ -15,6 +15,7 @@ use App\Support\DaemonUpdates;
 use App\Support\Machines\MachineDataEraser;
 use App\Support\Machines\MachineMetadata;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -30,29 +31,28 @@ class WorkspaceMachinePolicyController extends Controller
     public function show(Workspace $workspace): Response
     {
         $default = MachinePolicies::defaultFor($workspace);
-        $policies = $workspace->machinePolicies()->orderByDesc('is_default')->orderBy('name')->get();
-        $groups = $workspace->machineGroups()->orderBy('name')->get();
+        $policies = $workspace->machinePolicies()->orderByDesc('is_default')->orderBy('position')->orderBy('id')->get();
         $assigned = MachinePolicies::effective($workspace);
-        $machines = $workspace->machines()->get(['id', 'name', 'daemon_version', 'policy_pending', 'facts', 'workspace_id', 'machine_policy_id', 'machine_group_id'])->keyBy('id');
+        $machines = $workspace->machines()->get(['id', 'name', 'daemon_version', 'policy_pending', 'facts', 'workspace_id', 'machine_policy_id'])->keyBy('id');
 
         return Inertia::render('workspace/settings/MachinePolicies', [
             'workspace' => $workspace->toPageProps(),
             'canManage' => Gate::allows('manageMachines', $workspace),
             'defaultPolicyId' => $default->id,
-            'policies' => $policies->map(function (MachinePolicy $policy) use ($groups, $assigned, $machines) {
+            'policies' => $policies->map(function (MachinePolicy $policy) use ($assigned, $machines) {
                 $following = $machines->only(array_keys(array_filter($assigned, fn (int $id) => $id === $policy->id)));
                 $behind = $policy->updates === 'automatic' ? collect() : $following->filter(fn (Machine $machine) => DaemonUpdates::available($machine) !== null);
 
                 return [
                     ...$policy->toPageProps(),
                     'machines' => $following->count(),
-                    'groups' => $groups->where('machine_policy_id', $policy->id)->pluck('name')->values(),
                     'pending' => $following->where('policy_pending', true)->count(),
                     'outdated' => $following->reject(fn (Machine $machine) => DaemonJobQueue::canFollowPolicy($machine))->pluck('name')->values(),
                     'updatable' => $behind->count(),
                 ];
             })->values(),
             'metadata' => MachineMetadata::inUse($workspace),
+            'tags' => Tags::forPage($workspace),
             'releases' => DaemonRelease::query()->where('channel', 'stable')->get(['version'])->pluck('version')->unique()
                 ->sort(fn (string $a, string $b) => DaemonRelease::compare($b, $a))->values()->take(20),
             'since' => 'v'.config('daemon.policy_since'),
@@ -66,7 +66,7 @@ class WorkspaceMachinePolicyController extends Controller
         $data = $this->validated($request, $workspace);
 
         $policy = MachinePolicies::whileChanging($workspace, $workspace->machines()->pluck('id'),
-            fn () => $workspace->machinePolicies()->create([...$data['settings'], 'name' => $data['name']]));
+            fn () => $workspace->machinePolicies()->create([...$data['settings'], 'name' => $data['name'], 'position' => (int) $workspace->machinePolicies()->max('position') + 1]));
         Activity::record($workspace, 'machine_policy.create', $policy->name);
 
         return back();
@@ -101,6 +101,35 @@ class WorkspaceMachinePolicyController extends Controller
                 ClearMachineData::dispatch($id, MachineDataEraser::forFeature('logs'), $request->user()->id, rescan: false)->afterCommit();
             }
         }
+
+        return back();
+    }
+
+    /** Which policy a machine that more than one matches follows: the first in this order. */
+    #[Audited]
+    public function reorder(Request $request, Workspace $workspace): RedirectResponse
+    {
+        Gate::authorize('manageMachines', $workspace);
+        $data = $request->validate([
+            'policies' => ['required', 'array', 'max:200'],
+            'policies.*' => ['integer', Rule::exists('machine_policies', 'id')->where('workspace_id', $workspace->id)],
+        ]);
+        $given = array_values(array_unique(array_map('intval', $data['policies'])));
+        $rest = $workspace->machinePolicies()->whereNotIn('id', $given)->orderBy('position')->orderBy('id')->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $order = [...$given, ...$rest];
+        $before = $workspace->machinePolicies()->orderBy('position')->orderBy('id')->pluck('id')->map(fn ($id) => (int) $id)->all();
+        if ($before === $order) {
+            AuditContext::nothingChanged();
+
+            return back();
+        }
+
+        MachinePolicies::whileChanging($workspace, $workspace->machines()->pluck('id'), fn () => DB::transaction(function () use ($workspace, $order) {
+            foreach ($order as $position => $id) {
+                $workspace->machinePolicies()->whereKey($id)->update(['position' => $position + 1]);
+            }
+        }));
+        Activity::record($workspace, 'machine_policy.reorder', null);
 
         return back();
     }
@@ -184,8 +213,8 @@ class WorkspaceMachinePolicyController extends Controller
             'status_page_new' => ['required', 'boolean'],
             'updates' => ['required', Rule::in(MachinePolicy::UPDATES)],
             'pinned_version' => ['nullable', 'required_if:updates,pinned', 'string', Rule::exists('daemon_releases', 'version')->where('channel', 'stable')],
-            'applies_to' => ['sometimes', 'nullable', 'array', 'max:10'],
-            'applies_to.*.field' => ['required', 'string', 'max:50', fn ($attribute, $value, $fail) => MachineMetadata::validField((string) $value) || $fail(__('Pick provider, region, tier or one of your labels.'))],
+            'applies_to' => ['sometimes', 'nullable', 'array', 'max:20'],
+            'applies_to.*.field' => ['required', 'string', 'max:50', fn ($attribute, $value, $fail) => MachineMetadata::validField((string) $value) || $fail(__('Pick provider, region, tier or a tag.'))],
             'applies_to.*.value' => ['required', 'string', 'max:'.MachineMetadata::MAX_VALUE],
             'clear_logs' => ['sometimes', 'boolean'],
         ], [
@@ -196,9 +225,7 @@ class WorkspaceMachinePolicyController extends Controller
 
         /** @var list<array{field: string, value: string}> $given */
         $given = $data['applies_to'] ?? [];
-        $rules = collect($given)
-            ->map(fn (array $rule) => ['field' => (string) $rule['field'], 'value' => trim((string) $rule['value'])])
-            ->unique(fn (array $rule) => $rule['field'].'='.mb_strtolower($rule['value']))->values()->all();
+        $rules = MachinePolicies::rules($workspace, $given, 'applies_to');
 
         return [
             'name' => trim($data['name']),

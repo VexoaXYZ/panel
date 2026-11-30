@@ -23,6 +23,7 @@ defineSlots<{ suffix?: () => unknown }>();
     <component
         :is="href ? Link : 'button'"
         :href="href"
+        :prefetch="href ? true : undefined"
         :type="href ? undefined : 'button'"
         class="group relative flex h-11 shrink-0 cursor-pointer flex-col items-center justify-center focus-visible:outline-none"
         :aria-current="active ? 'page' : undefined"

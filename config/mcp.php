@@ -7,6 +7,7 @@ return [
         Tools\WorkspaceTools::class,
         Tools\ThemeTools::class,
         Tools\MachineTools::class,
+        Tools\TagTools::class,
         Tools\ServiceTools::class,
         Tools\DeployTools::class,
         Tools\ProjectTools::class,

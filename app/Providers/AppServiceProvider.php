@@ -8,6 +8,8 @@ use App\Console\Dev\DevNode;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\SetLocale;
 use App\Listeners\RecordAccountEvents;
+use App\Models\Machine;
+use App\Models\Project;
 use App\Models\User;
 use App\Support\Admin\AdminPages;
 use App\Support\Admin\Impersonation;
@@ -39,6 +41,7 @@ use Illuminate\Auth\Events\Logout;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Auth\Notifications\VerifyEmail;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Http\Request;
 use Illuminate\Mail\Events\MessageSent;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -81,6 +84,7 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->configureDefaults();
+        Relation::morphMap(['machine' => Machine::class, 'project' => Project::class]);
         $this->configureAccountEmails();
 
         URL::formatHostUsing(fn (string $root, mixed $route = null) => CustomDomains::mapRoot($root, $route));

@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { router, useForm } from '@inertiajs/vue3';
-import { X } from '@lucide/vue';
 import { trans } from 'laravel-vue-i18n';
 import { computed, nextTick, ref, useTemplateRef } from 'vue';
 import BrandLogo from '@/components/dash/BrandLogo.vue';
 import DashButton from '@/components/dash/DashButton.vue';
-import FilledIcon from '@/components/icons/FilledIcon.vue';
 import { privateAddress } from '@/components/machines/machineFormat';
 import { environmentLabels } from '@/components/machines/machines';
 import type { Environment, Machine } from '@/components/machines/machines';
@@ -13,6 +11,8 @@ import FieldSelect from '@/components/machines/settings/FieldSelect.vue';
 import type { FieldOption } from '@/components/machines/settings/FieldSelect.vue';
 import DashTray from '@/components/dash/DashTray.vue';
 import SettingsRow from '@/components/machines/settings/SettingsRow.vue';
+import TagPicker from '@/components/tags/TagPicker.vue';
+import type { Tag } from '@/components/tags/tags';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import machinesRoutes from '@/routes/workspace/machines';
 
@@ -26,6 +26,7 @@ const props = defineProps<{
         tier: string | null;
     };
     providers: string[];
+    tags: Tag[];
     canManage: boolean;
 }>();
 
@@ -36,13 +37,8 @@ const args = computed(() => ({
     machine: props.machine.id!,
 }));
 
-type Label = { key: string; value: string };
-
-function labelsOf(machine: Machine): Label[] {
-    return Object.entries(machine.labels ?? {}).map(([key, value]) => ({
-        key,
-        value,
-    }));
+function tagsOf(machine: Machine): string[] {
+    return (machine.tags ?? []).map((tag) => tag.name);
 }
 
 const form = useForm({
@@ -51,7 +47,7 @@ const form = useForm({
     provider: props.machine.providerManual ? props.machine.provider : '',
     region: props.machine.region ?? '',
     tier: props.machine.tier ?? '',
-    labels: labelsOf(props.machine),
+    tags: tagsOf(props.machine),
 });
 
 let queued = false;
@@ -74,13 +70,12 @@ async function save(): Promise<void> {
             data.region.trim() === (props.detected.region ?? '')
                 ? ''
                 : data.region,
-        labels: data.labels.filter((label) => label.key.trim() !== ''),
     })).patch(onWorkspace(machinesRoutes.update(args.value)).url, {
         preserveScroll: true,
         preserveState: true,
         onSuccess: () => {
-            form.defaults({ ...sent, labels: labelsOf(props.machine) });
-            if (!queued) form.labels = labelsOf(props.machine);
+            form.defaults({ ...sent, tags: tagsOf(props.machine) });
+            if (!queued) form.tags = tagsOf(props.machine);
             emit('saved');
         },
         onFinish: () => {
@@ -205,43 +200,15 @@ function removeIcon(): void {
     });
 }
 
-const adding = ref(false);
-const newLabel = ref<Label>({ key: '', value: '' });
-const labelKeyInput = useTemplateRef<HTMLInputElement>('labelKeyInput');
-
-function startLabel(): void {
-    adding.value = true;
-    newLabel.value = { key: '', value: '' };
-    nextTick(() => labelKeyInput.value?.focus());
-}
-
-function addLabel(): void {
-    const key = newLabel.value.key.trim();
-    if (key === '') {
-        adding.value = false;
-
-        return;
-    }
-    const existing = form.labels.findIndex((label) => label.key === key);
-    if (existing >= 0) form.labels.splice(existing, 1);
-    form.labels.push({ key, value: newLabel.value.value.trim() });
-    adding.value = false;
+function setTags(names: string[]): void {
+    form.tags = names;
     save();
 }
 
-function cancelLabel(): void {
-    adding.value = false;
-}
-
-function removeLabel(index: number): void {
-    form.labels.splice(index, 1);
-    save();
-}
-
-const labelError = computed(
+const tagError = computed(
     () =>
         Object.entries(form.errors).find(([key]) =>
-            key.startsWith('labels'),
+            key.startsWith('tags'),
         )?.[1] ?? null,
 );
 
@@ -336,69 +303,16 @@ const lan = computed(() => privateAddress(props.machine));
             </template>
         </SettingsRow>
 
-        <SettingsRow :label="$t('Labels')" :error="labelError">
+        <SettingsRow :label="$t('Tags')" :error="tagError">
+            <TagPicker
+                :model-value="form.tags"
+                :tags="tags"
+                :disabled="!canManage"
+                class="justify-end"
+                @update:model-value="setTags"
+            />
             <span
-                v-for="(label, index) in form.labels"
-                :key="label.key"
-                class="group/label flex h-6 max-w-60 items-center overflow-hidden rounded-[6px] border-[0.5px] border-edge-strong bg-surface-badge px-2 font-ui-mono text-[12px]/4 whitespace-nowrap text-fg-secondary"
-            >
-                <span class="truncate"
-                    ><span class="text-fg-muted">{{ label.key }}:</span>
-                    {{ label.value }}</span
-                >
-                <button
-                    v-if="canManage"
-                    type="button"
-                    class="-mr-1 ml-1 hidden size-4 shrink-0 cursor-pointer items-center justify-center rounded-[4px] text-fg-muted group-focus-within/label:flex group-hover/label:flex hover:text-fg-primary"
-                    :aria-label="
-                        $t('Remove the label :name', { name: label.key })
-                    "
-                    @click="removeLabel(index)"
-                >
-                    <X class="size-3" :stroke-width="2" />
-                </button>
-            </span>
-            <form
-                v-if="adding"
-                class="flex items-center gap-1.5"
-                @submit.prevent="addLabel"
-                @keydown.esc.prevent="cancelLabel"
-            >
-                <div class="dash-field h-7 w-28 font-ui-mono text-[12px]">
-                    <input
-                        ref="labelKeyInput"
-                        v-model="newLabel.key"
-                        maxlength="40"
-                        spellcheck="false"
-                        autocomplete="off"
-                        :placeholder="$t('customer')"
-                        :aria-label="$t('Label name')"
-                    />
-                </div>
-                <div class="dash-field h-7 w-32 font-ui-mono text-[12px]">
-                    <input
-                        v-model="newLabel.value"
-                        maxlength="100"
-                        spellcheck="false"
-                        autocomplete="off"
-                        :placeholder="$t('acme')"
-                        :aria-label="$t('Label value')"
-                    />
-                </div>
-                <DashButton type="submit" size="sm" :label="$t('Add')" />
-            </form>
-            <button
-                v-if="canManage && !adding"
-                type="button"
-                class="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-[0.5px] border-dashed border-[#c8c8c8] text-fg-muted hover:text-fg-primary focus-visible:outline-2 focus-visible:outline-(--ds-ring) dark:border-[#383838]"
-                :aria-label="$t('Add a label')"
-                :title="$t('Add a label')"
-                @click="startLabel"
-            >
-                <FilledIcon name="plus-fill" :size="12" />
-            </button>
-            <span
-                v-if="!canManage && form.labels.length === 0"
+                v-if="!canManage && form.tags.length === 0"
                 class="text-[13px]/5 text-fg-faint"
                 >{{ $t('None') }}</span
             >
