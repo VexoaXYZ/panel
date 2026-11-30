@@ -22,6 +22,7 @@ import DangerButton from '@/components/workspace/DangerButton.vue';
 import PanelUpdateTile from '@/components/workspace/PanelUpdateTile.vue';
 import type { PanelUpdateState } from '@/components/workspace/PanelUpdateTile.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
+import SupportBundleTile from '@/components/workspace/SupportBundleTile.vue';
 import SettingsItemRow from '@/components/workspace/settings/SettingsItemRow.vue';
 import SettingsSection from '@/components/workspace/settings/SettingsSection.vue';
 import { onWorkspace, workspaceAddress } from '@/lib/workspaceRoute';
@@ -676,6 +677,8 @@ const fieldLabel =
     </SettingsSection>
 
     <PanelUpdateTile v-if="panelUpdate" :state="panelUpdate" />
+
+    <SupportBundleTile v-if="panelUpdate" />
 
     <SettingsSection
         v-if="canDelete"
