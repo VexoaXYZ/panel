@@ -42,9 +42,12 @@ class MachineController extends Controller
         return Inertia::render('workspace/Machines', [
             'workspace' => $workspace->toPageProps(),
             // ServerOS's agent machines live on the Agents side.
-            'machines' => MachineResource::collection(
-                $workspace->countedMachines()->with('tags')->orderBy('name')->get(),
-            )->resolve(),
+            'machines' => array_map(
+                fn (array $machine) => [...$machine, 'inventory' => MachineResource::listInventory($machine['inventory'])],
+                MachineResource::collection(
+                    $workspace->countedMachines()->with('tags')->orderBy('name')->get(),
+                )->resolve(),
+            ),
             'tags' => Tags::forPage($workspace),
             'fleetStatus' => ['live' => (bool) $workspace->fleetStatusPage?->live()],
         ]);
