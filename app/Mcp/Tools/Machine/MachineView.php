@@ -8,7 +8,6 @@ use App\Mcp\Present;
 use App\Models\Backup;
 use App\Models\DaemonJob;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MaintenanceWindow;
 use App\Models\ServiceGroup;
 use App\Support\DaemonJobQueue;
@@ -25,14 +24,12 @@ final class MachineView
     public const UPDATE_KINDS = ['package_updates', 'package_install', 'package_install_versions', 'package_hold', 'package_add', 'reboot'];
 
     /** @return array<string, mixed> */
-    public static function row(Machine $machine, McpContext $context, ?MachineGroup $group = null): array
+    public static function row(Machine $machine, McpContext $context): array
     {
         return [
             ...Present::machine($machine, $context),
-            'group' => $group === null ? null : ['id' => $group->id, 'name' => $group->name],
             'region' => $machine->region,
             'tier' => $machine->tier,
-            'labels' => (object) ($machine->labels ?? []),
             'osUpdates' => self::updateSummary($machine),
         ];
     }
@@ -54,10 +51,9 @@ final class MachineView
     public static function detail(Machine $machine, McpContext $context): array
     {
         $facts = is_array($machine->facts) ? $machine->facts : [];
-        $group = $machine->machine_group_id === null ? null : $context->workspace->machineGroups()->find($machine->machine_group_id);
 
         return [
-            ...self::row($machine, $context, $group),
+            ...self::row($machine, $context),
             'maintenance' => $machine->inMaintenance() ? [
                 'until' => $machine->maintenance_until->toIso8601String(),
                 'reason' => $machine->maintenance_reason,

@@ -1,8 +1,8 @@
 <?php
 
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\ServiceGroup;
+use App\Models\Tag;
 use App\Models\User;
 use App\Models\Workspace;
 use Illuminate\Http\UploadedFile;
@@ -42,51 +42,54 @@ test('services can be grouped, and a service sits in one group at most', functio
     expect(ServiceGroup::query()->count())->toBe(1);
 });
 
-test('machines can be grouped and moved between groups', function () {
+test('machines can be tagged and moved between tags', function () {
     $workspace = Workspace::factory()->create();
     [$a, $b, $c] = Machine::factory()->count(3)->for($workspace)->create();
     $owner = $workspace->owner;
-    $base = groupsHost($workspace).'/machine-groups';
+    $base = groupsHost($workspace).'/tags';
 
-    $this->actingAs($owner)->post($base, ['name' => 'EU', 'machines' => [$a->id, $b->id]])->assertRedirect();
-    $eu = MachineGroup::query()->sole();
-    expect($a->fresh()->machine_group_id)->toBe($eu->id)
-        ->and($c->fresh()->machine_group_id)->toBeNull();
+    $this->actingAs($owner)->post($base.'/assign', ['type' => 'machine', 'ids' => [$a->id, $b->id], 'add' => ['EU']])->assertRedirect();
+    $eu = Tag::query()->sole();
+    expect($a->fresh()->tagIds())->toBe([$eu->id])
+        ->and($c->fresh()->tagIds())->toBe([]);
 
-    $this->actingAs($owner)->put($base.'/'.$eu->id, ['name' => 'Europe', 'machines' => [$b->id, $c->id]])->assertRedirect();
-    expect($a->fresh()->machine_group_id)->toBeNull()
-        ->and($c->fresh()->machine_group_id)->toBe($eu->id);
+    $this->actingAs($owner)->patch($base.'/'.$eu->id, ['name' => 'Europe'])->assertRedirect();
+    $this->actingAs($owner)->post($base.'/assign', ['type' => 'machine', 'ids' => [$a->id], 'remove' => [$eu->id]])->assertRedirect();
+    $this->actingAs($owner)->post($base.'/assign', ['type' => 'machine', 'ids' => [$c->id], 'add' => [$eu->id]])->assertRedirect();
+    expect($a->fresh()->tagIds())->toBe([])
+        ->and($c->fresh()->tagIds())->toBe([$eu->id]);
 
     $this->actingAs($owner)->get(groupsHost($workspace).'/machines')
         ->assertInertia(fn (Assert $page) => $page
-            ->where('machineGroups', [['id' => $eu->id, 'name' => 'Europe', 'policyId' => null]])
-            ->where('machines', function ($machines) use ($a, $b, $c, $eu) {
-                $groups = collect($machines)->pluck('groupId', 'id')->sortKeys()->all();
+            ->where('tags', [['id' => $eu->id, 'name' => 'Europe', 'color' => $eu->color, 'description' => null, 'scope' => null]])
+            ->where('machines', function ($machines) use ($a, $b, $c) {
+                $tags = collect($machines)->mapWithKeys(fn ($m) => [$m['id'] => collect($m['tags'])->pluck('name')->all()])->sortKeys()->all();
 
-                return $groups === collect([$a->id => null, $b->id => $eu->id, $c->id => $eu->id])->sortKeys()->all();
+                return $tags === collect([$a->id => [], $b->id => ['Europe'], $c->id => ['Europe']])->sortKeys()->all();
             }));
 
     $this->actingAs($owner)->delete($base.'/'.$eu->id)->assertRedirect();
     expect($b->fresh())->not->toBeNull()
-        ->and($b->fresh()->machine_group_id)->toBeNull();
+        ->and($b->fresh()->tagIds())->toBe([]);
 });
 
-test('groups stay inside their workspace and viewers cannot change them', function () {
+test('tags stay inside their workspace and viewers cannot change them', function () {
     $workspace = Workspace::factory()->create();
     $machine = Machine::factory()->for($workspace)->create();
     $other = Machine::factory()->create();
     $owner = $workspace->owner;
 
-    $this->actingAs($owner)->post(groupsHost($workspace).'/machine-groups', ['name' => 'X', 'machines' => [$other->id]])
-        ->assertSessionHasErrors('machines.0');
+    $this->actingAs($owner)->post(groupsHost($workspace).'/tags/assign', ['type' => 'machine', 'ids' => [$other->id], 'add' => ['X']])
+        ->assertNotFound();
 
-    $foreign = MachineGroup::query()->forceCreate(['workspace_id' => $other->workspace_id, 'name' => 'Theirs']);
-    $this->actingAs($owner)->delete(groupsHost($workspace).'/machine-groups/'.$foreign->id)->assertNotFound();
+    $foreign = Tag::query()->forceCreate(['workspace_id' => $other->workspace_id, 'name' => 'Theirs', 'key' => 'theirs']);
+    $this->actingAs($owner)->delete(groupsHost($workspace).'/tags/'.$foreign->id)->assertNotFound();
 
     $viewer = User::factory()->create();
     $workspace->members()->attach($viewer, ['role' => 'viewer']);
     $this->actingAs($viewer)->post(groupsHost($workspace).'/machines/'.$machine->id.'/service-groups', ['name' => 'X', 'services' => []])
         ->assertForbidden();
+    $this->actingAs($viewer)->post(groupsHost($workspace).'/tags', ['name' => 'X'])->assertForbidden();
 });
 
 test('a group can have an icon, removed with it', function () {

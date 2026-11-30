@@ -6,34 +6,31 @@ use App\Mcp\McpContext;
 use App\Mcp\Present;
 use App\Mcp\ToolError;
 use App\Models\Machine;
-use App\Models\MachineGroup;
+use App\Models\MachinePolicy;
+use App\Models\Tag;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
+/**
+ * Machine groups are tags now. The *_machine_group tools stay for one
+ * release and work on tags: a group is a tag, its machines are the machines
+ * with that tag, and its policy is the policy with a rule for that tag.
+ */
 final class MachineGroups
 {
-    public static function find(McpContext $context, mixed $reference): MachineGroup
+    public const DEPRECATED = 'Deprecated: machine groups are tags now, use the tag tools (list_tags, tag_resources). ';
+
+    public static function find(McpContext $context, mixed $reference): Tag
     {
         $reference = trim((string) $reference);
         if ($reference === '') {
-            throw new ToolError('Say which group: its id or name. list_machine_groups shows them.');
+            throw new ToolError('Say which group: its id or name. list_tags shows them.');
         }
 
-        $query = $context->workspace->machineGroups();
-        if (ctype_digit($reference) && ($group = (clone $query)->find((int) $reference)) !== null) {
-            return $group;
-        }
-
-        $matches = (clone $query)->whereRaw('lower(name) = ?', [mb_strtolower($reference)])->get();
-        if ($matches->count() === 1) {
-            return $matches->first();
-        }
-        if ($matches->count() > 1) {
-            throw new ToolError("Several groups are called “{$reference}”: ".$matches->map(fn (MachineGroup $g) => "#{$g->id}")->implode(', ').'. Use the id.');
-        }
-
-        throw new ToolError("No machine group “{$reference}” in {$context->workspace->name}. list_machine_groups shows them.");
+        return Tags::find($context->workspace, $reference)
+            ?? throw new ToolError("No machine group “{$reference}” in {$context->workspace->name}. Groups are tags now: list_tags shows them.");
     }
 
     /**
@@ -46,23 +43,28 @@ final class MachineGroups
     }
 
     /**
+     * Gives the tag exactly these machines, and (unless $policyId is false)
+     * makes the policy with that id the one its machines follow.
+     *
      * @param  list<int>  $machineIds
      */
-    public static function save(McpContext $context, MachineGroup $group, string $name, array $machineIds, int|null|false $policyId = false): void
+    public static function save(McpContext $context, Tag $tag, array $machineIds, int|null|false $policyId = false): void
     {
         $workspace = $context->workspace;
-        $members = $group->exists ? $workspace->machines()->where('machine_group_id', $group->id)->pluck('id')->all() : [];
+        $members = $tag->machines()->pluck('machines.id')->map(fn ($id) => (int) $id)->all();
+        $leaving = array_values(array_diff($members, $machineIds));
+        $joining = array_values(array_diff($machineIds, $members));
 
-        MachinePolicies::whileChanging($workspace, [...$members, ...$machineIds], fn () => DB::transaction(function () use ($workspace, $group, $name, $machineIds, $policyId) {
-            $group->forceFill([
-                'workspace_id' => $workspace->id,
-                'name' => $name,
-                ...($policyId === false ? [] : ['machine_policy_id' => $policyId]),
-            ])->save();
-
-            $workspace->machines()->where('machine_group_id', $group->id)->whereNotIn('id', $machineIds)
-                ->update(['machine_group_id' => null]);
-            $workspace->machines()->whereIn('id', $machineIds)->update(['machine_group_id' => $group->id]);
+        MachinePolicies::whileChanging($workspace, [...$members, ...$machineIds], fn () => DB::transaction(function () use ($workspace, $tag, $leaving, $joining, $policyId) {
+            if ($leaving !== []) {
+                Tags::change($workspace, 'machine', $leaving, remove: collect([$tag]));
+            }
+            if ($joining !== []) {
+                Tags::change($workspace, 'machine', $joining, add: collect([$tag]));
+            }
+            if ($policyId !== false) {
+                self::setPolicy($workspace->machinePolicies()->get(), $tag, $policyId);
+            }
         }));
     }
 
@@ -75,15 +77,22 @@ final class MachineGroups
         return MachinePolicyRefs::find($context, $reference)->id;
     }
 
-    /** @return array<string, mixed> */
-    public static function present(MachineGroup $group, McpContext $context): array
+    /** The policy with a rule for this tag, if one has it. */
+    public static function policyOf(Tag $tag): ?MachinePolicy
     {
-        $machines = $context->workspace->machines()->where('machine_group_id', $group->id)->orderBy('name')->get();
+        return MachinePolicies::ruled($tag->workspace_id)
+            ->first(fn (MachinePolicy $policy) => collect($policy->applies_to ?? [])->contains(fn (array $rule) => $rule['field'] === 'tag' && (int) $rule['value'] === $tag->id));
+    }
+
+    /** @return array<string, mixed> */
+    public static function present(Tag $tag, McpContext $context): array
+    {
+        $machines = $tag->machines()->orderBy('name')->get();
 
         return [
-            'id' => $group->id,
-            'name' => $group->name,
-            'policy' => $group->machine_policy_id === null ? 'default' : $group->policy?->name,
+            'id' => $tag->id,
+            'name' => $tag->name,
+            'policy' => self::policyOf($tag)->name ?? 'default',
             'machineCount' => $machines->count(),
             'machines' => $machines->map(fn (Machine $machine) => [
                 'id' => $machine->id,
@@ -92,5 +101,20 @@ final class MachineGroups
                 'status' => Present::connection($machine),
             ])->all(),
         ];
+    }
+
+    /** @param  Collection<int, MachinePolicy>  $policies */
+    private static function setPolicy(Collection $policies, Tag $tag, ?int $policyId): void
+    {
+        $rule = ['field' => 'tag', 'value' => (string) $tag->id];
+        foreach ($policies as $policy) {
+            $rules = array_values(array_filter($policy->applies_to ?? [], fn (array $r) => ! ($r['field'] === 'tag' && (int) $r['value'] === $tag->id)));
+            if ($policy->id === $policyId && ! $policy->is_default) {
+                $rules[] = $rule;
+            }
+            if ($rules !== ($policy->applies_to ?? [])) {
+                $policy->forceFill(['applies_to' => $rules === [] ? null : $rules])->save();
+            }
+        }
     }
 }

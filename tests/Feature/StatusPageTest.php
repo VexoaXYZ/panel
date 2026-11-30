@@ -2,9 +2,9 @@
 
 use App\Enums\Plan;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\ServiceGroup;
 use App\Models\StatusPage;
+use App\Models\Tag;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceStatusPage;
@@ -584,28 +584,28 @@ test('a service can show on the page only while there’s a problem', function (
         ->assertInertia(fn (Assert $p) => $p->where('statusPage.services.0.quiet', true)->where('statusPage.services.1.quiet', false));
 });
 
-test('the fleet page follows machine groups, shows new machines as chosen, and takes a layout of its own', function () {
+test('the fleet page follows tags, shows new machines as chosen, and takes a layout of its own', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
-    $london = MachineGroup::query()->forceCreate(['name' => 'London', 'workspace_id' => $workspace->id]);
+    $london = Tag::query()->forceCreate(['name' => 'London', 'key' => 'london', 'workspace_id' => $workspace->id]);
     $a = statusFleetMachine($workspace, 'lon-1', ['docker:game' => 'game-1', 'docker:web' => 'web']);
     $b = statusFleetMachine($workspace, 'lon-2', ['docker:game' => 'game-2']);
     $c = statusFleetMachine($workspace, 'nyc-1', ['docker:game' => 'game-3']);
-    $a->forceFill(['machine_group_id' => $london->id])->save();
+    $a->tags()->attach($london);
 
     $settings = $workspace->url().'/settings/status-page';
-    $this->actingAs($workspace->owner)->put($settings, fleetPayload(['machines' => [$c->id], 'machine_groups' => [$london->id]]))->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->put($settings, fleetPayload(['machines' => [$c->id], 'tags' => [$london->id]]))->assertSessionHasNoErrors();
     $page = $workspace->fleetStatusPage()->sole();
 
     expect(fleetSections($page))->toBe([['lon-1', ['Server']], ['nyc-1', ['Server']]]);
 
-    $b->forceFill(['machine_group_id' => $london->id])->save();
+    $b->tags()->attach($london);
     expect(array_column(fleetSections($page), 0))->toBe(['lon-1', 'lon-2', 'nyc-1']);
 
-    $this->actingAs($workspace->owner)->put($settings, fleetPayload(['machines' => [$c->id], 'machine_groups' => [$london->id], 'new_machines' => 'services']))->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->put($settings, fleetPayload(['machines' => [$c->id], 'tags' => [$london->id], 'new_machines' => 'services']))->assertSessionHasNoErrors();
     expect(fleetSections($page))->toBe([['lon-1', ['Game', 'Web']], ['lon-2', ['Game']], ['nyc-1', ['Game']]]);
 
     $this->actingAs($workspace->owner)->put($settings, fleetPayload([
-        'machines' => [$c->id], 'machine_groups' => [$london->id], 'new_machines' => 'services',
+        'machines' => [$c->id], 'tags' => [$london->id], 'new_machines' => 'services',
         'layout' => [
             'sections' => [['name' => 'Game nodes · London', 'components' => ["{$a->id}:docker:game", "{$b->id}:docker:game"]]],
             'headings' => [(string) $c->id => 'New York', (string) $a->id => ''],
@@ -622,9 +622,10 @@ test('the fleet page follows machine groups, shows new machines as chosen, and t
 
     $this->actingAs($workspace->owner)->get($settings)->assertInertia(fn (Assert $p) => $p
         ->where('page.newMachines', 'services')
-        ->where('page.machineGroups', [$london->id])
+        ->where('page.tags', [$london->id])
         ->has('components', 4)
-        ->has('groups', 1));
+        ->where('tags.0.name', 'London')
+        ->has('tags', 1));
 });
 
 test('a machine page takes a page title, an icon and a favicon of its own', function () {

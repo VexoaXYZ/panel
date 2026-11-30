@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { trans } from 'laravel-vue-i18n';
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
-import { Check, Ellipsis, Plus, X } from '@lucide/vue';
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue';
+import { Check, Ellipsis, X } from '@lucide/vue';
+import {
+    computed,
+    onBeforeUnmount,
+    onMounted,
+    ref,
+    useTemplateRef,
+    watch,
+} from 'vue';
 import BrandLogo from '@/components/dash/BrandLogo.vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashCheckbox from '@/components/dash/DashCheckbox.vue';
@@ -32,6 +39,15 @@ import {
 } from '@/components/machines/machineFormat';
 import { environmentLabels } from '@/components/machines/machines';
 import type { Environment, Machine } from '@/components/machines/machines';
+import TagChip from '@/components/tags/TagChip.vue';
+import TagFilter from '@/components/tags/TagFilter.vue';
+import TagPicker from '@/components/tags/TagPicker.vue';
+import {
+    matchesTags,
+    tagFilterFromUrl,
+    tagFilterToUrl,
+} from '@/components/tags/tags';
+import type { Tag } from '@/components/tags/tags';
 import {
     Dialog,
     DialogContent,
@@ -48,33 +64,25 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import { SelectMenu } from '@/components/ui/select';
-import type { SelectMenuOption } from '@/components/ui/select';
 import AppButton from '@/components/workspace/AppButton.vue';
 import ConnectMachineButton from '@/components/workspace/ConnectMachineButton.vue';
 import DangerButton from '@/components/workspace/DangerButton.vue';
-import GroupDialog from '@/components/workspace/GroupDialog.vue';
-import type { GroupDialogItem } from '@/components/workspace/GroupDialog.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
 import { useWhenVisible } from '@/composables/useWhenVisible';
 import { fixed } from '@/lib/formatting';
 import { fieldLabel } from '@/lib/machinePolicies';
-import type { PolicyChoice } from '@/lib/machinePolicies';
 import { toast } from '@/lib/toast';
 import { onWorkspace } from '@/lib/workspaceRoute';
-import machineGroupRoutes from '@/routes/workspace/machine-groups';
 import machinesRoutes from '@/routes/workspace/machines';
 import metadataRoutes from '@/routes/workspace/machines/metadata';
 import settingsRoutes from '@/routes/workspace/settings';
+import tagRoutes from '@/routes/workspace/tags';
 import type { Workspace, WorkspaceAccess } from '@/types';
-
-type MachineGroup = { id: number; name: string; policyId?: number | null };
 
 type Props = {
     workspace: Workspace;
     machines: Machine[];
-    machineGroups: MachineGroup[];
-    machinePolicies: PolicyChoice[];
+    tags: Tag[];
     fleetStatus: { live: boolean };
 };
 
@@ -97,7 +105,7 @@ type GroupRow = {
     key: string;
     id: number;
     name: string;
-    editable: boolean;
+    tag: Tag | null;
     open: boolean;
     machines: Machine[];
     summary: Summary;
@@ -138,7 +146,10 @@ const environment = ref<EnvironmentFilter>('all');
 const detailFilters = ref<Record<string, string>>({});
 const sort = ref<SortKey>('cpu');
 const selected = ref<string[]>([]);
-const groupBy = ref<string>('groups');
+const groupBy = ref<string>('none');
+const initialTags = tagFilterFromUrl(props.tags);
+const tagFilter = ref<number[]>(initialTags.tags);
+const tagMatch = ref(initialTags.match);
 const searchWell =
     useTemplateRef<InstanceType<typeof SearchWell>>('searchWell');
 const connectButton =
@@ -176,34 +187,20 @@ const tabs = computed(() => [
 ]);
 
 function detailValue(machine: Machine, field: string): string | null {
-    const value = field.startsWith('label:')
-        ? machine.labels?.[field.slice(6)]
-        : field === 'provider'
-          ? machine.provider
-          : field === 'region'
-            ? machine.region
-            : field === 'tier'
-              ? machine.tier
-              : null;
+    const value =
+        field === 'provider'
+            ? machine.provider
+            : field === 'region'
+              ? machine.region
+              : field === 'tier'
+                ? machine.tier
+                : null;
 
     return value ? value : null;
 }
 
-const detailFields = computed(() => {
-    const labelKeys = [
-        ...new Set(
-            machines.value.flatMap((machine) =>
-                Object.keys(machine.labels ?? {}),
-            ),
-        ),
-    ].sort((a, b) => a.localeCompare(b));
-
-    return [
-        'provider',
-        'region',
-        'tier',
-        ...labelKeys.map((key) => `label:${key}`),
-    ]
+const detailFields = computed(() =>
+    ['provider', 'region', 'tier']
         .map((field) => ({
             field,
             values: [
@@ -214,8 +211,46 @@ const detailFields = computed(() => {
                 ),
             ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
         }))
-        .filter((entry) => entry.values.length > 0);
+        .filter((entry) => entry.values.length > 0),
+);
+
+function tagsOf(machine: Machine): Tag[] {
+    return machine.tags ?? [];
+}
+
+/** Scopes ("team" for "team:infra") the machines' tags use. */
+const tagScopes = computed(() =>
+    [
+        ...new Set(
+            machines.value.flatMap((machine) =>
+                tagsOf(machine)
+                    .map((tag) => tag.scope)
+                    .filter((scope): scope is string => !!scope),
+            ),
+        ),
+    ].sort((a, b) => a.localeCompare(b)),
+);
+
+const tagCounts = computed(() => {
+    const counts: Record<number, number> = {};
+    for (const machine of machines.value)
+        for (const tag of tagsOf(machine))
+            counts[tag.id] = (counts[tag.id] ?? 0) + 1;
+
+    return counts;
 });
+
+watch(tagScopes, (scopes) => {
+    if (
+        groupBy.value.startsWith('scope:') &&
+        !scopes.includes(groupBy.value.slice(6))
+    )
+        groupBy.value = 'none';
+});
+
+watch([tagFilter, tagMatch], () =>
+    tagFilterToUrl(tagFilter.value, tagMatch.value),
+);
 
 function toggleFilter(field: string, value: string): void {
     const next = { ...detailFilters.value };
@@ -235,7 +270,11 @@ const filterLabel = computed(() => {
 });
 
 const groupByLabel = computed(() =>
-    groupBy.value === 'groups' ? trans('Groups') : fieldLabel(groupBy.value),
+    groupBy.value === 'none'
+        ? trans('Group')
+        : groupBy.value.startsWith('scope:')
+          ? groupBy.value.slice(6)
+          : fieldLabel(groupBy.value),
 );
 
 const sortOptions: { value: SortKey; label: string }[] = [
@@ -280,6 +319,13 @@ const visibleMachines = computed(() => {
                 ([field, value]) => detailValue(machine, field) === value,
             ),
         )
+        .filter((machine) =>
+            matchesTags(
+                tagsOf(machine).map((tag) => tag.id),
+                tagFilter.value,
+                tagMatch.value,
+            ),
+        )
         .filter(
             (machine) =>
                 query === '' ||
@@ -289,7 +335,7 @@ const visibleMachines = computed(() => {
                     machine.provider,
                     machine.region ?? '',
                     machine.tier ?? '',
-                    ...Object.values(machine.labels ?? {}),
+                    ...tagsOf(machine).map((tag) => tag.name),
                 ].some((value) => value.toLowerCase().includes(query)),
         )
         .toSorted(
@@ -301,10 +347,11 @@ const filtering = computed(
     () =>
         search.value.trim() !== '' ||
         environment.value !== 'all' ||
-        filterCount.value > 0,
+        filterCount.value > 0 ||
+        tagFilter.value.length > 0,
 );
 
-const storageKey = 'serveros:open-machine-groups';
+const storageKey = 'serveros:open-machine-sections';
 
 function readOpen(): Set<number> {
     try {
@@ -389,45 +436,61 @@ function summarize(list: Machine[]): Summary {
 
 const totals = computed(() => summarize(visibleMachines.value));
 
+/** The tag a machine has in a scope, if any. */
+function scopedTag(machine: Machine, scope: string): Tag | null {
+    return tagsOf(machine).find((tag) => tag.scope === scope) ?? null;
+}
+
 const rows = computed<(GroupRow | MachineRowEntry)[]>(() => {
     const list = visibleMachines.value;
-    const field = groupBy.value === 'groups' ? null : groupBy.value;
-    const groups: {
-        id: number;
+    const key = groupBy.value;
+    const sections: {
         name: string;
-        editable: boolean;
+        tag: Tag | null;
         machines: Machine[];
-    }[] =
-        field === null
-            ? props.machineGroups.map((group) => ({
-                  id: group.id,
-                  name: group.name,
-                  editable: true,
-                  machines: list.filter((m) => m.groupId === group.id),
-              }))
-            : [
-                  ...new Set(
-                      list
-                          .map((m) => detailValue(m, field))
-                          .filter((v): v is string => v !== null),
-                  ),
-              ]
-                  .sort((a, b) =>
-                      a.localeCompare(b, undefined, { numeric: true }),
-                  )
-                  .map((name) => ({
-                      id: -(hash(name) + 1),
-                      name,
-                      editable: false,
-                      machines: list.filter(
-                          (m) => detailValue(m, field) === name,
-                      ),
-                  }));
+    }[] = [];
+
+    if (key.startsWith('scope:')) {
+        const scope = key.slice(6);
+        const byTag = new Map<number, { tag: Tag; machines: Machine[] }>();
+        for (const machine of list) {
+            const tag = scopedTag(machine, scope);
+            if (!tag) continue;
+            const entry = byTag.get(tag.id) ?? { tag, machines: [] };
+            entry.machines.push(machine);
+            byTag.set(tag.id, entry);
+        }
+        for (const { tag, machines: inTag } of [...byTag.values()].sort(
+            (a, b) =>
+                a.tag.name.localeCompare(b.tag.name, undefined, {
+                    numeric: true,
+                }),
+        ))
+            sections.push({ name: tag.name, tag, machines: inTag });
+    } else if (key !== 'none') {
+        const values = [
+            ...new Set(
+                list
+                    .map((m) => detailValue(m, key))
+                    .filter((v): v is string => v !== null),
+            ),
+        ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        for (const name of values)
+            sections.push({
+                name,
+                tag: null,
+                machines: list.filter((m) => detailValue(m, key) === name),
+            });
+    }
+
+    const groups = sections.map((section) => ({
+        ...section,
+        id: -(hash(`${key}|${section.name}`) + 1),
+    }));
     const grouped = new Set(groups.flatMap((g) => g.machines));
     const out: (GroupRow | MachineRowEntry)[] = [];
 
     for (const group of groups) {
-        if (group.machines.length === 0 && filtering.value) continue;
         const open =
             openGroups.value.has(group.id) ||
             (filtering.value && group.machines.length > 0);
@@ -615,8 +678,6 @@ const detailsForm = ref({
     provider: '',
     region: '',
     tier: '',
-    labels: [] as { key: string; value: string }[],
-    removeLabels: '',
 });
 
 function editDetails(): void {
@@ -624,8 +685,6 @@ function editDetails(): void {
         provider: '',
         region: '',
         tier: '',
-        labels: [{ key: '', value: '' }],
-        removeLabels: '',
     };
     detailsErrors.value = {};
     detailsOpen.value = true;
@@ -636,13 +695,6 @@ function saveDetails(): void {
     const filled = (value: string) => (value.trim() === '' ? {} : null);
     const payload = {
         machines: clearTargets.value.map((machine) => machine.id),
-        labels: form.labels.filter(
-            (label) => label.key.trim() !== '' && label.value.trim() !== '',
-        ),
-        remove_labels: form.removeLabels
-            .split(',')
-            .map((key) => key.trim())
-            .filter((key) => key !== ''),
         ...(filled(form.provider) ?? { provider: form.provider.trim() }),
         ...(filled(form.region) ?? { region: form.region.trim() }),
         ...(filled(form.tier) ?? { tier: form.tier.trim() }),
@@ -660,113 +712,66 @@ function saveDetails(): void {
     });
 }
 
-const groupDialogOpen = ref(false);
-const editingGroup = ref<MachineGroup | null>(null);
-const groupInitialName = ref('');
-const groupInitialSelected = ref<number[]>([]);
-const groupSaving = ref(false);
-const groupErrors = ref<Record<string, string>>({});
-const groupPolicy = ref<number | null>(null);
-const groupPolicyOptions = computed<SelectMenuOption<number | null>[]>(() => [
-    {
-        value: null,
-        label: trans('The default, :name', {
-            name:
-                props.machinePolicies.find((p) => p.isDefault)?.name ??
-                trans('Default'),
-        }),
-    },
-    ...props.machinePolicies
-        .filter((p) => !p.isDefault)
-        .map((option) => ({ value: option.id, label: option.name })),
-]);
+const tagOpen = ref(false);
+const tagSaving = ref(false);
+const tagErrors = ref<Record<string, string>>({});
+const tagAdd = ref<string[]>([]);
+const tagRemove = ref<number[]>([]);
 
-const groupItems = computed<GroupDialogItem<number>[]>(() => {
-    const names = new Map(
-        props.machineGroups.map((group) => [group.id, group.name]),
+/** Tags on the selected machines, with how many of them have each. */
+const selectedTags = computed(() => {
+    const found = new Map<number, { tag: Tag; count: number }>();
+    for (const machine of machines.value) {
+        if (!machine.id || !selected.value.includes(machine.name)) continue;
+        for (const tag of tagsOf(machine)) {
+            const entry = found.get(tag.id) ?? { tag, count: 0 };
+            entry.count++;
+            found.set(tag.id, entry);
+        }
+    }
+
+    return [...found.values()].sort((a, b) =>
+        a.tag.name.localeCompare(b.tag.name),
     );
-
-    return machines.value
-        .filter((machine) => machine.id)
-        .map((machine) => ({
-            id: machine.id!,
-            label: machine.name,
-            detail: `${machine.ip} · ${machine.provider}`,
-            groupName:
-                machine.groupId && machine.groupId !== editingGroup.value?.id
-                    ? (names.get(machine.groupId) ?? null)
-                    : null,
-        }));
 });
 
-function newGroup(): void {
-    editingGroup.value = null;
-    groupInitialName.value = '';
-    groupPolicy.value = null;
-    groupInitialSelected.value = clearTargets.value.map(
-        (machine) => machine.id,
-    );
-    groupErrors.value = {};
-    groupDialogOpen.value = true;
+function editTags(): void {
+    tagAdd.value = [];
+    tagRemove.value = [];
+    tagErrors.value = {};
+    tagOpen.value = true;
 }
 
-function editGroup(id: number): void {
-    const group = props.machineGroups.find((g) => g.id === id);
-    if (!group) return;
-    editingGroup.value = group;
-    groupInitialName.value = group.name;
-    groupPolicy.value = group.policyId ?? null;
-    groupInitialSelected.value = machines.value
-        .filter((machine) => machine.id && machine.groupId === group.id)
-        .map((machine) => machine.id!);
-    groupErrors.value = {};
-    groupDialogOpen.value = true;
+function toggleRemove(id: number): void {
+    tagRemove.value = tagRemove.value.includes(id)
+        ? tagRemove.value.filter((other) => other !== id)
+        : [...tagRemove.value, id];
 }
 
-function saveGroup({ name, ids }: { name: string; ids: number[] }): void {
-    const group = editingGroup.value;
-    const payload = { name, machines: ids, policy: groupPolicy.value };
-    const options = {
-        preserveScroll: true,
-        preserveState: true,
-        onStart: () => (groupSaving.value = true),
-        onFinish: () => (groupSaving.value = false),
-        onError: (bag: Record<string, string>) => (groupErrors.value = bag),
-        onSuccess: () => {
-            groupDialogOpen.value = false;
-            selected.value = [];
-        },
-    };
+function saveTags(): void {
+    if (tagAdd.value.length === 0 && tagRemove.value.length === 0) {
+        tagOpen.value = false;
 
-    if (group) {
-        router.put(
-            onWorkspace(
-                machineGroupRoutes.update({
-                    workspace: slug.value,
-                    group: group.id,
-                }),
-            ).url,
-            payload,
-            options,
-        );
-    } else {
-        router.post(
-            onWorkspace(machineGroupRoutes.store(slug.value)).url,
-            payload,
-            options,
-        );
+        return;
     }
-}
-
-function deleteGroup(id: number): void {
-    router.delete(
-        onWorkspace(
-            machineGroupRoutes.destroy({ workspace: slug.value, group: id }),
-        ).url,
+    router.post(
+        onWorkspace(tagRoutes.assign(slug.value)).url,
+        {
+            type: 'machine',
+            ids: clearTargets.value.map((machine) => machine.id),
+            add: tagAdd.value,
+            remove: tagRemove.value,
+        },
         {
             preserveScroll: true,
             preserveState: true,
-            onSuccess: () => (groupDialogOpen.value = false),
+            onStart: () => (tagSaving.value = true),
+            onFinish: () => (tagSaving.value = false),
+            onError: (bag) => (tagErrors.value = bag),
+            onSuccess: () => {
+                tagOpen.value = false;
+                selected.value = [];
+            },
         },
     );
 }
@@ -946,16 +951,23 @@ function formatBytes(bytes: number | undefined): string {
                 </DropdownMenuContent>
             </DropdownMenu>
 
+            <TagFilter
+                v-model="tagFilter"
+                v-model:match="tagMatch"
+                :tags="tags"
+                :counts="tagCounts"
+            />
+
             <DropdownMenu>
                 <DropdownMenuTrigger as-child>
                     <ToolbarButton
                         icon="folder-fill"
                         :label="groupByLabel"
-                        :active="groupBy !== 'groups'"
+                        :active="groupBy !== 'none'"
                     />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
-                    class="ds-modal min-w-44 font-ui"
+                    class="ds-modal max-h-[60svh] min-w-44 overflow-y-auto font-ui"
                     align="start"
                 >
                     <DropdownMenuLabel
@@ -963,13 +975,29 @@ function formatBytes(bytes: number | undefined): string {
                     >
                         {{ $t('Group by') }}
                     </DropdownMenuLabel>
-                    <DropdownMenuItem @select="groupBy = 'groups'">
-                        {{ $t('Machine groups') }}
+                    <DropdownMenuItem @select="groupBy = 'none'">
+                        {{ $t('None') }}
                         <Check
-                            v-if="groupBy === 'groups'"
+                            v-if="groupBy === 'none'"
                             class="ml-auto size-3.5"
                         />
                     </DropdownMenuItem>
+                    <template v-if="tagScopes.length">
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                            v-for="scope in tagScopes"
+                            :key="scope"
+                            @select="groupBy = `scope:${scope}`"
+                        >
+                            <FilledIcon name="tag-fill" class="text-fg-muted" />
+                            {{ scope }}
+                            <Check
+                                v-if="groupBy === `scope:${scope}`"
+                                class="ml-auto size-3.5"
+                            />
+                        </DropdownMenuItem>
+                    </template>
+                    <DropdownMenuSeparator v-if="detailFields.length" />
                     <DropdownMenuItem
                         v-for="entry in detailFields"
                         :key="entry.field"
@@ -981,21 +1009,6 @@ function formatBytes(bytes: number | undefined): string {
                             class="ml-auto size-3.5"
                         />
                     </DropdownMenuItem>
-                    <template v-if="canManage">
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem @select="newGroup">
-                            <Plus class="size-4" :stroke-width="1.75" />
-                            {{
-                                selected.length
-                                    ? $t('Group :selectedCount selected…', {
-                                          selectedCount: String(
-                                              selected.length,
-                                          ),
-                                      })
-                                    : $t('New group…')
-                            }}
-                        </DropdownMenuItem>
-                    </template>
                 </DropdownMenuContent>
             </DropdownMenu>
 
@@ -1036,9 +1049,9 @@ function formatBytes(bytes: number | undefined): string {
                     })
                 }}</span>
                 <ToolbarButton
-                    icon="folder-fill"
-                    :label="$t('Group')"
-                    @click="newGroup"
+                    icon="tag-fill"
+                    :label="$t('Tag')"
+                    @click="editTags"
                 />
                 <ToolbarButton
                     icon="sliders"
@@ -1093,6 +1106,7 @@ function formatBytes(bytes: number | undefined): string {
                 <DashTh icon="branch-fill" :width="132">{{
                     $t('Environment')
                 }}</DashTh>
+                <DashTh icon="tag-fill" :width="200">{{ $t('Tags') }}</DashTh>
                 <DashTh icon="globe-fill" :width="140">{{
                     $t('Provider')
                 }}</DashTh>
@@ -1133,11 +1147,18 @@ function formatBytes(bytes: number | undefined): string {
                                 class="text-fg-muted"
                             />
                             <FilledIcon
-                                name="folder-fill"
+                                :name="row.tag ? 'tag-fill' : 'folder-fill'"
                                 class="text-fg-muted"
                             />
-                            <span class="flex min-w-0 flex-col">
+                            <span class="flex min-w-0 flex-col items-start">
+                                <TagChip
+                                    v-if="row.tag"
+                                    :name="row.name"
+                                    :color="row.tag.color"
+                                    size="sm"
+                                />
                                 <span
+                                    v-else
                                     class="truncate font-medium tracking-[-0.01em] text-fg-primary"
                                     >{{ row.name }}</span
                                 >
@@ -1177,6 +1198,7 @@ function formatBytes(bytes: number | undefined): string {
                                     })
                         }}
                     </DashTd>
+                    <DashTd :height="51.5" />
                     <DashTd :height="51.5">
                         <span class="text-fg-muted">{{
                             row.summary.providers === 1
@@ -1234,44 +1256,7 @@ function formatBytes(bytes: number | undefined): string {
                             row.summary.count ? $t('All backed up') : '–'
                         }}</span>
                     </DashTd>
-                    <DashTd :height="51.5" class="border-r-0!">
-                        <span class="ml-auto flex items-center">
-                            <DropdownMenu v-if="canManage && row.editable">
-                                <DropdownMenuTrigger as-child>
-                                    <button
-                                        type="button"
-                                        class="flex size-7 cursor-pointer items-center justify-center rounded-md text-fg-muted opacity-0 group-hover/row:opacity-100 hover:bg-surface-raised hover:text-fg-primary focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-(--ds-ring) data-[state=open]:opacity-100"
-                                        :aria-label="
-                                            $t('Actions for :name', {
-                                                name: row.name,
-                                            })
-                                        "
-                                        @click.stop
-                                    >
-                                        <Ellipsis class="size-4" />
-                                    </button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent
-                                    class="ds-modal min-w-44 font-ui"
-                                    align="end"
-                                    @click.stop
-                                >
-                                    <DropdownMenuItem
-                                        @select="editGroup(row.id)"
-                                    >
-                                        {{ $t('Edit group') }}
-                                    </DropdownMenuItem>
-                                    <DropdownMenuSeparator />
-                                    <DropdownMenuItem
-                                        class="text-(--ds-red) focus:bg-(--ds-red)/10 focus:text-(--ds-red)"
-                                        @select="deleteGroup(row.id)"
-                                    >
-                                        {{ $t('Delete group') }}
-                                    </DropdownMenuItem>
-                                </DropdownMenuContent>
-                            </DropdownMenu>
-                        </span>
-                    </DashTd>
+                    <DashTd :height="51.5" class="border-r-0!" />
                 </DashTr>
 
                 <DashTr
@@ -1353,6 +1338,33 @@ function formatBytes(bytes: number | undefined): string {
                             />
                             {{ environmentLabels[row.machine.environment] }}
                         </template>
+                    </DashTd>
+                    <DashTd :height="51.5">
+                        <span
+                            v-if="tagsOf(row.machine).length"
+                            class="flex min-w-0 items-center gap-1 overflow-hidden"
+                        >
+                            <TagChip
+                                v-for="tag in tagsOf(row.machine).slice(0, 2)"
+                                :key="tag.id"
+                                :name="tag.name"
+                                :color="tag.color"
+                                size="sm"
+                                class="max-w-32! min-w-0 shrink!"
+                            />
+                            <span
+                                v-if="tagsOf(row.machine).length > 2"
+                                class="shrink-0 text-[11.5px]/4 text-fg-muted tabular-nums"
+                                :title="
+                                    tagsOf(row.machine)
+                                        .slice(2)
+                                        .map((tag) => tag.name)
+                                        .join(', ')
+                                "
+                                >+{{ tagsOf(row.machine).length - 2 }}</span
+                            >
+                        </span>
+                        <span v-else class="text-fg-faint">–</span>
                     </DashTd>
                     <DashTd :height="51.5">
                         <BrandLogo :name="row.machine.provider" />
@@ -1547,7 +1559,7 @@ function formatBytes(bytes: number | undefined): string {
 
             <tr v-if="visibleMachines.length === 0">
                 <td
-                    colspan="9"
+                    colspan="10"
                     class="h-26 border-b-[0.5px] border-b-edge text-center text-[13px]/5 text-fg-muted"
                 >
                     {{ $t('No machines match your filters.') }}
@@ -1564,6 +1576,7 @@ function formatBytes(bytes: number | undefined): string {
                               })
                     }}</span>
                 </DashTd>
+                <DashTd :height="43.5" />
                 <DashTd :height="43.5" />
                 <DashTd :height="43.5">
                     <span class="text-fg-muted">{{
@@ -1622,43 +1635,120 @@ function formatBytes(bytes: number | undefined): string {
         </DashTable>
     </template>
 
-    <GroupDialog
-        v-model:open="groupDialogOpen"
-        noun="machine"
-        :items="groupItems"
-        :editing="!!editingGroup"
-        :initial-name="groupInitialName"
-        :initial-selected="groupInitialSelected"
-        :processing="groupSaving"
-        :errors="groupErrors"
-        @save="saveGroup"
-        @delete="editingGroup && deleteGroup(editingGroup.id)"
-    >
-        <template #extra>
-            <div class="flex flex-col gap-1.5">
-                <label
-                    for="group-policy"
-                    class="text-[13px]/5 font-medium text-(--ds-text-muted)"
+    <Dialog v-model:open="tagOpen">
+        <DialogContent
+            class="workspace-panel ds-modal gap-0 overflow-hidden p-0 font-ui text-foreground sm:max-w-md"
+        >
+            <form class="flex min-w-0 flex-col" @submit.prevent="saveTags">
+                <div class="flex flex-col gap-1 px-5 pt-5">
+                    <DialogTitle class="text-base/6 font-semibold">
+                        {{
+                            clearTargets.length === 1
+                                ? $t('Tag 1 machine')
+                                : $t('Tag :count machines', {
+                                      count: String(clearTargets.length),
+                                  })
+                        }}
+                    </DialogTitle>
+                    <DialogDescription
+                        class="text-[13px]/5 text-(--ds-text-muted)"
+                    >
+                        {{
+                            $t(
+                                'Tags you add go on every one of them. A tag like team:web takes the place of their other team tag.',
+                            )
+                        }}
+                    </DialogDescription>
+                </div>
+                <div class="flex flex-col gap-4 p-5">
+                    <div class="flex flex-col gap-2">
+                        <label
+                            for="bulk-tag-add"
+                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
+                            >{{ $t('Add') }}</label
+                        >
+                        <TagPicker
+                            id="bulk-tag-add"
+                            v-model="tagAdd"
+                            :tags="tags"
+                        />
+                        <InputError :message="tagErrors.add" />
+                    </div>
+                    <div v-if="selectedTags.length" class="flex flex-col gap-2">
+                        <span
+                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
+                            >{{ $t('Take off') }}</span
+                        >
+                        <div class="flex flex-col">
+                            <button
+                                v-for="entry in selectedTags"
+                                :key="entry.tag.id"
+                                type="button"
+                                role="checkbox"
+                                :aria-checked="tagRemove.includes(entry.tag.id)"
+                                class="flex h-8 cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px]/4 transition-colors hover:bg-(--ds-hover) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-(--ds-ring)"
+                                @click="toggleRemove(entry.tag.id)"
+                            >
+                                <TagChip
+                                    :name="entry.tag.name"
+                                    :color="entry.tag.color"
+                                    size="sm"
+                                    :class="
+                                        tagRemove.includes(entry.tag.id)
+                                            ? 'line-through opacity-60'
+                                            : ''
+                                    "
+                                />
+                                <span
+                                    class="text-[12px]/4 text-(--ds-text-faint) tabular-nums"
+                                    >{{
+                                        $t(':count of :total', {
+                                            count: String(entry.count),
+                                            total: String(clearTargets.length),
+                                        })
+                                    }}</span
+                                >
+                                <span
+                                    class="ml-auto text-[12px]/4"
+                                    :class="
+                                        tagRemove.includes(entry.tag.id)
+                                            ? 'text-(--ds-red)'
+                                            : 'text-(--ds-text-muted)'
+                                    "
+                                    >{{
+                                        tagRemove.includes(entry.tag.id)
+                                            ? $t('Taking off')
+                                            : $t('Keep')
+                                    }}</span
+                                >
+                            </button>
+                        </div>
+                        <InputError :message="tagErrors.remove" />
+                    </div>
+                    <InputError
+                        v-if="!tagErrors.add && !tagErrors.remove"
+                        :message="Object.values(tagErrors)[0]"
+                    />
+                </div>
+                <div
+                    class="flex items-center justify-end gap-2 border-t border-(--ds-border) px-4 py-3"
                 >
-                    {{ $t('Policy') }}
-                </label>
-                <SelectMenu
-                    id="group-policy"
-                    v-model="groupPolicy"
-                    :options="groupPolicyOptions"
-                    class="ds-raised-button h-9 w-full text-[13px]"
-                />
-                <span class="text-[12.5px]/4.5 text-(--ds-text-muted)">
-                    {{
-                        $t(
-                            'What its machines collect and send, unless one picked its own.',
-                        )
-                    }}
-                </span>
-                <InputError :message="groupErrors.policy" />
-            </div>
-        </template>
-    </GroupDialog>
+                    <AppButton
+                        size="sm"
+                        variant="quiet"
+                        @click="tagOpen = false"
+                    >
+                        {{ $t('Cancel') }}
+                    </AppButton>
+                    <SubmitButton
+                        :label="$t('Save')"
+                        :busy-label="$t('Saving…')"
+                        :processing="tagSaving"
+                    />
+                </div>
+            </form>
+        </DialogContent>
+    </Dialog>
 
     <Dialog v-model:open="detailsOpen">
         <DialogContent
@@ -1721,64 +1811,6 @@ function formatBytes(bytes: number | undefined): string {
                             />
                         </label>
                     </div>
-                    <div class="flex flex-col gap-2">
-                        <span
-                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
-                            >{{ $t('Add labels') }}</span
-                        >
-                        <div
-                            v-for="(label, index) in detailsForm.labels"
-                            :key="index"
-                            class="flex items-center gap-2"
-                        >
-                            <Input
-                                v-model="label.key"
-                                class="w-36 shrink-0"
-                                maxlength="40"
-                                :placeholder="$t('customer')"
-                                :aria-label="$t('Label name')"
-                            />
-                            <Input
-                                v-model="label.value"
-                                class="grow"
-                                maxlength="100"
-                                :placeholder="$t('acme')"
-                                :aria-label="$t('Label value')"
-                            />
-                            <AppButton
-                                size="sm"
-                                variant="quiet"
-                                :aria-label="$t('Remove')"
-                                @click="detailsForm.labels.splice(index, 1)"
-                            >
-                                <X class="size-3.5" />
-                            </AppButton>
-                        </div>
-                        <div>
-                            <AppButton
-                                size="sm"
-                                @click="
-                                    detailsForm.labels.push({
-                                        key: '',
-                                        value: '',
-                                    })
-                                "
-                            >
-                                <Plus class="size-3.5" :stroke-width="2" />
-                                {{ $t('Another label') }}
-                            </AppButton>
-                        </div>
-                    </div>
-                    <label class="flex flex-col gap-1">
-                        <span
-                            class="text-[13px]/5 font-medium text-(--ds-text-muted)"
-                            >{{ $t('Take labels off') }}</span
-                        >
-                        <Input
-                            v-model="detailsForm.removeLabels"
-                            :placeholder="$t('customer, rack')"
-                        />
-                    </label>
                     <InputError :message="Object.values(detailsErrors)[0]" />
                 </div>
                 <div

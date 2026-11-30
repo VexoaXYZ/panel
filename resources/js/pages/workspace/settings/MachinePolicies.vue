@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { Head, router } from '@inertiajs/vue3';
 import { trans } from 'laravel-vue-i18n';
-import { Plus, X } from '@lucide/vue';
+import { ArrowDown, ArrowUp, Plus, X } from '@lucide/vue';
 import { computed, ref } from 'vue';
 import InputError from '@/components/InputError.vue';
 import PolicySends from '@/components/machines/PolicySends.vue';
 import PolicySwitches from '@/components/machines/PolicySwitches.vue';
+import TagChip from '@/components/tags/TagChip.vue';
+import type { Tag } from '@/components/tags/tags';
 import {
     Dialog,
     DialogContent,
@@ -31,11 +33,11 @@ import type {
 } from '@/lib/machinePolicies';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import settingsRoutes from '@/routes/workspace/settings';
+import machinePoliciesRoutes from '@/routes/workspace/settings/machine-policies';
 import type { Workspace } from '@/types';
 
 type Row = MachinePolicy & {
     machines: number;
-    groups: string[];
     pending: number;
     updatable: number;
     outdated: string[];
@@ -50,8 +52,8 @@ const props = defineProps<{
         providers: string[];
         regions: string[];
         tiers: string[];
-        labels: Record<string, string[]>;
     };
+    tags: Tag[];
     releases: string[];
     since: string;
 }>();
@@ -67,6 +69,7 @@ const settings = ref<PolicySettings>({ ...policyBaseline });
 const clearLogs = ref(false);
 const saving = ref(false);
 const errors = ref<Record<string, string>>({});
+const rules = ref<PolicyRule[]>([]);
 
 const logsGoingOff = computed(
     () => editing.value !== null && editing.value.logs && !settings.value.logs,
@@ -132,18 +135,14 @@ function save(): void {
     }
 }
 
-const rules = ref<PolicyRule[]>([]);
-const ruleFields = computed(() => [
-    'provider',
-    'region',
-    'tier',
-    ...Object.keys(props.metadata.labels).map((key) => `label:${key}`),
-]);
 const ruleFieldOptions = computed(() =>
-    ruleFields.value.map((field) => ({
+    ['provider', 'region', 'tier', 'tag'].map((field) => ({
         value: field,
         label: fieldLabel(field),
     })),
+);
+const tagOptions = computed(() =>
+    props.tags.map((tag) => ({ value: String(tag.id), label: tag.name })),
 );
 
 function valuesFor(field: string): string[] {
@@ -151,17 +150,69 @@ function valuesFor(field: string): string[] {
     if (field === 'region') return props.metadata.regions;
     if (field === 'tier') return props.metadata.tiers;
 
-    return props.metadata.labels[field.slice(6)] ?? [];
+    return [];
+}
+
+function tagFor(value: string): Tag | undefined {
+    return props.tags.find(
+        (tag) => String(tag.id) === value || tag.name === value,
+    );
+}
+
+function setField(rule: PolicyRule, field: string): void {
+    if (rule.field === field) return;
+    rule.field = field;
+    rule.value = '';
 }
 
 function addRule(): void {
-    rules.value = [...rules.value, { field: 'tier', value: '' }];
+    rules.value = [
+        ...rules.value,
+        props.tags.length
+            ? { field: 'tag', value: '' }
+            : { field: 'tier', value: '' },
+    ];
+}
+
+function detailRules(policy: Row): PolicyRule[] {
+    return (policy.appliesTo ?? []).filter((rule) => rule.field !== 'tag');
+}
+
+function tagRules(policy: Row): Tag[] {
+    return (policy.appliesTo ?? [])
+        .filter((rule) => rule.field === 'tag')
+        .map((rule) => tagFor(rule.value))
+        .filter((tag): tag is Tag => tag !== undefined);
 }
 
 function rulesText(policy: Row): string {
-    return (policy.appliesTo ?? [])
+    return detailRules(policy)
         .map((rule) => `${fieldLabel(rule.field)}: ${rule.value}`)
         .join(', ');
+}
+
+const ordered = computed(() =>
+    props.policies.filter((policy) => !policy.isDefault),
+);
+const reordering = ref(false);
+
+function move(policy: Row, by: -1 | 1): void {
+    const ids = ordered.value.map((p) => p.id);
+    const from = ids.indexOf(policy.id);
+    const to = from + by;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    router.post(
+        onWorkspace(machinePoliciesRoutes.reorder(props.workspace.slug)).url,
+        { policies: ids },
+        {
+            preserveScroll: true,
+            preserveState: true,
+            onStart: () => (reordering.value = true),
+            onFinish: () => (reordering.value = false),
+            onError: (bag) => (errors.value = bag),
+        },
+    );
 }
 
 function installUpdates(policy: Row): void {
@@ -204,7 +255,7 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
             :title="$t('Machine policies')"
             :description="
                 $t(
-                    'Choose what your machines look for, collect and send. A machine follows its own policy, else its group’s, else the default.',
+                    'Choose what your machines look for, collect and send. A machine follows its own policy, else the first policy whose rules match it, else the default.',
                 )
             "
             icon="machines-fill"
@@ -252,13 +303,20 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                     <span>{{ policySummary(policy) }}</span>
                                     <span
                                         v-if="policy.appliesTo?.length"
-                                        class="text-[12px]/4 text-(--ds-text-muted)"
+                                        class="flex flex-wrap items-center gap-1 text-[12px]/4 text-(--ds-text-muted)"
                                     >
-                                        {{
-                                            $t('Applies to :rules', {
-                                                rules: rulesText(policy),
-                                            })
-                                        }}
+                                        <span>{{ $t('Applies to') }}</span>
+                                        <span
+                                            v-if="detailRules(policy).length"
+                                            >{{ rulesText(policy) }}</span
+                                        >
+                                        <TagChip
+                                            v-for="tag in tagRules(policy)"
+                                            :key="tag.id"
+                                            :name="tag.name"
+                                            :color="tag.color"
+                                            size="sm"
+                                        />
                                     </span>
                                 </span>
                             </td>
@@ -267,16 +325,6 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                             >
                                 <span class="flex flex-col">
                                     <span>{{ followers(policy) }}</span>
-                                    <span
-                                        v-if="policy.groups.length"
-                                        class="text-[12px]/4 text-(--ds-text-muted)"
-                                    >
-                                        {{
-                                            $t('Groups: :names', {
-                                                names: policy.groups.join(', '),
-                                            })
-                                        }}
-                                    </span>
                                     <span
                                         v-if="policy.pending"
                                         class="text-[12px]/4 text-(--ds-amber)"
@@ -311,6 +359,41 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                                   })
                                         }}
                                     </AppButton>
+                                    <template
+                                        v-if="
+                                            canManage &&
+                                            !policy.isDefault &&
+                                            ordered.length > 1
+                                        "
+                                    >
+                                        <AppButton
+                                            size="sm"
+                                            variant="quiet"
+                                            :aria-label="$t('Move up')"
+                                            :title="$t('Move up')"
+                                            :disabled="
+                                                reordering ||
+                                                ordered[0]?.id === policy.id
+                                            "
+                                            @click="move(policy, -1)"
+                                        >
+                                            <ArrowUp class="size-3.5" />
+                                        </AppButton>
+                                        <AppButton
+                                            size="sm"
+                                            variant="quiet"
+                                            :aria-label="$t('Move down')"
+                                            :title="$t('Move down')"
+                                            :disabled="
+                                                reordering ||
+                                                ordered[ordered.length - 1]
+                                                    ?.id === policy.id
+                                            "
+                                            @click="move(policy, 1)"
+                                        >
+                                            <ArrowDown class="size-3.5" />
+                                        </AppButton>
+                                    </template>
                                     <AppButton
                                         v-if="canManage"
                                         size="sm"
@@ -329,7 +412,12 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
             >
                 {{
                     $t(
-                        'Health (CPU, memory, disk and network) is always sent: it’s how ServerOS knows a machine is up. Give a machine its own policy in its settings, or a group’s in Machines.',
+                        'When a machine matches more than one policy, it follows the first.',
+                    )
+                }}
+                {{
+                    $t(
+                        'Health (CPU, memory, disk and network) is always sent: it’s how ServerOS knows a machine is up. Give a machine its own policy in its settings, or give a policy rules to match its tags.',
                     )
                 }}
             </p>
@@ -369,7 +457,7 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                       { count: String(editing.machines) },
                                   )
                                 : $t(
-                                      'Give it to machines in their settings, to a group in Machines, or when you connect one.',
+                                      'Give it to machines in their settings, match them by tag below, or pick it when you connect one.',
                                   )
                         }}
                     </DialogDescription>
@@ -413,7 +501,7 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                 >
                                     {{
                                         $t(
-                                            'Machines with any of these details follow it, unless they or their group picked a policy.',
+                                            'Machines with any of these details follow it, unless they picked a policy themselves.',
                                         )
                                     }}
                                 </span>
@@ -424,23 +512,55 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                 class="flex items-center gap-2"
                             >
                                 <SelectMenu
-                                    v-model="rule.field"
+                                    :model-value="rule.field"
                                     :options="ruleFieldOptions"
                                     class="ds-raised-button h-8 w-36 shrink-0 text-[13px]"
                                     :aria-label="$t('Detail')"
+                                    @update:model-value="
+                                        setField(rule, String($event))
+                                    "
                                 />
                                 <span
                                     class="text-[13px] text-(--ds-text-muted)"
-                                    >{{ $t('is') }}</span
+                                    >{{
+                                        rule.field === 'tag'
+                                            ? $t('has')
+                                            : $t('is')
+                                    }}</span
                                 >
+                                <template v-if="rule.field === 'tag'">
+                                    <SelectMenu
+                                        v-model="rule.value"
+                                        :options="tagOptions"
+                                        :placeholder="
+                                            tags.length
+                                                ? $t('Pick a tag')
+                                                : $t('No tags yet')
+                                        "
+                                        :disabled="!tags.length"
+                                        class="ds-raised-button h-8 min-w-0 grow text-[13px]"
+                                        :aria-label="$t('Tag')"
+                                    />
+                                    <TagChip
+                                        v-if="tagFor(rule.value)"
+                                        :name="tagFor(rule.value)!.name"
+                                        :color="tagFor(rule.value)!.color"
+                                        size="sm"
+                                        class="max-sm:hidden"
+                                    />
+                                </template>
                                 <Input
+                                    v-else
                                     v-model="rule.value"
                                     class="h-8 grow"
                                     :list="`policy-rule-values-${index}`"
                                     :placeholder="$t('performance')"
                                     :aria-label="$t('Value')"
                                 />
-                                <datalist :id="`policy-rule-values-${index}`">
+                                <datalist
+                                    v-if="rule.field !== 'tag'"
+                                    :id="`policy-rule-values-${index}`"
+                                >
                                     <option
                                         v-for="value in valuesFor(rule.field)"
                                         :key="value"

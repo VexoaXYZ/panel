@@ -276,11 +276,11 @@ class Workspace extends Model
     }
 
     /**
-     * @return HasMany<MachineGroup, $this>
+     * @return HasMany<Tag, $this>
      */
-    public function machineGroups(): HasMany
+    public function tags(): HasMany
     {
-        return $this->hasMany(MachineGroup::class);
+        return $this->hasMany(Tag::class)->orderBy('key');
     }
 
     /**

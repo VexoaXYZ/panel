@@ -94,7 +94,7 @@ test('saving the whole form with an empty region goes back to the detected one',
     $this->actingAs($workspace->owner)
         ->patch($workspace->url().'/machines/'.$machine->id, [
             'name' => 'web-1', 'environment' => 'production', 'provider' => '', 'region' => '', 'tier' => 'CX32',
-            'labels' => [['key' => 'customer', 'value' => 'acme']],
+            'tags' => ['customer:acme'],
         ])
         ->assertRedirect()
         ->assertSessionHasNoErrors();
@@ -103,7 +103,7 @@ test('saving the whole form with an empty region goes back to the detected one',
     expect($machine->region)->toBe('fsn1')
         ->and($machine->region_manual)->toBeFalse()
         ->and($machine->tier)->toBe('CX32')
-        ->and($machine->labels)->toBe(['customer' => 'acme']);
+        ->and($machine->tags->pluck('name')->all())->toBe(['customer:acme']);
 });
 
 test('people who can only view still get the page without the collected data', function () {

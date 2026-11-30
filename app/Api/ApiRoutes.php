@@ -7,7 +7,8 @@ final class ApiRoutes
     public const TAGS = [
         'Workspace' => 'The workspace itself, search, issues, activity and your own notification settings.',
         'Machines' => 'Servers running the ServerOS daemon: details, maintenance, updates, known vulnerabilities, reboots and the firewall.',
-        'Machine groups' => 'Groups of machines, for filtering and status pages.',
+        'Tags' => 'Words you put on machines and projects to sort and filter them. Policies and the fleet status page can follow them.',
+        'Machine groups' => 'Deprecated: machine groups are tags now. These work on tags and go away in a later release.',
         'Services' => 'What runs on a machine: containers and systemd units, their lifecycle, logs and commands.',
         'Service groups' => 'Groups of services on one machine.',
         'Jobs' => 'Work on a machine runs as a job. Follow it until it’s finished.',
@@ -81,6 +82,15 @@ final class ApiRoutes
                 ['GET', 'machines/{machine}/firewall', 'get_firewall'],
                 ['POST', 'machines/{machine}/firewall/ports', 'open_port'],
                 ['DELETE', 'machines/{machine}/firewall/ports/{port}', 'close_port'],
+            ],
+            'Tags' => [
+                ['GET', 'tags', 'list_tags'],
+                ['POST', 'tags', 'create_tag'],
+                ['PATCH', 'tags/{tag}', 'update_tag'],
+                ['DELETE', 'tags/{tag}', 'delete_tag'],
+                ['POST', 'tags/{tag}/merge', 'merge_tags'],
+                ['POST', 'tags/assign', 'tag_resources'],
+                ['POST', 'tags/unassign', 'untag_resources'],
             ],
             'Machine groups' => [
                 ['GET', 'machine-groups', 'list_machine_groups'],

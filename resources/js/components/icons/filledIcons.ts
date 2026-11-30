@@ -62,6 +62,7 @@ export const filledIconNames = [
     'sparkles',
     'table',
     'table-fill',
+    'tag-fill',
     'terminal-fill',
     'update-fill',
     'upload-fill',

@@ -778,7 +778,8 @@ test('AI apps can show a service only during problems, and arrange the fleet pag
         ->and($page->layout['headings'])->toBe([(string) $web->id => 'Web'])
         ->and(collect($result['data']['preview']['sections'])->pluck('name')->first())->toBe('Data');
 
-    expect(mcpCall($workspace, $key, 'update_fleet_status_page', ['machine_groups' => ['Nope']])['text'])->toContain('No machine group');
+    expect(mcpCall($workspace, $key, 'update_fleet_status_page', ['tags' => ['Nope']])['text'])->toContain('No tag “Nope”')
+        ->and(mcpCall($workspace, $key, 'update_fleet_status_page', ['machine_groups' => ['Nope']])['text'])->toContain('No tag “Nope”');
 });
 
 test('a monitor can have a section of its own, kept when the page is saved from the dashboard', function () {

@@ -7,8 +7,10 @@ use App\Mcp\McpContext;
 use App\Mcp\Present;
 use App\Mcp\Schema;
 use App\Mcp\Tool;
+use App\Mcp\Tools\Tag\TagRefs;
 use App\Models\Machine;
 use App\Support\Machines\MachineMetadata;
+use App\Support\Tags\Tags;
 use Illuminate\Validation\Rule;
 
 final class ListMachines extends Tool
@@ -29,8 +31,8 @@ final class ListMachines extends Tool
 
     public function description(): string
     {
-        return 'Lists the workspace’s machines (Linux servers running the ServerOS daemon). Each has its id and name (use either in other tools), environment (production, staging, development), status (online; offline: hasn’t reported for a minute; connecting: installed but not reported yet; demo: a sample machine with no daemon), IP, provider, OS, CPU %, memory used and fullest disk % (null unless it’s reporting now; lastReading has what it last reported and when), service count, group, any maintenance window, and its panel URL. '
-            .'Filter with environment, status ("maintenance" means in a maintenance window now), group (a group’s id or name, or "none" for machines in no group), provider, region, tier, label ("key=value", or just "key" for any value) and query (part of a name, IP or provider). Sorted by name, or by cpu, memory or disk (busiest first). Up to limit machines (default 50) from offset; "more" says whether there are others. get_machine gives one machine in full.';
+        return 'Lists the workspace’s machines (Linux servers running the ServerOS daemon). Each has its id and name (use either in other tools), environment (production, staging, development), status (online; offline: hasn’t reported for a minute; connecting: installed but not reported yet; demo: a sample machine with no daemon), IP, provider, OS, CPU %, memory used and fullest disk % (null unless it’s reporting now; lastReading has what it last reported and when), service count, tags, any maintenance window, and its panel URL. '
+            .'Filter with environment, status ("maintenance" means in a maintenance window now), tags (machines with any of them, or all of them with match "all"; "none" for machines with no tag), provider, region, tier and query (part of a name, IP or provider). Sorted by name, or by cpu, memory or disk (busiest first). Up to limit machines (default 50) from offset; "more" says whether there are others. get_machine gives one machine in full.';
     }
 
     public function inputSchema(): array
@@ -38,11 +40,13 @@ final class ListMachines extends Tool
         return Schema::object([
             'environment' => Schema::string('Only machines in this environment.', array_map(fn (MachineEnvironment $e) => $e->value, MachineEnvironment::cases())),
             'status' => Schema::string('Only machines with this status; "maintenance" for those in a maintenance window now.', self::STATUSES),
-            'group' => Schema::string('Only machines in this group (its id or name), or "none" for machines in no group.', maxLength: 120),
+            'tags' => Schema::array(Schema::string('A tag: its id or name, or "none".', maxLength: 100), 'Only machines with these tags.', 30),
+            'match' => Schema::string('With tags: any (the default) or all of them.', ['any', 'all']),
+            'group' => Schema::string('Deprecated, use tags: machines with this tag, or "none" for machines with no tag.', maxLength: 120),
             'provider' => Schema::string('Only machines at this provider, like Hetzner (any case), as the page’s provider filter.', maxLength: 120),
             'region' => Schema::string('Only machines in this region (any case).', maxLength: 60),
             'tier' => Schema::string('Only machines in this tier (any case).', maxLength: 60),
-            'label' => Schema::string('Only machines with this label: "key=value", or "key" for any value.', maxLength: 150),
+            'label' => Schema::string('Deprecated, use tags: "key=value" is the tag key:value; "key" is any key: tag.', maxLength: 150),
             'query' => Schema::string('Only machines whose name, IP or provider contains this.', maxLength: 120),
             'sort' => Schema::string('Order: name (default), or cpu, memory or disk, busiest first.', self::SORTS),
             'limit' => Schema::integer('How many to return (1–200, default 50).', 1, 200),
@@ -55,6 +59,8 @@ final class ListMachines extends Tool
         $data = $this->validate($arguments, [
             'environment' => ['sometimes', 'nullable', Rule::enum(MachineEnvironment::class)],
             'status' => ['sometimes', 'nullable', Rule::in(self::STATUSES)],
+            'tags' => ['sometimes', 'array', 'list', 'max:30'],
+            'match' => ['sometimes', 'nullable', Rule::in(['any', 'all'])],
             'group' => ['sometimes', 'nullable', ServerWork::reference()],
             'provider' => ['sometimes', 'nullable', 'string', 'max:120'],
             'region' => ['sometimes', 'nullable', 'string', 'max:60'],
@@ -66,16 +72,21 @@ final class ListMachines extends Tool
             'offset' => ['sometimes', 'integer', 'min:0'],
         ]);
 
-        $groups = $context->workspace->machineGroups()->get()->keyBy('id');
-        $query = $context->workspace->machines()->orderBy('name');
+        $query = $context->workspace->machines()->with('tags')->orderBy('name');
         if (filled($data['environment'] ?? null)) {
             $query->where('environment', $data['environment']);
         }
-        if (filled($data['group'] ?? null)) {
-            if (mb_strtolower(trim((string) $data['group'])) === 'none') {
-                $query->whereNull('machine_group_id');
+        $tags = array_values(array_filter(array_map(fn ($tag) => trim((string) $tag), [...($data['tags'] ?? []), ...(filled($data['group'] ?? null) ? [$data['group']] : [])]), fn (string $tag) => $tag !== ''));
+        if (in_array('none', array_map('mb_strtolower', $tags), true)) {
+            $query->whereDoesntHave('tags');
+        } elseif ($tags !== []) {
+            $ids = array_map(fn ($tag) => TagRefs::find($context, $tag)->id, $tags);
+            if (($data['match'] ?? 'any') === 'all') {
+                foreach ($ids as $id) {
+                    $query->whereHas('tags', fn ($q) => $q->where('tags.id', $id));
+                }
             } else {
-                $query->where('machine_group_id', MachineGroups::find($context, $data['group'])->id);
+                $query->whereHas('tags', fn ($q) => $q->whereIn('tags.id', $ids));
             }
         }
 
@@ -96,8 +107,11 @@ final class ListMachines extends Tool
                     return true;
                 }
                 [$key, $value] = array_pad(explode('=', (string) $data['label'], 2), 2, null);
+                $key = mb_strtolower(trim($key));
 
-                return $value === null ? MachineMetadata::value($m, 'label:'.trim($key)) !== null : MachineMetadata::matches($m, 'label:'.trim($key), $value);
+                return $m->tags->contains(fn ($tag) => $value === null
+                    ? mb_strtolower((string) $tag->scope()) === $key
+                    : $tag->key === Tags::key($key.':'.trim($value)));
             })
             ->filter(fn (Machine $m) => $search === '' || collect([$m->name, $m->ip_address, $m->provider])
                 ->contains(fn ($value) => str_contains(mb_strtolower((string) $value), $search)));
@@ -118,7 +132,7 @@ final class ListMachines extends Tool
             'count' => $page->count(),
             'offset' => $offset,
             'more' => $offset + $page->count() < $total,
-            'machines' => $page->map(fn (Machine $m) => MachineView::row($m, $context, $m->machine_group_id === null ? null : $groups->get($m->machine_group_id)))->all(),
+            'machines' => $page->map(fn (Machine $m) => MachineView::row($m, $context))->all(),
             'url' => $context->url('/machines'),
         ];
     }

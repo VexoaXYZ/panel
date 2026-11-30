@@ -9,6 +9,7 @@ import {
     DialogHeader,
     DialogTitle,
 } from '@/components/ui/dialog';
+import TagChip from '@/components/tags/TagChip.vue';
 import AppButton from '@/components/workspace/AppButton.vue';
 import MorphHeight from '@/components/workspace/MorphHeight.vue';
 import PickerMenu from '@/components/workspace/PickerMenu.vue';
@@ -20,8 +21,8 @@ import { onWorkspace } from '@/lib/workspaceRoute';
 import updatesRoutes from '@/routes/workspace/updates';
 import { sendJson } from './updates';
 import type {
-    MachineGroupChoice,
     Rollout,
+    TagChoice,
     UpdatesMachine,
     UpdatesPackage,
 } from './updates';
@@ -30,7 +31,7 @@ import { errorMessage } from '@/lib/errors';
 const props = defineProps<{
     packages: UpdatesPackage[];
     machines: UpdatesMachine[];
-    groups: MachineGroupChoice[];
+    tags: TagChoice[];
 }>();
 const open = defineModel<boolean>('open', { required: true });
 const emit = defineEmits<{ created: [rollout: Rollout] }>();
@@ -42,9 +43,9 @@ type Segment<V> = { value: V; label: string };
 const mode = ref<'latest' | 'exact'>('latest');
 const versions = ref<Record<string, string>>({});
 const allowDowngrade = ref(false);
-const target = ref<'all' | 'pick' | 'group'>('all');
+const target = ref<'all' | 'pick' | 'tag'>('all');
 const picked = ref<number[]>([]);
-const groupId = ref<number | null>(null);
+const tagId = ref<number | null>(null);
 const pace = ref<'once' | 'batches'>('once');
 const batchSize = ref(2);
 const stopOnFailure = ref(true);
@@ -105,13 +106,18 @@ const eligible = computed<UpdatesMachine[]>(() => {
         .sort((a, b) => a.name.localeCompare(b.name));
 });
 
+const chosenTag = computed(
+    () => props.tags.find((t) => t.id === tagId.value) ?? null,
+);
+
 const chosen = computed<UpdatesMachine[]>(() => {
     if (target.value === 'pick') {
         return eligible.value.filter((m) => picked.value.includes(m.id));
     }
-    if (target.value === 'group') {
-        const group = props.groups.find((g) => g.id === groupId.value);
-        return eligible.value.filter((m) => group?.machineIds.includes(m.id));
+    if (target.value === 'tag') {
+        return eligible.value.filter((m) =>
+            chosenTag.value?.machineIds.includes(m.id),
+        );
     }
     return eligible.value;
 });
@@ -127,11 +133,11 @@ const modes = computed<Segment<'latest' | 'exact'>[]>(() => [
     { value: 'latest', label: trans('Latest available') },
     { value: 'exact', label: trans('Exact version') },
 ]);
-const targets = computed<Segment<'all' | 'pick' | 'group'>[]>(() => [
+const targets = computed<Segment<'all' | 'pick' | 'tag'>[]>(() => [
     { value: 'all', label: trans('All with the update') },
     { value: 'pick', label: trans('Pick') },
-    ...(props.groups.length
-        ? [{ value: 'group' as const, label: trans('A group') }]
+    ...(props.tags.length
+        ? [{ value: 'tag' as const, label: trans('A tag') }]
         : []),
 ]);
 const paces = computed<Segment<'once' | 'batches'>[]>(() => [
@@ -146,14 +152,14 @@ const whens = computed<Segment<'now' | 'later'>[]>(() => [
     { value: 'now', label: trans('Now') },
     { value: 'later', label: trans('Later') },
 ]);
-const groupOptions = computed<PickerOption<number | null>[]>(() => [
-    { value: null, label: trans('Pick a group') },
-    ...props.groups.map((g) => ({
-        value: g.id,
-        label: g.name,
+const tagOptions = computed<PickerOption<number | null>[]>(() => [
+    { value: null, label: trans('Pick a tag') },
+    ...props.tags.map((t) => ({
+        value: t.id,
+        label: t.name,
         hint: trans(
-            g.machineIds.length === 1 ? ':count machine' : ':count machines',
-            { count: String(g.machineIds.length) },
+            t.machineIds.length === 1 ? ':count machine' : ':count machines',
+            { count: String(t.machineIds.length) },
         ),
     })),
 ]);
@@ -199,7 +205,7 @@ watch(
         allowDowngrade.value = false;
         target.value = 'all';
         picked.value = [];
-        groupId.value = null;
+        tagId.value = null;
         pace.value = 'once';
         batchSize.value = 2;
         stopOnFailure.value = true;
@@ -354,11 +360,17 @@ const label = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                                 {{ option.label }}
                             </button>
                         </div>
-                        <PickerMenu
-                            v-if="target === 'group'"
-                            v-model="groupId"
-                            :options="groupOptions"
-                        />
+                        <div
+                            v-if="target === 'tag'"
+                            class="flex flex-wrap items-center gap-2"
+                        >
+                            <PickerMenu v-model="tagId" :options="tagOptions" />
+                            <TagChip
+                                v-if="chosenTag"
+                                :name="chosenTag.name"
+                                :color="chosenTag.color"
+                            />
+                        </div>
                         <ul
                             v-if="target === 'pick'"
                             class="max-h-48 divide-y divide-(--ds-divider) overflow-y-auto rounded-[10px] border border-(--ds-border)"

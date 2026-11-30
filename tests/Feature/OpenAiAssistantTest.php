@@ -87,23 +87,23 @@ test('OpenAI resumes a cached tool call only after approval', function (bool $ap
     $workspace = Workspace::factory()->create(['mcp_call_limit_override' => -1]);
     WorkspaceAiKey::query()->create(['workspace_id' => $workspace->id, 'provider' => 'openai', 'key' => 'sk-test', 'hint' => '…test', 'model' => 'gpt-6.1-sol']);
     $reasoning = ['type' => 'reasoning', 'id' => 'rs_approval', 'summary' => [], 'encrypted_content' => 'approval-ciphertext'];
-    $call = openAiAssistantCall('call_create', 'create_machine_group', ['name' => 'Web']);
+    $call = openAiAssistantCall('call_create', 'create_tag', ['name' => 'Web']);
     Http::preventStrayRequests();
     Http::fake(['api.openai.com/v1/responses' => Http::sequence()
-        ->push(openAiAssistantResponse([openAiAssistantCall('call_load', 'load_tools', ['names' => ['create_machine_group']])]))
+        ->push(openAiAssistantResponse([openAiAssistantCall('call_load', 'load_tools', ['names' => ['create_tag']])]))
         ->push(openAiAssistantResponse([$reasoning, $call]))
         ->push(openAiAssistantResponse([openAiAssistantText($approve ? 'The Web group is ready.' : 'The change was declined.')]))]);
     $url = $workspace->url().'/assistant';
 
     $events = openAiAssistantEvents($this->actingAs($workspace->owner)->post($url, ['message' => 'Create a group called Web.'])->streamedContent());
     $approval = collect($events)->firstWhere('type', 'approval');
-    expect($approval['id'])->toBe('call_create')->and($workspace->machineGroups()->count())->toBe(0);
+    expect($approval['id'])->toBe('call_create')->and($workspace->tags()->count())->toBe(0);
     Http::assertSentCount(2);
     $chat = collect($events)->firstWhere('type', 'chat')['id'];
     $events = openAiAssistantEvents($this->post("{$url}/decide", ['chat' => $chat, 'call' => $approval['id'], 'approve' => $approve])->streamedContent());
 
     expect(collect($events)->firstWhere('type', 'error'))->toBeNull()
-        ->and($workspace->machineGroups()->count())->toBe($approve ? 1 : 0);
+        ->and($workspace->tags()->count())->toBe($approve ? 1 : 0);
     Http::assertSent(function (Request $r) use ($reasoning, $call, $approve) {
         $result = collect($r['input'])->first(fn (array $item) => ($item['type'] ?? null) === 'function_call_output' && $item['call_id'] === 'call_create');
 
@@ -118,8 +118,8 @@ test('a new OpenAI chat message resolves the pending call without running it', f
     WorkspaceAiKey::query()->create(['workspace_id' => $workspace->id, 'provider' => 'openai', 'key' => 'sk-test', 'hint' => '…test', 'model' => 'gpt-6.1-sol']);
     Http::preventStrayRequests();
     Http::fake(['api.openai.com/v1/responses' => Http::sequence()
-        ->push(openAiAssistantResponse([openAiAssistantCall('call_load', 'load_tools', ['names' => ['create_machine_group']])]))
-        ->push(openAiAssistantResponse([openAiAssistantCall('call_pending', 'create_machine_group', ['name' => 'Web'])]))
+        ->push(openAiAssistantResponse([openAiAssistantCall('call_load', 'load_tools', ['names' => ['create_tag']])]))
+        ->push(openAiAssistantResponse([openAiAssistantCall('call_pending', 'create_tag', ['name' => 'Web'])]))
         ->push(openAiAssistantResponse([openAiAssistantText('The change was skipped.')]))]);
     $url = $workspace->url().'/assistant';
     $events = openAiAssistantEvents($this->actingAs($workspace->owner)->post($url, ['message' => 'Create a group called Web.'])->streamedContent());
@@ -129,7 +129,7 @@ test('a new OpenAI chat message resolves the pending call without running it', f
 
     expect(collect($events)->firstWhere('type', 'error'))->toBeNull()
         ->and(collect($events)->firstWhere('type', 'result')['id'])->toBe('call_pending')
-        ->and($workspace->machineGroups()->count())->toBe(0);
+        ->and($workspace->tags()->count())->toBe(0);
     Http::assertSent(function (Request $r) {
         $result = collect($r['input'])->first(fn (array $item) => ($item['type'] ?? null) === 'function_call_output' && $item['call_id'] === 'call_pending');
 
@@ -146,14 +146,14 @@ test('OpenAI never executes calls from incomplete failed or refused responses', 
 
     $events = openAiAssistantEvents($this->actingAs($workspace->owner)->post($workspace->url().'/assistant', ['message' => 'Create a group.'])->streamedContent());
     expect(array_column($events, 'type'))->toBe(['chat', 'error', 'done'])
-        ->and($workspace->machineGroups()->count())->toBe(0);
+        ->and($workspace->tags()->count())->toBe(0);
     Http::assertSentCount(1);
 })->with([
-    'incomplete' => fn () => [['status' => 'incomplete', 'incomplete_details' => ['reason' => 'max_output_tokens'], 'output' => [openAiAssistantCall('call_partial', 'create_machine_group', ['name' => 'Web'])]]],
+    'incomplete' => fn () => [['status' => 'incomplete', 'incomplete_details' => ['reason' => 'max_output_tokens'], 'output' => [openAiAssistantCall('call_partial', 'create_tag', ['name' => 'Web'])]]],
     'failed' => fn () => [['status' => 'failed', 'error' => ['message' => 'Generation failed.'], 'output' => []]],
-    'refused' => fn () => [openAiAssistantResponse([['type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'refusal', 'refusal' => 'I cannot do this.']]], openAiAssistantCall('call_refused', 'create_machine_group', ['name' => 'Web'])])],
-    'invalid arguments' => fn () => [openAiAssistantResponse([array_replace(openAiAssistantCall('call_invalid', 'create_machine_group'), ['arguments' => '{"name":'])])],
-    'incomplete call' => fn () => [openAiAssistantResponse([array_replace(openAiAssistantCall('call_partial', 'create_machine_group', ['name' => 'Web']), ['status' => 'in_progress'])])],
+    'refused' => fn () => [openAiAssistantResponse([['type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'refusal', 'refusal' => 'I cannot do this.']]], openAiAssistantCall('call_refused', 'create_tag', ['name' => 'Web'])])],
+    'invalid arguments' => fn () => [openAiAssistantResponse([array_replace(openAiAssistantCall('call_invalid', 'create_tag'), ['arguments' => '{"name":'])])],
+    'incomplete call' => fn () => [openAiAssistantResponse([array_replace(openAiAssistantCall('call_partial', 'create_tag', ['name' => 'Web']), ['status' => 'in_progress'])])],
     'incomplete message' => fn () => [openAiAssistantResponse([array_replace(openAiAssistantText('Partial answer.'), ['status' => 'incomplete'])])],
 ]);
 

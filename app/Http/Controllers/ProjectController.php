@@ -28,6 +28,7 @@ use App\Support\Projects\ProjectFacts;
 use App\Support\Projects\ProjectLinks;
 use App\Support\Projects\ProjectNetwork;
 use App\Support\SavedViews\SavedViews;
+use App\Support\Tags\Tags;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -48,7 +49,7 @@ class ProjectController extends Controller
     public function index(Request $request, Workspace $workspace, ProjectFacts $facts): Response
     {
         $projects = $workspace->projects()
-            ->with(['environments', 'nodes.machine', 'members:id,project_id,state'])
+            ->with(['environments', 'nodes.machine', 'members:id,project_id,state', 'tags'])
             ->latest()
             ->get();
         $known = $facts->nodes($projects->flatMap(fn (Project $project) => $project->nodes)->values());
@@ -67,13 +68,16 @@ class ProjectController extends Controller
                     ])->values()->all();
 
                 return [
+                    'id' => $project->id,
                     'uid' => $project->uid,
                     'name' => $project->name,
                     'network' => self::networkState($project->members->map(fn (ProjectMachine $member) => $member->state)->values()->all()),
                     'createdAt' => $project->created_at?->toIso8601String(),
                     'environments' => $environments,
+                    'tags' => Tags::of($project),
                 ];
             })->values(),
+            'tags' => Tags::forPage($workspace),
             ...SavedViews::props($request, $workspace, 'projects'),
         ]);
     }
@@ -94,7 +98,7 @@ class ProjectController extends Controller
         $this->owned($workspace, $project);
 
         $project->production();
-        $project->load(['nodes.machine', 'links', 'members.machine', 'environments']);
+        $project->load(['nodes.machine', 'links', 'members.machine', 'environments', 'tags']);
         $machines = $workspace->machines()->orderBy('name')->get();
         $onCanvas = $project->nodes->map(fn (ProjectNode $node) => $node->machine_id.'/'.$node->name)->all();
         $known = $facts->nodes($project->nodes);
@@ -102,10 +106,13 @@ class ProjectController extends Controller
         return Inertia::render('workspace/ProjectShow', [
             'workspace' => $workspace->toPageProps(),
             'project' => [
+                'id' => $project->id,
                 'uid' => $project->uid,
                 'name' => $project->name,
                 'cidr' => $project->cidr(),
+                'tags' => Tags::of($project),
             ],
+            'tags' => Tags::forPage($workspace),
             'environments' => $project->environments->map(fn (ProjectEnvironment $environment) => [
                 'id' => $environment->id,
                 'name' => $environment->name,

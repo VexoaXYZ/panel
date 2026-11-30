@@ -6,7 +6,7 @@ use App\Mcp\McpContext;
 use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
-use App\Support\Machines\MachinePolicies;
+use App\Support\Tags\Tags;
 
 final class DeleteMachineGroup extends Tool
 {
@@ -22,13 +22,13 @@ final class DeleteMachineGroup extends Tool
 
     public function description(): string
     {
-        return 'Deletes a machine group. Its machines stay, back in no group; nothing on the machines changes. Ask the person before deleting, then pass confirm set to the group’s name exactly.';
+        return MachineGroups::DEPRECATED.'Deletes the tag. Its machines and projects stay, without it; nothing on the machines changes. Ask the person before deleting, then pass confirm set to the group’s name exactly.';
     }
 
     public function inputSchema(): array
     {
         return Schema::object([
-            'group' => Schema::string('The group: its id or name (as list_machine_groups shows).', maxLength: 120),
+            'group' => Schema::string('The group: its id or name (the tag’s).', maxLength: 120),
             'confirm' => Schema::confirm('the group’s name'),
         ], ['group', 'confirm']);
     }
@@ -49,17 +49,17 @@ final class DeleteMachineGroup extends Tool
             'group' => ['required', ServerWork::reference()],
             'confirm' => ['nullable', 'string', 'max:200'],
         ]);
-        $group = MachineGroups::find($context, $data['group']);
-        ServerWork::confirm($data, $group->name, 'group');
+        $tag = MachineGroups::find($context, $data['group']);
+        ServerWork::confirm($data, $tag->name, 'group');
 
-        $members = $context->workspace->machines()->where('machine_group_id', $group->id)->pluck('id');
-        $machines = $members->count();
-        MachinePolicies::whileChanging($context->workspace, $members, fn () => $group->delete());
-        $context->record('machine_group.delete', $group->name);
+        $machines = $tag->machines()->count();
+        Tags::delete($tag);
+        $context->record('tag.delete', $tag->name);
 
         return [
-            'deleted' => ['id' => $group->id, 'name' => $group->name],
+            'deleted' => ['id' => $tag->id, 'name' => $tag->name],
             'machinesUngrouped' => $machines,
+            'deprecated' => 'Machine groups are tags now. Use delete_tag.',
         ];
     }
 }

@@ -11,6 +11,8 @@ import { SolarCopy as Copy } from '@/lib/solarIcons';
 import { computed, ref } from 'vue';
 import InputError from '@/components/InputError.vue';
 import EmbedOptions from '@/components/status/EmbedOptions.vue';
+import TagChip from '@/components/tags/TagChip.vue';
+import type { Tag } from '@/components/tags/tags';
 import ImageUploadField from '@/components/workspace/ImageUploadField.vue';
 import { Input } from '@/components/ui/input';
 import { SelectMenu } from '@/components/ui/select';
@@ -48,7 +50,7 @@ const props = defineProps<{
         noticeKind: string;
         showUptime: boolean;
         machines: number[] | null;
-        machineGroups: number[];
+        tags: number[];
         newMachines: 'machine' | 'services';
         layout: {
             sections: { name: string; components: string[] }[];
@@ -65,7 +67,7 @@ const props = defineProps<{
         online: boolean;
         hasOwnSettings: boolean;
     }[];
-    groups: { id: number; name: string }[];
+    tags: Tag[];
     components: {
         key: string;
         label: string;
@@ -92,7 +94,7 @@ const form = useForm({
     show_uptime: props.page.showUptime,
     every_machine: props.page.machines === null,
     machines: props.page.machines ?? props.machines.map((m) => m.id),
-    machine_groups: props.page.machineGroups,
+    tags: props.page.tags,
     new_machines: props.page.newMachines,
     monitors: props.page.monitors,
     layout: {
@@ -167,10 +169,10 @@ function pickMonitor(id: number, on: boolean): void {
         : form.monitors.filter((m) => m !== id);
 }
 
-function pickGroup(id: number, on: boolean): void {
-    form.machine_groups = on
-        ? [...new Set([...form.machine_groups, id])]
-        : form.machine_groups.filter((g) => g !== id);
+function pickTag(id: number, on: boolean): void {
+    form.tags = on
+        ? [...new Set([...form.tags, id])]
+        : form.tags.filter((t) => t !== id);
 }
 
 const componentByKey = computed(
@@ -639,7 +641,7 @@ const focusRing =
                             </div>
                         </div>
                         <div
-                            v-if="!form.every_machine && groups.length"
+                            v-if="!form.every_machine && tags.length"
                             class="mt-3 max-w-xl"
                         >
                             <p
@@ -647,28 +649,29 @@ const focusRing =
                             >
                                 {{
                                     $t(
-                                        'And every machine in these groups, including ones added to them later:',
+                                        'And machines with these tags, including ones tagged later:',
                                     )
                                 }}
                             </p>
                             <div class="flex flex-wrap gap-x-4 gap-y-1.5">
                                 <label
-                                    v-for="group in groups"
-                                    :key="group.id"
+                                    v-for="tag in tags"
+                                    :key="tag.id"
                                     class="flex cursor-pointer items-center gap-2 text-[13px]/5 select-none"
                                 >
                                     <TickBox
                                         :model-value="
-                                            form.machine_groups.includes(
-                                                group.id,
-                                            )
+                                            form.tags.includes(tag.id)
                                         "
                                         @update:model-value="
-                                            (on: boolean) =>
-                                                pickGroup(group.id, on)
+                                            (on: boolean) => pickTag(tag.id, on)
                                         "
                                     />
-                                    {{ group.name }}
+                                    <TagChip
+                                        :name="tag.name"
+                                        :color="tag.color"
+                                        size="sm"
+                                    />
                                 </label>
                             </div>
                         </div>

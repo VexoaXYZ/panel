@@ -1,3 +1,4 @@
+import type { Tag } from '@/components/tags/tags';
 import { trans } from 'laravel-vue-i18n';
 import type { Tone } from '@/lib/jobStatus';
 import { failIfBad } from '@/lib/errors';
@@ -59,7 +60,7 @@ export type UpdatesMachine = {
     release: string;
     online: boolean;
     connection: 'demo' | 'connecting' | 'online' | 'degraded' | 'offline';
-    groupId: number | null;
+    tagIds: number[];
     updates: number;
     security: number;
     rebootRequired: boolean;
@@ -136,11 +137,8 @@ export type RolloutTarget = {
 
 export type RolloutDetail = Rollout & { machines: RolloutTarget[] };
 
-export type MachineGroupChoice = {
-    id: number;
-    name: string;
-    machineIds: number[];
-};
+/** A tag with the machines that have it, for picking rollout targets. */
+export type TagChoice = Tag & { machineIds: number[] };
 
 export function rolloutStatus(rollout: Rollout): {
     label: string;

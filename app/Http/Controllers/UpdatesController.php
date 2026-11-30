@@ -6,10 +6,10 @@ use App\Http\Resources\MachineResource;
 use App\Models\Activity;
 use App\Models\DaemonJob;
 use App\Models\Machine;
-use App\Models\MachineGroup;
 use App\Models\MachinePackageUpdate;
 use App\Models\MachineVulnerability;
 use App\Models\PackageRollout;
+use App\Models\Tag;
 use App\Models\Vulnerability;
 use App\Models\Workspace;
 use App\Support\Audit\Audited;
@@ -32,7 +32,7 @@ class UpdatesController extends Controller
 
     public function index(Request $request, Workspace $workspace): Response
     {
-        $machines = $workspace->machines()->orderBy('name')->get();
+        $machines = $workspace->machines()->with('tags')->orderBy('name')->get();
         $ids = $machines->pluck('id');
         $rows = MachinePackageUpdate::query()->whereIn('machine_id', $ids)
             ->orderBy('name')->get(['machine_id', 'name', 'installed', 'candidate', 'security']);
@@ -53,9 +53,9 @@ class UpdatesController extends Controller
             'rollouts' => PackageRollout::query()->where('workspace_id', $workspace->id)->with('creator:id,name')
                 ->latest()->latest('id')->limit(30)->get()->map(fn (PackageRollout $r) => PackageRollouts::summary($r))->all(),
             'rollout' => self::current($workspace),
-            'groups' => $workspace->machineGroups()->orderBy('name')->get()
-                ->map(fn (MachineGroup $group) => ['id' => $group->id, 'name' => $group->name, 'machineIds' => $machines->where('machine_group_id', $group->id)->pluck('id')->values()->all()])
-                ->filter(fn (array $group) => $group['machineIds'] !== [])->values()->all(),
+            'tags' => $workspace->tags()->get()
+                ->map(fn (Tag $tag) => [...$tag->toPageProps(), 'machineIds' => $machines->filter(fn (Machine $machine) => $machine->hasTag($tag->id))->pluck('id')->values()->all()])
+                ->filter(fn (array $tag) => $tag['machineIds'] !== [])->values()->all(),
             'containers' => ImageUpdates::present($machines),
             'commandsEnabled' => (bool) config('daemon.commands_enabled'),
             'view' => in_array($request->query('view'), ['packages', 'machines', 'containers', 'rollouts'], true) ? $request->query('view') : null,
@@ -185,7 +185,7 @@ class UpdatesController extends Controller
             'release' => PackageUpdates::releaseKey($machine),
             'online' => $machine->isOnline(),
             'connection' => MachineResource::connection($machine),
-            'groupId' => $machine->machine_group_id,
+            'tagIds' => $machine->tagIds(),
             'updates' => $machine->updates_count,
             'security' => $machine->security_updates_count,
             'rebootRequired' => $machine->reboot_required,

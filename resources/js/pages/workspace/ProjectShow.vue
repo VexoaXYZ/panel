@@ -37,6 +37,8 @@ import {
 import ProjectMap from '@/components/projects/ProjectMap.vue';
 import ProjectRail from '@/components/projects/ProjectRail.vue';
 import ProjectServices from '@/components/projects/ProjectServices.vue';
+import TagPicker from '@/components/tags/TagPicker.vue';
+import type { Tag } from '@/components/tags/tags';
 import type {
     Environment,
     MachineGroup,
@@ -69,6 +71,7 @@ import { onWorkspace } from '@/lib/workspaceRoute';
 import codeRoutes from '@/routes/workspace/code';
 import githubRoutes from '@/routes/workspace/github';
 import projectRoutes from '@/routes/workspace/projects';
+import tagRoutes from '@/routes/workspace/tags';
 import type { Workspace, WorkspaceAccess } from '@/types';
 
 type Kind = NodeKind;
@@ -91,7 +94,14 @@ type Candidate = {
 
 const props = defineProps<{
     workspace: Workspace;
-    project: { uid: string; name: string; cidr: string };
+    project: {
+        id: number;
+        uid: string;
+        name: string;
+        cidr: string;
+        tags: Tag[];
+    };
+    tags: Tag[];
     environments: Environment[];
     nodes: ProjectNode[];
     overview: Record<string, Summary>;
@@ -456,6 +466,32 @@ function confirmPlace(): void {
             environment: envId.value,
         },
         () => (placing.value = null),
+    );
+}
+
+const tagNames = ref<string[]>(props.project.tags.map((tag) => tag.name));
+
+watch(
+    () => props.project.tags,
+    (tags) => (tagNames.value = tags.map((tag) => tag.name)),
+);
+
+function saveTags(names: string[]): void {
+    tagNames.value = names;
+    router.post(
+        onWorkspace(tagRoutes.assign(props.workspace.slug)).url,
+        { type: 'project', ids: [props.project.id], set: names },
+        {
+            preserveScroll: true,
+            preserveState: true,
+            onError: (errors) => {
+                tagNames.value = props.project.tags.map((tag) => tag.name);
+                toast.error(
+                    Object.values(errors)[0] ??
+                        trans('Couldn’t save the tags.'),
+                );
+            },
+        },
     );
 }
 
@@ -847,7 +883,7 @@ const pullRequestUrl = computed(() =>
                 <BrandLogo :name="mainLogo" :size="22" />
             </span>
             <div class="flex min-w-0 flex-col gap-0.5">
-                <div class="flex items-center gap-2.5">
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                     <h1
                         class="truncate text-[18px]/6 font-medium tracking-[-0.015em] text-fg-primary"
                     >
@@ -856,6 +892,13 @@ const pullRequestUrl = computed(() =>
                     <StatusBadge
                         v-if="summary?.state"
                         :status="summary.state"
+                    />
+                    <TagPicker
+                        v-if="canManage || tagNames.length"
+                        :model-value="tagNames"
+                        :tags="tags"
+                        :disabled="!canManage"
+                        @update:model-value="saveTags"
                     />
                 </div>
                 <p

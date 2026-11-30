@@ -33,7 +33,7 @@ final class Present
                 'diskPercent' => $machine->fullestDisk(),
             ],
             'services' => $context->services($machine)->count(),
-            'groupId' => $machine->machine_group_id,
+            'tags' => $machine->tags->pluck('name')->all(),
             'maintenance' => $machine->inMaintenance() ? [
                 'until' => $machine->maintenance_until->toIso8601String(),
                 'reason' => $machine->maintenance_reason,

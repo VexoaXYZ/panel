@@ -69,7 +69,9 @@ class MoveMachines
                 }
                 $this->settleWork($machine);
 
-                $machine->forceFill(['workspace_id' => $to->id, 'machine_group_id' => null, 'machine_policy_id' => null])->save();
+                $machine->forceFill(['workspace_id' => $to->id, 'machine_policy_id' => null])->save();
+                // Tags belong to the workspace it leaves.
+                $machine->tags()->detach();
 
                 $this->dropFromFleetPage($from, $machine->id);
 
