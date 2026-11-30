@@ -488,7 +488,8 @@ fi)
 
   Settings:   $DIR/.env (email, for one), then: cd $DIR && docker compose up -d
   Upgrades:   serveros-panel upgrade
-  Backups:    serveros-panel backup (every night at 03:17 too, into $DIR/backups)
+  Backups:    serveros-panel backup (every night at 03:17 too, into $DIR/backups;
+              change when in Settings › General)
   Gateway:    its certificate is renewed a month before it runs out (checked every night)
   Help:       serveros-panel help
 

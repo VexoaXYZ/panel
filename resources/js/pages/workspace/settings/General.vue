@@ -19,6 +19,8 @@ import {
 import { Input } from '@/components/ui/input';
 import AppButton from '@/components/workspace/AppButton.vue';
 import DangerButton from '@/components/workspace/DangerButton.vue';
+import PanelBackupsTile from '@/components/workspace/PanelBackupsTile.vue';
+import type { PanelBackupsState } from '@/components/workspace/PanelBackupsTile.vue';
 import PanelUpdateTile from '@/components/workspace/PanelUpdateTile.vue';
 import type { PanelUpdateState } from '@/components/workspace/PanelUpdateTile.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
@@ -59,6 +61,7 @@ type Props = {
         fromEnvironment: boolean;
     } | null;
     panelUpdate: PanelUpdateState | null;
+    panelBackups: PanelBackupsState | null;
     registries:
         | {
               id: number;
@@ -676,6 +679,8 @@ const fieldLabel =
     </SettingsSection>
 
     <PanelUpdateTile v-if="panelUpdate" :state="panelUpdate" />
+
+    <PanelBackupsTile v-if="panelBackups" :state="panelBackups" />
 
     <SettingsSection
         v-if="canDelete"
