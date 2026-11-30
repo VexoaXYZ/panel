@@ -106,6 +106,12 @@ initializeFlashToast();
 
 initializeCelebrate();
 
+// Sidebar and tab links prefetch on hover and keep the page for 30 seconds.
+// Anything that changes data makes those copies stale, so drop them.
+router.on('start', (event) => {
+    if (event.detail.visit.method !== 'get') router.flushAll();
+});
+
 router.on('networkError', (event) => {
     if (isNetworkError(event.detail.error))
         toast.error(errorMessage(event.detail.error), { id: 'network' });
