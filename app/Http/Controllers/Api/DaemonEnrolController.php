@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Activity;
 use App\Models\DaemonEnrolment;
 use App\Models\Machine;
+use App\Models\Tag;
 use App\Models\Workspace;
 use App\Support\DaemonCertificateAuthority;
 use App\Support\DaemonFacts;
@@ -128,7 +129,10 @@ class DaemonEnrolController extends Controller
             $machine->forceFill(['region' => MachineMetadata::detectedRegion($machine, $data['facts'])]);
             MachineMetadata::apply($machine, array_intersect_key($enrolment->metadata ?? [], array_flip(MachineMetadata::BUILT_IN)));
             $machine->save();
-            $tags = $workspace->tags()->whereIn('id', $enrolment->metadata['tags'] ?? [])->pluck('id')->all();
+            // One tag per scope, even if a tag was renamed or merged into a scope since the command was made.
+            $tags = $workspace->tags()->whereIn('id', $enrolment->metadata['tags'] ?? [])->get()
+                ->unique(fn (Tag $tag) => $tag->scope() === null ? 'id:'.$tag->id : 'scope:'.mb_strtolower($tag->scope()))
+                ->pluck('id')->all();
             if ($tags !== []) {
                 $machine->tags()->syncWithoutDetaching($tags);
                 $machine->unsetRelation('tags');

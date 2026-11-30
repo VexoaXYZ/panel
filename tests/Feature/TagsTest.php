@@ -443,7 +443,7 @@ test('the fleet status page covers machines by their tags, including ones tagged
     ])->assertSessionHasErrors('tags.0');
 });
 
-test('a join command with tags puts them on the machine as it enrols, following a merge in between', function () {
+test('a join command with tags puts them on the machine as it enrols, following a merge in between, one per scope', function () {
     config()->set('daemon.install_ready', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
@@ -471,6 +471,8 @@ test('a join command with tags puts them on the machine as it enrols, following 
 
         $this->actingAs($workspace->owner)->post(tagsUrl($workspace, '/'.$old->id.'/merge'), ['into' => $web->id])->assertSessionHasNoErrors();
         expect(DaemonEnrolment::query()->sole()->metadata)->toBe(['tags' => [$web->id, $region->id]]);
+        // Renamed into the scope of another tag the command carries: the machine still joins with one of them.
+        $this->actingAs($workspace->owner)->patch(tagsUrl($workspace, '/'.$web->id), ['name' => 'region:eu'])->assertSessionHasNoErrors();
 
         $this->app['auth']->forgetGuards();
         $enrol = $this->postJson('/api/daemon/enrol', [
@@ -479,7 +481,7 @@ test('a join command with tags puts them on the machine as it enrols, following 
         ])->assertCreated();
 
         $machine = Machine::query()->where('uid', $enrol->json('machine_id'))->sole();
-        expect($machine->tags->pluck('name')->all())->toBe(['Region:LON', 'web']);
+        expect($machine->tags->pluck('name')->all())->toBe(['region:eu']);
     } finally {
         @unlink($dir.'/ca.crt');
         @unlink($dir.'/ca.key');
@@ -624,6 +626,7 @@ test('the tags migration turns groups and labels into tags', function () {
     $default = $policy($workspace, 'Default', null, true);
     $byLabel = $policy($workspace, 'Acme', [['field' => 'label:customer', 'value' => ' acme '], ['field' => 'tier', 'value' => 'big']]);
     $grouped = $policy($workspace, 'Game');
+    $mixed = $policy($workspace, 'Edge', [['field' => 'tier', 'value' => 'edge']]);
     $theirs = $policy($other, 'Theirs');
 
     $group = fn (Workspace $w, string $name, ?int $policyId = null) => DB::table('machine_groups')->insertGetId([
@@ -631,6 +634,7 @@ test('the tags migration turns groups and labels into tags', function () {
     ]);
     $games = $group($workspace, 'Game nodes', $grouped);
     $london = $group($workspace, 'London');
+    $edgeNodes = $group($workspace, 'Edge nodes', $mixed);
     $theirGroup = $group($other, 'Game nodes');
 
     $machine = fn (Workspace $w, string $name, ?int $groupId, ?array $labels) => DB::table('machines')->insertGetId([
@@ -640,6 +644,7 @@ test('the tags migration turns groups and labels into tags', function () {
     $a = $machine($workspace, 'a', $games, ['customer' => 'acme', 'rack' => 'b2']);
     $b = $machine($workspace, 'b', $london, ['customer' => 'zed', 'blank' => '']);
     $c = $machine($workspace, 'c', null, null);
+    $e = $machine($workspace, 'e', $edgeNodes, null);
     $d = $machine($other, 'd', $theirGroup, ['customer' => 'acme']);
 
     $page = DB::table('workspace_status_pages')->insertGetId([
@@ -659,7 +664,7 @@ test('the tags migration turns groups and labels into tags', function () {
 
     $tag = fn (Workspace $w, string $key) => (int) DB::table('tags')->where('workspace_id', $w->id)->where('key', $key)->value('id');
     expect(DB::table('tags')->where('workspace_id', $workspace->id)->orderBy('key')->pluck('name')->all())
-        ->toBe(['customer:acme', 'customer:new', 'customer:zed', 'Game nodes', 'London', 'rack:b2'])
+        ->toBe(['customer:acme', 'customer:new', 'customer:zed', 'Edge nodes', 'Game nodes', 'London', 'rack:b2'])
         ->and(DB::table('tags')->where('workspace_id', $other->id)->orderBy('key')->pluck('name')->all())->toBe(['customer:acme', 'Game nodes'])
         ->and(DB::table('tags')->pluck('color')->every(fn ($color) => in_array($color, Tags::COLORS, true)))->toBeTrue();
 
@@ -674,8 +679,12 @@ test('the tags migration turns groups and labels into tags', function () {
         ->and($rules($grouped))->toBe([['field' => 'tag', 'value' => (string) $tag($workspace, 'game nodes')]])
         ->and($rules($default))->toBeNull()
         ->and($rules($theirs))->toBeNull()
-        // The group's policy goes first, then the rest by id.
-        ->and([$position($grouped), $position($default), $position($byLabel)])->toBe([1, 2, 3])
+        // A group's policy with rules of its own leaves those where they were and gets a copy for its group.
+        ->and($rules($mixed))->toBe([['field' => 'tier', 'value' => 'edge']])
+        ->and($rules($copy = (int) DB::table('machine_policies')->where('name', 'Edge (groups)')->value('id')))->toBe([['field' => 'tag', 'value' => (string) $tag($workspace, 'edge nodes')]])
+        // The groups' policies go first, then the rest by id.
+        ->and([$position($grouped), $position($copy), $position($default), $position($byLabel), $position($mixed)])->toBe([1, 2, 3, 4, 5])
+        ->and(MachinePolicies::for(Machine::query()->find($e))->id)->toBe($copy)
         ->and($position($theirs))->toBe(1);
 
     expect(json_decode((string) DB::table('workspace_status_pages')->where('id', $page)->value('tags'), true))->toBe([$tag($workspace, 'game nodes'), $tag($workspace, 'london')])

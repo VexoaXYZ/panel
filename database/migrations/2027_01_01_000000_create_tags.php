@@ -154,6 +154,8 @@ return new class extends Migration
         $groupTags = [];
         /** @var array<int, true> $grouped policies a group pointed at */
         $grouped = [];
+        /** @var array<int, int> $copies a policy's copy for its groups, by policy id */
+        $copies = [];
 
         foreach (DB::table('machine_groups')->orderBy('id')->get() as $group) {
             $tag = $this->tag((int) $group->workspace_id, (string) $group->name);
@@ -166,10 +168,11 @@ return new class extends Migration
             if ($group->machine_policy_id !== null) {
                 $policy = DB::table('machine_policies')->where('id', $group->machine_policy_id)->first();
                 if ($policy !== null && ! $policy->is_default) {
-                    $rules = json_decode((string) $policy->applies_to, true) ?: [];
+                    $target = $this->groupPolicy($policy, $copies);
+                    $rules = json_decode((string) DB::table('machine_policies')->where('id', $target)->value('applies_to'), true) ?: [];
                     $rules[] = ['field' => 'tag', 'value' => (string) $tag];
-                    DB::table('machine_policies')->where('id', $policy->id)->update(['applies_to' => json_encode(array_values($rules))]);
-                    $grouped[(int) $policy->id] = true;
+                    DB::table('machine_policies')->where('id', $target)->update(['applies_to' => json_encode(array_values($rules))]);
+                    $grouped[$target] = true;
                 }
             }
         }
@@ -234,6 +237,41 @@ return new class extends Migration
             DB::table('daemon_enrolments')->where('id', $enrolment->id)->update(['metadata' => $metadata === [] ? null : json_encode($metadata)]);
         }
 
+    }
+
+    /**
+     * The policy a group's tag rule goes on. A group's policy goes first, so
+     * one that also has rules of its own (provider, region, tier, labels)
+     * gets a copy for its groups: its own rules keep their place, and no
+     * machine changes policy.
+     *
+     * @param  array<int, int>  $copies
+     */
+    private function groupPolicy(stdClass $policy, array &$copies): int
+    {
+        $rules = json_decode((string) $policy->applies_to, true) ?: [];
+        if ($rules === []) {
+            return (int) $policy->id;
+        }
+        if (isset($copies[(int) $policy->id])) {
+            return $copies[(int) $policy->id];
+        }
+
+        $base = mb_substr((string) $policy->name, 0, 48).' (groups)';
+        $name = $base;
+        for ($n = 2; DB::table('machine_policies')->where('workspace_id', $policy->workspace_id)->where('name', $name)->exists(); $n++) {
+            $name = mb_substr($base, 0, 56).' '.$n;
+        }
+        $row = (array) $policy;
+        unset($row['id']);
+
+        return $copies[(int) $policy->id] = (int) DB::table('machine_policies')->insertGetId([
+            ...$row,
+            'name' => $name,
+            'applies_to' => null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
     }
 
     private function tag(int $workspaceId, string $name): int
