@@ -635,6 +635,7 @@ test('the tags migration turns groups and labels into tags', function () {
     $games = $group($workspace, 'Game nodes', $grouped);
     $london = $group($workspace, 'London');
     $edgeNodes = $group($workspace, 'Edge nodes', $mixed);
+    $arena = $group($workspace, 'Arena', $grouped);
     $theirGroup = $group($other, 'Game nodes');
 
     $machine = fn (Workspace $w, string $name, ?int $groupId, ?array $labels) => DB::table('machines')->insertGetId([
@@ -645,6 +646,7 @@ test('the tags migration turns groups and labels into tags', function () {
     $b = $machine($workspace, 'b', $london, ['customer' => 'zed', 'blank' => '']);
     $c = $machine($workspace, 'c', null, null);
     $e = $machine($workspace, 'e', $edgeNodes, null);
+    $f = $machine($workspace, 'f', $arena, null);
     $d = $machine($other, 'd', $theirGroup, ['customer' => 'acme']);
 
     $page = DB::table('workspace_status_pages')->insertGetId([
@@ -664,7 +666,7 @@ test('the tags migration turns groups and labels into tags', function () {
 
     $tag = fn (Workspace $w, string $key) => (int) DB::table('tags')->where('workspace_id', $w->id)->where('key', $key)->value('id');
     expect(DB::table('tags')->where('workspace_id', $workspace->id)->orderBy('key')->pluck('name')->all())
-        ->toBe(['customer:acme', 'customer:new', 'customer:zed', 'Edge nodes', 'Game nodes', 'London', 'rack:b2'])
+        ->toBe(['Arena', 'customer:acme', 'customer:new', 'customer:zed', 'Edge nodes', 'Game nodes', 'London', 'rack:b2'])
         ->and(DB::table('tags')->where('workspace_id', $other->id)->orderBy('key')->pluck('name')->all())->toBe(['customer:acme', 'Game nodes'])
         ->and(DB::table('tags')->pluck('color')->every(fn ($color) => in_array($color, Tags::COLORS, true)))->toBeTrue();
 
@@ -676,7 +678,10 @@ test('the tags migration turns groups and labels into tags', function () {
     $rules = fn (int $id) => json_decode((string) DB::table('machine_policies')->where('id', $id)->value('applies_to'), true);
     $position = fn (int $id) => (int) DB::table('machine_policies')->where('id', $id)->value('position');
     expect($rules($byLabel))->toBe([['field' => 'tag', 'value' => (string) $tag($workspace, 'customer:acme')], ['field' => 'tier', 'value' => 'big']])
-        ->and($rules($grouped))->toBe([['field' => 'tag', 'value' => (string) $tag($workspace, 'game nodes')]])
+        // Two groups on one policy without rules of its own both go on it.
+        ->and($rules($grouped))->toBe([['field' => 'tag', 'value' => (string) $tag($workspace, 'game nodes')], ['field' => 'tag', 'value' => (string) $tag($workspace, 'arena')]])
+        ->and(DB::table('machine_policies')->where('name', 'Game (groups)')->exists())->toBeFalse()
+        ->and(MachinePolicies::for(Machine::query()->find($f))->id)->toBe($grouped)
         ->and($rules($default))->toBeNull()
         ->and($rules($theirs))->toBeNull()
         // A group's policy with rules of its own leaves those where they were and gets a copy for its group.

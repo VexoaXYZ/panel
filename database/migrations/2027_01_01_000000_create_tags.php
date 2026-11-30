@@ -154,7 +154,7 @@ return new class extends Migration
         $groupTags = [];
         /** @var array<int, true> $grouped policies a group pointed at */
         $grouped = [];
-        /** @var array<int, int> $copies a policy's copy for its groups, by policy id */
+        /** @var array<int, int> $copies the policy its groups' tag rules go on, by policy id: itself or a copy */
         $copies = [];
 
         foreach (DB::table('machine_groups')->orderBy('id')->get() as $group) {
@@ -249,12 +249,13 @@ return new class extends Migration
      */
     private function groupPolicy(stdClass $policy, array &$copies): int
     {
-        $rules = json_decode((string) $policy->applies_to, true) ?: [];
-        if ($rules === []) {
-            return (int) $policy->id;
-        }
+        // Decided once per policy, before any group's rule is on it.
         if (isset($copies[(int) $policy->id])) {
             return $copies[(int) $policy->id];
+        }
+        $rules = json_decode((string) $policy->applies_to, true) ?: [];
+        if ($rules === []) {
+            return $copies[(int) $policy->id] = (int) $policy->id;
         }
 
         $base = mb_substr((string) $policy->name, 0, 48).' (groups)';
