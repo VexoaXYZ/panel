@@ -7275,5 +7275,22 @@
     "to :tags": "auf :tags",
     "to none": "auf keine",
     "“:first” and “:second” are both :scope tags. Something can have one of them.": "„:first“ und „:second“ sind beide :scope-Tags. Etwas kann nur eines davon haben.",
-    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "Etwas mit diesem Tag hat bereits :other und kann nur ein :scope-Tag haben. Führen Sie sie stattdessen zusammen."
+    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "Etwas mit diesem Tag hat bereits :other und kann nur ein :scope-Tag haben. Führen Sie sie stattdessen zusammen.",
+    "Monday": "Montag",
+    "Tuesday": "Dienstag",
+    "Wednesday": "Mittwoch",
+    "Thursday": "Donnerstag",
+    "Friday": "Freitag",
+    "Saturday": "Samstag",
+    "Sunday": "Sonntag",
+    "At": "Um",
+    "How often": "Wie oft",
+    "Backups to keep": "Aufbewahrte Backups",
+    "In the server’s time zone. Each backup has the database, storage and .env.": "In der Zeitzone des Servers. Jedes Backup enthält die Datenbank, den Speicher und die .env.",
+    "The server picks up a change within a minute.": "Der Server übernimmt eine Änderung innerhalb einer Minute.",
+    "The server picks up a change after its next backup, or right away with serveros-panel schedule.": "Der Server übernimmt eine Änderung nach seinem nächsten Backup, oder sofort mit serveros-panel schedule.",
+    "When the server backs up ServerOS, and how many it keeps.": "Wann der Server ServerOS sichert und wie viele Backups er aufbewahrt.",
+    "Backup schedule saved.": "Backup-Zeitplan gespeichert.",
+    "Enter a time like 03:17.": "Geben Sie eine Uhrzeit wie 03:17 ein.",
+    "changed the backup schedule of": "änderte den Backup-Zeitplan von"
 }

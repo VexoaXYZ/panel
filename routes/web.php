@@ -64,6 +64,7 @@ use App\Http\Controllers\MaintenanceController;
 use App\Http\Controllers\Mcp\OAuthAuthorizeController;
 use App\Http\Controllers\MonitorController;
 use App\Http\Controllers\N8nController;
+use App\Http\Controllers\PanelBackupController;
 use App\Http\Controllers\PanelUpdateController;
 use App\Http\Controllers\PanelVersionController;
 use App\Http\Controllers\ProjectController;
@@ -570,6 +571,7 @@ Route::domain(Dashboard::host())
         Route::post('settings/panel-update', [PanelUpdateController::class, 'store'])->middleware('throttle:10,1')->name('workspace.panel-update.store');
         Route::post('settings/panel-update/check', [PanelUpdateController::class, 'check'])->middleware('throttle:10,1')->name('workspace.panel-update.check');
         Route::post('settings/mail/test', [MailDiagnosticsController::class, 'test'])->middleware('throttle:5,1')->name('workspace.mail.test');
+        Route::put('settings/panel-backups', [PanelBackupController::class, 'update'])->middleware('throttle:10,1')->name('workspace.panel-backups.update');
         Route::delete('settings/github/{installation}', [GitHubConnectionController::class, 'destroy'])->withoutScopedBindings()->name('workspace.github.destroy');
         Route::post('settings/registries', [WorkspaceRegistryController::class, 'store'])->middleware('throttle:20,1')->name('workspace.registries.store');
         Route::delete('settings/registries/{registry}', [WorkspaceRegistryController::class, 'destroy'])->withoutScopedBindings()->name('workspace.registries.destroy');

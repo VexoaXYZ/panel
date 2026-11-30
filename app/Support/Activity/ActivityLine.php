@@ -222,6 +222,7 @@ final class ActivityLine
             'workspace.license_remove' => $set('removed the ServerOS Business license for', null, 'warn'),
             'workspace.delete' => $set('deleted the workspace', null, 'bad'),
             'panel.update' => $set('started updating ServerOS to', null),
+            'panel.backups' => $set('changed the backup schedule of'),
             'panel.updated' => $set('is on', $t(':to, updated from :from', ['to' => $meta['to'] ?? '', 'from' => $meta['from'] ?? '']), 'good'),
             'panel.mail_test' => ($meta['failed'] ?? false) ? $set('couldn’t send a test email to', null, 'bad') : $set('sent a test email to'),
             'panel.update_failed' => $set('couldn’t update', $t('to :version', ['version' => $meta['version'] ?? '']), 'bad'),
