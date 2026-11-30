@@ -330,7 +330,7 @@ sudo -u www-data php artisan queue:restart
 
 ## Every night
 
-At 03:17 the install's cron (`/etc/cron.d/serveros-panel`) runs `serveros-panel nightly`, which logs to `/var/log/serveros-panel-nightly.log`. It does two things, each even if the other fails:
+At 03:17 the install's cron (`/etc/cron.d/serveros-panel`) runs `serveros-panel nightly`, which logs to `/var/log/serveros-panel-nightly.log`. The time can be changed in Settings › General (below). It does two things, each even if the other fails:
 
 - **The gateway's certificate.** Your machines check the gateway against a certificate the panel makes for it, good for a year. Once it has less than 30 days left, a new one is made and the gateway restarts onto it, so machines reconnect within a few seconds. `serveros-panel gateway-certificate` does just this; the web container also checks as it starts.
 - **A backup** (below).
@@ -339,7 +339,11 @@ If you run the compose file without the install script, run `serveros-panel nigh
 
 ## Backups
 
-The install backs up every night at 03:17 into `/opt/serveros/backups`, keeping the last 14. To make one now:
+The install backs up every night at 03:17 into `/opt/serveros/backups`, keeping the last 14. To change that, open Settings › General and find Backups: back up every day or once a week, at a time of your choice (in the server's time zone), keeping from 1 to 365. It shows for the install's first account and admins (`admin:grant`, above), in the workspaces they own. The updater writes the new time into the cron within a minute; on an install without the updater, it changes after the next backup, or right away with `serveros-panel schedule`. A weekly backup checks the gateway's certificate weekly too, which is still well before it runs out.
+
+When the panel can't be asked (it's stopped, say), the cron keeps the time it has and backups keep the number it was last given (`SERVEROS_BACKUP_KEEP` in the cron file). A `serveros-panel backup` by hand while the panel is stopped removes no old backups.
+
+To make one now:
 
 ```sh
 serveros-panel backup

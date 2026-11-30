@@ -7164,5 +7164,22 @@
     "New server": "नया सर्वर",
     "Make server": "सर्वर बनाएँ",
     "Delete server": "सर्वर डिलीट करें",
-    "Encrypted": "एन्क्रिप्टेड"
+    "Encrypted": "एन्क्रिप्टेड",
+    "Monday": "सोमवार",
+    "Tuesday": "मंगलवार",
+    "Wednesday": "बुधवार",
+    "Thursday": "गुरुवार",
+    "Friday": "शुक्रवार",
+    "Saturday": "शनिवार",
+    "Sunday": "रविवार",
+    "At": "समय",
+    "How often": "कितनी बार",
+    "Backups to keep": "कितने बैकअप रखें",
+    "In the server’s time zone. Each backup has the database, storage and .env.": "सर्वर के टाइम ज़ोन में। हर बैकअप में डेटाबेस, स्टोरेज और .env होते हैं।",
+    "The server picks up a change within a minute.": "सर्वर एक मिनट के अंदर बदलाव ले लेता है।",
+    "The server picks up a change after its next backup, or right away with serveros-panel schedule.": "सर्वर अगले बैकअप के बाद बदलाव ले लेता है, या serveros-panel schedule से तुरंत।",
+    "When the server backs up ServerOS, and how many it keeps.": "सर्वर ServerOS का बैकअप कब लेता है, और कितने रखता है।",
+    "Backup schedule saved.": "बैकअप शेड्यूल सेव हो गया।",
+    "Enter a time like 03:17.": "03:17 जैसा समय डालें।",
+    "changed the backup schedule of": "ने बैकअप शेड्यूल बदला:"
 }

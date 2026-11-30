@@ -7164,5 +7164,22 @@
     "New server": "Nuevo servidor",
     "Make server": "Crear servidor",
     "Delete server": "Eliminar servidor",
-    "Encrypted": "Cifrado"
+    "Encrypted": "Cifrado",
+    "Monday": "Lunes",
+    "Tuesday": "Martes",
+    "Wednesday": "Miércoles",
+    "Thursday": "Jueves",
+    "Friday": "Viernes",
+    "Saturday": "Sábado",
+    "Sunday": "Domingo",
+    "At": "A las",
+    "How often": "Cada cuánto",
+    "Backups to keep": "Backups que se guardan",
+    "In the server’s time zone. Each backup has the database, storage and .env.": "En la zona horaria del servidor. Cada backup incluye la base de datos, el almacenamiento y el .env.",
+    "The server picks up a change within a minute.": "El servidor aplica un cambio en menos de un minuto.",
+    "The server picks up a change after its next backup, or right away with serveros-panel schedule.": "El servidor aplica un cambio después de su próximo backup, o al momento con serveros-panel schedule.",
+    "When the server backs up ServerOS, and how many it keeps.": "Cuándo hace el servidor el backup de ServerOS y cuántos guarda.",
+    "Backup schedule saved.": "Horario de backups guardado.",
+    "Enter a time like 03:17.": "Escribe una hora como 03:17.",
+    "changed the backup schedule of": "cambió el horario de backups de"
 }

@@ -20,6 +20,7 @@ use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Monitors\AlertKinds;
+use App\Support\Updates\PanelBackups;
 use App\Support\Updates\PanelUpdates;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Http\RedirectResponse;
@@ -64,6 +65,7 @@ class WorkspaceSettingsController extends Controller
                 'fromEnvironment' => GitHubApp::fromEnvironment(),
             ] : null,
             'panelUpdate' => fn () => Edition::installAdmin($request->user(), $workspace) ? PanelUpdates::props() : null,
+            'panelBackups' => fn () => PanelBackupController::visible($request, $workspace) ? PanelBackups::props() : null,
         ]);
     }
 

@@ -10,16 +10,16 @@
 #   serveros-panel backup               the database, storage and .env, into backups/
 #   serveros-panel restore <backup>     put a backup back (replaces what's there now)
 #   serveros-panel gateway-certificate  renew the gateway's certificate if it runs out within 30 days
-#   serveros-panel nightly              both of those, as the install's cron runs it every night
+#   serveros-panel nightly              both of those, as the install's cron runs it (03:17 every night unless changed in Settings › General)
 #   serveros-panel updater              run an update asked for in Settings › General (cron, every minute)
-#   serveros-panel schedule             write the cron for nightly and updater
+#   serveros-panel schedule             write the cron for nightly and updater, at the time chosen in Settings › General
 #   serveros-panel setup-code           the code the web installer asks for, until it's set up
 #   serveros-panel artisan <command>    run an artisan command in the panel
 #   serveros-panel restart | stop | start
 set -euo pipefail
 
 DIR="${SERVEROS_DIR:-/opt/serveros}"
-KEEP="${SERVEROS_BACKUP_KEEP:-14}"
+CRON=/etc/cron.d/serveros-panel
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 fail() { printf 'serveros-panel: %s\n' "$*" >&2; exit 1; }
@@ -60,8 +60,23 @@ wait_healthy() {
     done
 }
 
+valid_schedule() {
+    # "minute hour weekday keep", the weekday a cron field.
+    printf '%s' "$1" | grep -qE '^([0-9]|[1-5][0-9]) ([0-9]|1[0-9]|2[0-3]) ([0-6]|\*) ([1-9][0-9]{0,2})$'
+}
+
+backup_schedule() {
+    # When to back up and how many to keep, as chosen in Settings › General.
+    # Nothing when the panel doesn't answer.
+    local line
+    line="$(compose exec -T web php artisan panel:backup-schedule 2>/dev/null | tr -d '\r' | tail -n1)" || return 0
+    if valid_schedule "$line"; then printf '%s' "$line"; fi
+}
+
 backup() {
-    local quiet="${1:-}" stamp target
+    local quiet="${1:-}" stamp target settings keep="${SERVEROS_BACKUP_KEEP:-}"
+    settings="$(backup_schedule)"
+    [ -z "$settings" ] || keep="${settings##* }"
     stamp="$(date -u +%Y%m%d-%H%M%S)"
     target="$DIR/backups/$stamp"
     mkdir -p "$target"
@@ -72,10 +87,14 @@ backup() {
     compose exec -T web tar czf - --exclude=storage/framework --exclude=storage/logs -C /app storage > "$target/storage.tar.gz"
     cp .env "$target/env"
     chmod 600 "$target"/*
-    # The newest $KEEP backups stay.
-    ls -1d "$DIR"/backups/*/ 2>/dev/null | sort -r | tail -n +"$((KEEP + 1))" | while read -r old; do
-        rm -rf "$old"
-    done
+    # The newest $keep backups stay. Without a number (the panel didn't
+    # answer and the cron didn't say), none are removed.
+    case "$keep" in
+        ''|*[!0-9]*|0) ;;
+        *) ls -1d "$DIR"/backups/*/ 2>/dev/null | sort -r | tail -n +"$((keep + 1))" | while read -r old; do
+            rm -rf "$old"
+        done ;;
+    esac
     [ -n "$quiet" ] || say "Done: $(du -sh "$target" | cut -f1)"
 }
 
@@ -123,14 +142,31 @@ nightly() {
 
 schedule() {
     [ -d /etc/cron.d ] && [ -w /etc/cron.d ] || return 0
-    cat > /etc/cron.d/serveros-panel.new <<EOF
+    local settings minute hour weekday keep
+    settings="$(backup_schedule)"
+    if [ -z "$settings" ] && [ -f "$CRON" ]; then
+        # The panel didn't answer: keep the time and number the cron has now.
+        settings="$(awk '/serveros-panel nightly/ && $3 == "*" && $4 == "*" { m = $1; h = $2; d = $5 }
+            /^SERVEROS_BACKUP_KEEP=/ { k = substr($0, 22) }
+            END { if (m != "") print m, h, d, (k != "" ? k : 14) }' "$CRON")"
+        valid_schedule "$settings" || settings=""
+    fi
+    [ -n "$settings" ] || settings="17 3 * 14"
+    read -r minute hour weekday keep <<< "$settings"
+    cat > "$CRON.new" <<EOF
 # ServerOS: the gateway's certificate checked, then a backup into $DIR/backups (serveros-panel nightly),
-# and updates asked for in Settings › General (serveros-panel updater).
+# and updates asked for in Settings › General (serveros-panel updater). The backup's time and how many
+# are kept are chosen in Settings › General; the updater writes this file again when they change.
 SERVEROS_DIR=$DIR
-17 3 * * * root /usr/local/bin/serveros-panel nightly >> /var/log/serveros-panel-nightly.log 2>&1
+SERVEROS_BACKUP_KEEP=$keep
+$minute $hour * * $weekday root /usr/local/bin/serveros-panel nightly >> /var/log/serveros-panel-nightly.log 2>&1
 * * * * * root /usr/local/bin/serveros-panel updater >> /var/log/serveros-panel-update.log 2>&1
 EOF
-    mv /etc/cron.d/serveros-panel.new /etc/cron.d/serveros-panel
+    if cmp -s "$CRON.new" "$CRON"; then
+        rm -f "$CRON.new"
+    else
+        mv "$CRON.new" "$CRON"
+    fi
 }
 
 finish_update() {
@@ -142,7 +178,11 @@ updater() {
     exec 9>"$DIR/.updater.lock"
     flock -n 9 || return 0
     claim="$(compose exec -T web php artisan panel:update-claim 2>/dev/null | tr -d '\r' | tail -n1)" || return 0
-    [ -n "$claim" ] || return 0
+    if [ -z "$claim" ]; then
+        # Nothing to update: bring the backup's time up to date instead.
+        schedule
+        return 0
+    fi
     id="${claim%% *}"
     version="${claim#* }"
     case "$id$version" in
