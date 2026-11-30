@@ -25,7 +25,7 @@ final class CustomDomains
     /** @return array{slugs: array<string, string>, hosts: array<string, array{workspace: int, slug: string, purpose: string, page: string|null, path: string|null}>} */
     public static function map(): array
     {
-        return Cache::rememberForever(self::CACHE_KEY, function () {
+        return Cache::memo()->rememberForever(self::CACHE_KEY, function () {
             $slugs = [];
             $hosts = [];
             $domains = WorkspaceDomain::query()->with('workspace.fleetStatusPage')->where('state', 'active')->orWhereNotNull('path')->get();
@@ -66,7 +66,7 @@ final class CustomDomains
 
     public static function forget(): void
     {
-        Cache::forget(self::CACHE_KEY);
+        Cache::memo()->forget(self::CACHE_KEY);
     }
 
     public static function dashboardHostFor(string $slug): ?string
