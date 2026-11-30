@@ -24,6 +24,7 @@ import type { MailHealthState } from '@/components/workspace/MailHealthTile.vue'
 import PanelUpdateTile from '@/components/workspace/PanelUpdateTile.vue';
 import type { PanelUpdateState } from '@/components/workspace/PanelUpdateTile.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
+import SupportBundleTile from '@/components/workspace/SupportBundleTile.vue';
 import SettingsItemRow from '@/components/workspace/settings/SettingsItemRow.vue';
 import SettingsSection from '@/components/workspace/settings/SettingsSection.vue';
 import { onWorkspace, workspaceAddress } from '@/lib/workspaceRoute';
@@ -681,6 +682,7 @@ const fieldLabel =
     <PanelUpdateTile v-if="panelUpdate" :state="panelUpdate" />
 
     <MailHealthTile v-if="mailHealth" :state="mailHealth" />
+    <SupportBundleTile v-if="panelUpdate" />
 
     <SettingsSection
         v-if="canDelete"

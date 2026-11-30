@@ -7275,5 +7275,8 @@
     "to :tags": ":tags पर",
     "to none": "किसी पर नहीं",
     "“:first” and “:second” are both :scope tags. Something can have one of them.": "“:first” और “:second” दोनों :scope टैग हैं। किसी चीज़ पर इनमें से एक ही हो सकता है।",
-    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "इस टैग वाली किसी चीज़ पर पहले से :other है, और उस पर एक ही :scope टैग हो सकता है। इसकी जगह दोनों को मर्ज करें।"
+    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "इस टैग वाली किसी चीज़ पर पहले से :other है, और उस पर एक ही :scope टैग हो सकता है। इसकी जगह दोनों को मर्ज करें।",
+    "Passwords, keys, tokens and cookies are removed. Look it over before you share it.": "पासवर्ड, keys, टोकन और cookies हटा दिए जाते हैं। शेयर करने से पहले इसे देख लें।",
+    "Support bundle": "सपोर्ट बंडल",
+    "Versions, health checks and recent logs, to share when you ask for help.": "वर्ज़न, हेल्थ चेक और हाल के लॉग, जिन्हें आप मदद माँगते समय शेयर कर सकते हैं।"
 }

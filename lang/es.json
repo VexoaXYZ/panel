@@ -7275,5 +7275,8 @@
     "to :tags": "a :tags",
     "to none": "a ninguna",
     "“:first” and “:second” are both :scope tags. Something can have one of them.": "«:first» y «:second» son etiquetas :scope. Algo puede tener solo una.",
-    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "Algo con esta etiqueta ya tiene :other y solo puede tener una etiqueta :scope. Mejor fusiónalas."
+    "Something with this tag already has :other, and can have one :scope tag. Merge them instead.": "Algo con esta etiqueta ya tiene :other y solo puede tener una etiqueta :scope. Mejor fusiónalas.",
+    "Passwords, keys, tokens and cookies are removed. Look it over before you share it.": "Se quitan las contraseñas, claves, tokens y cookies. Revísalo antes de compartirlo.",
+    "Support bundle": "Paquete de soporte",
+    "Versions, health checks and recent logs, to share when you ask for help.": "Versiones, comprobaciones de estado y registros recientes, para compartir cuando pidas ayuda."
 }
