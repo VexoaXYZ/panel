@@ -46,6 +46,7 @@ function fakeDokployApi(string $base = 'https://dokploy.example.com'): void
     $one = [
         'application' => [
             'app_store' => ['applicationId' => 'app_store', 'name' => 'Storefront', 'appName' => 'shop-storefront-k2j8x1', 'sourceType' => 'github', 'owner' => 'acme', 'repository' => 'storefront', 'branch' => 'main', 'buildType' => 'nixpacks', 'env' => 'DATABASE_URL=postgres://shop:s3cret-db-pass@shop-db-p9q2w0:5432/shop', 'replicas' => 1, 'serverId' => null, 'githubId' => 'gh_1',
+                'environment' => ['environmentId' => 'env_prod', 'name' => 'production', 'env' => 'ENV_LEVEL=prod'],
                 'domains' => [['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'domainType' => 'application', 'serviceName' => null]],
                 'mounts' => [], 'redirects' => [], 'security' => [], 'ports' => [], 'github' => ['githubId' => 'gh_1']],
             'app_far' => ['applicationId' => 'app_far', 'name' => 'Worker', 'appName' => 'shop-worker-t5y6u7', 'sourceType' => 'docker', 'dockerImage' => 'ghcr.io/acme/worker:1', 'env' => '', 'replicas' => 1, 'serverId' => 'srv_eu',
@@ -235,7 +236,9 @@ test('Dokploy is read through its API, service by service, and the key is kept t
         ->label->toBe('https://dokploy.example.com')
         ->version->toBe('v0.31.6')
         ->credentials->toBe(['url' => 'https://dokploy.example.com', 'key' => 'dk_good'])
-        ->and($import->snapshot['projects'][0]['tags'])->toBe([['name' => 'team:web', 'color' => '#3b82f6']]);
+        ->and($import->snapshot['projects'][0]['tags'])->toBe([['name' => 'team:web', 'color' => '#3b82f6']])
+        // project.all leaves environments' env out; a service's row carries it.
+        ->and($import->snapshot['projects'][0]['environments'][0]['env'])->toBe('ENV_LEVEL=prod');
 
     Http::assertSent(fn ($request) => $request->url() === 'https://dokploy.example.com/api/application.one?applicationId=app_store'
         && $request->method() === 'GET' && $request->header('x-api-key') === ['dk_good']);

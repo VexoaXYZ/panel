@@ -49,6 +49,8 @@ final class DokployApi
             }
             $environments = array_values(array_filter((array) ($project['environments'] ?? []), fn ($e) => is_array($e) && is_string($e['environmentId'] ?? null)));
             $services = [];
+            // project.all leaves out each environment's env; every service's own row carries it.
+            $shared = [];
             foreach ($environments as $environment) {
                 foreach (DokploySnapshot::KINDS as $kind) {
                     $list = $environment[$kind === 'application' ? 'applications' : $kind] ?? [];
@@ -67,6 +69,9 @@ final class DokployApi
                             continue;
                         }
                         $services[] = [...$row, 'kind' => $kind, 'environmentId' => $environment['environmentId']];
+                        if (is_string($row['environment']['env'] ?? null)) {
+                            $shared[$environment['environmentId']] ??= $row['environment']['env'];
+                        }
                         $count++;
                     }
                 }
@@ -77,7 +82,10 @@ final class DokployApi
                     fn ($link) => is_array($link) && is_array($link['tag'] ?? null) ? $link['tag'] : null,
                     (array) ($project['projectTags'] ?? []),
                 ))),
-                'environments' => array_map(fn (array $e) => array_diff_key($e, array_flip(['applications', ...DokploySnapshot::KINDS])), $environments),
+                'environments' => array_map(fn (array $e) => [
+                    ...array_diff_key($e, array_flip(['applications', ...DokploySnapshot::KINDS])),
+                    'env' => is_string($e['env'] ?? null) && $e['env'] !== '' ? $e['env'] : ($shared[$e['environmentId']] ?? ''),
+                ], $environments),
                 'services' => $services,
             ];
         }

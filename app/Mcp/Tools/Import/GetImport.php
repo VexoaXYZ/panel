@@ -53,6 +53,7 @@ final class GetImport extends Tool
         return [
             'import' => Imports::present($import),
             'preview' => Imports::preview($import),
+            'moves' => Imports::moves($import),
             'url' => $context->url("/imports/{$import->id}"),
         ];
     }

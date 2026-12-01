@@ -41,6 +41,13 @@ export type ImportPreview = {
     warnings: string[];
 };
 
+export type ImportMove = {
+    state: 'deploying' | 'done' | 'failed';
+    service: string | null;
+    error: string | null;
+    project: string | null;
+};
+
 export type ImportSetup = {
     machines: { id: number; name: string; dokploy: boolean }[];
     imports: ImportSummary[];

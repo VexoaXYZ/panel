@@ -51,11 +51,14 @@ final class DokployPreview
     /** @var array<string, string> */
     private array $serverNames = [];
 
-    /** @param  Snapshot  $snapshot */
-    public function __construct(private readonly array $snapshot, Workspace $workspace, private readonly ?Machine $machine)
+    /**
+     * @param  Snapshot  $snapshot
+     * @param  list<string>  $own  apps this import already put on the machine, which don't count as taken
+     */
+    public function __construct(private readonly array $snapshot, Workspace $workspace, private readonly ?Machine $machine, array $own = [])
     {
-        $this->names = $machine === null ? [] : Placement::taken($machine)['services'];
-        $this->domains = $machine === null ? [] : array_column(Placement::domains($machine), 'app', 'domain');
+        $this->names = $machine === null ? [] : array_values(array_diff(Placement::taken($machine)['services'], $own));
+        $this->domains = $machine === null ? [] : array_filter(array_column(Placement::domains($machine), 'app', 'domain'), fn (string $app) => ! in_array($app, $own, true));
         foreach ($workspace->githubInstallations()->get() as $installation) {
             $login = strtolower($installation->account_login);
             // One unlimited installation for the account is enough.

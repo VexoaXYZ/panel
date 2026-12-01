@@ -1,0 +1,230 @@
+<?php
+
+use App\Models\Activity;
+use App\Models\DaemonJob;
+use App\Models\GitHubInstallation;
+use App\Models\Import;
+use App\Models\ImportItem;
+use App\Models\Machine;
+use App\Models\Project;
+use App\Models\User;
+use App\Models\Workspace;
+use App\Support\Activity\ActivityLine;
+use App\Support\Imports\Dokploy\DokploySnapshot;
+use App\Support\Imports\Imports;
+use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Symfony\Component\Yaml\Yaml;
+
+const MOVE_COMMIT = 'abcdef0123456789abcdef0123456789abcdef01';
+
+/** @return array{0: Workspace, 1: Machine} */
+function moveMachine(bool $branchExists = true): array
+{
+    config()->set('daemon.commands_enabled', true);
+    config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
+    config()->set('daemon.gateway_secret', 'test-gateway-secret');
+    Http::fake([
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+        'api.github.com/repos/acme/storefront/commits/*' => $branchExists ? Http::response(['sha' => MOVE_COMMIT]) : Http::response(['message' => 'Not Found'], 404),
+        'api.github.com/*' => Http::response(['message' => 'Not Found'], 404),
+    ]);
+
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create(['name' => 'old-box', 'ip_address' => '203.0.113.7']);
+    $machine->forceFill([
+        'uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.53',
+        'facts' => ['docker_version' => '28.5.0', 'interfaces' => [['name' => 'docker0', 'addresses' => ['172.17.0.1/16']]]],
+    ])->save();
+
+    return [$workspace, $machine];
+}
+
+/** A read import of a Dokploy project with a database, apps from an image, GitHub, Gitea, and a Compose file. */
+function movableImport(Workspace $workspace, Machine $machine): Import
+{
+    GitHubInstallation::query()->forceCreate(['workspace_id' => $workspace->id, 'installation_id' => 42, 'account_login' => 'acme', 'account_type' => 'Organization']);
+    $compose = <<<'YAML'
+services:
+  web:
+    image: nginx:1.27-alpine
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.edge.rule=Host(`edge.shop.test`)
+      - com.example.keep=yes
+    networks:
+      - dokploy-network
+  cache:
+    image: redis:7
+    deploy:
+      replicas: 2
+networks:
+  dokploy-network:
+    external: true
+YAML;
+
+    $snapshot = DokploySnapshot::make([[
+        'project' => ['projectId' => 'prj_shop', 'name' => 'Shop', 'env' => 'SHARED_SECRET=from-project'],
+        'tags' => [['name' => 'team:web', 'color' => '#3b82f6']],
+        'environments' => [
+            ['environmentId' => 'env_prod', 'name' => 'production', 'env' => 'LEVEL=prod'],
+            ['environmentId' => 'env_stg', 'name' => 'staging', 'env' => ''],
+        ],
+        'services' => [
+            ['kind' => 'application', 'applicationId' => 'app_store', 'environmentId' => 'env_prod', 'name' => 'storefront', 'appName' => 'shop-storefront-6caklr',
+                'sourceType' => 'github', 'owner' => 'acme', 'repository' => 'storefront', 'branch' => 'main', 'buildType' => 'nixpacks',
+                'env' => "DATABASE_URL=postgres://shop:pg-secret@shop-db-k2j8x1:5432/shop\nDB_HOST=shop-db-k2j8x1\nSHARED=\${{project.SHARED_SECRET}}\nLEVEL=\${{environment.LEVEL}}",
+                'domains' => [['host' => 'app.shop.test', 'path' => '/', 'port' => 3000]],
+                'mounts' => [['type' => 'volume', 'volumeName' => 'shop-uploads', 'mountPath' => '/app/uploads']]],
+            ['kind' => 'application', 'applicationId' => 'app_www', 'environmentId' => 'env_stg', 'name' => 'web', 'appName' => 'shop-web-w4prli',
+                'sourceType' => 'docker', 'dockerImage' => 'nginx:1.27-alpine', 'env' => '', 'domains' => [['host' => 'staging.shop.test', 'port' => 80]]],
+            ['kind' => 'application', 'applicationId' => 'app_admin', 'environmentId' => 'env_prod', 'name' => 'admin', 'appName' => 'shop-admin-a1',
+                'sourceType' => 'gitea', 'giteaOwner' => 'acme', 'giteaRepository' => 'admin'],
+            ['kind' => 'compose', 'composeId' => 'cmp_edge', 'environmentId' => 'env_prod', 'name' => 'edge', 'appName' => 'shop-edge-pmc7rq',
+                'sourceType' => 'raw', 'composeType' => 'docker-compose', 'composeFile' => $compose, 'env' => 'EDGE=1'],
+            ['kind' => 'postgres', 'postgresId' => 'pg_shop', 'environmentId' => 'env_prod', 'name' => 'shop-db', 'appName' => 'shop-db-k2j8x1',
+                'databaseName' => 'shop', 'databaseUser' => 'shop', 'databasePassword' => 'pg-secret', 'dockerImage' => 'postgres:16'],
+        ],
+    ]]);
+
+    return Import::query()->forceCreate([
+        'workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id,
+        'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot,
+    ]);
+}
+
+/** @return list<array<string, mixed>> the deploy jobs sent to the gateway, in order */
+function movedDeploys(): array
+{
+    return collect(Http::recorded())
+        ->map(fn (array $pair) => $pair[0])
+        ->filter(fn (GatewayRequest $request) => str_ends_with($request->url(), '/commands'))
+        ->map(fn (GatewayRequest $request) => json_decode($request->body(), true)['command']['job'] ?? null)
+        ->filter(fn ($job) => is_array($job) && ($job['type'] ?? null) === 'deploy')
+        ->values()->all();
+}
+
+test('moving makes the projects and deploys each ready service next to Dokploy, database first, without domains', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $owner = $workspace->owner;
+
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $project = Project::query()->sole();
+    expect($project->name)->toBe('Shop')
+        ->and($project->tags->pluck('name')->all())->toBe(['team:web'])
+        ->and($project->environments()->orderBy('position')->pluck('name')->all())->toBe(['Production', 'staging']);
+
+    $deploys = collect(movedDeploys())->keyBy('service');
+    expect($deploys->keys()->all())->toBe(['shop-db', 'storefront', 'edge', 'web'])
+        ->and(collect($deploys)->every(fn (array $job) => ($job['domains'] ?? []) === []))->toBeTrue();
+
+    // The database keeps Dokploy's credentials, so the data that moves later still matches.
+    expect($deploys['shop-db']['env'])->toMatchArray(['POSTGRES_USER' => 'shop', 'POSTGRES_PASSWORD' => 'pg-secret', 'POSTGRES_DB' => 'shop']);
+
+    // The app is built from its GitHub branch, with Railpack, and pointed at the moved database.
+    $store = $deploys['storefront'];
+    expect($store['repo'])->toBe('https://github.com/acme/storefront.git')
+        ->and($store['commit'])->toBe(MOVE_COMMIT)
+        ->and($store['build']['method'])->toBe('railpack')
+        ->and($store['volumes'])->toBe([['name' => 'uploads', 'path' => '/app/uploads']])
+        ->and($store['env'])->toMatchArray([
+            'DATABASE_URL' => 'postgres://shop:pg-secret@172.17.0.1:'.$deploys['shop-db']['port'].'/shop',
+            'DB_HOST' => '172.17.0.1',
+            'SHARED' => 'from-project',
+            'LEVEL' => 'prod',
+        ]);
+
+    // The Compose file loses what Dokploy added to it.
+    $compose = Yaml::parse($deploys['edge']['files']['compose.yaml']);
+    expect($compose['services']['web']['labels'])->toBe(['com.example.keep=yes'])
+        ->and($compose['services']['web'])->not->toHaveKey('networks')
+        ->and($compose['services']['cache'])->not->toHaveKey('deploy')
+        ->and($compose)->not->toHaveKey('networks')
+        ->and($deploys['edge']['env'])->toBe(['EDGE' => '1']);
+
+    expect($deploys['web']['build']['image'])->toBe('nginx:1.27-alpine');
+
+    // Each service is on its project, in its environment, and tracked.
+    $nodes = $project->nodes()->with('environment')->get()->keyBy('name')->sortKeys();
+    expect($nodes->map(fn ($n) => [$n->kind, $n->template, $n->environment->name])->all())->toBe([
+        'edge' => ['app', null, 'Production'],
+        'shop-db' => ['database', 'postgres', 'Production'],
+        'storefront' => ['app', null, 'Production'],
+        'web' => ['app', null, 'staging'],
+    ]);
+    $moves = Imports::moves($import);
+    expect(collect($moves)->pluck('state')->unique()->all())->toBe([ImportItem::DEPLOYING])
+        ->and(array_keys($moves))->not->toContain('application:app_admin')
+        ->and($moves['postgres:pg_shop']['project'])->toBe($project->uid);
+
+    // The preview doesn't count the import's own new apps as taken.
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:1', 'name' => 'serveros-storefront-1', 'details' => ['compose_project' => 'serveros-storefront']]]]])->save();
+    $row = collect(Imports::preview($import->fresh())['rows'])->firstWhere('key', 'application:app_store');
+    expect($row['target'])->toBe('storefront')
+        ->and(array_column($row['notes'], 'text'))->not->toContain('Named storefront-2, since that name is taken.');
+
+    expect(Activity::query()->where('action', 'import.move')->sole())->subject->toBe('https://dokploy.example.com')
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.service')->orderBy('id')->first()))
+        ->toBe("{$owner->name} started moving shop-db from Dokploy, as shop-db in Shop on old-box");
+});
+
+test('a finished deploy marks its service moved, and a failed one is taken off the project and tried again on the next run', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('service');
+    $db = DaemonJob::query()->findOrFail($items['shop-db']->daemon_job_id);
+    $db->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Imports::jobFinished($db);
+    $web = DaemonJob::query()->findOrFail($items['web']->daemon_job_id);
+    $web->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['phase' => 'health', 'message' => 'health check failed: returned HTTP 502']])->save();
+    Imports::jobFinished($web);
+
+    $moves = Imports::moves($import);
+    expect($moves['postgres:pg_shop']['state'])->toBe(ImportItem::DONE)
+        ->and($moves['application:app_www'])->toMatchArray(['state' => ImportItem::FAILED, 'error' => 'health check failed: returned HTTP 502'])
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('web')
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.failed')->sole()))->toContain('couldn’t move web from Dokploy');
+
+    // Moving again deploys only what failed.
+    Http::fake([
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+        'api.github.com/*' => Http::response(['sha' => MOVE_COMMIT]),
+    ]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['web'])
+        ->and(Imports::moves($import->fresh())['application:app_www']['state'])->toBe(ImportItem::DEPLOYING)
+        ->and(Project::query()->count())->toBe(1)
+        ->and(Project::query()->sole()->nodes()->where('name', 'web')->count())->toBe(1);
+});
+
+test('a service that can’t be deployed fails on its own, and the rest still move', function () {
+    [$workspace, $machine] = moveMachine(branchExists: false);
+    $import = movableImport($workspace, $machine);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+
+    $moves = Imports::moves($import);
+    expect($moves['application:app_store']['state'])->toBe(ImportItem::FAILED)
+        ->and($moves['application:app_store']['error'])->toContain('Couldn’t find main in acme/storefront')
+        ->and(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'edge', 'web']);
+});
+
+test('moving needs an admin, a read import and a machine', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $member = User::factory()->create();
+    $workspace->members()->attach($member, ['role' => 'member']);
+
+    $this->actingAs($member)->post($workspace->url()."/imports/{$import->id}/move")->assertForbidden();
+    $import->forceFill(['machine_id' => null])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasErrors('machine');
+    $import->forceFill(['machine_id' => $machine->id, 'status' => Import::READING])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasErrors('import');
+
+    expect(movedDeploys())->toBe([])->and(Project::query()->count())->toBe(0);
+});
