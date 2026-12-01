@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\MoveImport;
 use App\Models\Activity;
 use App\Models\Import;
 use App\Models\Machine;
@@ -76,6 +77,7 @@ class ImportController extends Controller
             'workspace' => $workspace->toPageProps(),
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
+            'moves' => fn () => Imports::moves($import),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -89,10 +91,32 @@ class ImportController extends Controller
         $data = $request->validate([
             'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
         ]);
+        // What's moved is on that machine: the rest has to go there too.
+        if ($import->items()->whereNotNull('service')->exists() && ($data['machine'] ?? null) !== $import->machine_id) {
+            throw ValidationException::withMessages(['machine' => __('Services have moved to this machine already, so the rest move there too.')]);
+        }
 
         $import->forceFill(['machine_id' => $data['machine'] ?? null])->save();
         $import->load('machine');
         Activity::record($workspace, 'import.update', $import->label, meta: ['machine' => $import->machine?->name]);
+
+        return back();
+    }
+
+    #[Audited]
+    public function move(Request $request, Workspace $workspace, Import $import): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        if ($import->status !== Import::READY) {
+            throw ValidationException::withMessages(['import' => __('Wait until it’s read, then move it.')]);
+        }
+        if ($import->machine === null) {
+            throw ValidationException::withMessages(['machine' => __('Choose the machine to move it to first.')]);
+        }
+
+        Activity::record($workspace, 'import.move', $import->label, $import->machine);
+        MoveImport::dispatch($import->id, (int) $request->user()?->id);
 
         return back();
     }
