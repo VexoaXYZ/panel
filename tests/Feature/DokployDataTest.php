@@ -13,6 +13,7 @@ use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
@@ -220,3 +221,35 @@ test('a stuck copy is taken back by one request only', function () {
     expect($claim($first))->toBeTrue()
         ->and($claim($second))->toBeFalse();
 });
+
+test('an adopt or a copy from a stuck copy, finishing as it’s started again, changes nothing', function (string $kind, string $state) {
+    [$workspace, , $import] = dokployCopyImport();
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => $kind,
+        'service' => 'docker:pg1', 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => $kind]]]);
+    $this->travel(-10)->minutes();
+    ImportItem::query()->where('key', 'postgres:pg')->sole()->forceFill(['data_state' => $state, 'data_job_id' => $old->id])->save();
+    $this->travelBack();
+    $old->forceFill(['state' => 'succeeded', 'result' => ['exit_code' => 0], 'log' => ['Copied 3 tables.']])->save();
+
+    // The old job's word comes in, and right after it has found the item, Copy data runs again and takes the stale copy over.
+    $once = true;
+    DB::listen(function ($query) use (&$once, $workspace, $import) {
+        if ($once && str_contains($query->sql, 'from "import_items" where "data_job_id"')) {
+            $once = false;
+            app(DokployData::class)->start(Import::query()->findOrFail($import->id), $workspace->owner);
+        }
+    });
+    app(DokployData::class)->jobFinished($old);
+
+    $item = ImportItem::query()->where('key', 'postgres:pg')->sole();
+    $new = DaemonJob::query()->findOrFail($item->data_job_id);
+    expect($once)->toBeFalse()
+        ->and($item->data_state)->toBe('adopting')
+        ->and($new->kind)->toBe('adopt')
+        ->and($new->id)->not->toBe($old->id)
+        ->and(collect(dokployCopyJobsSent())->where('type', 'service_exec')->all())->toBe([])
+        ->and(Activity::query()->where('action', 'import.data')->exists())->toBeFalse();
+})->with([
+    'an adopt' => ['adopt', 'adopting'],
+    'a copy' => ['service_exec', 'copying'],
+]);

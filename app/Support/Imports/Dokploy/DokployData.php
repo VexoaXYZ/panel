@@ -106,12 +106,17 @@ final class DokployData
         }
         $output = ServiceView::output($job);
 
+        $why = fn (string $fallback) => is_string($job->error['message'] ?? null) ? $job->error['message'] : $fallback;
         if ($job->kind === 'adopt') {
             $service = self::services($item->import->snapshot ?? [])[$item->key] ?? null;
             $user = $job->user ?? $item->import->user;
             if ($job->state !== 'succeeded' || $service === null || $user === null || $item->import->machine === null) {
-                $this->fail($item, is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s container to copy from it.'));
+                $this->record($item, $job, ['data_state' => 'failed', 'data_note' => mb_substr($why(__('ServerOS couldn’t take over Dokploy’s container to copy from it.')), 0, 1000)]);
 
+                return;
+            }
+            // Taken off the adopt first: a copy started again since keeps its own job.
+            if (! $this->record($item, $job, ['data_job_id' => null])) {
                 return;
             }
             try {
@@ -125,12 +130,29 @@ final class DokployData
 
         $code = $job->result['exit_code'] ?? null;
         if ($job->state === 'succeeded' && (int) $code === 0) {
-            $item->forceFill(['data_state' => 'copied', 'data_note' => end($output) ?: null, 'data_at' => now()])->save();
-            Activity::system($item->import->workspace_id, 'import.data', $item->service, $item->import->machine, ['note' => $item->data_note]);
+            if ($this->record($item, $job, ['data_state' => 'copied', 'data_note' => end($output) ?: null, 'data_at' => now()])) {
+                Activity::system($item->import->workspace_id, 'import.data', $item->service, $item->import->machine, ['note' => $item->data_note]);
+            }
 
             return;
         }
-        $this->fail($item, is_string($job->error['message'] ?? null) ? $job->error['message'] : (implode("\n", array_slice($output, -6)) ?: __('The copy stopped (exit code :code).', ['code' => (string) $code])));
+        $this->record($item, $job, ['data_state' => 'failed', 'data_note' => mb_substr($why(implode("\n", array_slice($output, -6)) ?: __('The copy stopped (exit code :code).', ['code' => (string) $code])), 0, 1000)]);
+    }
+
+    /**
+     * Writes what a job said, only while the item still waits on that job:
+     * one whose copy was started again since keeps its new job, however
+     * late the old job's word comes.
+     *
+     * @param  array<string, mixed>  $set
+     */
+    private function record(ImportItem $item, DaemonJob $job, array $set): bool
+    {
+        $recorded = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->where('data_state', $item->data_state)
+            ->update([...$set, 'updated_at' => now()]);
+        $item->refresh();
+
+        return $recorded === 1;
     }
 
     /**
