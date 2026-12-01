@@ -7474,5 +7474,6 @@
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "पोर्ट पहले से सौंपे जा रहे हैं, या डोमेन स्विच हो रहे हैं। इसके पूरा होने तक रुकें।",
     "the router :name (:rule)": "राउटर :name (:rule)",
     "the :protocol router :name (:rule)": ":protocol राउटर :name (:rule)",
-    "the router :name on :entrypoints": ":entrypoints पर राउटर :name"
+    "the router :name on :entrypoints": ":entrypoints पर राउटर :name",
+    "the router :name (on every entry point)": "राउटर :name (हर एंट्री पॉइंट पर)"
 }

@@ -113,14 +113,14 @@ function dokployRouters(array $also = []): string
 {
     $routers = [
         ['name' => 'acme-http@internal', 'provider' => 'internal', 'rule' => 'PathPrefix(`/.well-known/acme-challenge/`)'],
-        ['name' => 'dokploy-router-app@file', 'provider' => 'file', 'rule' => 'Host(`dokploy.example.com`)'],
-        ['name' => 'shop-storefront-1-router-websecure@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/`)'],
-        ['name' => 'shop-admin-1-router@file', 'provider' => 'file', 'rule' => 'Host(`admin.example.com`)'],
-        ['name' => 'shop-edge-1-web-router@docker', 'provider' => 'docker', 'rule' => 'Host(`edge.example.com`)'],
-        ['name' => 'serveros-import-1-1-web@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)'],
+        ['name' => 'dokploy-router-app@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`dokploy.example.com`)'],
+        ['name' => 'shop-storefront-1-router-websecure@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/`)'],
+        ['name' => 'shop-admin-1-router@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`admin.example.com`)'],
+        ['name' => 'shop-edge-1-web-router@docker', 'provider' => 'docker', 'using' => ['web'], 'rule' => 'Host(`edge.example.com`)'],
+        ['name' => 'serveros-import-1-1-web@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`)'],
     ];
     foreach ($also as $host) {
-        $routers[] = ['name' => 'other-router@swarm', 'provider' => 'swarm', 'rule' => "Host(`{$host}`) || HostSNI(`tcp.{$host}`)"];
+        $routers[] = ['name' => 'other-router@swarm', 'provider' => 'swarm', 'using' => ['websecure'], 'rule' => "Host(`{$host}`) || HostSNI(`tcp.{$host}`)"];
     }
 
     return json_encode($routers);
@@ -527,8 +527,11 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     // Part of a moved domain may be another app's: ServerOS takes the whole domain.
     $http[] = ['name' => 'api@docker', 'provider' => 'docker', 'entryPoints' => ['websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/api`)'];
     $http[] = ['name' => 'get@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) && Method(`GET`)'];
+    // A router naming no entry point is on every one, and one also on another stops there too.
+    $http[] = ['name' => 'every@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)'];
+    $http[] = ['name' => 'admin@file', 'provider' => 'file', 'entryPoints' => ['web', 'admin'], 'using' => ['web', 'admin'], 'rule' => 'Host(`shop.example.com`)'];
     // All of it, as some Dokploy versions write it, is fine.
-    $http[] = ['name' => 'root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => '(Host(`shop.example.com`) || Host(`edge.example.com`)) && PathPrefix(`/`)'];
+    $http[] = ['name' => 'root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => '(Host(`shop.example.com`) || Host(`edge.example.com`)) && PathPrefix(`/`)'];
     $tcp = [
         ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
         // On a port of its own, it still stops with Traefik.
@@ -548,6 +551,8 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
         'the router header@file (Header(`X-Filter`, "Host(`shop.example.com`)"))',
         'the router api@docker (Host(`shop.example.com`) && PathPrefix(`/api`))',
         'the router get@file (Host(`shop.example.com`) && Method(`GET`))',
+        'the router every@file (on every entry point)',
+        'the router admin@file on admin',
     ])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBe([])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\nwget: server returned error"))->toBeNull();

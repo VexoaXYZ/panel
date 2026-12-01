@@ -697,10 +697,14 @@ final class DokployHandoff
                 continue;
             }
             $name = (string) ($router['name'] ?? '');
-            // On an entry point of its own (another port), it stops with Traefik and nothing takes it over.
-            $entryPoints = array_values(array_diff((array) ($router['entryPoints'] ?? []), ['web', 'websecure']));
-            if ($entryPoints !== []) {
-                $others[] = self::t('the router :name on :entrypoints', ['name' => $name, 'entrypoints' => implode(', ', $entryPoints)]);
+            // On an entry point of its own (another port), it stops with Traefik and nothing takes it over. What it's on is what
+            // Traefik says it uses: a router naming none is on every one there is, which this can't see.
+            $using = (array) ($router['using'] ?? $router['entryPoints'] ?? []);
+            $entryPoints = array_values(array_diff($using, ['web', 'websecure']));
+            if ($using === [] || $entryPoints !== []) {
+                $others[] = $using === []
+                    ? self::t('the router :name (on every entry point)', ['name' => $name])
+                    : self::t('the router :name on :entrypoints', ['name' => $name, 'entrypoints' => implode(', ', $entryPoints)]);
 
                 continue;
             }

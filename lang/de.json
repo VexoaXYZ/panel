@@ -7474,5 +7474,6 @@
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "Die Ports werden bereits übergeben, oder die Domains werden umgestellt. Warte, bis es fertig ist.",
     "the router :name (:rule)": "der Router :name (:rule)",
     "the :protocol router :name (:rule)": "der :protocol-Router :name (:rule)",
-    "the router :name on :entrypoints": "der Router :name auf :entrypoints"
+    "the router :name on :entrypoints": "der Router :name auf :entrypoints",
+    "the router :name (on every entry point)": "der Router :name (auf jedem Entry Point)"
 }
