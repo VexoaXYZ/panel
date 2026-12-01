@@ -29,6 +29,8 @@ const apiKey = ref('');
 const file = ref<File | null>(null);
 const passphrase = ref('');
 const machineId = ref<number | null>(null);
+// Once someone picks, even Choose later, the dialog stops picking for them.
+const picked = ref(false);
 const errors = ref<Record<string, string>>({});
 const busy = ref(false);
 
@@ -44,7 +46,7 @@ const machineOptions = computed(() => [
 watch(
     () => [open.value, props.setup] as const,
     ([isOpen, setup]) => {
-        if (!isOpen || !setup || machineId.value !== null) return;
+        if (!isOpen || !setup || picked.value) return;
         machineId.value =
             props.machine ??
             (setup.machines.filter((m) => m.dokploy).length === 1
@@ -59,6 +61,9 @@ const ready = computed(() =>
         ? url.value.trim() !== '' && apiKey.value.trim() !== ''
         : file.value !== null && passphrase.value.length > 0,
 );
+
+// The file input is rebuilt when its tab comes back, empty: so is the file.
+watch(source, () => (file.value = null));
 
 function pick(event: Event): void {
     file.value = (event.target as HTMLInputElement).files?.[0] ?? null;
@@ -264,9 +269,17 @@ const statusLabel: Record<string, string> = {
                         :options="machineOptions"
                         :aria-label="$t('Move it to')"
                         @update:model-value="
-                            (value: number) => (machineId = value || null)
+                            (value: number) => {
+                                machineId = value || null;
+                                picked = true;
+                            }
                         "
                     />
+                    <span
+                        v-if="errors.machine"
+                        class="text-[12px]/4 text-(--ds-red)"
+                        >{{ errors.machine }}</span
+                    >
                 </div>
 
                 <div class="flex justify-end gap-2">

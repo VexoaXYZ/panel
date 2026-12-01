@@ -2,7 +2,6 @@
 
 namespace App\Support\Imports\Dokploy;
 
-use App\Models\GitHubInstallation;
 use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Integrations\GitLab\GitLabRepositories;
@@ -38,8 +37,11 @@ final class DokployPreview
     /** @var array<string, string> domain => the app on the machine that serves it */
     private array $domains;
 
-    /** @var list<string> */
-    private array $githubAccounts;
+    /** @var array<string, string> domain => the app in this import that takes it first */
+    private array $claimed = [];
+
+    /** @var array<string, bool> GitHub account => whether it's limited to chosen repositories */
+    private array $githubAccounts = [];
 
     private bool $gitlab;
 
@@ -54,8 +56,11 @@ final class DokployPreview
     {
         $this->names = $machine === null ? [] : Placement::taken($machine)['services'];
         $this->domains = $machine === null ? [] : array_column(Placement::domains($machine), 'app', 'domain');
-        $this->githubAccounts = array_values($workspace->githubInstallations()->get()
-            ->map(fn (GitHubInstallation $i) => strtolower($i->account_login))->all());
+        foreach ($workspace->githubInstallations()->get() as $installation) {
+            $login = strtolower($installation->account_login);
+            // One unlimited installation for the account is enough.
+            $this->githubAccounts[$login] = ($this->githubAccounts[$login] ?? true) && $installation->repository_ids !== null;
+        }
         $this->gitlab = $workspace->integrations()->where('provider', GitLabRepositories::PROVIDER)->exists();
         $machines = $workspace->machines()->get(['id', 'name', 'ip_address']);
         foreach ($snapshot['servers'] as $server) {
@@ -121,6 +126,10 @@ final class DokployPreview
                 'drop' => [self::INPUT, $this->t('It was deployed from an uploaded file. Upload its code again.')],
                 default => null,
             };
+            $owner = explode('/', (string) $service['repo'])[0];
+            if ($service['source'] === 'github' && $git === null && ($this->githubAccounts[strtolower($owner)] ?? false) === true) {
+                $notes[] = ['tone' => 'warn', 'text' => $this->t('ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.', ['owner' => $owner, 'repo' => (string) $service['repo']])];
+            }
             if ($git !== null && $git[0] === self::SKIP) {
                 $blocked[] = $git[1];
             } elseif ($git !== null && $git[0] === self::INPUT) {
@@ -169,10 +178,17 @@ final class DokployPreview
         foreach ($hosts as $host) {
             if (isset($this->domains[$host])) {
                 $needs[] = $this->t(':domain is already served by :app on this machine.', ['domain' => $host, 'app' => $this->domains[$host]]);
+            } elseif (isset($this->claimed[$host])) {
+                $needs[] = $this->t(':domain is also used by :app in this import. A domain goes to one app on a machine.', ['domain' => $host, 'app' => $this->claimed[$host]]);
             }
         }
 
         $target = $this->target($service['name'], $service['appName']);
+        if ($blocked === []) {
+            foreach ($hosts as $host) {
+                $this->claimed[$host] ??= $target;
+            }
+        }
         if ($target !== self::slug($service['name'], $service['appName'])) {
             $notes[] = ['tone' => 'info', 'text' => $this->t('Named :name, since that name is taken.', ['name' => $target])];
         }
@@ -235,7 +251,7 @@ final class DokployPreview
     {
         $owner = strtolower((string) strtok((string) $repo, '/'));
 
-        return $owner !== '' && in_array($owner, $this->githubAccounts, true);
+        return $owner !== '' && isset($this->githubAccounts[$owner]);
     }
 
     /**

@@ -7267,6 +7267,7 @@
     ":count domains": ":count डोमेन",
     ":count notes": ":count नोट",
     ":domain is already served by :app on this machine.": ":domain इस मशीन पर पहले से :app सर्व कर रहा है।",
+    ":domain is also used by :app in this import. A domain goes to one app on a machine.": ":domain इस इम्पोर्ट में :app भी इस्तेमाल करता है। एक मशीन पर एक डोमेन एक ही ऐप को जाता है।",
     ":projects, :services, :databases and :domains": ":projects, :services, :databases और :domains",
     "A Swarm stack: it runs as Compose, without its deploy: settings.": "Swarm stack: यह Compose के रूप में चलेगा, deploy: सेटिंग्स के बिना।",
     "Add a ServerOS deploy key to :repo.": ":repo में ServerOS की deploy key जोड़ें।",
@@ -7327,6 +7328,7 @@
     "ServerOS forgets what it read from Dokploy, along with the API key. Dokploy and your apps stay as they are.": "ServerOS ने Dokploy से जो पढ़ा था, उसे API key के साथ भूल जाएगा। Dokploy और आपके ऐप जैसे हैं वैसे रहेंगे।",
     "ServerOS reads :max services at most, so :count more aren’t shown here.": "ServerOS ज़्यादा से ज़्यादा :max सर्विस पढ़ता है, इसलिए :count और यहाँ नहीं दिख रहीं।",
     "ServerOS reads your Dokploy projects and shows what each one becomes here. Nothing moves and nothing on your machines changes yet.": "ServerOS आपके Dokploy प्रोजेक्ट पढ़कर दिखाता है कि यहाँ हर एक क्या बनेगा। अभी कुछ नहीं हिलता और आपकी मशीनों पर कुछ नहीं बदलता।",
+    "ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.": "ServerOS की GitHub ऐप :owner की सिर्फ़ चुनी हुई repositories देखती है। देखें कि :repo उनमें है।",
     "Set up its redirects and basic auth again after it moves.": "इसके जाने के बाद redirects और basic auth फिर से सेट करें।",
     "Sign in to its image registry again in ServerOS.": "ServerOS में इसकी image registry में फिर से साइन इन करें।",
     "Something went wrong reading it. Try again, and if it keeps happening, let us know.": "पढ़ते समय कुछ गड़बड़ हुई। फिर से कोशिश करें, और अगर बार-बार हो तो हमें बताएँ।",
@@ -7337,6 +7339,7 @@
     "The passphrase is wrong, or the file was changed after it was exported.": "Passphrase गलत है, या export के बाद फ़ाइल बदली गई।",
     "This is what would move. Moving apps, their data and their domains comes next; for now nothing on your machines changes.": "यह वह है जो ले जाया जाएगा। ऐप, उनका डेटा और डोमेन ले जाना आगे आएगा; अभी आपकी मशीनों पर कुछ नहीं बदलता।",
     "chose the machine for the import from": "ने इस इम्पोर्ट के लिए मशीन चुनी:",
+    "cleared the machine for the import from": "ने इस इम्पोर्ट की मशीन हटाई:",
     "discarded the import from": "ने यह इम्पोर्ट हटाया:",
     "started an import from Dokploy at": "ने Dokploy से इम्पोर्ट शुरू किया:",
     "started an import from the Dokploy export": "ने Dokploy export से इम्पोर्ट शुरू किया:"

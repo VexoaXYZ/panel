@@ -669,7 +669,7 @@ const countLabel = computed(() => {
     <Head :title="$t('Projects')" />
 
     <DashHeader :crumbs="[{ label: $t('Projects') }]">
-        <template v-if="canManage" #actions>
+        <template v-if="canManage || canImport" #actions>
             <DashButton
                 v-if="canImport"
                 icon="download"
@@ -677,11 +677,13 @@ const countLabel = computed(() => {
                 @click="openImport()"
             />
             <DashButton
+                v-if="canManage"
                 icon="plug"
                 :label="$t('Connect machine')"
                 :href="connectUrl"
             />
             <DashButton
+                v-if="canManage"
                 variant="primary"
                 :icon="Plus"
                 :label="$t('New project')"

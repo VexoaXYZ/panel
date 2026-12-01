@@ -331,6 +331,39 @@ test('a git address keeps its credentials out of the preview, and a cut-off impo
         ->and((string) json_encode($row))->not->toContain('glpat-QueryToken');
 });
 
+test('two services in one import with the same domain, and a GitHub app limited to chosen repositories, are called out', function () {
+    $workspace = Workspace::factory()->create();
+    GitHubInstallation::query()->forceCreate(['workspace_id' => $workspace->id, 'installation_id' => 7, 'account_login' => 'acme', 'account_type' => 'Organization', 'repository_ids' => [11]]);
+    $snapshot = DokploySnapshot::make([['project' => ['projectId' => 'p', 'name' => 'Shop'], 'environments' => [['environmentId' => 'env', 'name' => 'production']], 'services' => [
+        ['kind' => 'application', 'applicationId' => 'web', 'environmentId' => 'env', 'name' => 'Web', 'appName' => 'web-1', 'sourceType' => 'github', 'owner' => 'acme', 'repository' => 'web', 'buildType' => 'dockerfile',
+            'domains' => [['host' => 'shop.example.com', 'path' => '/', 'port' => 3000]]],
+        ['kind' => 'application', 'applicationId' => 'api', 'environmentId' => 'env', 'name' => 'Api', 'appName' => 'api-1', 'sourceType' => 'docker', 'dockerImage' => 'acme/api:1',
+            'domains' => [['host' => 'shop.example.com', 'path' => '/api', 'port' => 8080]]],
+    ]]]);
+
+    $rows = collect((new DokployPreview($snapshot, $workspace, null))->build()['rows'])->keyBy('key');
+    expect($rows['application:web'])->toMatchArray(['state' => 'ready', 'notes' => [['tone' => 'warn', 'text' => 'ServerOS’s GitHub app sees only chosen repositories of acme. Check acme/web is one of them.']]])
+        ->and($rows['application:api'])->toMatchArray(['state' => 'input', 'notes' => [['tone' => 'input', 'text' => 'shop.example.com is also used by web in this import. A domain goes to one app on a machine.']]]);
+});
+
+test('a turned-down import keeps its key and passphrase out of the session, and a read still running isn’t marked failed', function () {
+    $workspace = Workspace::factory()->create();
+
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'api', 'url' => 'https://dokploy.example.com', 'api_key' => 'dk_secret_key', 'machine' => 999999])
+        ->assertSessionHasErrors('machine');
+    expect(session()->getOldInput())->toHaveKey('url')->not->toHaveKey('api_key');
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'file', 'passphrase' => 'a passphrase that is long'])
+        ->assertSessionHasErrors('file');
+    expect(session()->getOldInput())->not->toHaveKey('passphrase');
+
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READING]);
+    (new ReadImport($import->id))->failed(new RuntimeException('second delivery'));
+    expect($import->fresh()->status)->toBe(Import::READING);
+    $this->travel(301)->seconds();
+    (new ReadImport($import->id))->failed(new RuntimeException('timed out'));
+    expect($import->fresh())->status->toBe(Import::FAILED)->error->toBe('Reading it took too long. Try again.');
+});
+
 test('only workspace admins can import, and only in their own workspace', function () {
     $workspace = Workspace::factory()->create();
     $member = User::factory()->create();
@@ -361,10 +394,12 @@ test('an import can change where it moves to, and be discarded', function () {
     $this->actingAs($owner)->patch(importsUrl($workspace, '/'.$import->id), ['machine' => $machine->id])->assertSessionHasNoErrors();
     expect($import->fresh()->machine_id)->toBe($machine->id);
 
+    $this->actingAs($owner)->patch(importsUrl($workspace, '/'.$import->id), ['machine' => null])->assertSessionHasNoErrors();
     $this->actingAs($owner)->delete(importsUrl($workspace, '/'.$import->id))->assertRedirect($workspace->url().'/projects');
     expect(Import::query()->count())->toBe(0)
         ->and(Activity::query()->orderBy('id')->get()->map(fn (Activity $a) => ActivityLine::sentence($a))->all())->toBe([
             "{$owner->name} chose the machine for the import from https://dokploy.example.com (web-1)",
+            "{$owner->name} cleared the machine for the import from https://dokploy.example.com",
             "{$owner->name} discarded the import from https://dokploy.example.com",
         ]);
 });

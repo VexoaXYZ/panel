@@ -77,10 +77,13 @@ class ReadImport implements ShouldQueue
 
     public function failed(\Throwable $e): void
     {
-        Import::query()->whereKey($this->importId)->where('status', Import::READING)->update([
-            'status' => Import::FAILED,
-            'error' => self::t('Reading it took too long. Try again.'),
-        ]);
+        // Only once its time is up: a second delivery of a read that's still
+        // running fails too, and mustn't mark it failed under the first.
+        Import::query()->whereKey($this->importId)->where('status', Import::READING)
+            ->where('created_at', '<', now()->subSeconds($this->timeout))->update([
+                'status' => Import::FAILED,
+                'error' => self::t('Reading it took too long. Try again.'),
+            ]);
     }
 
     /** @return Snapshot */

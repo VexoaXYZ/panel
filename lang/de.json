@@ -7267,6 +7267,7 @@
     ":count domains": ":count Domains",
     ":count notes": ":count Hinweise",
     ":domain is already served by :app on this machine.": ":domain wird auf dieser Maschine bereits von :app bereitgestellt.",
+    ":domain is also used by :app in this import. A domain goes to one app on a machine.": ":domain wird in diesem Import auch von :app verwendet. Eine Domain gehört auf einer Maschine zu einer App.",
     ":projects, :services, :databases and :domains": ":projects, :services, :databases und :domains",
     "A Swarm stack: it runs as Compose, without its deploy: settings.": "Ein Swarm-Stack: Er läuft als Compose, ohne seine deploy:-Einstellungen.",
     "Add a ServerOS deploy key to :repo.": "Fügen Sie :repo einen ServerOS-Deploy-Key hinzu.",
@@ -7327,6 +7328,7 @@
     "ServerOS forgets what it read from Dokploy, along with the API key. Dokploy and your apps stay as they are.": "ServerOS vergisst, was es aus Dokploy gelesen hat, samt API-Schlüssel. Dokploy und Ihre Apps bleiben, wie sie sind.",
     "ServerOS reads :max services at most, so :count more aren’t shown here.": "ServerOS liest höchstens :max Dienste, daher werden :count weitere hier nicht angezeigt.",
     "ServerOS reads your Dokploy projects and shows what each one becomes here. Nothing moves and nothing on your machines changes yet.": "ServerOS liest Ihre Dokploy-Projekte und zeigt, was hier aus jedem wird. Noch wird nichts verschoben und auf Ihren Maschinen ändert sich nichts.",
+    "ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.": "Die GitHub-App von ServerOS sieht nur ausgewählte Repositories von :owner. Prüfen Sie, ob :repo dazugehört.",
     "Set up its redirects and basic auth again after it moves.": "Richten Sie Weiterleitungen und Basic Auth nach dem Umzug erneut ein.",
     "Sign in to its image registry again in ServerOS.": "Melden Sie sich in ServerOS erneut bei der Image-Registry an.",
     "Something went wrong reading it. Try again, and if it keeps happening, let us know.": "Beim Lesen ist etwas schiefgelaufen. Versuchen Sie es erneut, und wenn es wieder passiert, sagen Sie uns Bescheid.",
@@ -7337,6 +7339,7 @@
     "The passphrase is wrong, or the file was changed after it was exported.": "Die Passphrase ist falsch, oder die Datei wurde nach dem Export verändert.",
     "This is what would move. Moving apps, their data and their domains comes next; for now nothing on your machines changes.": "Das würde verschoben. Das Verschieben von Apps, Daten und Domains kommt als Nächstes; vorerst ändert sich auf Ihren Maschinen nichts.",
     "chose the machine for the import from": "hat die Maschine für den Import gewählt von",
+    "cleared the machine for the import from": "hat die Maschine für den Import entfernt von",
     "discarded the import from": "hat den Import verworfen von",
     "started an import from Dokploy at": "hat einen Import aus Dokploy gestartet von",
     "started an import from the Dokploy export": "hat einen Import aus dem Dokploy-Export gestartet"
