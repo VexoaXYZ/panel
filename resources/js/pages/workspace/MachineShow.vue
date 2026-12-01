@@ -89,6 +89,7 @@ import type { HealthIssue } from '@/lib/healthIssues';
 import { toast } from '@/lib/toast';
 import { onWorkspace, workspacePath } from '@/lib/workspaceRoute';
 import machinesRoutes from '@/routes/workspace/machines';
+import projectsRoutes from '@/routes/workspace/projects';
 import type { Workspace, WorkspaceAccess } from '@/types';
 
 const DeployServiceDialog = defineAsyncComponent(
@@ -123,6 +124,7 @@ const props = defineProps<{
     readme?: MachineReadmeData;
     cloudServer?: MachineCloudServer | null;
     tailnet?: MachineTailnet | null;
+    dokploy?: boolean;
 }>();
 
 const page = usePage<{ workspaceAccess: WorkspaceAccess | null }>();
@@ -152,6 +154,14 @@ const machineBase = computed(
             machinesRoutes.show({
                 workspace: slug.value,
                 machine: props.machine.id!,
+            }),
+        ).url,
+);
+const dokployImportUrl = computed(
+    () =>
+        onWorkspace(
+            projectsRoutes.index(slug.value, {
+                query: { import: 'dokploy', machine: props.machine.id! },
             }),
         ).url,
 );
@@ -849,6 +859,24 @@ onBeforeUnmount(() => {
                     :can-manage="canManage"
                 />
                 <MachineIssues v-if="issues?.length" :issues="issues" />
+                <div
+                    v-if="dokploy && machine.id"
+                    class="dash-card flex flex-wrap items-center justify-between gap-3 px-[18px] py-3"
+                    data-test="dokploy-notice"
+                >
+                    <p class="text-[13px]/5 text-fg-secondary">
+                        {{
+                            $t(
+                                'Dokploy runs on this machine. ServerOS can read its projects and show what each one becomes here.',
+                            )
+                        }}
+                    </p>
+                    <DashButton
+                        icon="download"
+                        :label="$t('Import from Dokploy')"
+                        :href="dokployImportUrl"
+                    />
+                </div>
                 <PlannedMaintenance
                     v-if="machine.id && machine.plannedMaintenance?.length"
                     :machine-id="machine.id"

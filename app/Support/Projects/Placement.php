@@ -86,6 +86,27 @@ final class Placement
         return $found;
     }
 
+    /**
+     * The domains other apps on the machine serve, so the dialog can warn
+     * before a deploy is turned down for taking one.
+     *
+     * @return list<array{domain: string, app: string}>
+     */
+    public static function domains(Machine $machine): array
+    {
+        $taken = [];
+        foreach (self::taken($machine)['services'] as $app) {
+            $deploy = self::latestDeploy($machine, $app);
+            foreach ((array) ($deploy?->command['job']['domains'] ?? []) as $domain) {
+                if (is_string($domain) && ! str_starts_with($domain, '*.')) {
+                    $taken[] = ['domain' => strtolower($domain), 'app' => $app];
+                }
+            }
+        }
+
+        return $taken;
+    }
+
     public static function latestDeploy(Machine $machine, string $name): ?DaemonJob
     {
         $jobs = DaemonJob::query()

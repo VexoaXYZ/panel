@@ -1,0 +1,76 @@
+<?php
+
+namespace App\Models;
+
+use App\Support\Imports\Dokploy\DokploySnapshot;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+/**
+ * Another platform's setup, read in to move into ServerOS: for now Dokploy,
+ * through its API or a project it exported. What was read is kept
+ * encrypted, since it holds the apps' env and database passwords, and only
+ * a preview of it is ever shown.
+ *
+ * @phpstan-import-type Snapshot from DokploySnapshot
+ *
+ * @property int $id
+ * @property int $workspace_id
+ * @property int|null $user_id who started it
+ * @property int|null $machine_id the machine the services move to
+ * @property string $platform dokploy
+ * @property string $source api or file
+ * @property string $label the address it was read from, or the file's name
+ * @property string $status reading, ready or failed
+ * @property string|null $error
+ * @property string|null $error_field the form field to fix (url, api_key, file, passphrase)
+ * @property string|null $version the platform's version, when it said
+ * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs: kept for an API, dropped once a file is read
+ * @property Snapshot|null $snapshot
+ * @property CarbonImmutable|null $read_at
+ * @property CarbonImmutable|null $created_at
+ * @property CarbonImmutable|null $updated_at
+ * @property-read Workspace $workspace
+ * @property-read User|null $user
+ * @property-read Machine|null $machine
+ */
+#[Hidden(['credentials', 'snapshot'])]
+class Import extends Model
+{
+    public const READING = 'reading';
+
+    public const READY = 'ready';
+
+    public const FAILED = 'failed';
+
+    protected $guarded = ['id'];
+
+    protected function casts(): array
+    {
+        return [
+            'credentials' => 'encrypted:array',
+            'snapshot' => 'encrypted:array',
+            'read_at' => 'datetime',
+        ];
+    }
+
+    /** @return BelongsTo<Workspace, $this> */
+    public function workspace(): BelongsTo
+    {
+        return $this->belongsTo(Workspace::class);
+    }
+
+    /** @return BelongsTo<User, $this> */
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    /** @return BelongsTo<Machine, $this> */
+    public function machine(): BelongsTo
+    {
+        return $this->belongsTo(Machine::class);
+    }
+}

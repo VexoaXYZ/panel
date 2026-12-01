@@ -8,6 +8,7 @@ final class ApiRoutes
         'Workspace' => 'The workspace itself, search, issues, activity and your own notification settings.',
         'Machines' => 'Servers running the ServerOS daemon: details, maintenance, updates, known vulnerabilities, reboots and the firewall.',
         'Tags' => 'Words you put on machines and projects to sort and filter them. Policies and the fleet status page can follow them.',
+        'Imports' => 'Reading another platform, for now Dokploy, to see what would move into ServerOS.',
         'Machine groups' => 'Deprecated: machine groups are tags now. These work on tags and go away in a later release.',
         'Services' => 'What runs on a machine: containers and systemd units, their lifecycle, logs and commands.',
         'Service groups' => 'Groups of services on one machine.',
@@ -91,6 +92,11 @@ final class ApiRoutes
                 ['POST', 'tags/{tag}/merge', 'merge_tags'],
                 ['POST', 'tags/assign', 'tag_resources'],
                 ['POST', 'tags/unassign', 'untag_resources'],
+            ],
+            'Imports' => [
+                ['POST', 'imports/dokploy', 'import_from_dokploy'],
+                ['GET', 'imports', 'get_import'],
+                ['GET', 'imports/{import}', 'get_import'],
             ],
             'Machine groups' => [
                 ['GET', 'machine-groups', 'list_machine_groups'],
