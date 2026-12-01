@@ -1,5 +1,6 @@
 <?php
 
+use App\Mcp\Tools\Import\CopyImportData;
 use App\Models\Activity;
 use App\Models\DaemonJob;
 use App\Models\Import;
@@ -145,6 +146,41 @@ test('an older daemon is told to update before copying, and a copy already claim
     ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying']);
     app(DokployData::class)->start($import->fresh(), $workspace->owner);
     expect(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1']);
+});
+
+test('a copy whose job ended without word can be started again, but not one that may still run', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    $job = fn (string $state, $at) => DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:pg1', 'state' => $state, 'created_at' => $at, 'updated_at' => $at, 'command' => ['job' => ['type' => 'service_exec']]]);
+    $copying = fn (DaemonJob $j) => ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_job_id' => $j->id]);
+    $sent = fn () => collect(dokployCopyJobsSent())->where('type', 'service_exec')->pluck('service')->all();
+    $data = app(DokployData::class);
+
+    // Still running on the machine: left alone.
+    $copying($job('running', now()));
+    $data->start($import->fresh(), $workspace->owner);
+    expect($sent())->toBe([]);
+
+    // The panel stopped waiting a moment ago: the copy may still be running there.
+    $copying($job('cancelled', now()));
+    $data->start($import->fresh(), $workspace->owner);
+    expect($sent())->toBe([]);
+
+    // Its job finished, but the item never heard: it's copied again.
+    $copying($job('failed', now()));
+    $data->start($import->fresh(), $workspace->owner);
+    expect($sent())->toBe(['docker:pg1']);
+});
+
+test('Copy data says so when nothing started, and the MCP tool is marked destructive', function () {
+    [$workspace, , $import] = dokployCopyImport();
+    ImportItem::query()->whereIn('key', ['postgres:pg', 'mysql:my', 'mariadb:gone'])->update(['state' => ImportItem::FAILED]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'No copy started. Each database’s row says why.']);
+    expect(Imports::moves($import)['redis:rd']['data']['state'])->toBe('skipped')
+        ->and(Activity::query()->where('action', 'import.copy')->count())->toBe(0)
+        ->and(app(CopyImportData::class)->definition()['annotations']['destructiveHint'] ?? null)->toBeTrue();
 });
 
 test('copying needs an admin and something moved', function () {

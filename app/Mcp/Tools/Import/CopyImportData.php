@@ -38,6 +38,12 @@ final class CopyImportData extends Tool
         ], ['import']);
     }
 
+    public function destructive(): bool
+    {
+        // It replaces what the ServerOS databases hold.
+        return true;
+    }
+
     public function scope(): string
     {
         return Scopes::WRITE;
@@ -60,17 +66,22 @@ final class CopyImportData extends Tool
         }
 
         try {
-            $this->data->start($import, $context->user);
+            $started = $this->data->start($import, $context->user);
         } catch (\RuntimeException $e) {
             throw new ToolError($e->getMessage());
         }
-        $context->record('import.copy', $import->label, $import->machine);
+        if ($started > 0) {
+            $context->record('import.copy', $import->label, $import->machine, ['databases' => $started]);
+        }
 
         return [
             'import' => Imports::present($import),
+            'started' => $started,
             'moves' => Imports::moves($import->refresh()),
             'url' => $context->url("/imports/{$import->id}"),
-            'note' => 'Copying runs in the background. Follow each database’s data with get_import.',
+            'note' => $started > 0
+                ? 'Copying runs in the background. Follow each database’s data with get_import.'
+                : 'No copy started: each database’s data in moves says why (skipped, already copying, or failed).',
         ];
     }
 }

@@ -54,10 +54,18 @@ final class DokployData
             if ($service === null || ! isset(DokployMove::DATABASES[$kind])) {
                 continue;
             }
-            // Claimed in one statement, so two copies started at once can't both run.
+            // Claimed in one statement, so two copies started at once can't both run. One
+            // whose job is over without word reaching the item (stopped, or the machine
+            // went quiet) can be claimed again; one whose job may still run can't.
+            $stale = $this->stale($item);
             $claimed = ImportItem::query()->whereKey($item->id)
-                ->where(fn ($q) => $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']))
-                ->update(['data_state' => 'copying', 'data_job_id' => null]);
+                ->where(function ($q) use ($item, $stale) {
+                    $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
+                    if ($stale) {
+                        $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
+                    }
+                })
+                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
             if ($claimed === 0) {
                 continue;
             }
@@ -79,6 +87,7 @@ final class DokployData
                 } else {
                     $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $source['key'], 'dry_run' => false], (string) $source['key']);
                     $item->forceFill(['data_state' => 'adopting', 'data_job_id' => $job->id, 'data_note' => null])->save();
+                    $this->settle($job);
                 }
                 $started++;
             } catch (RuntimeException $e) {
@@ -151,6 +160,42 @@ final class DokployData
             'env' => (object) $env,
         ], $source, self::TIMEOUT + 60);
         $item->forceFill(['data_state' => 'copying', 'data_job_id' => $job->id, 'data_note' => null])->save();
+        $this->settle($job);
+    }
+
+    /**
+     * A job that finished before the item knew it was its job: the machine
+     * reported it in the moment between queueing and saving, when nothing
+     * could find the item. Finished, it's handled now.
+     */
+    private function settle(DaemonJob $job): void
+    {
+        $job->refresh();
+        if (! $job->isActive()) {
+            $this->jobFinished($job);
+        }
+    }
+
+    /**
+     * Whether an item said to be adopting or copying isn't: its job is gone,
+     * or over without the item hearing. A job the panel stopped waiting for
+     * may still run on the machine, so it counts only once its time is up.
+     */
+    private function stale(ImportItem $item): bool
+    {
+        if (! in_array($item->data_state, ['adopting', 'copying'], true)) {
+            return false;
+        }
+        $job = $item->data_job_id === null ? null : DaemonJob::query()->find($item->data_job_id);
+        if ($job === null) {
+            // Claimed but not queued yet: give the request that claimed it time to finish.
+            return $item->updated_at === null || $item->updated_at->lt(now()->subMinutes(5));
+        }
+        if ($job->isActive()) {
+            return false;
+        }
+
+        return $job->state !== 'cancelled' || ($job->updated_at?->lt(now()->subSeconds(self::TIMEOUT + 60)) ?? true);
     }
 
     private function fail(ImportItem $item, string $why): void
@@ -208,42 +253,63 @@ final class DokployData
     }
 
     /**
-     * The copy, as a shell script run in Dokploy's container: dump, load into
-     * ServerOS's copy, then count every table's rows on both sides and stop
-     * with an error when they differ.
+     * The copy, as a shell script run in Dokploy's container: dump, empty
+     * ServerOS's copy (so tables or collections Dokploy no longer has don't
+     * stay behind), load, then count the rows of every table on each side,
+     * each side listing its own tables, and stop with an error when they
+     * differ. Every client writes to a file rather than a pipe, so set -e
+     * stops the script when one fails.
      */
     public static function command(string $kind): string
     {
         $tmp = '/tmp/serveros-move';
         $check = [
+            "sort {$tmp}-source.raw > {$tmp}-source.txt",
+            "sort {$tmp}-target.raw > {$tmp}-target.txt",
             // Plain shell: some database images have no cmp or diff.
             "if [ \"\$(cat {$tmp}-source.txt)\" = \"\$(cat {$tmp}-target.txt)\" ]; then n=\$(wc -l < {$tmp}-source.txt | tr -d ' '); if [ \"\$n\" = 1 ]; then echo 'Rows match in 1 table.'; else echo \"Rows match in \$n tables.\"; fi; else echo 'The row counts differ. In Dokploy:'; cat {$tmp}-source.txt; echo 'In ServerOS:'; cat {$tmp}-target.txt; exit 3; fi",
         ];
         $start = ['set -e', 'umask 077', "trap 'rm -f {$tmp}*' EXIT"];
 
         return implode("\n", match ($kind) {
-            'postgres' => [
-                ...$start,
-                "PGPASSWORD=\"\$SOURCE_PASSWORD\" pg_dump -h 127.0.0.1 -U \"\$SOURCE_USER\" -d \"\$SOURCE_DB\" --clean --if-exists --no-owner --no-privileges -f {$tmp}.sql",
-                "PGPASSWORD=\"\$TARGET_PASSWORD\" psql -v ON_ERROR_STOP=1 -q -o /dev/null -h \"\$TARGET_HOST\" -p \"\$TARGET_PORT\" -U \"\$TARGET_USER\" -d \"\$TARGET_DB\" -f {$tmp}.sql",
-                "Q=\"select format('select %L || '' '' || count(*) from %I.%I;', schemaname || '.' || tablename, schemaname, tablename) from pg_tables where schemaname not in ('pg_catalog', 'information_schema') order by 1\"",
-                "PGPASSWORD=\"\$SOURCE_PASSWORD\" psql -h 127.0.0.1 -U \"\$SOURCE_USER\" -d \"\$SOURCE_DB\" -tAc \"\$Q\" > {$tmp}-q.sql",
-                "PGPASSWORD=\"\$SOURCE_PASSWORD\" psql -h 127.0.0.1 -U \"\$SOURCE_USER\" -d \"\$SOURCE_DB\" -tA -f {$tmp}-q.sql | sort > {$tmp}-source.txt",
-                "PGPASSWORD=\"\$TARGET_PASSWORD\" psql -h \"\$TARGET_HOST\" -p \"\$TARGET_PORT\" -U \"\$TARGET_USER\" -d \"\$TARGET_DB\" -tA -f {$tmp}-q.sql | sort > {$tmp}-target.txt",
-                ...$check,
-            ],
+            'postgres' => (function () use ($tmp, $start, $check) {
+                $source = 'PGPASSWORD="$SOURCE_PASSWORD" psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$SOURCE_USER" -d "$SOURCE_DB"';
+                // Warnings only: emptying the copy first notes every table it drops.
+                $target = "PGOPTIONS='-c client_min_messages=warning' PGPASSWORD=\"\$TARGET_PASSWORD\" psql -v ON_ERROR_STOP=1 -h \"\$TARGET_HOST\" -p \"\$TARGET_PORT\" -U \"\$TARGET_USER\" -d \"\$TARGET_DB\"";
+
+                return [
+                    ...$start,
+                    "PGPASSWORD=\"\$SOURCE_PASSWORD\" pg_dump -h 127.0.0.1 -U \"\$SOURCE_USER\" -d \"\$SOURCE_DB\" --no-owner --no-privileges -f {$tmp}.sql",
+                    "R=\"select 'drop schema if exists ' || quote_ident(nspname) || ' cascade;' from pg_namespace where nspname not like 'pg\\_%' and nspname <> 'information_schema'\"",
+                    "{$target} -tAc \"\$R\" > {$tmp}-reset.sql",
+                    "echo 'create schema if not exists public;' >> {$tmp}-reset.sql",
+                    "{$target} -q -o /dev/null -f {$tmp}-reset.sql",
+                    "{$target} -q -o /dev/null -f {$tmp}.sql",
+                    "Q=\"select format('select %L || '' '' || count(*) from %I.%I;', schemaname || '.' || tablename, schemaname, tablename) from pg_tables where schemaname not in ('pg_catalog', 'information_schema') order by 1\"",
+                    "{$source} -tAc \"\$Q\" > {$tmp}-qs.sql",
+                    "{$target} -tAc \"\$Q\" > {$tmp}-qt.sql",
+                    "{$source} -tA -f {$tmp}-qs.sql > {$tmp}-source.raw",
+                    "{$target} -tA -f {$tmp}-qt.sql > {$tmp}-target.raw",
+                    ...$check,
+                ];
+            })(),
             'mysql', 'mariadb' => (function () use ($kind, $tmp, $start, $check) {
                 [$dump, $client] = $kind === 'mysql' ? ['mysqldump', 'mysql'] : ['mariadb-dump --skip-ssl', 'mariadb --skip-ssl'];
-                $q = "select concat('select ''', table_name, ' '', count(*) from `', table_name, '`;') from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by table_name";
+                $source = "MYSQL_PWD=\"\$SOURCE_PASSWORD\" {$client} -h 127.0.0.1 -u root";
+                $target = "MYSQL_PWD=\"\$TARGET_PASSWORD\" {$client} -h \"\$TARGET_HOST\" -P \"\$TARGET_PORT\" -u root";
+                // A table's name, once as a string and once as an identifier, each escaped its own way.
+                $q = "select concat('select ''', replace(table_name, '''', ''''''), ' '', count(*) from `', replace(table_name, '`', '``'), '`;') from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by table_name";
 
                 return [
                     ...$start,
                     "MYSQL_PWD=\"\$SOURCE_PASSWORD\" {$dump} -h 127.0.0.1 -u root --single-transaction --no-tablespaces --routines --triggers \"\$SOURCE_DB\" > {$tmp}.sql",
-                    "MYSQL_PWD=\"\$TARGET_PASSWORD\" {$client} -h \"\$TARGET_HOST\" -P \"\$TARGET_PORT\" -u root \"\$TARGET_DB\" < {$tmp}.sql",
+                    "{$target} -e \"drop database if exists \\`\$TARGET_DB\\`; create database \\`\$TARGET_DB\\`\"",
+                    "{$target} \"\$TARGET_DB\" < {$tmp}.sql",
                     'Q='.escapeshellarg($q),
-                    "MYSQL_PWD=\"\$SOURCE_PASSWORD\" {$client} -h 127.0.0.1 -u root -N -e \"\$Q\" \"\$SOURCE_DB\" > {$tmp}-q.sql",
-                    "MYSQL_PWD=\"\$SOURCE_PASSWORD\" {$client} -h 127.0.0.1 -u root -N \"\$SOURCE_DB\" < {$tmp}-q.sql | sort > {$tmp}-source.txt",
-                    "MYSQL_PWD=\"\$TARGET_PASSWORD\" {$client} -h \"\$TARGET_HOST\" -P \"\$TARGET_PORT\" -u root -N \"\$TARGET_DB\" < {$tmp}-q.sql | sort > {$tmp}-target.txt",
+                    "{$source} -N -e \"\$Q\" \"\$SOURCE_DB\" > {$tmp}-qs.sql",
+                    "{$target} -N -e \"\$Q\" \"\$TARGET_DB\" > {$tmp}-qt.sql",
+                    "{$source} -N \"\$SOURCE_DB\" < {$tmp}-qs.sql > {$tmp}-source.raw",
+                    "{$target} -N \"\$TARGET_DB\" < {$tmp}-qt.sql > {$tmp}-target.raw",
                     ...$check,
                 ];
             })(),
@@ -253,10 +319,12 @@ final class DokployData
                 "printf 'uri: %s\\n' \"\$SOURCE_URI\" > {$tmp}-source.yaml",
                 "printf 'uri: %s\\n' \"\$TARGET_URI\" > {$tmp}-target.yaml",
                 "mongodump --config={$tmp}-source.yaml --archive={$tmp}.archive --quiet",
+                "D='const m = new Mongo(process.env.URI); for (const d of m.getDBNames()) { if ([\"admin\", \"config\", \"local\"].includes(d)) continue; m.getDB(d).dropDatabase(); }'",
+                'URI="$TARGET_URI" mongosh --nodb --quiet --eval "$D" > /dev/null',
                 "mongorestore --config={$tmp}-target.yaml --archive={$tmp}.archive --drop --quiet --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'",
                 "C='const m = new Mongo(process.env.URI); for (const d of m.getDBNames()) { if ([\"admin\", \"config\", \"local\"].includes(d)) continue; for (const c of m.getDB(d).getCollectionNames()) print(d + \".\" + c + \" \" + m.getDB(d).getCollection(c).countDocuments({})); }'",
-                "URI=\"\$SOURCE_URI\" mongosh --nodb --quiet --eval \"\$C\" | sort > {$tmp}-source.txt",
-                "URI=\"\$TARGET_URI\" mongosh --nodb --quiet --eval \"\$C\" | sort > {$tmp}-target.txt",
+                "URI=\"\$SOURCE_URI\" mongosh --nodb --quiet --eval \"\$C\" > {$tmp}-source.raw",
+                "URI=\"\$TARGET_URI\" mongosh --nodb --quiet --eval \"\$C\" > {$tmp}-target.raw",
                 ...$check,
             ],
             default => throw new RuntimeException("{$kind} data can’t be copied."),

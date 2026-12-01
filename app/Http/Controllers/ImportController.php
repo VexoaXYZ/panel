@@ -132,11 +132,15 @@ class ImportController extends Controller
         }
 
         try {
-            $data->start($import, $request->user());
+            $started = $data->start($import, $request->user());
         } catch (\RuntimeException $e) {
             throw ValidationException::withMessages(['import' => $e->getMessage()]);
         }
-        Activity::record($workspace, 'import.copy', $import->label, $import->machine);
+        if ($started === 0) {
+            // Each database's row says why: skipped, already copying, or what's missing.
+            throw ValidationException::withMessages(['import' => __('No copy started. Each database’s row says why.')]);
+        }
+        Activity::record($workspace, 'import.copy', $import->label, $import->machine, meta: ['databases' => $started]);
 
         return back();
     }

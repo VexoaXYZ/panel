@@ -697,7 +697,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS copies each moved database from Dokploy, replacing what its copy holds, then checks every table has the same rows. Dokploy keeps running and taking writes, so copy again right before switching domains.',
+                                'ServerOS copies each moved database from Dokploy, replacing what its copy holds, then checks every table has the same number of rows. Dokploy keeps running and taking writes, so copy again right before switching domains.',
                             )
                         }}
                     </DialogDescription>
