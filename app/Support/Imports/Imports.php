@@ -56,7 +56,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, readAt: string|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, readAt: string|null, switch: array{state: string, note: string|null, at: string|null}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -70,6 +70,11 @@ final class Imports
             'version' => $import->version,
             'machine' => $import->machine_id,
             'readAt' => $import->read_at?->toIso8601String(),
+            'switch' => $import->switch_state === null ? null : [
+                'state' => $import->switch_state,
+                'note' => $import->switch_note,
+                'at' => $import->switched_at?->toIso8601String(),
+            ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];
     }

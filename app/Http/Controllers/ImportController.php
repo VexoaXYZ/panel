@@ -11,6 +11,7 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -141,6 +142,23 @@ class ImportController extends Controller
             throw ValidationException::withMessages(['import' => __('No copy started. Each database’s row says why.')]);
         }
         Activity::record($workspace, 'import.copy', $import->label, $import->machine, meta: ['databases' => $started]);
+
+        return back();
+    }
+
+    #[Audited]
+    public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $back = $request->boolean('back');
+
+        try {
+            $back ? $switch->back($import, $request->user()) : $switch->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
 
         return back();
     }

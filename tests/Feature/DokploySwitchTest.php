@@ -1,0 +1,195 @@
+<?php
+
+use App\Models\Activity;
+use App\Models\DaemonJob;
+use App\Models\Import;
+use App\Models\ImportItem;
+use App\Models\Machine;
+use App\Models\User;
+use App\Models\Workspace;
+use App\Support\Activity\ActivityLine;
+use App\Support\Imports\Dokploy\DokploySnapshot;
+use App\Support\Imports\Dokploy\DokploySwitch;
+use App\Support\Imports\Imports;
+use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Symfony\Component\Yaml\Yaml;
+
+/**
+ * A machine running Dokploy's Traefik, and an import whose apps have moved:
+ * an app with an https domain, a Compose app, and an app behind basic auth.
+ *
+ * @return array{0: Workspace, 1: Machine, 2: Import}
+ */
+function dokploySwitchImport(bool $traefikManaged = false): array
+{
+    config()->set('daemon.commands_enabled', true);
+    config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
+    config()->set('daemon.gateway_secret', 'test-gateway-secret');
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create(['name' => 'old-box']);
+    $machine->forceFill([
+        'uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.53',
+        'facts' => ['docker_version' => '28.5.0'],
+        'inventory' => ['services' => [
+            ['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => $traefikManaged ? ['managed' => 'true'] : []],
+        ]],
+    ])->save();
+
+    $compose = "services:\n  web:\n    image: nginx:1.27-alpine\n  cache:\n    image: redis:7\n";
+    $snapshot = DokploySnapshot::make([[
+        'project' => ['projectId' => 'prj', 'name' => 'Shop'],
+        'environments' => [['environmentId' => 'env', 'name' => 'production']],
+        'services' => [
+            ['kind' => 'application', 'applicationId' => 'store', 'environmentId' => 'env', 'name' => 'storefront', 'appName' => 'shop-storefront-1', 'sourceType' => 'docker', 'dockerImage' => 'nginx',
+                'domains' => [['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true]]],
+            ['kind' => 'compose', 'composeId' => 'edge', 'environmentId' => 'env', 'name' => 'edge', 'appName' => 'shop-edge-1', 'sourceType' => 'raw', 'composeFile' => $compose,
+                'domains' => [['host' => 'edge.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'serviceName' => 'web']]],
+            ['kind' => 'application', 'applicationId' => 'admin', 'environmentId' => 'env', 'name' => 'admin', 'appName' => 'shop-admin-1', 'sourceType' => 'docker', 'dockerImage' => 'nginx',
+                'domains' => [['host' => 'admin.example.com', 'port' => 80]], 'security' => [['username' => 'a', 'password' => 'b']]],
+        ],
+    ]]);
+    $import = Import::query()->forceCreate([
+        'workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id,
+        'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot,
+    ]);
+    $deploys = [
+        'application:store' => ['storefront', ['type' => 'deploy', 'service' => 'storefront', 'image' => 'nginx', 'port' => 3000, 'domains' => [], 'network' => 'serveros', 'commit' => str_repeat('a', 40)]],
+        'compose:edge' => ['edge', ['type' => 'deploy', 'service' => 'edge', 'repo' => '', 'files' => ['compose.yaml' => $compose], 'compose_file' => 'compose.yaml', 'domains' => [], 'port' => null, 'commit' => str_repeat('b', 40)]],
+        'application:admin' => ['admin', ['type' => 'deploy', 'service' => 'admin', 'image' => 'nginx', 'port' => 80, 'domains' => [], 'commit' => str_repeat('c', 40)]],
+    ];
+    foreach ($deploys as $key => [$service, $spec]) {
+        $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => $service,
+            'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $spec]]);
+        ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => $key, 'service' => $service, 'state' => ImportItem::DONE, 'daemon_job_id' => $job->id]);
+    }
+
+    return [$workspace, $machine, $import];
+}
+
+/** @return list<array<string, mixed>> */
+function dokploySwitchJobsSent(): array
+{
+    return collect(Http::recorded())
+        ->map(fn (array $pair) => $pair[0])
+        ->filter(fn (GatewayRequest $request) => str_ends_with($request->url(), '/commands'))
+        ->map(fn (GatewayRequest $request) => json_decode($request->body(), true)['command']['job'] ?? null)
+        ->filter()->values()->all();
+}
+
+function finishSwitchJob(string $id, string $state, array $result = [], array $log = []): void
+{
+    $job = DaemonJob::query()->findOrFail($id);
+    $job->forceFill(['state' => $state, 'finished_at' => now(), 'result' => $result, 'log' => $log])->save();
+    app(DokploySwitch::class)->jobFinished($job);
+}
+
+test('switching joins the apps to Dokploy’s network, adopts Traefik, then routes each domain to ServerOS', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $owner = $workspace->owner;
+
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+
+    // The app redeploys on Dokploy's network; the Compose app's web service joins it too, under its own name.
+    $deploys = collect(dokploySwitchJobsSent())->keyBy('service');
+    expect($deploys->keys()->all())->toBe(['storefront', 'edge'])
+        ->and($deploys['storefront'])->toMatchArray(['network' => 'dokploy-network', 'image' => 'nginx', 'port' => 3000]);
+    $compose = Yaml::parse($deploys['edge']['files']['compose.yaml']);
+    expect($compose['services']['web']['networks'])->toBe(['default' => null, 'dokploy-network' => ['aliases' => ['serveros-edge-web']]])
+        ->and($compose['services']['cache'])->not->toHaveKey('networks')
+        ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]])
+        ->and($deploys['edge']['commit'])->not->toBe(str_repeat('b', 40));
+    expect($import->fresh()->switch_state)->toBe('preparing');
+
+    // Once both have joined, Traefik is adopted, which changes nothing about it.
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    $adopt = collect(dokploySwitchJobsSent())->last();
+    expect($adopt)->toMatchArray(['type' => 'adopt', 'service' => 'docker:tr1'])
+        ->and($import->fresh()->switch_state)->toBe('adopting');
+
+    // Then the routes go in, from inside Traefik's container.
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    $exec = collect(dokploySwitchJobsSent())->last();
+    expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1'])
+        ->and($exec['env']['FILE'])->toBe("/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.yml")
+        ->and($exec['env']['CHECKS'])->toBe('shop.example.com,https,/ edge.example.com,http,/');
+    $routes = Yaml::parse($exec['env']['ROUTES'])['http'];
+    expect($routes['services'])->toBe([
+        "serveros-import-{$import->id}-1" => ['loadBalancer' => ['servers' => [['url' => 'http://storefront:3000']], 'passHostHeader' => true]],
+        "serveros-import-{$import->id}-2" => ['loadBalancer' => ['servers' => [['url' => 'http://serveros-edge-web:80']], 'passHostHeader' => true]],
+    ])
+        ->and($routes['routers']["serveros-import-{$import->id}-1-websecure"])->toMatchArray(['rule' => 'Host(`shop.example.com`)', 'tls' => ['certResolver' => 'letsencrypt'], 'priority' => 100000])
+        ->and($routes['routers']["serveros-import-{$import->id}-1-web"]['middlewares'])->toBe(['serveros-served', 'redirect-to-https@file'])
+        ->and($routes['routers']["serveros-import-{$import->id}-2-web"])->toMatchArray(['rule' => 'Host(`edge.example.com`)', 'entryPoints' => ['web']])
+        // The app behind basic auth stays on Dokploy.
+        ->and($exec['env']['ROUTES'])->not->toContain('admin.example.com');
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['shop.example.com answers from ServerOS.', 'edge.example.com answers from ServerOS.', 'Switched 2 domains to ServerOS.']);
+    expect(Imports::present($import->fresh())['switch'])->toMatchArray(['state' => 'switched'])
+        ->and($import->fresh()->switched_at)->not->toBeNull()
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.switched')->sole()))->toContain('switched the domains to ServerOS for the import from https://dokploy.example.com (Switched 2 domains to ServerOS.)');
+});
+
+test('a domain that doesn’t answer from ServerOS leaves them all on Dokploy, and switching back takes the routes out', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    foreach (['storefront', 'edge'] as $service) {
+        // Already on Dokploy's network: nothing to redeploy.
+        $job = DaemonJob::query()->where('service', $service)->sole();
+        $spec = $job->command['job'];
+        $spec = $service === 'edge'
+            ? [...$spec, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      default: ~\n      dokploy-network:\n        aliases: [serveros-edge-web]\nnetworks:\n  dokploy-network:\n    external: true\n"]]
+            : [...$spec, 'network' => 'dokploy-network'];
+        $job->forceFill(['command' => ['job' => $spec]])->save();
+    }
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 4], ['shop.example.com answers from ServerOS.', 'edge.example.com didn’t answer from ServerOS.', 'Switched back: Dokploy serves every domain again.']);
+    expect($import->fresh())->switch_state->toBe('failed')
+        ->and($import->fresh()->switch_note)->toContain('edge.example.com didn’t answer from ServerOS.');
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $back = collect(dokploySwitchJobsSent())->last();
+    expect($back['command'])->toContain('rm -f "$FILE"')->and($import->fresh()->switch_state)->toBe('reverting');
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted');
+
+    expect(Activity::query()->whereIn('action', ['import.switch', 'import.switch_back', 'import.switch_failed'])->orderBy('id')->pluck('action')->all())
+        ->toBe(['import.switch', 'import.switch_failed', 'import.switch_back']);
+});
+
+test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $member = User::factory()->create();
+    $workspace->members()->attach($member, ['role' => 'member']);
+
+    $this->actingAs($member)->post($workspace->url()."/imports/{$import->id}/switch")->assertForbidden();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'Its domains aren’t switched, so there’s nothing to switch back.']);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'It’s switching already. Wait for it to finish.']);
+
+    ImportItem::query()->update(['state' => ImportItem::FAILED]);
+    $import->forceFill(['switch_state' => null])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'No moved app has a domain to switch. Move them first, or check the notes on each.']);
+});
+
+test('the switch scripts are valid shell and put everything back when a domain fails', function () {
+    foreach ([DokploySwitch::switchCommand(), DokploySwitch::revertCommand()] as $script) {
+        $file = tempnam(sys_get_temp_dir(), 'switch');
+        file_put_contents($file, $script);
+        exec('sh -n '.escapeshellarg($file).' 2>&1', $out, $code);
+        unlink($file);
+        expect($code)->toBe(0, implode("\n", $out));
+    }
+    expect(DokploySwitch::switchCommand())->toContain('rm -f "$FILE"')->toContain('exit 4')->toContain('x-served-by: serveros');
+});

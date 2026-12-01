@@ -1,0 +1,452 @@
+<?php
+
+namespace App\Support\Imports\Dokploy;
+
+use App\Mcp\Tools\Service\ServiceView;
+use App\Models\Activity;
+use App\Models\DaemonJob;
+use App\Models\Import;
+use App\Models\ImportItem;
+use App\Models\Machine;
+use App\Models\User;
+use App\Support\DaemonJobQueue;
+use App\Support\Projects\Placement;
+use RuntimeException;
+use Symfony\Component\Yaml\Exception\ParseException;
+use Symfony\Component\Yaml\Yaml;
+
+/**
+ * Switches a moved app's domains from Dokploy's copy to ServerOS's, through
+ * Dokploy's own Traefik, which keeps ports 80 and 443 and the certificates
+ * for now: the apps join Dokploy's network, then a route file of ServerOS's
+ * own, written in Traefik's folder from inside its container (adopted first,
+ * which changes nothing about it), sends each domain to them ahead of
+ * Dokploy's routes. Each domain is then checked through Traefik; if any
+ * doesn't answer from ServerOS, the file goes and Dokploy serves them all
+ * again. Switching back is removing the file.
+ *
+ * @phpstan-import-type Service from DokploySnapshot
+ */
+final class DokploySwitch
+{
+    /** Dokploy's network, which its Traefik reaches services on. */
+    public const NETWORK = 'dokploy-network';
+
+    /** Traefik's folder of routes, inside its container and on the machine. */
+    private const ROUTES_DIR = '/etc/dokploy/traefik/dynamic';
+
+    private const TIMEOUT = 300;
+
+    public function __construct(private readonly DaemonJobQueue $queue) {}
+
+    /**
+     * Starts switching: apps not on Dokploy's network yet join it first, and
+     * once they all have, the routes go in.
+     *
+     * @return list<string> the domains it will switch
+     */
+    public function start(Import $import, User $user): array
+    {
+        $machine = $this->machine($import);
+        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'reverting'], true)) {
+            throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
+        }
+        $targets = $this->targets($import, $machine);
+        if ($targets === []) {
+            throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
+        }
+
+        $import->forceFill(['switch_state' => 'preparing', 'switch_job_id' => null, 'switch_note' => null])->save();
+        $joining = 0;
+        foreach ($targets as $target) {
+            $item = $target['item'];
+            if ($target['joined']) {
+                $item->forceFill(['route_state' => 'ready', 'route_job_id' => null])->save();
+
+                continue;
+            }
+            try {
+                $job = $this->queue->deploy($machine, $user, $target['rejoin']);
+                $item->forceFill(['route_state' => 'joining', 'route_job_id' => $job->id])->save();
+                $joining++;
+            } catch (RuntimeException $e) {
+                $item->forceFill(['route_state' => 'failed', 'route_job_id' => null])->save();
+                $import->forceFill(['switch_state' => 'failed', 'switch_note' => __(':app couldn’t join Dokploy’s network: :why', ['app' => (string) $item->service, 'why' => $e->getMessage()])])->save();
+
+                return [];
+            }
+        }
+        if ($joining === 0) {
+            $this->route($import, $user);
+        }
+
+        return array_values(array_unique(array_merge(...array_map(fn (array $t) => array_column($t['domains'], 'host'), $targets))));
+    }
+
+    /** Takes ServerOS's routes out of Traefik, so Dokploy serves every domain again. */
+    public function back(Import $import, User $user): void
+    {
+        $machine = $this->machine($import);
+        if (! in_array($import->switch_state, ['switched', 'failed'], true)) {
+            throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
+        }
+        $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), ['FILE' => self::file($import)]);
+    }
+
+    /** A switch's job finished: an app joining Dokploy's network, the adopt, or the switch itself. */
+    public function jobFinished(DaemonJob $job): void
+    {
+        if ($job->kind === 'deploy') {
+            $item = ImportItem::query()->where('route_job_id', $job->id)->where('route_state', 'joining')->with('import')->first();
+            if ($item === null) {
+                return;
+            }
+            $item->forceFill(['route_state' => $job->state === 'succeeded' ? 'ready' : 'failed'])->save();
+            $import = $item->import;
+            if ($import->switch_state !== 'preparing' || $import->items()->where('route_state', 'joining')->exists()) {
+                return;
+            }
+            $failed = $import->items()->where('route_state', 'failed')->pluck('service')->all();
+            $user = $job->user ?? $import->user;
+            if ($failed !== [] || $user === null) {
+                $import->forceFill(['switch_state' => 'failed', 'switch_note' => __('These apps couldn’t join Dokploy’s network, so nothing switched: :apps.', ['apps' => implode(', ', $failed)])])->save();
+
+                return;
+            }
+            $this->route($import, $user);
+
+            return;
+        }
+
+        if (! in_array($job->kind, ['adopt', 'service_exec'], true)) {
+            return;
+        }
+        $import = Import::query()->where('switch_job_id', $job->id)->first();
+        if ($import === null) {
+            return;
+        }
+        $output = ServiceView::output($job);
+
+        if ($job->kind === 'adopt' && $import->switch_state === 'adopting') {
+            $user = $job->user ?? $import->user;
+            if ($job->state !== 'succeeded' || $user === null) {
+                $import->forceFill(['switch_state' => 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.')])->save();
+
+                return;
+            }
+            // The machine reports Traefik as ServerOS's at its next scan; the adopt says so now.
+            $this->route($import, $user, adopted: true);
+
+            return;
+        }
+
+        $ok = $job->state === 'succeeded' && (int) ($job->result['exit_code'] ?? -1) === 0;
+        $note = implode("\n", array_slice($output, -20)) ?: (is_string($job->error['message'] ?? null) ? $job->error['message'] : null);
+        if ($import->switch_state === 'switching') {
+            $import->forceFill(['switch_state' => $ok ? 'switched' : 'failed', 'switch_note' => $note, 'switched_at' => $ok ? now() : $import->switched_at])->save();
+            Activity::system($import->workspace_id, $ok ? 'import.switched' : 'import.switch_failed', $import->label, $import->machine, ['note' => $ok ? end($output) : null]);
+        } elseif ($import->switch_state === 'reverting') {
+            $import->forceFill(['switch_state' => $ok ? 'reverted' : 'failed', 'switch_note' => $note, 'switched_at' => $ok ? null : $import->switched_at])->save();
+        }
+    }
+
+    /**
+     * Every moved app with a domain to switch, and what joins it to Dokploy's
+     * network when it isn't on it yet. Apps with basic auth in Dokploy stay
+     * on Dokploy: switching them would serve them without it.
+     *
+     * @return list<array{item: ImportItem, domains: list<array{host: string, path: string, port: int, https: bool}>, alias: string, joined: bool, rejoin: array<string, mixed>}>
+     */
+    public function targets(Import $import, Machine $machine): array
+    {
+        $services = self::services($import->snapshot ?? []);
+        $targets = [];
+        foreach ($import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get() as $item) {
+            $service = $services[$item->key] ?? null;
+            if ($service === null || ! in_array($service['kind'], ['application', 'compose'], true) || $service['domains'] === [] || $service['security'] > 0) {
+                continue;
+            }
+            $deploy = Placement::latestDeploy($machine, (string) $item->service);
+            $spec = is_array($deploy?->command['job'] ?? null) ? $deploy->command['job'] : null;
+            if ($spec === null) {
+                continue;
+            }
+            $target = $service['kind'] === 'compose'
+                ? $this->composeTarget($item, $service, $spec)
+                : $this->appTarget($item, $service, $spec);
+            if ($target !== null) {
+                $targets[] = $target;
+            }
+        }
+
+        return $targets;
+    }
+
+    /**
+     * @param  Service  $service
+     * @param  array<string, mixed>  $spec
+     * @return array{item: ImportItem, domains: list<array{host: string, path: string, port: int, https: bool}>, alias: string, joined: bool, rejoin: array<string, mixed>}|null
+     */
+    private function appTarget(ImportItem $item, array $service, array $spec): ?array
+    {
+        $port = is_int($spec['port'] ?? null) ? $spec['port'] : null;
+        $domains = [];
+        foreach ($service['domains'] as $domain) {
+            $at = $domain['port'] ?? $port;
+            if (is_int($at)) {
+                $domains[] = ['host' => $domain['host'], 'path' => $domain['path'], 'port' => $at, 'https' => $domain['https']];
+            }
+        }
+        if ($domains === []) {
+            return null;
+        }
+
+        return [
+            'item' => $item,
+            'domains' => $domains,
+            // The daemon names an app on its network after the app.
+            'alias' => (string) $item->service,
+            'joined' => ($spec['network'] ?? null) === self::NETWORK,
+            'rejoin' => [...$spec, 'network' => self::NETWORK],
+        ];
+    }
+
+    /**
+     * A Compose app's services with domains join Dokploy's network too, as
+     * `serveros-<app>-<service>`, next to their own.
+     *
+     * @param  Service  $service
+     * @param  array<string, mixed>  $spec
+     * @return array{item: ImportItem, domains: list<array{host: string, path: string, port: int, https: bool}>, alias: string, joined: bool, rejoin: array<string, mixed>}|null
+     */
+    private function composeTarget(ImportItem $item, array $service, array $spec): ?array
+    {
+        $file = $spec['files']['compose.yaml'] ?? null;
+        $web = null;
+        foreach ($service['domains'] as $domain) {
+            if (is_string($domain['service']) && is_int($domain['port'])) {
+                $web = $domain['service'];
+                break;
+            }
+        }
+        if (! is_string($file) || $web === null) {
+            return null;
+        }
+        try {
+            $compose = Yaml::parse($file);
+        } catch (ParseException) {
+            return null;
+        }
+        if (! is_array($compose) || ! is_array($compose['services'][$web] ?? null)) {
+            return null;
+        }
+        $alias = "serveros-{$item->service}-{$web}";
+        $domains = [];
+        foreach ($service['domains'] as $domain) {
+            if ($domain['service'] === $web && is_int($domain['port'])) {
+                $domains[] = ['host' => $domain['host'], 'path' => $domain['path'], 'port' => $domain['port'], 'https' => $domain['https']];
+            }
+        }
+        $networks = $compose['services'][$web]['networks'] ?? null;
+        $joined = is_array($networks) && array_key_exists(self::NETWORK, $networks);
+        if (! $joined) {
+            $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
+            $compose['services'][$web]['networks'] = [...$own, self::NETWORK => ['aliases' => [$alias]]];
+            $compose['networks'] = [...(is_array($compose['networks'] ?? null) ? $compose['networks'] : []), self::NETWORK => ['external' => true]];
+        }
+        $rejoined = Yaml::dump($compose, 8, 2, Yaml::DUMP_NULL_AS_TILDE);
+
+        return [
+            'item' => $item,
+            'domains' => $domains,
+            'alias' => $alias,
+            'joined' => $joined,
+            'rejoin' => [...$spec, 'files' => ['compose.yaml' => $rejoined], 'commit' => sha1("dokploy-compose\n".$rejoined)],
+        ];
+    }
+
+    /** Writes the routes once every app is on Dokploy's network, adopting Traefik first when it has to. */
+    private function route(Import $import, User $user, bool $adopted = false): void
+    {
+        $machine = $this->machine($import);
+        $traefik = self::traefik($machine);
+        if ($traefik === null) {
+            $import->forceFill(['switch_state' => 'failed', 'switch_note' => __('Dokploy’s Traefik isn’t running on :machine, so there’s nothing to switch through.', ['machine' => $machine->name])])->save();
+
+            return;
+        }
+        if (! $adopted && ($traefik['details']['managed'] ?? null) !== 'true') {
+            try {
+                $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key']);
+            } catch (RuntimeException $e) {
+                $import->forceFill(['switch_state' => 'failed', 'switch_note' => $e->getMessage()])->save();
+
+                return;
+            }
+            $import->forceFill(['switch_state' => 'adopting', 'switch_job_id' => $job->id])->save();
+            $this->settle($job);
+
+            return;
+        }
+
+        $targets = $this->targets($import, $machine);
+        $this->exec($import, $user, $machine, 'switching', self::switchCommand(), [
+            'FILE' => self::file($import),
+            'ROUTES' => self::routes($import, $targets),
+            'CHECKS' => implode(' ', array_merge(...array_map(fn (array $t) => array_map(
+                fn (array $d) => implode(',', [$d['host'], $d['https'] ? 'https' : 'http', $d['path']]),
+                $t['domains'],
+            ), $targets))),
+        ]);
+    }
+
+    /**
+     * Runs a script in Dokploy's Traefik container.
+     *
+     * @param  array<string, string>  $env
+     */
+    private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env): void
+    {
+        $traefik = self::traefik($machine);
+        if ($traefik === null) {
+            throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine. Start it in Dokploy, and it serves every domain without ServerOS’s routes.', ['machine' => $machine->name]));
+        }
+        $job = $this->queue->queue($machine, $user, 'service_exec', [
+            'type' => 'service_exec',
+            'service' => (string) $traefik['key'],
+            'command' => $command,
+            'timeout_secs' => self::TIMEOUT,
+            'env' => (object) $env,
+        ], (string) $traefik['key'], self::TIMEOUT + 60);
+        $import->forceFill(['switch_state' => $state, 'switch_job_id' => $job->id])->save();
+        $this->settle($job);
+    }
+
+    /** A job the machine finished before the import was linked to it. */
+    private function settle(DaemonJob $job): void
+    {
+        $job->refresh();
+        if (! $job->isActive()) {
+            $this->jobFinished($job);
+        }
+    }
+
+    /**
+     * ServerOS's routes, as a Traefik file: each domain to its app on
+     * Dokploy's network, ahead of Dokploy's own routes, marked as served by
+     * ServerOS so the check can tell.
+     *
+     * @param  list<array{item: ImportItem, domains: list<array{host: string, path: string, port: int, https: bool}>, alias: string, joined: bool, rejoin: array<string, mixed>}>  $targets
+     */
+    public static function routes(Import $import, array $targets): string
+    {
+        $routers = [];
+        $services = [];
+        $n = 0;
+        foreach ($targets as $target) {
+            foreach ($target['domains'] as $domain) {
+                $n++;
+                $name = "serveros-import-{$import->id}-{$n}";
+                $rule = 'Host(`'.$domain['host'].'`)'.($domain['path'] !== '/' ? ' && PathPrefix(`'.$domain['path'].'`)' : '');
+                $services[$name] = ['loadBalancer' => ['servers' => [['url' => "http://{$target['alias']}:{$domain['port']}"]], 'passHostHeader' => true]];
+                if ($domain['https']) {
+                    $routers["{$name}-web"] = ['rule' => $rule, 'entryPoints' => ['web'], 'middlewares' => ['serveros-served', 'redirect-to-https@file'], 'service' => $name, 'priority' => 100000];
+                    $routers["{$name}-websecure"] = ['rule' => $rule, 'entryPoints' => ['websecure'], 'middlewares' => ['serveros-served'], 'service' => $name, 'priority' => 100000, 'tls' => ['certResolver' => 'letsencrypt']];
+                } else {
+                    $routers["{$name}-web"] = ['rule' => $rule, 'entryPoints' => ['web'], 'middlewares' => ['serveros-served'], 'service' => $name, 'priority' => 100000];
+                }
+            }
+        }
+
+        return Yaml::dump(['http' => [
+            'middlewares' => ['serveros-served' => ['headers' => ['customResponseHeaders' => ['X-Served-By' => 'serveros']]]],
+            'routers' => $routers,
+            'services' => $services,
+        ]], 8, 2);
+    }
+
+    /**
+     * Writes the routes, then asks Traefik for each domain until ServerOS
+     * answers it; when one doesn't, the file goes again and Dokploy serves
+     * them all as before.
+     */
+    public static function switchCommand(): string
+    {
+        return implode("\n", [
+            'set -e',
+            'umask 022',
+            'printf \'%s\n\' "$ROUTES" > "$FILE.tmp"',
+            'mv "$FILE.tmp" "$FILE"',
+            'failed=0; done=0',
+            'for c in $CHECKS; do',
+            '  h=${c%%,*}; rest=${c#*,}; s=${rest%%,*}; p=${rest#*,}',
+            '  ok=0; i=0',
+            '  while [ $i -lt 15 ]; do',
+            '    if wget -q -S -O /dev/null --no-check-certificate --header "Host: $h" "$s://127.0.0.1$p" 2>&1 | grep -qi "x-served-by: serveros"; then ok=1; break; fi',
+            '    i=$((i + 1)); sleep 1',
+            '  done',
+            '  if [ $ok = 1 ]; then echo "$h answers from ServerOS."; done=$((done + 1)); else echo "$h didn’t answer from ServerOS."; failed=1; fi',
+            'done',
+            'if [ $failed = 1 ]; then rm -f "$FILE"; echo "Switched back: Dokploy serves every domain again."; exit 4; fi',
+            'if [ $done = 1 ]; then echo "Switched 1 domain to ServerOS."; else echo "Switched $done domains to ServerOS."; fi',
+        ]);
+    }
+
+    public static function revertCommand(): string
+    {
+        return implode("\n", ['set -e', 'rm -f "$FILE"', 'echo "Dokploy serves every domain again."']);
+    }
+
+    private static function file(Import $import): string
+    {
+        return self::ROUTES_DIR."/serveros-import-{$import->id}.yml";
+    }
+
+    private function machine(Import $import): Machine
+    {
+        $machine = $import->machine;
+        if ($machine === null) {
+            throw new RuntimeException(__('Choose the machine to move it to first.'));
+        }
+        if (! DaemonJobQueue::canExecEnv($machine) || ! DaemonJobQueue::canDeployBuild($machine)) {
+            throw new RuntimeException(__(':machine’s daemon is too old to switch domains. It updates itself, or run “sudo serverosd update” on the machine.', ['machine' => $machine->name]));
+        }
+
+        return $machine;
+    }
+
+    /**
+     * Dokploy's Traefik, as the machine reported it.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function traefik(Machine $machine): ?array
+    {
+        foreach ((array) ($machine->inventory['services'] ?? []) as $found) {
+            if (is_array($found) && str_starts_with((string) ($found['key'] ?? ''), 'docker:')
+                && ltrim((string) ($found['name'] ?? ''), '/') === 'dokploy-traefik' && ($found['status'] ?? 'running') === 'running') {
+                return $found;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $snapshot
+     * @return array<string, Service>
+     */
+    private static function services(array $snapshot): array
+    {
+        $services = [];
+        foreach ((array) ($snapshot['projects'] ?? []) as $project) {
+            foreach ((array) ($project['environments'] ?? []) as $environment) {
+                foreach ((array) ($environment['services'] ?? []) as $service) {
+                    $services["{$service['kind']}:{$service['id']}"] = $service;
+                }
+            }
+        }
+
+        return $services;
+    }
+}

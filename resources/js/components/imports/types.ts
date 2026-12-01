@@ -9,6 +9,18 @@ export type ImportSummary = {
     version: string | null;
     machine: number | null;
     readAt: string | null;
+    switch: {
+        state:
+            | 'preparing'
+            | 'adopting'
+            | 'switching'
+            | 'switched'
+            | 'failed'
+            | 'reverting'
+            | 'reverted';
+        note: string | null;
+        at: string | null;
+    } | null;
     createdAt: string | null;
 };
 
