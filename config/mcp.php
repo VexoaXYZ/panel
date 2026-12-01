@@ -11,6 +11,7 @@ return [
         Tools\ServiceTools::class,
         Tools\DeployTools::class,
         Tools\ProjectTools::class,
+        Tools\ImportTools::class,
         Tools\MonitorTools::class,
         Tools\StatusPageTools::class,
         Tools\WorkflowTools::class,

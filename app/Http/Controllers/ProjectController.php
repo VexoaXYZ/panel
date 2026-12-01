@@ -17,6 +17,8 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\DeployRequest;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Imports\Dokploy\DokployInstalls;
+use App\Support\Imports\Imports;
 use App\Support\Projects\AppSettings;
 use App\Support\Projects\Connections;
 use App\Support\Projects\Environments;
@@ -78,6 +80,7 @@ class ProjectController extends Controller
                 ];
             })->values(),
             'tags' => Tags::forPage($workspace),
+            'importSetup' => Inertia::optional(fn () => Gate::allows('manageSettings', $workspace) ? self::importSetup($workspace) : null),
             ...SavedViews::props($request, $workspace, 'projects'),
         ]);
     }
@@ -527,6 +530,24 @@ class ProjectController extends Controller
         Activity::record($workspace, 'project.previews', $project->name, meta: ['enabled' => (bool) $data['enabled'], 'repo' => $data['repo'] ?? null]);
 
         return back();
+    }
+
+    /**
+     * What the Dokploy import dialog offers: the machines to move to (those
+     * running Dokploy first in mind), and the imports to go back to.
+     *
+     * @return array{machines: list<array{id: int, name: string, dokploy: bool}>, imports: list<array<string, mixed>>}
+     */
+    private static function importSetup(Workspace $workspace): array
+    {
+        $dokploy = DokployInstalls::machines($workspace);
+
+        return [
+            'machines' => array_values($workspace->machines()->orderBy('name')->get(['id', 'name'])
+                ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name, 'dokploy' => in_array($machine->id, $dokploy, true)])
+                ->all()),
+            'imports' => Imports::recent($workspace),
+        ];
     }
 
     private function owned(Workspace $workspace, Project $project): void

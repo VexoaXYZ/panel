@@ -1,0 +1,116 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Activity;
+use App\Models\Import;
+use App\Models\Machine;
+use App\Models\Workspace;
+use App\Support\Audit\Audited;
+use App\Support\Imports\Dokploy\DokployApi;
+use App\Support\Imports\Dokploy\DokployBundle;
+use App\Support\Imports\Imports;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Inertia\Inertia;
+use Inertia\Response;
+
+/**
+ * Moving another platform's projects into ServerOS, starting with reading
+ * them: a Dokploy install through its API, or a project it exported. For
+ * now an import shows what would move and changes nothing on any machine.
+ * Reading takes a workspace admin, since it brings in every app's secrets.
+ */
+class ImportController extends Controller
+{
+    #[Audited]
+    public function store(Request $request, Workspace $workspace): RedirectResponse
+    {
+        Gate::authorize('manageSettings', $workspace);
+        $data = $request->validate([
+            'source' => ['required', Rule::in(['api', 'file'])],
+            'url' => ['required_if:source,api', 'nullable', 'string', 'max:500'],
+            'api_key' => ['required_if:source,api', 'nullable', 'string', 'max:500'],
+            'file' => ['required_if:source,file', 'nullable', 'file', 'max:'.DokployBundle::MAX_UPLOAD_KB],
+            'passphrase' => ['required_if:source,file', 'nullable', 'string', 'min:12', 'max:500'],
+            'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
+        ], [
+            'passphrase.min' => __('Dokploy’s export passphrases are at least 12 characters.'),
+        ]);
+
+        if ($data['source'] === 'api') {
+            $url = DokployApi::normalise((string) $data['url']);
+            if ($url === null) {
+                throw ValidationException::withMessages(['url' => __('Enter the address you open Dokploy at, like https://dokploy.example.com.')]);
+            }
+            $credentials = ['url' => $url, 'key' => trim((string) $data['api_key'])];
+            $label = $url;
+        } else {
+            /** @var UploadedFile $file */
+            $file = $data['file'];
+            $contents = (string) file_get_contents($file->getRealPath());
+            if (! DokployBundle::looksLikeOne($contents)) {
+                throw ValidationException::withMessages(['file' => __('That isn’t a Dokploy export. In Dokploy, open the project and choose Export to get a .dokploy file.')]);
+            }
+            $credentials = ['bundle' => $contents, 'passphrase' => (string) $data['passphrase']];
+            $label = $file->getClientOriginalName();
+        }
+
+        $machine = isset($data['machine']) ? $workspace->machines()->whereKey($data['machine'])->first() : null;
+        $import = Imports::start($workspace, $request->user(), $machine, $data['source'], $label, $credentials);
+        Activity::record($workspace, 'import.create', $import->label, meta: ['platform' => 'dokploy', 'source' => $import->source]);
+
+        return to_route('workspace.imports.show', [$workspace, $import]);
+    }
+
+    public function show(Workspace $workspace, Import $import): Response
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+
+        return Inertia::render('workspace/ImportShow', [
+            'workspace' => $workspace->toPageProps(),
+            'summary' => Imports::present($import),
+            'preview' => fn () => Imports::preview($import),
+            'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
+                ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
+        ]);
+    }
+
+    #[Audited]
+    public function update(Request $request, Workspace $workspace, Import $import): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $data = $request->validate([
+            'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
+        ]);
+
+        $import->forceFill(['machine_id' => $data['machine'] ?? null])->save();
+        $import->load('machine');
+        Activity::record($workspace, 'import.update', $import->label, meta: ['machine' => $import->machine?->name]);
+
+        return back();
+    }
+
+    #[Audited]
+    public function destroy(Workspace $workspace, Import $import): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+
+        $import->delete();
+        Activity::record($workspace, 'import.delete', $import->label);
+
+        return to_route('workspace.projects.index', $workspace);
+    }
+
+    private function owned(Workspace $workspace, Import $import): void
+    {
+        abort_unless($import->workspace_id === $workspace->id, 404);
+    }
+}

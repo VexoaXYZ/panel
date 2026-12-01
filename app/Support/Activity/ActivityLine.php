@@ -234,6 +234,9 @@ final class ActivityLine
             'machine_policy.update' => $set('changed the machine policy', isset($meta['machines']) ? $t((int) $meta['machines'] === 1 ? '1 machine follows it' : ':count machines follow it', ['count' => (string) $meta['machines']]) : null),
             'machine_policy.default' => $set('made the default machine policy'),
             'machine_policy.reorder' => $set('changed which machine policy comes first'),
+            'import.create' => $set(($meta['source'] ?? null) === 'file' ? 'started an import from the Dokploy export' : 'started an import from Dokploy at'),
+            'import.update' => $set('chose the machine for the import from', isset($meta['machine']) ? $t('(:name)', ['name' => $meta['machine']]) : null),
+            'import.delete' => $set('discarded the import from', null, 'warn'),
             'tag.create' => $set('created the tag'),
             'tag.update' => isset($meta['from'])
                 ? $set('renamed a tag to', $t('(was :name)', ['name' => $meta['from']]))

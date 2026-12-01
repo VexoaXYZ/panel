@@ -1,0 +1,265 @@
+<?php
+
+namespace App\Support\Imports\Dokploy;
+
+use App\Models\GitHubInstallation;
+use App\Models\Machine;
+use App\Models\Workspace;
+use App\Support\Integrations\GitLab\GitLabRepositories;
+use App\Support\Projects\Placement;
+
+/**
+ * What an import would do with each Dokploy service: the ServerOS app it
+ * becomes, and whether it's ready to move, needs something first (a git
+ * connection, a server joined, a domain freed), or can't move yet. It reads
+ * the snapshot and the workspace and changes nothing.
+ *
+ * @phpstan-import-type Snapshot from DokploySnapshot
+ * @phpstan-import-type Service from DokploySnapshot
+ *
+ * @phpstan-type Note array{tone: string, text: string}
+ * @phpstan-type Row array{key: string, project: string, environment: string, name: string, kind: string, type: string, from: string|null, target: string, state: string, notes: list<Note>, domains: list<string>, server: string|null}
+ */
+final class DokployPreview
+{
+    public const READY = 'ready';
+
+    public const INPUT = 'input';
+
+    public const SKIP = 'skip';
+
+    private const DATABASES = ['postgres' => 'PostgreSQL', 'mysql' => 'MySQL', 'mariadb' => 'MariaDB', 'mongo' => 'MongoDB', 'redis' => 'Redis', 'libsql' => 'LibSQL'];
+
+    private const BUILDERS = ['nixpacks' => 'Nixpacks', 'heroku_buildpacks' => 'Heroku buildpacks', 'paketo_buildpacks' => 'Paketo buildpacks', 'static' => 'a static build'];
+
+    /** @var list<string> */
+    private array $names;
+
+    /** @var array<string, string> domain => the app on the machine that serves it */
+    private array $domains;
+
+    /** @var list<string> */
+    private array $githubAccounts;
+
+    private bool $gitlab;
+
+    /** @var array<string, Machine> Dokploy server id => the workspace machine at its address */
+    private array $joined = [];
+
+    /** @var array<string, string> */
+    private array $serverNames = [];
+
+    /** @param  Snapshot  $snapshot */
+    public function __construct(private readonly array $snapshot, Workspace $workspace, private readonly ?Machine $machine)
+    {
+        $this->names = $machine === null ? [] : Placement::taken($machine)['services'];
+        $this->domains = $machine === null ? [] : array_column(Placement::domains($machine), 'app', 'domain');
+        $this->githubAccounts = array_values($workspace->githubInstallations()->get()
+            ->map(fn (GitHubInstallation $i) => strtolower($i->account_login))->all());
+        $this->gitlab = $workspace->integrations()->where('provider', GitLabRepositories::PROVIDER)->exists();
+        $machines = $workspace->machines()->get(['id', 'name', 'ip_address']);
+        foreach ($snapshot['servers'] as $server) {
+            $this->serverNames[$server['id']] = $server['name'];
+            $match = $server['ip'] === null ? null : $machines->first(fn (Machine $m) => $m->ip_address === $server['ip']);
+            if ($match !== null) {
+                $this->joined[$server['id']] = $match;
+            }
+        }
+    }
+
+    /**
+     * @return array{rows: list<Row>, counts: array{ready: int, input: int, skip: int}, projects: int, domains: int, databases: int, warnings: list<string>}
+     */
+    public function build(): array
+    {
+        $rows = [];
+        foreach ($this->snapshot['projects'] as $project) {
+            foreach ($project['environments'] as $environment) {
+                foreach ($environment['services'] as $service) {
+                    $rows[] = $this->row($project['name'], $environment['name'], $service);
+                }
+            }
+        }
+        $count = fn (string $state) => count(array_filter($rows, fn (array $row) => $row['state'] === $state));
+        $counts = ['ready' => $count(self::READY), 'input' => $count(self::INPUT), 'skip' => $count(self::SKIP)];
+
+        return [
+            'rows' => $rows,
+            'counts' => $counts,
+            'projects' => count($this->snapshot['projects']),
+            'domains' => array_sum(array_map(fn (array $row) => count($row['domains']), $rows)),
+            'databases' => count(array_filter($rows, fn (array $row) => isset(self::DATABASES[$row['kind']]))),
+            'warnings' => $this->snapshot['warnings'],
+        ];
+    }
+
+    /**
+     * @param  Service  $service
+     * @return Row
+     */
+    private function row(string $project, string $environment, array $service): array
+    {
+        $kind = $service['kind'];
+        $blocked = [];
+        $needs = [];
+        $notes = [];
+
+        if ($service['server'] !== null && ! isset($this->joined[$service['server']])) {
+            $needs[] = $this->t('Runs on the Dokploy server :name. Join it to ServerOS first.', ['name' => $this->serverNames[$service['server']] ?? $service['server']]);
+        }
+
+        if ($kind === 'application' || $kind === 'compose') {
+            $git = match ($service['source']) {
+                'github' => $this->hasGitHub($service['repo']) ? null : [self::INPUT, $this->t('Connect GitHub for :owner so ServerOS can build it.', ['owner' => strtok((string) $service['repo'], '/') ?: 'this repository'])],
+                'gitlab' => $this->gitlab ? null : [self::INPUT, $this->t('Connect GitLab so ServerOS can build it.')],
+                'gitea' => [self::SKIP, $this->t('Apps from Gitea can’t be imported yet.')],
+                'bitbucket' => [self::SKIP, $this->t('Apps from Bitbucket can’t be imported yet.')],
+                'git' => [self::INPUT, $this->t('Add a ServerOS deploy key to :repo.', ['repo' => $service['repo'] ?? 'its repository'])],
+                'drop' => [self::INPUT, $this->t('It was deployed from an uploaded file. Upload its code again.')],
+                default => null,
+            };
+            if ($git !== null && $git[0] === self::SKIP) {
+                $blocked[] = $git[1];
+            } elseif ($git !== null) {
+                $needs[] = $git[1];
+            }
+            if ($service['registry']) {
+                $needs[] = $this->t('Sign in to its image registry again in ServerOS.');
+            }
+        }
+        if ($kind === 'application' && $service['build'] !== null && isset(self::BUILDERS[$service['build']])) {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Builds with Railpack instead of :builder.', ['builder' => self::BUILDERS[$service['build']]])];
+        }
+        if ($kind === 'compose' && $service['composeType'] === 'stack') {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('A Swarm stack: it runs as Compose, without its deploy: settings.')];
+        }
+        if ($kind === 'libsql') {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Runs from its image, since ServerOS has no LibSQL template.')];
+        }
+        if ($service['replicas'] > 1) {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Runs as one container instead of :count replicas.', ['count' => (string) $service['replicas']])];
+        }
+        foreach ($service['mounts'] as $mount) {
+            if ($mount['type'] === 'bind') {
+                $notes[] = ['tone' => 'info', 'text' => $this->t('Keeps its bind mount of :from at :to.', ['from' => (string) $mount['hostPath'], 'to' => $mount['mountPath']])];
+            } elseif ($mount['type'] === 'file') {
+                $notes[] = ['tone' => 'info', 'text' => $this->t('Keeps its file at :path.', ['path' => $mount['mountPath']])];
+            }
+        }
+        $published = array_map(fn (array $p) => $p['published'], $service['ports']);
+        if ($service['externalPort'] !== null) {
+            $published[] = $service['externalPort'];
+        }
+        if ($published !== []) {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Its open port :ports isn’t opened on ServerOS. Apps in the project still reach it.', ['ports' => implode(', ', $published)])];
+        }
+        if ($service['redirects'] > 0 || $service['security'] > 0) {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Set up its redirects and basic auth again after it moves.')];
+        }
+        if ($service['previews']) {
+            $notes[] = ['tone' => 'info', 'text' => $this->t('Preview deployments become this project’s previews.')];
+        }
+
+        $hosts = array_values(array_unique(array_map(fn (array $d) => $d['host'], $service['domains'])));
+        foreach ($hosts as $host) {
+            if (isset($this->domains[$host])) {
+                $needs[] = $this->t(':domain is already served by :app on this machine.', ['domain' => $host, 'app' => $this->domains[$host]]);
+            }
+        }
+
+        $target = $this->target($service['name'], $service['appName']);
+        if ($target !== self::slug($service['name'], $service['appName'])) {
+            $notes[] = ['tone' => 'info', 'text' => $this->t('Named :name, since that name is taken.', ['name' => $target])];
+        }
+
+        $state = $blocked !== [] ? self::SKIP : ($needs !== [] ? self::INPUT : self::READY);
+
+        return [
+            'key' => "{$kind}:{$service['id']}",
+            'project' => $project,
+            'environment' => $environment,
+            'name' => $service['name'],
+            'kind' => $kind,
+            'type' => self::DATABASES[$kind] ?? ($kind === 'compose' ? 'Compose' : 'App'),
+            'from' => $this->from($service),
+            'target' => $target,
+            'state' => $state,
+            'notes' => [
+                ...array_map(fn (string $text) => ['tone' => 'bad', 'text' => $text], $blocked),
+                ...array_map(fn (string $text) => ['tone' => 'input', 'text' => $text], $needs),
+                ...$notes,
+            ],
+            'domains' => $hosts,
+            'server' => $service['server'] === null ? null : ($this->joined[$service['server']]->name ?? $this->serverNames[$service['server']] ?? null),
+        ];
+    }
+
+    /**
+     * Where a service comes from, in a few words: a repository and branch, or
+     * an image.
+     *
+     * @param  Service  $service
+     */
+    private function from(array $service): ?string
+    {
+        if ($service['repo'] !== null) {
+            return $service['branch'] === null ? $service['repo'] : "{$service['repo']} @ {$service['branch']}";
+        }
+        if ($service['image'] !== null) {
+            return $service['image'];
+        }
+
+        return match ($service['source']) {
+            'raw' => $this->t('Compose file in Dokploy'),
+            'drop' => $this->t('Uploaded code'),
+            default => null,
+        };
+    }
+
+    private function hasGitHub(?string $repo): bool
+    {
+        $owner = strtolower((string) strtok((string) $repo, '/'));
+
+        return $owner !== '' && in_array($owner, $this->githubAccounts, true);
+    }
+
+    /**
+     * The app name it takes on ServerOS: its Dokploy name, made one ServerOS
+     * accepts, with a number on the end when the machine or this import
+     * already has it.
+     */
+    private function target(string $name, string $appName): string
+    {
+        $base = self::slug($name, $appName);
+        $target = $base;
+        for ($n = 2; in_array($target, $this->names, true); $n++) {
+            $suffix = "-{$n}";
+            $target = substr($base, 0, 63 - strlen($suffix)).$suffix;
+        }
+        $this->names[] = $target;
+
+        return $target;
+    }
+
+    private static function slug(string $name, string $fallback): string
+    {
+        foreach ([$name, $fallback] as $candidate) {
+            $slug = trim((string) preg_replace('/[^a-z0-9]+/', '-', strtolower($candidate)), '-');
+            if ($slug !== '') {
+                if (! preg_match('/^[a-z]/', $slug)) {
+                    $slug = "app-{$slug}";
+                }
+
+                return rtrim(substr($slug, 0, 63), '-');
+            }
+        }
+
+        return 'app';
+    }
+
+    /** @param  array<string, string>  $replace */
+    private function t(string $text, array $replace = []): string
+    {
+        return is_string($line = __($text, $replace)) ? $line : $text;
+    }
+}
