@@ -549,12 +549,14 @@ final class DokploySwitch
             'failed=0; done=0',
             'for c in $CHECKS; do',
             '  h=${c%%,*}; rest=${c#*,}; s=${rest%%,*}; p=${rest#*,}',
-            '  ok=0; i=0',
-            '  while [ $i -lt 15 ]; do',
+            // Each domain gets 15 seconds, and each try 5 of them: an app that takes the connection and never answers can't hold the rest up.
+            '  ok=0; end=$(($(date +%s) + 15))',
+            '  while :; do',
             // Traefik marks its own 502 when the app doesn't answer, so the status counts too.
-            '    out=$(wget -q -S -O /dev/null --no-check-certificate --header "Host: $h" "$s://127.0.0.1$p" 2>&1 || true)',
+            '    out=$(wget -q -S -T 5 -O /dev/null --no-check-certificate --header "Host: $h" "$s://127.0.0.1$p" 2>&1 || true)',
             '    if printf \'%s\\n\' "$out" | grep -qi "x-served-by: serveros" && ! printf \'%s\\n\' "$out" | grep -qE "HTTP/[0-9.]+ 50[234]"; then ok=1; break; fi',
-            '    i=$((i + 1)); sleep 1',
+            '    [ "$(date +%s)" -lt "$end" ] || break',
+            '    sleep 1',
             '  done',
             '  if [ $ok = 1 ]; then echo "$h answers from ServerOS."; done=$((done + 1)); else echo "$h didn’t answer from ServerOS."; failed=1; fi',
             'done',

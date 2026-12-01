@@ -554,6 +554,27 @@ test('a domain Traefik answers with a 502 of its own doesn’t count as switched
     exec('rm -rf '.escapeshellarg($dir));
 });
 
+test('a domain whose app never answers gives up in time', function () {
+    $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    // The app takes the connection and says nothing: wget waits for its read timeout, here a second for each of the 5 it's given.
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\necho \"$*\" >> {$dir}/calls\ncase \" $* \" in *' -T 5 '*) sleep 1; exit 1;; esac\nsleep 600\n");
+    chmod("{$dir}/bin/wget", 0755);
+    file_put_contents("{$dir}/switch.sh", DokploySwitch::switchCommand());
+
+    $env = 'PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' FILE='.escapeshellarg("{$dir}/routes.yml").' ROUTES=routes CHECKS='.escapeshellarg('slow.example.com,http,/');
+    $started = microtime(true);
+    exec("timeout 60 env {$env} sh ".escapeshellarg("{$dir}/switch.sh").' 2>&1', $out, $code);
+    $took = microtime(true) - $started;
+
+    // 15 seconds for the domain, and one more try that started inside them.
+    expect($code)->toBe(4)
+        ->and($took)->toBeLessThan(25)
+        ->and(implode("\n", $out))->toContain('slow.example.com didn’t answer from ServerOS.')
+        ->and(file_exists("{$dir}/routes.yml"))->toBeFalse();
+    exec('rm -rf '.escapeshellarg($dir));
+});
+
 test('the switch scripts are valid shell and put everything back when a domain fails', function () {
     foreach ([DokploySwitch::switchCommand(), DokploySwitch::revertCommand()] as $script) {
         $file = tempnam(sys_get_temp_dir(), 'switch');
