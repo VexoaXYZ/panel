@@ -222,12 +222,13 @@ final class DokployPreview
     }
 
     /**
-     * A repository address without a username or token in it, which a git
-     * URL like https://user:token@host/repo.git carries.
+     * A repository address without the credentials a git URL can carry:
+     * a user and token (https://user:token@host/repo.git), or a query or
+     * fragment (?token=…).
      */
     private static function bare(?string $repo): ?string
     {
-        return $repo === null ? null : (string) preg_replace('#^([a-z][a-z0-9+.-]*://)[^/@]*@#i', '$1', $repo);
+        return $repo === null ? null : (string) preg_replace(['#^([a-z][a-z0-9+.-]*://)[^/@]*@#i', '#[?\#].*$#'], ['$1', ''], $repo);
     }
 
     private function hasGitHub(?string $repo): bool

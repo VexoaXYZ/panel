@@ -322,6 +322,13 @@ test('a git address keeps its credentials out of the preview, and a cut-off impo
         ->and($preview['rows'][0]['state'])->toBe('ready')
         ->and($preview['rows'][0]['notes'][0])->toBe(['tone' => 'warn', 'text' => 'If https://git.example.com/acme/api.git is private, add a ServerOS deploy key to it.'])
         ->and((string) json_encode($preview))->not->toContain('ghp_SeCrEtToKeN');
+
+    $query = DokploySnapshot::make([['project' => ['projectId' => 'p', 'name' => 'Q'], 'environments' => [['environmentId' => 'env', 'name' => 'production']], 'services' => [
+        ['kind' => 'application', 'applicationId' => 'app_q', 'environmentId' => 'env', 'name' => 'Api', 'appName' => 'api-x3', 'sourceType' => 'git', 'buildType' => 'dockerfile', 'customGitUrl' => 'https://git.example.com/acme/api.git?private_token=glpat-QueryToken#frag'],
+    ]]]);
+    $row = (new DokployPreview($query, $workspace, null))->build()['rows'][0];
+    expect($row['from'])->toBe('https://git.example.com/acme/api.git')
+        ->and((string) json_encode($row))->not->toContain('glpat-QueryToken');
 });
 
 test('only workspace admins can import, and only in their own workspace', function () {
