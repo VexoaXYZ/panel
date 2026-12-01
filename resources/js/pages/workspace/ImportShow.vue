@@ -70,9 +70,24 @@ const switching = computed(
         SWITCHING.includes(props.summary.switch?.state ?? '') &&
         !switchStuck.value,
 );
+const HANDING = ['checking', 'freeing', 'routing', 'restoring'];
+// A handoff stuck partway can be handed back or started again.
+const handoffStuck = computed(() => !!props.summary.handoff?.stale);
+const handingOff = computed(
+    () =>
+        HANDING.includes(props.summary.handoff?.state ?? '') &&
+        !handoffStuck.value,
+);
+// ServerOS's proxy has the ports (or may, after a hand back that didn't finish).
+const handedOver = computed(
+    () =>
+        props.summary.handoff?.state === 'handed' ||
+        !!props.summary.handoff?.at,
+);
 const moving = computed(
     () =>
         switching.value ||
+        handingOff.value ||
         Object.values(moves.value).some(
             (move) =>
                 move.state === 'deploying' ||
@@ -102,6 +117,30 @@ const switchLook: Record<string, { label: string; tone: string }> = {
     reverting: { label: 'Switching the domains back', tone: 'text-fg-muted' },
     reverted: {
         label: 'Dokploy serves the domains again',
+        tone: 'text-fg-muted',
+    },
+};
+const handoffLook: Record<string, { label: string; tone: string }> = {
+    checking: {
+        label: 'Asking Dokploy’s Traefik what it serves',
+        tone: 'text-fg-muted',
+    },
+    freeing: { label: 'Stopping Dokploy’s Traefik', tone: 'text-fg-muted' },
+    routing: {
+        label: 'Putting the domains on ServerOS’s proxy',
+        tone: 'text-fg-muted',
+    },
+    handed: {
+        label: 'ServerOS’s proxy has ports 80 and 443',
+        tone: 'text-status-live',
+    },
+    failed: { label: 'The ports didn’t hand over', tone: 'text-status-down' },
+    restoring: {
+        label: 'Handing the ports back to Dokploy',
+        tone: 'text-fg-muted',
+    },
+    restored: {
+        label: 'Dokploy’s Traefik has the ports again',
         tone: 'text-fg-muted',
     },
 };
@@ -289,6 +328,38 @@ const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
     skipped: { label: 'Starts empty', tone: 'text-fg-muted' },
 };
 
+const confirmingHandoff = ref<'over' | 'back' | null>(null);
+const handoffBusy = ref(false);
+
+function handOver(): void {
+    const back = confirmingHandoff.value === 'back';
+    router.post(
+        onWorkspace(importRoutes.handoff(importArgs.value)).url,
+        { back },
+        {
+            preserveScroll: true,
+            onStart: () => (handoffBusy.value = true),
+            onSuccess: () => {
+                confirmingHandoff.value = null;
+                setTimeout(
+                    () =>
+                        router.reload({
+                            only: ['summary', 'moves', 'switchable'],
+                            onFinish: poll,
+                        }),
+                    1500,
+                );
+            },
+            onError: (errors) =>
+                toast.error(
+                    Object.values(errors)[0] ??
+                        trans('Couldn’t hand the ports over.'),
+                ),
+            onFinish: () => (handoffBusy.value = false),
+        },
+    );
+}
+
 const confirmingSwitch = ref<'switch' | 'back' | null>(null);
 const switchBusy = ref(false);
 
@@ -464,6 +535,35 @@ function discard(): void {
                     {{ summary.switch.note }}
                 </p>
             </div>
+            <div
+                v-if="summary.handoff"
+                class="flex flex-col gap-0.5 pt-1"
+                data-test="handoff-state"
+            >
+                <p
+                    class="text-[13px]/5 font-medium"
+                    :class="handoffLook[summary.handoff.state].tone"
+                >
+                    {{ $t(handoffLook[summary.handoff.state].label) }}
+                </p>
+                <p
+                    v-if="handoffStuck"
+                    class="text-[12.5px]/5 text-status-down"
+                    data-test="handoff-stuck"
+                >
+                    {{
+                        $t(
+                            'It stopped partway. Hand the ports back, or hand them over again.',
+                        )
+                    }}
+                </p>
+                <p
+                    v-if="summary.handoff.note"
+                    class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
+                >
+                    {{ summary.handoff.note }}
+                </p>
+            </div>
         </div>
 
         <div
@@ -555,14 +655,17 @@ function discard(): void {
                         v-if="movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
-                        :disabled="moving || switchedOver || switchStuck"
+                        :disabled="
+                            moving || switchedOver || switchStuck || handedOver
+                        "
                         data-test="copy-data"
                         @click="confirmingCopy = true"
                     />
                     <DashButton
                         v-if="
                             switchable > 0 &&
-                            summary.switch?.state !== 'switched'
+                            summary.switch?.state !== 'switched' &&
+                            !handedOver
                         "
                         icon="globe-fill"
                         :label="$t('Switch domains')"
@@ -573,6 +676,7 @@ function discard(): void {
                     <DashButton
                         v-if="
                             summary.switch &&
+                            !handedOver &&
                             (switchStuck ||
                                 ['switched', 'failed'].includes(
                                     summary.switch.state,
@@ -582,6 +686,25 @@ function discard(): void {
                         :disabled="moving"
                         data-test="switch-back"
                         @click="confirmingSwitch = 'back'"
+                    />
+                    <DashButton
+                        v-if="
+                            summary.switch?.state === 'switched' &&
+                            !handedOver &&
+                            (handoffStuck || !handingOff)
+                        "
+                        icon="globe-fill"
+                        :label="$t('Hand over ports')"
+                        :disabled="moving"
+                        data-test="hand-over"
+                        @click="confirmingHandoff = 'over'"
+                    />
+                    <DashButton
+                        v-if="handedOver || handoffStuck"
+                        :label="$t('Hand back')"
+                        :disabled="moving"
+                        data-test="hand-back"
+                        @click="confirmingHandoff = 'back'"
                     />
                 </div>
             </div>
@@ -851,6 +974,55 @@ function discard(): void {
                         :disabled="switchBusy"
                         data-test="confirm-switch"
                         @click="switchDomains"
+                    />
+                </div>
+            </div>
+        </DialogContent>
+    </Dialog>
+
+    <Dialog
+        :open="confirmingHandoff !== null"
+        @update:open="(open: boolean) => !open && (confirmingHandoff = null)"
+    >
+        <DialogContent
+            class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
+        >
+            <div class="flex flex-col gap-4 p-5">
+                <div class="flex flex-col gap-1">
+                    <DialogTitle class="text-base/6 font-semibold">{{
+                        confirmingHandoff === 'back'
+                            ? $t('Hand the ports back to Dokploy?')
+                            : $t('Hand ports 80 and 443 to ServerOS?')
+                    }}</DialogTitle>
+                    <DialogDescription
+                        class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
+                    >
+                        {{
+                            confirmingHandoff === 'back'
+                                ? $t(
+                                      'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. The domains stay on ServerOS’s apps, through Traefik.',
+                                  )
+                                : $t(
+                                      'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',
+                                  )
+                        }}
+                    </DialogDescription>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <DashButton
+                        :label="$t('Cancel')"
+                        @click="confirmingHandoff = null"
+                    />
+                    <DashButton
+                        variant="primary"
+                        :label="
+                            confirmingHandoff === 'back'
+                                ? $t('Hand back')
+                                : $t('Hand over ports')
+                        "
+                        :disabled="handoffBusy"
+                        data-test="confirm-handoff"
+                        @click="handOver"
                     />
                 </div>
             </div>

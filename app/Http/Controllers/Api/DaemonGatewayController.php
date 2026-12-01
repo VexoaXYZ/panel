@@ -23,6 +23,7 @@ use App\Support\Fixes\FixRunner;
 use App\Support\Health\JobAlerts;
 use App\Support\Images\ImageUpdates;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use App\Support\Integrations\GitLab\GitLabHooks;
@@ -599,6 +600,9 @@ class DaemonGatewayController extends Controller
             if ($job->kind === 'service_exec' || $job->kind === 'adopt') {
                 app(DokployData::class)->jobFinished($job);
                 app(DokploySwitch::class)->jobFinished($job);
+            }
+            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options'], true)) {
+                app(DokployHandoff::class)->jobFinished($job);
             }
             PointCloudflareDomains::afterJob($job);
             app(SentryReleases::class)->jobFinished($job);

@@ -11,6 +11,7 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
@@ -162,6 +163,23 @@ class ImportController extends Controller
             throw ValidationException::withMessages(['import' => $e->getMessage()]);
         }
         Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+
+        return back();
+    }
+
+    #[Audited]
+    public function handoff(Request $request, Workspace $workspace, Import $import, DokployHandoff $handoff): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $back = $request->boolean('back');
+
+        try {
+            $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        Activity::record($workspace, $back ? 'import.handoff_back' : 'import.handoff', $import->label, $import->machine);
 
         return back();
     }

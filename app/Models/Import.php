@@ -37,6 +37,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $switch_job_id the job switching them (or adopting Dokploy's Traefik first)
  * @property string|null $switch_note what the switch said: each domain, or why it stopped
  * @property CarbonImmutable|null $switched_at
+ * @property string|null $handoff_state ports 80 and 443: checking, freeing, routing, handed, failed, restoring or restored
+ * @property string|null $handoff_job_id the job handing them over (or back)
+ * @property string|null $handoff_note what the handoff said, or why it stopped
+ * @property CarbonImmutable|null $handed_at when ServerOS's proxy took the ports, until they're handed back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
@@ -63,6 +67,7 @@ class Import extends Model
             'read_at' => 'datetime',
             'moved_at' => 'datetime',
             'switched_at' => 'datetime',
+            'handed_at' => 'datetime',
         ];
     }
 
