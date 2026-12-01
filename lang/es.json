@@ -7466,5 +7466,7 @@
     "The ports didn’t hand over": "Los puertos no se traspasaron",
     "Handing the ports back to Dokploy": "Devolviendo los puertos a Dokploy",
     "Dokploy’s Traefik has the ports again": "El Traefik de Dokploy vuelve a tener los puertos",
-    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "No se intentó: la app anterior no logró poner en marcha el proxy de ServerOS."
+    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "No se intentó: la app anterior no logró poner en marcha el proxy de ServerOS.",
+    ":name is deploying. Wait for it to finish, then hand the ports over.": "Se está desplegando :name. Espera a que termine y luego traspasa los puertos.",
+    "Another deploy of :name came after the handoff’s, without its domains.": "Otro despliegue de :name llegó después del del traspaso, sin sus dominios."
 }

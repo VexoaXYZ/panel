@@ -7466,5 +7466,7 @@
     "The ports didn’t hand over": "पोर्ट नहीं सौंपे गए",
     "Handing the ports back to Dokploy": "पोर्ट Dokploy को वापस सौंपे जा रहे हैं",
     "Dokploy’s Traefik has the ports again": "Dokploy के Traefik के पास फिर से पोर्ट हैं",
-    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "कोशिश नहीं की गई: इससे पहले वाला ऐप ServerOS का प्रॉक्सी चालू नहीं कर पाया।"
+    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "कोशिश नहीं की गई: इससे पहले वाला ऐप ServerOS का प्रॉक्सी चालू नहीं कर पाया।",
+    ":name is deploying. Wait for it to finish, then hand the ports over.": ":name डिप्लॉय हो रहा है। इसके पूरा होने तक रुकें, फिर पोर्ट सौंपें।",
+    "Another deploy of :name came after the handoff’s, without its domains.": "हैंडऑफ़ के बाद :name का एक और डिप्लॉय आया, उसके डोमेन के बिना।"
 }

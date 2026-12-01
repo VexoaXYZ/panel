@@ -10,6 +10,7 @@ use App\Models\ImportItem;
 use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\SiteSwitches;
 use App\Support\Projects\Placement;
 use RuntimeException;
@@ -232,6 +233,12 @@ final class DokployHandoff
             throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine, so there’s nothing to hand over.', ['machine' => $machine->name]));
         }
         $plan = $this->plan($import, $machine);
+        foreach ($plan['targets'] as $target) {
+            // A deploy of its own, finishing after the handoff's, would put the app back without its domains.
+            if (AppDeploys::busy($machine, (string) $target['item']->service) !== null) {
+                $plan['problems'][] = self::t(':name is deploying. Wait for it to finish, then hand the ports over.', ['name' => $target['name']]);
+            }
+        }
         if ($plan['problems'] !== []) {
             throw new RuntimeException(implode("\n", $plan['problems']));
         }
@@ -309,13 +316,14 @@ final class DokployHandoff
         if ($import->handoff_state === 'freeing' && $job->kind === 'deploy') {
             if (! $ok || $user === null) {
                 // It may have stopped Traefik before it failed: start it again.
-                if ($this->record($import, $job, 'freeing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
+                if ($this->record($import, $job, 'freeing', ['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now()])) {
                     $this->restore($import, $user ?? $import->user, $this->machine($import), __('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]));
                 }
 
                 return;
             }
-            if ($this->record($import, $job, 'freeing', ['handoff_state' => 'routing', 'handoff_job_id' => null])) {
+            // From here Traefik is stopped, so the ports count as handed over until it has them back, however this ends.
+            if ($this->record($import, $job, 'freeing', ['handoff_state' => 'routing', 'handoff_job_id' => null, 'handed_at' => now()])) {
                 $this->route($import, $user);
             }
 
@@ -490,6 +498,18 @@ final class DokployHandoff
         }
         // The first app didn't get the proxy going, so the rest weren't tried.
         $import->items()->where('handoff_state', 'waiting')->update(['handoff_state' => 'failed', 'handoff_note' => self::t('Not tried: the app before it didn’t get ServerOS’s proxy going.')]);
+        $machine = $import->machine;
+        $targets = $machine === null ? collect() : collect($this->plan($import, $machine)['targets'])->keyBy(fn (array $t) => $t['item']->id);
+        foreach ($import->items()->where('handoff_state', 'routed')->get() as $item) {
+            // A deploy started meanwhile, outside the handoff, and finishing after it, decides what the app serves.
+            $latest = $machine === null ? null : Placement::latestDeploy($machine, (string) $item->service);
+            $domains = (array) ($latest?->command['job']['domains'] ?? []);
+            $wanted = $targets[$item->id]['domains'] ?? [];
+            if ($latest !== null && $latest->id !== $item->handoff_job_id && array_diff($wanted, $domains) !== []) {
+                ImportItem::query()->whereKey($item->id)->where('handoff_state', 'routed')
+                    ->update(['handoff_state' => 'failed', 'handoff_note' => self::t('Another deploy of :name came after the handoff’s, without its domains.', ['name' => (string) $item->service])]);
+            }
+        }
         $failed = $import->items()->where('handoff_state', 'failed')->get();
         if ($failed->isEmpty()) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'handed', 'handed_at' => now(), 'handoff_note' => __('ServerOS’s proxy has ports 80 and 443, and serves every domain.')])) {

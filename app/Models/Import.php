@@ -40,7 +40,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $handoff_state ports 80 and 443: checking, freeing, routing, handed, failed, restoring or restored
  * @property string|null $handoff_job_id the job handing them over (or back)
  * @property string|null $handoff_note what the handoff said, or why it stopped
- * @property CarbonImmutable|null $handed_at when ServerOS's proxy took the ports, until they're handed back
+ * @property CarbonImmutable|null $handed_at when Dokploy's Traefik stopped for ServerOS's proxy, until it has the ports back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
