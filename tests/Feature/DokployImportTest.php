@@ -310,12 +310,17 @@ test('a git address keeps its credentials out of the preview, and a cut-off impo
         $services[] = ['kind' => 'redis', 'redisId' => "rd_{$i}", 'environmentId' => 'env', 'name' => "Cache {$i}", 'appName' => "cache-{$i}"];
     }
     $snapshot = DokploySnapshot::make([['project' => ['projectId' => 'p', 'name' => 'Big'], 'environments' => [['environmentId' => 'env', 'name' => 'production']], 'services' => $services]]);
+    $ssh = DokploySnapshot::make([['project' => ['projectId' => 'p', 'name' => 'Ssh'], 'environments' => [['environmentId' => 'env', 'name' => 'production']], 'services' => [
+        ['kind' => 'application', 'applicationId' => 'app_ssh', 'environmentId' => 'env', 'name' => 'Api', 'appName' => 'api-x2', 'sourceType' => 'git', 'customGitUrl' => 'git@git.example.com:acme/api.git', 'buildType' => 'dockerfile'],
+    ]]]);
+    expect((new DokployPreview($ssh, $workspace, null))->build()['rows'][0])->toMatchArray(['state' => 'input', 'notes' => [['tone' => 'input', 'text' => 'Add a ServerOS deploy key to git@git.example.com:acme/api.git.']]]);
 
     $preview = (new DokployPreview($snapshot, $workspace, null))->build();
     expect(DokploySnapshot::count($snapshot))->toBe(DokploySnapshot::MAX_SERVICES)
         ->and($preview['warnings'])->toBe(['ServerOS reads 300 services at most, so 3 more aren’t shown here.'])
         ->and($preview['rows'][0]['from'])->toBe('https://git.example.com/acme/api.git @ main')
-        ->and($preview['rows'][0]['notes'][0]['text'])->toBe('Add a ServerOS deploy key to https://git.example.com/acme/api.git.')
+        ->and($preview['rows'][0]['state'])->toBe('ready')
+        ->and($preview['rows'][0]['notes'][0])->toBe(['tone' => 'warn', 'text' => 'If https://git.example.com/acme/api.git is private, add a ServerOS deploy key to it.'])
         ->and((string) json_encode($preview))->not->toContain('ghp_SeCrEtToKeN');
 });
 

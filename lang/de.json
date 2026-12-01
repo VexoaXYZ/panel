@@ -7292,6 +7292,7 @@
     "Dokploy’s export passphrases are at least 12 characters.": "Export-Passphrasen von Dokploy haben mindestens 12 Zeichen.",
     "Enter the address you open Dokploy at, like https://dokploy.example.com.": "Geben Sie die Adresse ein, unter der Sie Dokploy öffnen, etwa https://dokploy.example.com.",
     "Export file": "Exportdatei",
+    "If :repo is private, add a ServerOS deploy key to it.": "Wenn :repo privat ist, fügen Sie ihm einen ServerOS-Deploy-Key hinzu.",
     "Import from Dokploy": "Aus Dokploy importieren",
     "In Dokploy, go to Settings, Profile, API keys and make one as an owner or admin. ServerOS only reads with it.": "Gehen Sie in Dokploy zu Settings, Profile, API keys und erstellen Sie einen als Owner oder Admin. ServerOS liest damit nur.",
     "In Dokploy, open the project and choose Export. It holds one project, without its data or backups.": "Öffnen Sie in Dokploy das Projekt und wählen Sie Export. Die Datei enthält ein Projekt, ohne Daten und Backups.",

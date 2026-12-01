@@ -7292,6 +7292,7 @@
     "Dokploy’s export passphrases are at least 12 characters.": "Dokploy के export passphrase कम से कम 12 अक्षर के होते हैं।",
     "Enter the address you open Dokploy at, like https://dokploy.example.com.": "वह पता डालें जिस पर आप Dokploy खोलते हैं, जैसे https://dokploy.example.com।",
     "Export file": "Export फ़ाइल",
+    "If :repo is private, add a ServerOS deploy key to it.": "अगर :repo प्राइवेट है, तो उसमें ServerOS की deploy key जोड़ें।",
     "Import from Dokploy": "Dokploy से इम्पोर्ट करें",
     "In Dokploy, go to Settings, Profile, API keys and make one as an owner or admin. ServerOS only reads with it.": "Dokploy में Settings, Profile, API keys पर जाकर owner या admin के रूप में key बनाएँ। ServerOS इससे सिर्फ़ पढ़ता है।",
     "In Dokploy, open the project and choose Export. It holds one project, without its data or backups.": "Dokploy में प्रोजेक्ट खोलकर Export चुनें। इसमें एक प्रोजेक्ट होता है, उसके डेटा या बैकअप के बिना।",

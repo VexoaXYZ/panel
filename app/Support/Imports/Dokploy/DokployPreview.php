@@ -114,14 +114,19 @@ final class DokployPreview
                 'gitlab' => $this->gitlab ? null : [self::INPUT, $this->t('Connect GitLab so ServerOS can build it.')],
                 'gitea' => [self::SKIP, $this->t('Apps from Gitea can’t be imported yet.')],
                 'bitbucket' => [self::SKIP, $this->t('Apps from Bitbucket can’t be imported yet.')],
-                'git' => [self::INPUT, $this->t('Add a ServerOS deploy key to :repo.', ['repo' => self::bare($service['repo']) ?? 'its repository'])],
+                // Over https it may well be public; over SSH it needs a key.
+                'git' => str_starts_with((string) $service['repo'], 'http')
+                    ? ['warn', $this->t('If :repo is private, add a ServerOS deploy key to it.', ['repo' => self::bare($service['repo'])])]
+                    : [self::INPUT, $this->t('Add a ServerOS deploy key to :repo.', ['repo' => self::bare($service['repo']) ?? 'its repository'])],
                 'drop' => [self::INPUT, $this->t('It was deployed from an uploaded file. Upload its code again.')],
                 default => null,
             };
             if ($git !== null && $git[0] === self::SKIP) {
                 $blocked[] = $git[1];
-            } elseif ($git !== null) {
+            } elseif ($git !== null && $git[0] === self::INPUT) {
                 $needs[] = $git[1];
+            } elseif ($git !== null) {
+                $notes[] = ['tone' => 'warn', 'text' => $git[1]];
             }
             if ($service['registry']) {
                 $needs[] = $this->t('Sign in to its image registry again in ServerOS.');
