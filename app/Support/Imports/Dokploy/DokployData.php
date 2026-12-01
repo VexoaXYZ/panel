@@ -45,7 +45,7 @@ final class DokployData
         }
         // Once the domains are on ServerOS, its copies take the writes: copying would overwrite them.
         if (DokploySwitch::live($import)) {
-            throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
+            throw new RuntimeException(self::switchedWhy($import));
         }
         // The copy's logins reach the container as settings, which older daemons can't take.
         if (! DaemonJobQueue::canExecEnv($machine)) {
@@ -212,7 +212,7 @@ final class DokployData
         return DB::transaction(function () use ($import, $item, $stale, $seen) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
             if ($locked === null || DokploySwitch::live($locked)) {
-                throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
+                throw new RuntimeException(self::switchedWhy($locked ?? $import));
             }
 
             return ImportItem::query()->whereKey($item->id)
@@ -225,6 +225,14 @@ final class DokployData
                 })
                 ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]) === 1;
         });
+    }
+
+    /** Why there's no copying while the domains switch, or are switched. */
+    private static function switchedWhy(Import $import): string
+    {
+        return in_array($import->switch_state, DokploySwitch::BUSY, true)
+            ? __('The domains are switching. Wait for it to finish, then copy.')
+            : __('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.');
     }
 
     /** Whether any of its databases is copying now, and not just said to be. */

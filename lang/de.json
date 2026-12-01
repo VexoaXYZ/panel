@@ -7415,5 +7415,7 @@
     "switched the domains to ServerOS for the import from": "hat die Domains für den Import auf ServerOS umgestellt von",
     "started switching the domains back to Dokploy for the import from": "hat begonnen, die Domains für den Import zurück zu Dokploy zu stellen, von",
     "A database’s data is still copying. Wait for it to finish, then switch.": "Die Daten einer Datenbank werden noch kopiert. Warte, bis es fertig ist, und stelle dann um.",
-    "Couldn’t switch the domains.": "Die Domains konnten nicht umgestellt werden."
+    "Couldn’t switch the domains.": "Die Domains konnten nicht umgestellt werden.",
+    "The domains are switching. Wait for it to finish, then copy.": "Die Domains werden umgestellt. Warte, bis es fertig ist, und kopiere dann.",
+    "It stopped partway. Switch back, or switch the domains again.": "Es ist auf halbem Weg stehen geblieben. Stelle zurück oder stelle die Domains erneut um."
 }

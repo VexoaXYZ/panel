@@ -20,6 +20,8 @@ export type ImportSummary = {
             | 'reverted';
         note: string | null;
         at: string | null;
+        // Stuck partway: Switch back, or Switch domains again, takes it over.
+        stale: boolean;
     } | null;
     createdAt: string | null;
 };

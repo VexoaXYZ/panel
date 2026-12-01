@@ -154,10 +154,20 @@ final class DokploySwitch
                         ->where(fn ($q) => $job === null ? $q->whereNull('switch_job_id') : $q->where('switch_job_id', $job)));
                 }
             })
-            ->update(['switch_state' => $to, 'switch_job_id' => null, 'switch_note' => null, 'updated_at' => now()]);
+            ->update([
+                'switch_state' => $to, 'switch_job_id' => null, 'switch_note' => null, 'updated_at' => now(),
+                // A switch, or a switch back, stuck partway may have left its routes in Traefik: it counts as switched until a switch back says they're gone.
+                ...($stale && in_array($state, ['switching', 'reverting'], true) && $import->switched_at === null ? ['switched_at' => now()] : []),
+            ]);
         $import->refresh();
 
         return $claimed === 1;
+    }
+
+    /** Whether a switch said to be underway is stuck, so it can be switched back or started again. */
+    public function stuck(Import $import): bool
+    {
+        return $this->stale($import);
     }
 
     /**
@@ -366,7 +376,7 @@ final class DokploySwitch
         $file = $spec['files']['compose.yaml'] ?? null;
         $web = null;
         foreach ($service['domains'] as $domain) {
-            if (is_string($domain['service']) && is_int($domain['port'])) {
+            if (is_string($domain['service']) && is_int($domain['port']) && self::host($domain) !== null) {
                 $web = $domain['service'];
                 break;
             }
@@ -541,7 +551,9 @@ final class DokploySwitch
             '  h=${c%%,*}; rest=${c#*,}; s=${rest%%,*}; p=${rest#*,}',
             '  ok=0; i=0',
             '  while [ $i -lt 15 ]; do',
-            '    if wget -q -S -O /dev/null --no-check-certificate --header "Host: $h" "$s://127.0.0.1$p" 2>&1 | grep -qi "x-served-by: serveros"; then ok=1; break; fi',
+            // Traefik marks its own 502 when the app doesn't answer, so the status counts too.
+            '    out=$(wget -q -S -O /dev/null --no-check-certificate --header "Host: $h" "$s://127.0.0.1$p" 2>&1 || true)',
+            '    if printf \'%s\\n\' "$out" | grep -qi "x-served-by: serveros" && ! printf \'%s\\n\' "$out" | grep -qE "HTTP/[0-9.]+ 50[234]"; then ok=1; break; fi',
             '    i=$((i + 1)); sleep 1',
             '  done',
             '  if [ $ok = 1 ]; then echo "$h answers from ServerOS."; done=$((done + 1)); else echo "$h didn’t answer from ServerOS."; failed=1; fi',
@@ -568,7 +580,7 @@ final class DokploySwitch
     {
         $host = strtolower($domain['host']);
 
-        return preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/', $host) === 1 && preg_match('#^/[A-Za-z0-9._~/%-]*$#', $domain['path']) === 1 ? $host : null;
+        return preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\z/', $host) === 1 && preg_match('#^/[A-Za-z0-9._~/%-]*\z#', $domain['path']) === 1 ? $host : null;
     }
 
     /**

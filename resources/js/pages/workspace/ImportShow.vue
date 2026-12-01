@@ -63,8 +63,12 @@ const importArgs = computed(() => ({
 
 const moves = computed(() => props.moves ?? {});
 const SWITCHING = ['preparing', 'adopting', 'switching', 'reverting'];
-const switching = computed(() =>
-    SWITCHING.includes(props.summary.switch?.state ?? ''),
+// A switch stuck partway (its job ended without word) can be switched back or started again.
+const switchStuck = computed(() => !!props.summary.switch?.stale);
+const switching = computed(
+    () =>
+        SWITCHING.includes(props.summary.switch?.state ?? '') &&
+        !switchStuck.value,
 );
 const moving = computed(
     () =>
@@ -443,6 +447,17 @@ function discard(): void {
                     {{ $t(switchLook[summary.switch.state].label) }}
                 </p>
                 <p
+                    v-if="switchStuck"
+                    class="text-[12.5px]/5 text-status-down"
+                    data-test="switch-stuck"
+                >
+                    {{
+                        $t(
+                            'It stopped partway. Switch back, or switch the domains again.',
+                        )
+                    }}
+                </p>
+                <p
                     v-if="summary.switch.note"
                     class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
                 >
@@ -540,7 +555,7 @@ function discard(): void {
                         v-if="movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
-                        :disabled="moving || switchedOver"
+                        :disabled="moving || switchedOver || switchStuck"
                         data-test="copy-data"
                         @click="confirmingCopy = true"
                     />
@@ -558,9 +573,10 @@ function discard(): void {
                     <DashButton
                         v-if="
                             summary.switch &&
-                            ['switched', 'failed'].includes(
-                                summary.switch.state,
-                            )
+                            (switchStuck ||
+                                ['switched', 'failed'].includes(
+                                    summary.switch.state,
+                                ))
                         "
                         :label="$t('Switch back')"
                         :disabled="moving"

@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokployPreview;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
 use App\Support\Projects\ProjectNetwork;
 use RuntimeException;
@@ -74,6 +75,8 @@ final class Imports
                 'state' => $import->switch_state,
                 'note' => $import->switch_note,
                 'at' => $import->switched_at?->toIso8601String(),
+                // Stuck partway: Switch back, or Switch domains again, takes it over.
+                'stale' => in_array($import->switch_state, DokploySwitch::BUSY, true) && app(DokploySwitch::class)->stuck($import),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

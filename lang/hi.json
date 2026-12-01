@@ -7415,5 +7415,7 @@
     "switched the domains to ServerOS for the import from": "ने इस इम्पोर्ट के डोमेन ServerOS पर बदले:",
     "started switching the domains back to Dokploy for the import from": "ने इस इम्पोर्ट के डोमेन वापस Dokploy पर करना शुरू किया:",
     "A database’s data is still copying. Wait for it to finish, then switch.": "एक डेटाबेस का डेटा अभी कॉपी हो रहा है। इसके पूरा होने तक रुकें, फिर स्विच करें।",
-    "Couldn’t switch the domains.": "डोमेन स्विच नहीं हो सके।"
+    "Couldn’t switch the domains.": "डोमेन स्विच नहीं हो सके।",
+    "The domains are switching. Wait for it to finish, then copy.": "डोमेन स्विच हो रहे हैं। इसके पूरा होने तक रुकें, फिर कॉपी करें।",
+    "It stopped partway. Switch back, or switch the domains again.": "यह बीच में रुक गया। वापस स्विच करें, या डोमेन फिर से स्विच करें।"
 }

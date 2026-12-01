@@ -16,6 +16,7 @@ use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -170,12 +171,19 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
-        // Its routes in Traefik can only be taken out from here.
-        if (DokploySwitch::live($import)) {
+        // Its routes in Traefik can only be taken out from here. Checked under the row's lock, so a switch can't start in between.
+        $discarded = DB::transaction(function () use ($import) {
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($locked !== null && DokploySwitch::live($locked)) {
+                return false;
+            }
+            $locked?->delete();
+
+            return true;
+        });
+        if (! $discarded) {
             throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
         }
-
-        $import->delete();
         Activity::record($workspace, 'import.delete', $import->label);
 
         return to_route('workspace.projects.index', $workspace);
