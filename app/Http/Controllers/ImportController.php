@@ -11,10 +11,12 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -79,6 +81,8 @@ class ImportController extends Controller
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
+            // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
+            'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -146,12 +150,40 @@ class ImportController extends Controller
     }
 
     #[Audited]
+    public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $back = $request->boolean('back');
+
+        try {
+            $back ? $switch->back($import, $request->user()) : $switch->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+
+        return back();
+    }
+
+    #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // Its routes in Traefik can only be taken out from here. Checked under the row's lock, so a switch can't start in between.
+        $discarded = DB::transaction(function () use ($import) {
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($locked !== null && DokploySwitch::live($locked)) {
+                return false;
+            }
+            $locked?->delete();
 
-        $import->delete();
+            return true;
+        });
+        if (! $discarded) {
+            throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
+        }
         Activity::record($workspace, 'import.delete', $import->label);
 
         return to_route('workspace.projects.index', $workspace);

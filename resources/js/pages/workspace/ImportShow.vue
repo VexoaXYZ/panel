@@ -36,6 +36,7 @@ const props = defineProps<{
     summary: ImportSummary;
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
+    switchable?: number;
     machines: { id: number; name: string }[];
 }>();
 
@@ -61,13 +62,49 @@ const importArgs = computed(() => ({
 }));
 
 const moves = computed(() => props.moves ?? {});
-const moving = computed(() =>
-    Object.values(moves.value).some(
-        (move) =>
-            move.state === 'deploying' ||
-            ['adopting', 'copying'].includes(move.data?.state ?? ''),
-    ),
+const SWITCHING = ['preparing', 'adopting', 'switching', 'reverting'];
+// A switch stuck partway (its job ended without word) can be switched back or started again.
+const switchStuck = computed(() => !!props.summary.switch?.stale);
+const switching = computed(
+    () =>
+        SWITCHING.includes(props.summary.switch?.state ?? '') &&
+        !switchStuck.value,
 );
+const moving = computed(
+    () =>
+        switching.value ||
+        Object.values(moves.value).some(
+            (move) =>
+                move.state === 'deploying' ||
+                ['adopting', 'copying'].includes(move.data?.state ?? ''),
+        ),
+);
+// With the domains on ServerOS (or maybe, after a switch back that didn't run), its databases take the writes.
+const switchedOver = computed(
+    () =>
+        props.summary.switch?.state === 'switched' ||
+        !!props.summary.switch?.at,
+);
+// Moved apps with a domain, which Switch domains sends to ServerOS.
+const switchable = computed(() => props.switchable ?? 0);
+const switchLook: Record<string, { label: string; tone: string }> = {
+    preparing: {
+        label: 'Getting the apps ready to switch',
+        tone: 'text-fg-muted',
+    },
+    adopting: { label: 'Switching the domains', tone: 'text-fg-muted' },
+    switching: { label: 'Switching the domains', tone: 'text-fg-muted' },
+    switched: {
+        label: 'Domains switched to ServerOS',
+        tone: 'text-status-live',
+    },
+    failed: { label: 'The domains didn’t switch', tone: 'text-status-down' },
+    reverting: { label: 'Switching the domains back', tone: 'text-fg-muted' },
+    reverted: {
+        label: 'Dokploy serves the domains again',
+        tone: 'text-fg-muted',
+    },
+};
 // Databases that have moved, whose data Copy data copies.
 const DATABASE_KINDS = ['postgres', 'mysql', 'mariadb', 'mongo', 'redis'];
 const movedDatabases = computed(
@@ -98,7 +135,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: ['summary', 'preview', 'moves'],
+                only: ['summary', 'preview', 'moves', 'switchable'],
                 onFinish: poll,
             }),
         2500,
@@ -252,6 +289,37 @@ const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
     skipped: { label: 'Starts empty', tone: 'text-fg-muted' },
 };
 
+const confirmingSwitch = ref<'switch' | 'back' | null>(null);
+const switchBusy = ref(false);
+
+function switchDomains(): void {
+    const back = confirmingSwitch.value === 'back';
+    router.post(
+        onWorkspace(importRoutes.switch(importArgs.value)).url,
+        { back },
+        {
+            preserveScroll: true,
+            onStart: () => (switchBusy.value = true),
+            onSuccess: () => {
+                confirmingSwitch.value = null;
+                setTimeout(
+                    () =>
+                        router.reload({
+                            only: ['summary', 'moves', 'switchable'],
+                            onFinish: poll,
+                        }),
+                    1500,
+                );
+            },
+            onError: (errors) =>
+                toast.error(
+                    Object.values(errors)[0] ?? trans('Couldn’t switch them.'),
+                ),
+            onFinish: () => (switchBusy.value = false),
+        },
+    );
+}
+
 const confirmingCopy = ref(false);
 const copyBusy = ref(false);
 
@@ -266,7 +334,11 @@ function copyData(): void {
                 confirmingCopy.value = false;
                 toast.success(trans('Copying started.'));
                 setTimeout(
-                    () => router.reload({ only: ['moves'], onFinish: poll }),
+                    () =>
+                        router.reload({
+                            only: ['moves', 'switchable'],
+                            onFinish: poll,
+                        }),
                     1500,
                 );
             },
@@ -300,7 +372,7 @@ function move(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves'],
+                            only: ['moves', 'switchable'],
                             onFinish: poll,
                         }),
                     1500,
@@ -363,6 +435,35 @@ function discard(): void {
             >
                 {{ summaryLine }}
             </p>
+            <div
+                v-if="summary.switch"
+                class="flex flex-col gap-0.5 pt-1"
+                data-test="switch-state"
+            >
+                <p
+                    class="text-[13px]/5 font-medium"
+                    :class="switchLook[summary.switch.state].tone"
+                >
+                    {{ $t(switchLook[summary.switch.state].label) }}
+                </p>
+                <p
+                    v-if="switchStuck"
+                    class="text-[12.5px]/5 text-status-down"
+                    data-test="switch-stuck"
+                >
+                    {{
+                        $t(
+                            'It stopped partway. Switch back, or switch the domains again.',
+                        )
+                    }}
+                </p>
+                <p
+                    v-if="summary.switch.note"
+                    class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
+                >
+                    {{ summary.switch.note }}
+                </p>
+            </div>
         </div>
 
         <div
@@ -454,9 +555,33 @@ function discard(): void {
                         v-if="movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
-                        :disabled="moving"
+                        :disabled="moving || switchedOver || switchStuck"
                         data-test="copy-data"
                         @click="confirmingCopy = true"
+                    />
+                    <DashButton
+                        v-if="
+                            switchable > 0 &&
+                            summary.switch?.state !== 'switched'
+                        "
+                        icon="globe-fill"
+                        :label="$t('Switch domains')"
+                        :disabled="moving"
+                        data-test="switch-domains"
+                        @click="confirmingSwitch = 'switch'"
+                    />
+                    <DashButton
+                        v-if="
+                            summary.switch &&
+                            (switchStuck ||
+                                ['switched', 'failed'].includes(
+                                    summary.switch.state,
+                                ))
+                        "
+                        :label="$t('Switch back')"
+                        :disabled="moving"
+                        data-test="switch-back"
+                        @click="confirmingSwitch = 'back'"
                     />
                 </div>
             </div>
@@ -682,6 +807,55 @@ function discard(): void {
             </div>
         </template>
     </div>
+
+    <Dialog
+        :open="confirmingSwitch !== null"
+        @update:open="(open: boolean) => !open && (confirmingSwitch = null)"
+    >
+        <DialogContent
+            class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
+        >
+            <div class="flex flex-col gap-4 p-5">
+                <div class="flex flex-col gap-1">
+                    <DialogTitle class="text-base/6 font-semibold">{{
+                        confirmingSwitch === 'back'
+                            ? $t('Switch the domains back to Dokploy?')
+                            : $t('Switch the domains to ServerOS?')
+                    }}</DialogTitle>
+                    <DialogDescription
+                        class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
+                    >
+                        {{
+                            confirmingSwitch === 'back'
+                                ? $t(
+                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away.',
+                                  )
+                                : $t(
+                                      'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each one answers, and if one doesn’t, all of them stay on Dokploy. Copy the data again first: Dokploy’s apps took writes until now. Apps with basic auth stay on Dokploy.',
+                                  )
+                        }}
+                    </DialogDescription>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <DashButton
+                        :label="$t('Cancel')"
+                        @click="confirmingSwitch = null"
+                    />
+                    <DashButton
+                        variant="primary"
+                        :label="
+                            confirmingSwitch === 'back'
+                                ? $t('Switch back')
+                                : $t('Switch domains')
+                        "
+                        :disabled="switchBusy"
+                        data-test="confirm-switch"
+                        @click="switchDomains"
+                    />
+                </div>
+            </div>
+        </DialogContent>
+    </Dialog>
 
     <Dialog v-model:open="confirmingCopy">
         <DialogContent

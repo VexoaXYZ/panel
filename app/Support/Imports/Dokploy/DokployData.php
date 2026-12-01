@@ -11,6 +11,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 /**
@@ -42,6 +43,10 @@ final class DokployData
         if ($machine === null || $import->snapshot === null) {
             throw new RuntimeException('That import has nothing moved to copy into.');
         }
+        // Once the domains are on ServerOS, its copies take the writes: copying would overwrite them.
+        if (DokploySwitch::live($import)) {
+            throw new RuntimeException(self::switchedWhy($import));
+        }
         // The copy's logins reach the container as settings, which older daemons can't take.
         if (! DaemonJobQueue::canExecEnv($machine)) {
             throw new RuntimeException(__(':machine’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.', ['machine' => $machine->name]));
@@ -54,19 +59,7 @@ final class DokployData
             if ($service === null || ! isset(DokployMove::DATABASES[$kind])) {
                 continue;
             }
-            // Claimed in one statement, so two copies started at once can't both run. One
-            // whose job is over without word reaching the item (stopped, or the machine
-            // went quiet) can be claimed again; one whose job may still run can't.
-            $stale = $this->stale($item);
-            $claimed = ImportItem::query()->whereKey($item->id)
-                ->where(function ($q) use ($item, $stale) {
-                    $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
-                    if ($stale) {
-                        $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
-                    }
-                })
-                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
-            if ($claimed === 0) {
+            if (! $this->claim($import, $item)) {
                 continue;
             }
             $item->refresh();
@@ -113,12 +106,17 @@ final class DokployData
         }
         $output = ServiceView::output($job);
 
+        $why = fn (string $fallback) => is_string($job->error['message'] ?? null) ? $job->error['message'] : $fallback;
         if ($job->kind === 'adopt') {
             $service = self::services($item->import->snapshot ?? [])[$item->key] ?? null;
             $user = $job->user ?? $item->import->user;
             if ($job->state !== 'succeeded' || $service === null || $user === null || $item->import->machine === null) {
-                $this->fail($item, is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s container to copy from it.'));
+                $this->record($item, $job, ['data_state' => 'failed', 'data_note' => mb_substr($why(__('ServerOS couldn’t take over Dokploy’s container to copy from it.')), 0, 1000)]);
 
+                return;
+            }
+            // Taken off the adopt first: a copy started again since keeps its own job.
+            if (! $this->record($item, $job, ['data_job_id' => null])) {
                 return;
             }
             try {
@@ -132,12 +130,29 @@ final class DokployData
 
         $code = $job->result['exit_code'] ?? null;
         if ($job->state === 'succeeded' && (int) $code === 0) {
-            $item->forceFill(['data_state' => 'copied', 'data_note' => end($output) ?: null, 'data_at' => now()])->save();
-            Activity::system($item->import->workspace_id, 'import.data', $item->service, $item->import->machine, ['note' => $item->data_note]);
+            if ($this->record($item, $job, ['data_state' => 'copied', 'data_note' => end($output) ?: null, 'data_at' => now()])) {
+                Activity::system($item->import->workspace_id, 'import.data', $item->service, $item->import->machine, ['note' => $item->data_note]);
+            }
 
             return;
         }
-        $this->fail($item, is_string($job->error['message'] ?? null) ? $job->error['message'] : (implode("\n", array_slice($output, -6)) ?: __('The copy stopped (exit code :code).', ['code' => (string) $code])));
+        $this->record($item, $job, ['data_state' => 'failed', 'data_note' => mb_substr($why(implode("\n", array_slice($output, -6)) ?: __('The copy stopped (exit code :code).', ['code' => (string) $code])), 0, 1000)]);
+    }
+
+    /**
+     * Writes what a job said, only while the item still waits on that job:
+     * one whose copy was started again since keeps its new job, however
+     * late the old job's word comes.
+     *
+     * @param  array<string, mixed>  $set
+     */
+    private function record(ImportItem $item, DaemonJob $job, array $set): bool
+    {
+        $recorded = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->where('data_state', $item->data_state)
+            ->update([...$set, 'updated_at' => now()]);
+        $item->refresh();
+
+        return $recorded === 1;
     }
 
     /**
@@ -181,7 +196,53 @@ final class DokployData
      * or over without the item hearing. A job the panel stopped waiting for
      * may still run on the machine, so it counts only once its time is up.
      */
-    private function stale(ImportItem $item): bool
+    /**
+     * Claims a database's copy in one statement, so two copies started at
+     * once can't both run. One whose job is over without word reaching the
+     * item (stopped, or the machine went quiet) can be claimed again, as it
+     * was when found so: a claim moves updated_at on, so a second request at
+     * once finds no row. One whose job may still run can't.
+     */
+    private function claim(Import $import, ImportItem $item): bool
+    {
+        $stale = self::stale($item);
+        $seen = $item->updated_at;
+
+        // Holding the import's row, so a switch can't start between the check and the claim.
+        return DB::transaction(function () use ($import, $item, $stale, $seen) {
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($locked === null || DokploySwitch::live($locked)) {
+                throw new RuntimeException(self::switchedWhy($locked ?? $import));
+            }
+
+            return ImportItem::query()->whereKey($item->id)
+                ->where(function ($q) use ($item, $stale, $seen) {
+                    $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
+                    if ($stale && $seen !== null) {
+                        $q->orWhere(fn ($q) => $q->where('data_state', $item->data_state)->where('updated_at', $seen)
+                            ->where(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id)));
+                    }
+                })
+                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]) === 1;
+        });
+    }
+
+    /** Why there's no copying while the domains switch, or are switched. */
+    private static function switchedWhy(Import $import): string
+    {
+        return in_array($import->switch_state, DokploySwitch::BUSY, true)
+            ? __('The domains are switching. Wait for it to finish, then copy.')
+            : __('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.');
+    }
+
+    /** Whether any of its databases is copying now, and not just said to be. */
+    public static function copying(Import $import): bool
+    {
+        return $import->items()->whereIn('data_state', ['adopting', 'copying'])->get()
+            ->contains(fn (ImportItem $item) => ! self::stale($item));
+    }
+
+    private static function stale(ImportItem $item): bool
     {
         if (! in_array($item->data_state, ['adopting', 'copying'], true)) {
             return false;
