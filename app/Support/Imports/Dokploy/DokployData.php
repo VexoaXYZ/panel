@@ -42,6 +42,10 @@ final class DokployData
         if ($machine === null || $import->snapshot === null) {
             throw new RuntimeException('That import has nothing moved to copy into.');
         }
+        // Once the domains are on ServerOS, its copies take the writes: copying would overwrite them.
+        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'switched', 'reverting'], true)) {
+            throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
+        }
         // The copy's logins reach the container as settings, which older daemons can't take.
         if (! DaemonJobQueue::canExecEnv($machine)) {
             throw new RuntimeException(__(':machine’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.', ['machine' => $machine->name]));

@@ -36,6 +36,7 @@ const props = defineProps<{
     summary: ImportSummary;
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
+    switchable?: number;
     machines: { id: number; name: string }[];
 }>();
 
@@ -75,15 +76,7 @@ const moving = computed(
         ),
 );
 // Moved apps with a domain, which Switch domains sends to ServerOS.
-const switchable = computed(
-    () =>
-        (props.preview?.rows ?? []).filter(
-            (row) =>
-                ['application', 'compose'].includes(row.kind) &&
-                row.domains.length > 0 &&
-                moves.value[row.key]?.state === 'done',
-        ).length,
-);
+const switchable = computed(() => props.switchable ?? 0);
 const switchLook: Record<string, { label: string; tone: string }> = {
     preparing: {
         label: 'Getting the apps ready to switch',
@@ -132,7 +125,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: ['summary', 'preview', 'moves'],
+                only: ['summary', 'preview', 'moves', 'switchable'],
                 onFinish: poll,
             }),
         2500,
@@ -302,7 +295,7 @@ function switchDomains(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['summary', 'moves'],
+                            only: ['summary', 'moves', 'switchable'],
                             onFinish: poll,
                         }),
                     1500,
@@ -331,7 +324,11 @@ function copyData(): void {
                 confirmingCopy.value = false;
                 toast.success(trans('Copying started.'));
                 setTimeout(
-                    () => router.reload({ only: ['moves'], onFinish: poll }),
+                    () =>
+                        router.reload({
+                            only: ['moves', 'switchable'],
+                            onFinish: poll,
+                        }),
                     1500,
                 );
             },
@@ -365,7 +362,7 @@ function move(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves'],
+                            only: ['moves', 'switchable'],
                             onFinish: poll,
                         }),
                     1500,

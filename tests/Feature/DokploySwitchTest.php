@@ -164,6 +164,36 @@ test('a domain that doesn’t answer from ServerOS leaves them all on Dokploy, a
         ->toBe(['import.switch', 'import.switch_failed', 'import.switch_back']);
 });
 
+test('a switched import can’t be discarded or have its data copied over, and the page counts only what switches', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    // The app behind basic auth doesn't count.
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switchable', 2));
+
+    $import->forceFill(['switch_state' => 'switched'])->save();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before discarding it.']);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.']);
+    expect(Import::query()->whereKey($import->id)->exists())->toBeTrue();
+
+    $import->forceFill(['switch_state' => 'reverted'])->save();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertRedirect();
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse();
+});
+
+test('a Compose service already on Dokploy’s network without ServerOS’s name for it joins again', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $job = DaemonJob::query()->where('service', 'edge')->sole();
+    $job->forceFill(['command' => ['job' => [...$job->command['job'], 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      - dokploy-network\n"]]]])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch");
+    $edge = collect(dokploySwitchJobsSent())->firstWhere('service', 'edge');
+    $compose = Yaml::parse($edge['files']['compose.yaml']);
+    expect($compose['services']['web']['networks'])->toBe(['dokploy-network' => ['aliases' => ['serveros-edge-web']]])
+        ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]]);
+});
+
 test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $member = User::factory()->create();

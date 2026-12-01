@@ -248,10 +248,13 @@ final class DokploySwitch
             }
         }
         $networks = $compose['services'][$web]['networks'] ?? null;
-        $joined = is_array($networks) && array_key_exists(self::NETWORK, $networks);
+        $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
+        // Joined means the alias the routes use, on Dokploy's network as it is, not one of the stack's own.
+        $joined = in_array($alias, (array) ($own[self::NETWORK]['aliases'] ?? []), true)
+            && ($compose['networks'][self::NETWORK]['external'] ?? false) === true;
         if (! $joined) {
-            $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
-            $compose['services'][$web]['networks'] = [...$own, self::NETWORK => ['aliases' => [$alias]]];
+            $aliases = array_values(array_unique([...(array) ($own[self::NETWORK]['aliases'] ?? []), $alias]));
+            $compose['services'][$web]['networks'] = [...$own, self::NETWORK => [...(is_array($own[self::NETWORK] ?? null) ? $own[self::NETWORK] : []), 'aliases' => $aliases]];
             $compose['networks'] = [...(is_array($compose['networks'] ?? null) ? $compose['networks'] : []), self::NETWORK => ['external' => true]];
         }
         $rejoined = Yaml::dump($compose, 8, 2, Yaml::DUMP_NULL_AS_TILDE);

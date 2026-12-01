@@ -80,6 +80,8 @@ class ImportController extends Controller
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
+            // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
+            'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -168,6 +170,10 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // Its routes in Traefik can only be taken out from here.
+        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'switched', 'reverting'], true)) {
+            throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
+        }
 
         $import->delete();
         Activity::record($workspace, 'import.delete', $import->label);
