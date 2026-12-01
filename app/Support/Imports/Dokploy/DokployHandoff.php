@@ -669,10 +669,14 @@ final class DokployHandoff
                 $sections[$parts[$i]] = $parts[++$i];
             }
         }
-        $routers = self::json($sections['http'] ?? $output);
+        // All three, or it isn't sure what stops with Traefik.
+        if (! isset($sections['http'], $sections['tcp'], $sections['udp'])) {
+            return null;
+        }
+        $routers = self::json($sections['http']);
         $others = $routers === null ? null : [];
         foreach (['tcp', 'udp'] as $protocol) {
-            $found = isset($sections[$protocol]) ? self::json($sections[$protocol]) : [];
+            $found = self::json($sections[$protocol]);
             if ($found === null) {
                 return null;
             }
@@ -704,15 +708,22 @@ final class DokployHandoff
                 continue;
             }
             $rule = (string) ($router['rule'] ?? '');
-            preg_match_all('/\bHost(?:SNI)?\(([^)]*)\)/', $rule, $matches);
+            // Strings set aside first, so a matcher's text inside one (a header's value, say) isn't read as a matcher.
+            $strings = [];
+            $masked = (string) preg_replace_callback('/`[^`]*`|"(?:[^"\\\\]|\\\\.)*"/', function (array $m) use (&$strings) {
+                $strings[] = substr($m[0], 1, -1);
+
+                return "\x00".(count($strings) - 1)."\x00";
+            }, $rule);
+            preg_match_all('/\bHost(?:SNI)?\(([^)]*)\)/', $masked, $matches);
             $hosts = [];
             foreach ($matches[1] as $list) {
-                preg_match_all('/[`"]([^`"]+)[`"]/', $list, $found);
-                $hosts = [...$hosts, ...$found[1]];
+                preg_match_all('/\x00(\d+)\x00/', $list, $found);
+                $hosts = [...$hosts, ...array_map(fn (string $n) => $strings[(int) $n], $found[1])];
             }
             // Every branch has to be held to its hosts: one that isn't (a path alone, a pattern, a negation) reaches other domains too.
-            $loose = array_filter(explode('||', $rule), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
-            if ($hosts === [] || $loose !== [] || str_contains($rule, 'HostRegexp') || str_contains($rule, '!')) {
+            $loose = array_filter(explode('||', $masked), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
+            if ($hosts === [] || $loose !== [] || str_contains($masked, 'HostRegexp') || str_contains($masked, '!')) {
                 $others[] = self::t('the router :name (:rule)', ['name' => $name, 'rule' => $rule]);
 
                 continue;
@@ -755,7 +766,8 @@ final class DokployHandoff
     /** Asks Traefik's API, in its container, for every router it has: HTTP, TCP and UDP. */
     public static function routersCommand(): string
     {
-        return implode('; ', array_merge(...array_map(fn (string $protocol) => [
+        // Chained, so one that fails fails the check, and Traefik isn't stopped.
+        return implode(' && ', array_merge(...array_map(fn (string $protocol) => [
             "echo \"{$protocol}:\"",
             "wget -q -T 10 -O - \"http://127.0.0.1:8080/api/{$protocol}/routers?per_page=10000\"",
             'echo',

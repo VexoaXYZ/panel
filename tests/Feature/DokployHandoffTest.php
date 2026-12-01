@@ -97,6 +97,12 @@ function finishHandoffJob(string $id, string $state, array $result = [], array $
     app(DokployHandoff::class)->jobFinished($job);
 }
 
+/** Traefik's whole answer, as the check prints it: its HTTP routers, then TCP and UDP ones. */
+function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]'): string
+{
+    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\n";
+}
+
 /**
  * What Traefik's API says it routes: Dokploy's routers for the moved apps,
  * its own page, ServerOS's switch routes, and its internal ones.
@@ -131,7 +137,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and($import->fresh()->handoff_state)->toBe('checking');
 
     // It serves only the moved apps' domains (and its own page): Traefik is set not to restart, and stopped.
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     $free = collect(dokployHandoffJobsSent())->last();
     $helper = Yaml::parse($free['files']['compose.yaml'])['services']['handoff'];
     expect($free)->toMatchArray(['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'compose_file' => 'compose.yaml'])
@@ -188,7 +194,7 @@ test('a domain Traefik serves that no moved app has stops the handoff before any
     [$workspace, , $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters(['blog.example.com'])]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters(['blog.example.com']))]);
 
     expect($import->fresh())->handoff_state->toBe('failed')
         ->and($import->fresh()->handoff_note)->toBe('Dokploy’s Traefik also serves blog.example.com, tcp.blog.example.com, which no moved app has, so nothing changed. Move them first.')
@@ -202,7 +208,7 @@ test('a domain Traefik serves that no moved app has stops the handoff before any
 test('an app that doesn’t take its domains gives the ports back to Dokploy’s Traefik', function () {
     [$workspace, , $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $items = ImportItem::query()->get()->keyBy('service');
 
@@ -227,7 +233,7 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
 test('an app behind basic auth whose placeholder the proxy didn’t take gets no login, and it all goes back', function () {
     [$workspace, , $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $items = ImportItem::query()->get()->keyBy('service');
     finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
@@ -308,8 +314,12 @@ test('Traefik’s routers are read from every provider but its own and ServerOS�
     [, , $import] = dokployHandoffImport();
     $handoff = app(DokployHandoff::class);
 
-    expect($handoff->unknownDomains($import, dokployRouters()))->toBe([])
-        ->and($handoff->unknownDomains($import, "Connecting to 127.0.0.1:8080\n".dokployRouters(['Blog.Example.com'])))->toBe(['blog.example.com', 'tcp.blog.example.com'])
+    expect($handoff->unknownDomains($import, traefikAnswer(dokployRouters())))->toBe([])
+        ->and($handoff->unknownDomains($import, "Connecting to 127.0.0.1:8080\n".traefikAnswer(dokployRouters(['Blog.Example.com']))))->toBe(['blog.example.com', 'tcp.blog.example.com'])
+        // Only part of an answer isn't one: what's missing could stop with Traefik.
+        ->and($handoff->unknownDomains($import, dokployRouters()))->toBeNull()
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n"))->toBeNull()
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]"))->toBeNull()
         ->and($handoff->unknownDomains($import, 'wget: can’t connect to remote host'))->toBeNull();
 });
 
@@ -355,7 +365,7 @@ test('an agent hands the ports over, and back, and its key needs to change thing
 test('a hand back that fails after Traefik stopped can be tried again', function () {
     [$workspace, , $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     // From here Traefik is stopped: the ports count as handed over until it has them back.
     expect($import->fresh()->handed_at)->not->toBeNull();
@@ -384,7 +394,7 @@ test('handing over waits for an app’s own deploy, and one that lands after the
     $own->forceFill(['state' => 'succeeded', 'held' => false, 'finished_at' => now()])->save();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $items = ImportItem::query()->get()->keyBy('service');
     finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
@@ -473,7 +483,7 @@ test('a restore’s word, coming twice, is recorded once', function () {
 test('an app that changed while Traefik was stopping gives the ports back instead of handing over', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
 
     // edge was deployed again meanwhile, its web service now called frontend.
     $this->travel(1)->seconds();
@@ -510,6 +520,10 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     // A moved host with a branch that reaches any host.
     $http[] = ['name' => 'hooks@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) || PathPrefix(`/hooks`)'];
     $http[] = ['name' => 'not@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => '!Host(`shop.example.com`)'];
+    // A matcher's text inside a header's value isn't one.
+    $http[] = ['name' => 'header@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Header(`X-Filter`, "Host(`shop.example.com`)")'];
+    // Hosts in either kind of quotes are read.
+    $http[] = ['name' => 'quoted@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host("admin.example.com")'];
     $tcp = [
         ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
         // On a port of its own, it still stops with Traefik.
@@ -526,6 +540,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
         'the router metrics@file on metrics',
         'the router hooks@file (Host(`shop.example.com`) || PathPrefix(`/hooks`))',
         'the router not@file (!Host(`shop.example.com`))',
+        'the router header@file (Header(`X-Filter`, "Host(`shop.example.com`)"))',
     ])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBe([])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\nwget: server returned error"))->toBeNull();
@@ -555,4 +570,24 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
+});
+
+test('a request to Traefik that fails fails the check, so Traefik isn’t stopped', function () {
+    $dir = sys_get_temp_dir().'/routers-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    // Traefik answers for HTTP and UDP routers, and the TCP request fails.
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\ncase \"\$*\" in *tcp*) echo 'wget: server returned error: HTTP/1.1 500' >&2; exit 1;; esac\necho '[]'\n");
+    chmod("{$dir}/bin/wget", 0755);
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' sh -c '.escapeshellarg(DokployHandoff::routersCommand()).' 2>&1', $out, $code);
+    exec('rm -rf '.escapeshellarg($dir));
+
+    expect($code)->not->toBe(0)
+        ->and(implode("\n", $out))->not->toContain('udp:');
+
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => $code], $out);
+    expect($import->fresh()->handoff_state)->toBe('failed')
+        ->and($import->fresh()->handoff_note)->toStartWith('Couldn’t ask Dokploy’s Traefik which domains it serves:')
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['service_exec']);
 });
