@@ -685,7 +685,9 @@ final class DokployHandoff
                 preg_match_all('/[`"]([^`"]+)[`"]/', $list, $found);
                 $hosts = [...$hosts, ...$found[1]];
             }
-            if ($hosts === [] || str_contains($rule, 'HostRegexp')) {
+            // Every branch has to be held to its hosts: one that isn't (a path alone, a pattern, a negation) reaches other domains too.
+            $loose = array_filter(explode('||', $rule), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
+            if ($hosts === [] || $loose !== [] || str_contains($rule, 'HostRegexp') || str_contains($rule, '!')) {
                 $others[] = self::t('the router :name (:rule)', ['name' => $name, 'rule' => $rule]);
 
                 continue;

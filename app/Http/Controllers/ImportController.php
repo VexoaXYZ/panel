@@ -84,6 +84,8 @@ class ImportController extends Controller
             'moves' => fn () => Imports::moves($import),
             // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
             'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
+            // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
+            'handable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokployHandoff::class)->plan($import, $import->machine)['targets']),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);

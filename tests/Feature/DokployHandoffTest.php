@@ -425,6 +425,10 @@ test('an import of only apps behind basic auth hands over without a switch, taki
     $import->forceFill(['snapshot' => $snapshot, 'switch_state' => null, 'switched_at' => null])->save();
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => []]]]])->save();
 
+    // The page offers it: nothing switches, and there's an app to hand over.
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switchable', 0)->where('handable', 1)->where('summary.switch', null));
+
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
     expect(collect(dokployHandoffJobsSent())->sole())->toMatchArray(['type' => 'adopt', 'service' => 'docker:tr1']);
 
@@ -502,11 +506,16 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     $http[] = ['name' => 'wild@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostRegexp(`^.+\.example\.com$`)'];
     $http[] = ['name' => 'path@docker', 'provider' => 'docker', 'entryPoints' => ['web'], 'rule' => 'PathPrefix(`/hooks`)'];
     $http[] = ['name' => 'dashboard@file', 'provider' => 'file', 'entryPoints' => ['traefik'], 'rule' => 'PathPrefix(`/dashboard`)'];
+    // A moved host with a branch that reaches any host.
+    $http[] = ['name' => 'hooks@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) || PathPrefix(`/hooks`)'];
+    $http[] = ['name' => 'not@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => '!Host(`shop.example.com`)'];
     $tcp = [['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)']];
 
     expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)))->toBe([
         'the router wild@file (HostRegexp(`^.+\.example\.com$`))',
         'the router path@docker (PathPrefix(`/hooks`))',
+        'the router hooks@file (Host(`shop.example.com`) || PathPrefix(`/hooks`))',
+        'the router not@file (!Host(`shop.example.com`))',
         'the TCP router db@file (HostSNI(`db.example.com`))',
     ])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]"))->toBe([]);

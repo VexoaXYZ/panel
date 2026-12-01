@@ -37,6 +37,7 @@ const props = defineProps<{
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
     switchable?: number;
+    handable?: number;
     machines: { id: number; name: string }[];
 }>();
 
@@ -102,6 +103,8 @@ const switchedOver = computed(
 );
 // Moved apps with a domain, which Switch domains sends to ServerOS.
 const switchable = computed(() => props.switchable ?? 0);
+// Moved apps with a domain Hand over ports would serve. Apps behind basic auth don't switch, so with only those it comes straight after moving.
+const handable = computed(() => props.handable ?? 0);
 const switchLook: Record<string, { label: string; tone: string }> = {
     preparing: {
         label: 'Getting the apps ready to switch',
@@ -174,7 +177,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: ['summary', 'preview', 'moves', 'switchable'],
+                only: ['summary', 'preview', 'moves', 'switchable', 'handable'],
                 onFinish: poll,
             }),
         2500,
@@ -344,7 +347,12 @@ function handOver(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['summary', 'moves', 'switchable'],
+                            only: [
+                                'summary',
+                                'moves',
+                                'switchable',
+                                'handable',
+                            ],
                             onFinish: poll,
                         }),
                     1500,
@@ -376,7 +384,12 @@ function switchDomains(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['summary', 'moves', 'switchable'],
+                            only: [
+                                'summary',
+                                'moves',
+                                'switchable',
+                                'handable',
+                            ],
                             onFinish: poll,
                         }),
                     1500,
@@ -407,7 +420,7 @@ function copyData(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves', 'switchable'],
+                            only: ['moves', 'switchable', 'handable'],
                             onFinish: poll,
                         }),
                     1500,
@@ -443,7 +456,7 @@ function move(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves', 'switchable'],
+                            only: ['moves', 'switchable', 'handable'],
                             onFinish: poll,
                         }),
                     1500,
@@ -689,7 +702,9 @@ function discard(): void {
                     />
                     <DashButton
                         v-if="
-                            summary.switch?.state === 'switched' &&
+                            handable > 0 &&
+                            (summary.switch?.state === 'switched' ||
+                                switchable === 0) &&
                             !handedOver &&
                             (handoffStuck || !handingOff)
                         "
