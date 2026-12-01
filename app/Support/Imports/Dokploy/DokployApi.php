@@ -69,7 +69,7 @@ final class DokployApi
                             continue;
                         }
                         $services[] = [...$row, 'kind' => $kind, 'environmentId' => $environment['environmentId']];
-                        if (is_string($row['environment']['env'] ?? null)) {
+                        if (is_string($row['environment']['env'] ?? null) && $row['environment']['env'] !== '') {
                             $shared[$environment['environmentId']] ??= $row['environment']['env'];
                         }
                         $count++;

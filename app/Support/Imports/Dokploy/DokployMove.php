@@ -73,9 +73,12 @@ final class DokployMove
 
     /**
      * Moves every service the preview calls ready and that isn't moving or
-     * moved already. Returns how many deploys it started.
+     * moved already, until $until (a microtime) if it's given: then it stops
+     * between services and says there's more, for the next run to go on.
+     *
+     * @return array{started: int, more: bool}
      */
-    public function run(Import $import, User $user): int
+    public function run(Import $import, User $user, ?float $until = null): array
     {
         $machine = $import->machine;
         $snapshot = $import->snapshot;
@@ -86,11 +89,15 @@ final class DokployMove
         $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import)))->build()['rows'])->keyBy('key');
         $items = $import->items()->get()->keyBy('key');
         $started = 0;
+        $more = false;
         $touched = [];
 
         foreach ($snapshot['projects'] as $source) {
             $project = $this->project($import, $user, $source, $items);
             $touched[$project->id] = $project;
+            foreach ($source['environments'] as $environment) {
+                $this->environment($import, $project, $environment, $items);
+            }
             // Databases first, so the apps after them can be pointed at where they are now.
             $services = [];
             foreach ($source['environments'] as $environment) {
@@ -110,6 +117,12 @@ final class DokployMove
                 if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
                     continue;
                 }
+                if ($until !== null && microtime(true) >= $until) {
+                    $more = true;
+                    break 2;
+                }
+                // A database tried again keeps the port the apps moved with it were given.
+                $port = $item?->job?->command['job']['port'] ?? null;
                 $target = $this->environment($import, $project, $environment, $items);
                 $item = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
                     'project_id' => $project->id,
@@ -120,7 +133,7 @@ final class DokployMove
                     'daemon_job_id' => null,
                 ]);
                 try {
-                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item);
+                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, is_int($port) ? $port : null);
                     $started++;
                 } catch (ValidationException $e) {
                     $item->forceFill(['state' => ImportItem::FAILED, 'error' => collect($e->errors())->flatten()->first() ?? $e->getMessage()])->save();
@@ -135,7 +148,7 @@ final class DokployMove
         }
         $import->forceFill(['moved_at' => now()])->save();
 
-        return $started;
+        return ['started' => $started, 'more' => $more];
     }
 
     /**
@@ -203,8 +216,9 @@ final class DokployMove
      * @param  array<string, mixed>  $source  the Dokploy project
      * @param  array<string, mixed>  $environment  the Dokploy environment
      * @param  Service  $service
+     * @param  int|null  $port  the port a database had before, when it's tried again
      */
-    private function deploy(Import $import, User $user, Machine $machine, Project $target, ProjectEnvironment $place, array $source, array $environment, array $service, ImportItem $item): void
+    private function deploy(Import $import, User $user, Machine $machine, Project $target, ProjectEnvironment $place, array $source, array $environment, array $service, ImportItem $item, ?int $port = null): void
     {
         $name = (string) $item->service;
         $env = $this->env($source, $environment, $service);
@@ -213,7 +227,8 @@ final class DokployMove
         if (isset(self::DATABASES[$service['kind']])) {
             $kind = self::DATABASES[$service['kind']];
             $template = $this->catalog->find($kind['template']) ?? throw new RuntimeException("ServerOS has no {$kind['template']} template.");
-            $port = Placement::freePort($machine, $template->port);
+            // Its own port from a deploy that failed and was taken off is still its to use.
+            $port ??= Placement::freePort($machine, $template->port);
             $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
             $job = $this->queue->deploy($machine, $user, $deployment->job());
             $this->remember($machine, $service, $name, $port, (int) $template->port);

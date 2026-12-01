@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\MoveImport;
 use App\Models\Activity;
 use App\Models\DaemonJob;
 use App\Models\GitHubInstallation;
@@ -10,9 +11,11 @@ use App\Models\Project;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
+use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
@@ -70,6 +73,7 @@ YAML;
         'environments' => [
             ['environmentId' => 'env_prod', 'name' => 'production', 'env' => 'LEVEL=prod'],
             ['environmentId' => 'env_stg', 'name' => 'staging', 'env' => ''],
+            ['environmentId' => 'env_review', 'name' => 'review', 'env' => ''],
         ],
         'services' => [
             ['kind' => 'application', 'applicationId' => 'app_store', 'environmentId' => 'env_prod', 'name' => 'storefront', 'appName' => 'shop-storefront-6caklr',
@@ -79,7 +83,7 @@ YAML;
                 'mounts' => [['type' => 'volume', 'volumeName' => 'shop-uploads', 'mountPath' => '/app/uploads']]],
             ['kind' => 'application', 'applicationId' => 'app_www', 'environmentId' => 'env_stg', 'name' => 'web', 'appName' => 'shop-web-w4prli',
                 'sourceType' => 'docker', 'dockerImage' => 'nginx:1.27-alpine', 'env' => '', 'domains' => [['host' => 'staging.shop.test', 'port' => 80]]],
-            ['kind' => 'application', 'applicationId' => 'app_admin', 'environmentId' => 'env_prod', 'name' => 'admin', 'appName' => 'shop-admin-a1',
+            ['kind' => 'application', 'applicationId' => 'app_admin', 'environmentId' => 'env_review', 'name' => 'admin', 'appName' => 'shop-admin-a1',
                 'sourceType' => 'gitea', 'giteaOwner' => 'acme', 'giteaRepository' => 'admin'],
             ['kind' => 'compose', 'composeId' => 'cmp_edge', 'environmentId' => 'env_prod', 'name' => 'edge', 'appName' => 'shop-edge-pmc7rq',
                 'sourceType' => 'raw', 'composeType' => 'docker-compose', 'composeFile' => $compose, 'env' => 'EDGE=1'],
@@ -115,7 +119,8 @@ test('moving makes the projects and deploys each ready service next to Dokploy, 
     $project = Project::query()->sole();
     expect($project->name)->toBe('Shop')
         ->and($project->tags->pluck('name')->all())->toBe(['team:web'])
-        ->and($project->environments()->orderBy('position')->pluck('name')->all())->toBe(['Production', 'staging']);
+        // Every environment comes along, even one with nothing ready to move yet.
+        ->and($project->environments()->orderBy('position')->pluck('name')->all())->toBe(['Production', 'staging', 'review']);
 
     $deploys = collect(movedDeploys())->keyBy('service');
     expect($deploys->keys()->all())->toBe(['shop-db', 'storefront', 'edge', 'web'])
@@ -227,4 +232,43 @@ test('moving needs an admin, a read import and a machine', function () {
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasErrors('import');
 
     expect(movedDeploys())->toBe([])->and(Project::query()->count())->toBe(0);
+});
+
+test('a database tried again keeps the port the apps moved with it were pointed at', function () {
+    [$workspace, $machine] = moveMachine();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'other-db',
+        'state' => 'succeeded', 'command' => ['job' => ['type' => 'deploy', 'service' => 'other-db', 'port' => 5432]]]);
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+
+    $first = collect(movedDeploys())->firstWhere('service', 'shop-db');
+    expect($first['port'])->toBe(5433)
+        ->and(collect(movedDeploys())->firstWhere('service', 'storefront')['env']['DATABASE_URL'])->toContain('@172.17.0.1:5433/');
+
+    $db = DaemonJob::query()->findOrFail($import->items()->where('service', 'shop-db')->value('daemon_job_id'));
+    $db->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['message' => 'pull failed']])->save();
+    Imports::jobFinished($db);
+
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(collect(movedDeploys())->firstWhere('service', 'shop-db')['port'])->toBe(5433);
+});
+
+test('a move stops between services when its time is up, and one move runs at a time', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+
+    $result = app(DokployMove::class)->run($import, $workspace->owner, microtime(true) - 1);
+    expect($result)->toBe(['started' => 0, 'more' => true])
+        ->and(Project::query()->count())->toBe(1)
+        ->and(movedDeploys())->toBe([]);
+
+    $lock = Cache::lock("import-move:{$import->id}", 60);
+    $lock->get();
+    (new MoveImport($import->id, $workspace->owner_id))->handle(app(DokployMove::class));
+    expect(movedDeploys())->toBe([]);
+    $lock->release();
+
+    (new MoveImport($import->id, $workspace->owner_id))->handle(app(DokployMove::class));
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
 });
