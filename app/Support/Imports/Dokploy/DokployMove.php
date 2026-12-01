@@ -199,7 +199,8 @@ final class DokployMove
         }
 
         $production = $project->production();
-        $name = mb_substr((string) $source['name'], 0, 60);
+        // As long as an environment's name can be (project_environments.name).
+        $name = mb_substr((string) $source['name'], 0, 40);
         $environment = match (true) {
             strcasecmp($name, 'production') === 0 => $production,
             default => $project->environments()->whereRaw('lower(name) = ?', [mb_strtolower($name)])->first()

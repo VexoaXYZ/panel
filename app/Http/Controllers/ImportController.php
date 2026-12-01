@@ -91,6 +91,10 @@ class ImportController extends Controller
         $data = $request->validate([
             'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
         ]);
+        // What's moved is on that machine: the rest has to go there too.
+        if ($import->items()->whereNotNull('service')->exists() && ($data['machine'] ?? null) !== $import->machine_id) {
+            throw ValidationException::withMessages(['machine' => __('Services have moved to this machine already, so the rest move there too.')]);
+        }
 
         $import->forceFill(['machine_id' => $data['machine'] ?? null])->save();
         $import->load('machine');

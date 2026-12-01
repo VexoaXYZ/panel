@@ -219,6 +219,21 @@ test('a service that can’t be deployed fails on its own, and the rest still mo
         ->and(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'edge', 'web']);
 });
 
+test('once services move, the import keeps its machine, and long environment names fit', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][1]['name'] = str_repeat('staging-', 8);
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    $other = Machine::factory()->for($workspace)->create(['name' => 'new-box']);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(Project::query()->sole()->environments()->pluck('name')->all())->toContain(mb_substr(str_repeat('staging-', 8), 0, 40));
+
+    $this->actingAs($workspace->owner)->patch($workspace->url()."/imports/{$import->id}", ['machine' => $other->id])->assertSessionHasErrors('machine');
+    expect($import->fresh()->machine_id)->toBe($machine->id);
+});
+
 test('moving needs an admin, a read import and a machine', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);

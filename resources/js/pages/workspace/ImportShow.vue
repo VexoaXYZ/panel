@@ -391,6 +391,7 @@ function discard(): void {
                         class="ds-raised-button h-8 w-52 text-[13px]"
                         :options="machineOptions"
                         :aria-label="$t('Move to')"
+                        :disabled="Object.keys(moves).length > 0"
                         @update:model-value="moveTo"
                     />
                 </label>

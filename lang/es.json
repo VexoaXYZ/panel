@@ -7346,6 +7346,7 @@
     "ServerOS reads :max services at most, so :count more aren’t shown here.": "ServerOS lee :max servicios como mucho, así que :count más no aparecen aquí.",
     "ServerOS reads your Dokploy projects and shows what each one becomes here. Nothing moves and nothing on your machines changes yet.": "ServerOS lee tus proyectos de Dokploy y muestra en qué se convierte cada uno aquí. Todavía no se mueve nada ni cambia nada en tus máquinas.",
     "ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.": "La app de GitHub de ServerOS solo ve los repositorios elegidos de :owner. Comprueba que :repo es uno de ellos.",
+    "Services have moved to this machine already, so the rest move there too.": "Ya se movieron servicios a esta máquina, así que el resto también va ahí.",
     "Set up its redirects and basic auth again after it moves.": "Vuelve a configurar sus redirecciones y basic auth cuando se mueva.",
     "Sign in to its image registry again in ServerOS.": "Vuelve a iniciar sesión en su registro de imágenes en ServerOS.",
     "Something went wrong reading it. Try again, and if it keeps happening, let us know.": "Algo salió mal al leerlo. Inténtalo de nuevo y, si sigue pasando, avísanos.",

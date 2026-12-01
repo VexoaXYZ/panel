@@ -7346,6 +7346,7 @@
     "ServerOS reads :max services at most, so :count more aren’t shown here.": "ServerOS ज़्यादा से ज़्यादा :max सर्विस पढ़ता है, इसलिए :count और यहाँ नहीं दिख रहीं।",
     "ServerOS reads your Dokploy projects and shows what each one becomes here. Nothing moves and nothing on your machines changes yet.": "ServerOS आपके Dokploy प्रोजेक्ट पढ़कर दिखाता है कि यहाँ हर एक क्या बनेगा। अभी कुछ नहीं हिलता और आपकी मशीनों पर कुछ नहीं बदलता।",
     "ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.": "ServerOS की GitHub ऐप :owner की सिर्फ़ चुनी हुई repositories देखती है। देखें कि :repo उनमें है।",
+    "Services have moved to this machine already, so the rest move there too.": "इस मशीन पर सर्विस पहले ही ले जाई जा चुकी हैं, इसलिए बाकी भी यहीं जाएँगी।",
     "Set up its redirects and basic auth again after it moves.": "इसके जाने के बाद redirects और basic auth फिर से सेट करें।",
     "Sign in to its image registry again in ServerOS.": "ServerOS में इसकी image registry में फिर से साइन इन करें।",
     "Something went wrong reading it. Try again, and if it keeps happening, let us know.": "पढ़ते समय कुछ गड़बड़ हुई। फिर से कोशिश करें, और अगर बार-बार हो तो हमें बताएँ।",
