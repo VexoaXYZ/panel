@@ -661,20 +661,45 @@ final class DokployHandoff
      */
     public function unknownDomains(Import $import, string $output): ?array
     {
-        [$http, $tcp] = str_contains($output, "\ntcp:") ? explode("\ntcp:", $output, 2) : [$output, null];
-        $routers = self::json($http);
-        $tcpRouters = $tcp === null ? [] : self::json($tcp);
-        if ($routers === null || $tcpRouters === null) {
+        // Its answer, by protocol: "http:", "tcp:" and "udp:", each with its routers.
+        $parts = preg_split('/^(http|tcp|udp):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
+        $sections = [];
+        for ($i = 0; $i + 1 < count($parts); $i++) {
+            if (in_array($parts[$i], ['http', 'tcp', 'udp'], true)) {
+                $sections[$parts[$i]] = $parts[++$i];
+            }
+        }
+        $routers = self::json($sections['http'] ?? $output);
+        $others = $routers === null ? null : [];
+        foreach (['tcp', 'udp'] as $protocol) {
+            $found = isset($sections[$protocol]) ? self::json($sections[$protocol]) : [];
+            if ($found === null) {
+                return null;
+            }
+            // Anything else Traefik routes stops with it, and ServerOS's proxy takes none of it over.
+            foreach ($found as $router) {
+                if (self::active($router)) {
+                    $others[] = self::t('the :protocol router :name (:rule)', ['protocol' => strtoupper($protocol), 'name' => (string) ($router['name'] ?? ''), 'rule' => (string) ($router['rule'] ?? '')]);
+                }
+            }
+        }
+        if ($routers === null || $others === null) {
             return null;
         }
         $machine = $import->machine;
         $known = $machine === null ? [] : array_merge(...array_map(fn (array $t) => $t['domains'], $this->plan($import, $machine)['targets']) ?: [[]]);
-        $others = [];
         foreach ($routers as $router) {
-            if (! self::onPorts($router)) {
+            if (! self::active($router)) {
                 continue;
             }
             $name = (string) ($router['name'] ?? '');
+            // On an entry point of its own (another port), it stops with Traefik and nothing takes it over.
+            $entryPoints = array_values(array_diff((array) ($router['entryPoints'] ?? []), ['web', 'websecure']));
+            if ($entryPoints !== []) {
+                $others[] = self::t('the router :name on :entrypoints', ['name' => $name, 'entrypoints' => implode(', ', $entryPoints)]);
+
+                continue;
+            }
             if (str_starts_with($name, 'serveros-import-') || str_starts_with($name, 'dokploy-router-app')) {
                 continue;
             }
@@ -699,11 +724,6 @@ final class DokployHandoff
                 }
             }
         }
-        foreach ($tcpRouters as $router) {
-            if (self::onPorts($router)) {
-                $others[] = self::t('the TCP router :name (:rule)', ['name' => (string) ($router['name'] ?? ''), 'rule' => (string) ($router['rule'] ?? '')]);
-            }
-        }
 
         return array_values(array_unique($others));
     }
@@ -722,32 +742,24 @@ final class DokployHandoff
     }
 
     /**
-     * Whether a router is one of Traefik's routes on ports 80 or 443 (its
-     * web and websecure entry points, or every one when it names none), not
-     * one of its own.
+     * Whether a router is one Traefik serves for someone: enabled, and not
+     * one of its own (its API, dashboard and certificate challenges).
      *
      * @param  array<string, mixed>  $router
      */
-    private static function onPorts(array $router): bool
+    private static function active(array $router): bool
     {
-        if (($router['provider'] ?? '') === 'internal' || ($router['status'] ?? 'enabled') === 'disabled') {
-            return false;
-        }
-        $entryPoints = (array) ($router['entryPoints'] ?? []);
-
-        return $entryPoints === [] || array_intersect($entryPoints, ['web', 'websecure']) !== [];
+        return ($router['provider'] ?? '') !== 'internal' && ($router['status'] ?? 'enabled') !== 'disabled';
     }
 
-    /** Asks Traefik's API, in its container, for every router it has: HTTP, then TCP. */
+    /** Asks Traefik's API, in its container, for every router it has: HTTP, TCP and UDP. */
     public static function routersCommand(): string
     {
-        return implode('; ', [
-            'echo "http:"',
-            'wget -q -T 10 -O - "http://127.0.0.1:8080/api/http/routers?per_page=10000"',
+        return implode('; ', array_merge(...array_map(fn (string $protocol) => [
+            "echo \"{$protocol}:\"",
+            "wget -q -T 10 -O - \"http://127.0.0.1:8080/api/{$protocol}/routers?per_page=10000\"",
             'echo',
-            'echo "tcp:"',
-            'wget -q -T 10 -O - "http://127.0.0.1:8080/api/tcp/routers?per_page=10000"',
-        ]);
+        ], ['http', 'tcp', 'udp'])));
     }
 
     /** Runs a command in Traefik's container. */

@@ -7473,5 +7473,6 @@
     "It’s switching the domains. Wait for it to finish.": "Está cambiando los dominios. Espera a que termine.",
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "Ya está traspasando los puertos, o los dominios se están cambiando. Espera a que termine.",
     "the router :name (:rule)": "el router :name (:rule)",
-    "the TCP router :name (:rule)": "el router TCP :name (:rule)"
+    "the :protocol router :name (:rule)": "el router :protocol :name (:rule)",
+    "the router :name on :entrypoints": "el router :name en :entrypoints"
 }

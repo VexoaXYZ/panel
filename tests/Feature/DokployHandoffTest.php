@@ -505,20 +505,30 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     $http = json_decode(dokployRouters(), true);
     $http[] = ['name' => 'wild@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostRegexp(`^.+\.example\.com$`)'];
     $http[] = ['name' => 'path@docker', 'provider' => 'docker', 'entryPoints' => ['web'], 'rule' => 'PathPrefix(`/hooks`)'];
-    $http[] = ['name' => 'dashboard@file', 'provider' => 'file', 'entryPoints' => ['traefik'], 'rule' => 'PathPrefix(`/dashboard`)'];
+    $http[] = ['name' => 'api@internal', 'provider' => 'internal', 'entryPoints' => ['traefik'], 'rule' => 'PathPrefix(`/api`)'];
+    $http[] = ['name' => 'metrics@file', 'provider' => 'file', 'entryPoints' => ['metrics'], 'rule' => 'PathPrefix(`/metrics`)'];
     // A moved host with a branch that reaches any host.
     $http[] = ['name' => 'hooks@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) || PathPrefix(`/hooks`)'];
     $http[] = ['name' => 'not@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => '!Host(`shop.example.com`)'];
-    $tcp = [['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)']];
+    $tcp = [
+        ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
+        // On a port of its own, it still stops with Traefik.
+        ['name' => 'pg@file', 'provider' => 'file', 'entryPoints' => ['postgres'], 'rule' => 'HostSNI(`*`)'],
+    ];
+    $udp = [['name' => 'dns@docker', 'provider' => 'docker', 'entryPoints' => ['dns']]];
 
-    expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)))->toBe([
+    expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)."\nudp:\n".json_encode($udp)))->toBe([
+        'the TCP router db@file (HostSNI(`db.example.com`))',
+        'the TCP router pg@file (HostSNI(`*`))',
+        'the UDP router dns@docker ()',
         'the router wild@file (HostRegexp(`^.+\.example\.com$`))',
         'the router path@docker (PathPrefix(`/hooks`))',
+        'the router metrics@file on metrics',
         'the router hooks@file (Host(`shop.example.com`) || PathPrefix(`/hooks`))',
         'the router not@file (!Host(`shop.example.com`))',
-        'the TCP router db@file (HostSNI(`db.example.com`))',
     ])
-        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]"))->toBe([]);
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBe([])
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\nwget: server returned error"))->toBeNull();
 });
 
 test('a switch back and a handoff starting at the same moment don’t both go ahead', function () {
@@ -541,7 +551,7 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
     $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
-        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]'], 'result' => ['exit_code' => 0]]]],
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]'], 'result' => ['exit_code' => 0]]]],
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
