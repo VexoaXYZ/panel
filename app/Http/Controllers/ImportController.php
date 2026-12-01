@@ -171,7 +171,7 @@ class ImportController extends Controller
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
         // Its routes in Traefik can only be taken out from here.
-        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'switched', 'reverting'], true)) {
+        if (DokploySwitch::live($import)) {
             throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
         }
 

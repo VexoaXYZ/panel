@@ -7412,6 +7412,8 @@
     "started moving": "hat begonnen zu verschieben:",
     "started moving the services from": "hat begonnen, die Dienste zu verschieben von",
     "started switching the domains of the import from": "hat begonnen, die Domains des Imports umzustellen von",
-    "switched the domains back to Dokploy for the import from": "hat die Domains für den Import zurück zu Dokploy gestellt von",
-    "switched the domains to ServerOS for the import from": "hat die Domains für den Import auf ServerOS umgestellt von"
+    "switched the domains to ServerOS for the import from": "hat die Domains für den Import auf ServerOS umgestellt von",
+    "started switching the domains back to Dokploy for the import from": "hat begonnen, die Domains für den Import zurück zu Dokploy zu stellen, von",
+    "A database’s data is still copying. Wait for it to finish, then switch.": "Die Daten einer Datenbank werden noch kopiert. Warte, bis es fertig ist, und stelle dann um.",
+    "Couldn’t switch the domains.": "Die Domains konnten nicht umgestellt werden."
 }

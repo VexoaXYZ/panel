@@ -11,6 +11,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Projects\Placement;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Symfony\Component\Yaml\Exception\ParseException;
 use Symfony\Component\Yaml\Yaml;
@@ -38,6 +39,9 @@ final class DokploySwitch
     /** The longest a switch's job may run: Traefik answers in a second, so this is a lot of domains. */
     private const TIMEOUT = 3600;
 
+    /** Partway through switching, or switching back. */
+    public const BUSY = ['preparing', 'adopting', 'switching', 'reverting'];
+
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
     /**
@@ -49,38 +53,58 @@ final class DokploySwitch
     public function start(Import $import, User $user): array
     {
         $machine = $this->machine($import);
-        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'reverting'], true)) {
+        $stale = $this->stale($import);
+        if (in_array($import->switch_state, self::BUSY, true) && ! $stale) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
         $targets = $this->targets($import, $machine);
         if ($targets === []) {
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
-        // Claimed in one statement, so two switches started at once can't both run.
-        if (! $this->claim($import, null, ['switched', 'failed', 'reverted'], 'preparing')) {
+        // Holding the import's row, so a data copy can't start between the check and the claim.
+        $claimed = DB::transaction(function () use ($import, $stale) {
+            Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if (DokployData::copying($import)) {
+                throw new RuntimeException(__('A database’s data is still copying. Wait for it to finish, then switch.'));
+            }
+
+            return $this->claim($import, null, ['switched', 'failed', 'reverted'], 'preparing', $stale);
+        });
+        if (! $claimed) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
-        $joining = 0;
+        // Every app is marked first, so one that joins straight away can't start the routes before the rest have.
+        $import->items()->update(['route_state' => null, 'route_job_id' => null]);
+        $joining = [];
         foreach ($targets as $target) {
-            $item = $target['item'];
-            if ($target['joined']) {
-                $item->forceFill(['route_state' => 'ready', 'route_job_id' => null])->save();
-
-                continue;
-            }
-            try {
-                $job = $this->queue->deploy($machine, $user, $target['rejoin']);
-                $item->forceFill(['route_state' => 'joining', 'route_job_id' => $job->id])->save();
-                $joining++;
-            } catch (RuntimeException $e) {
-                $item->forceFill(['route_state' => 'failed', 'route_job_id' => null])->save();
-                $import->forceFill(['switch_state' => 'failed', 'switch_note' => __(':app couldn’t join Dokploy’s network: :why', ['app' => (string) $item->service, 'why' => $e->getMessage()])])->save();
-
-                return [];
+            $target['item']->forceFill(['route_state' => $target['joined'] ? 'ready' : 'joining', 'route_job_id' => null])->save();
+            if (! $target['joined']) {
+                $joining[] = $target;
             }
         }
-        if ($joining === 0) {
+        $jobs = [];
+        foreach ($joining as $target) {
+            $item = $target['item'];
+            try {
+                $job = $this->queue->deploy($machine, $user, $target['rejoin']);
+            } catch (RuntimeException $e) {
+                $import->items()->where('route_state', 'joining')->whereNull('route_job_id')->update(['route_state' => null]);
+                $item->forceFill(['route_state' => 'failed'])->save();
+                $import->forceFill(['switch_state' => 'failed', 'switch_note' => __(':app couldn’t join Dokploy’s network: :why', ['app' => (string) $item->service, 'why' => $e->getMessage()])])->save();
+
+                throw new RuntimeException((string) $import->switch_note, 0, $e);
+            }
+            $item->forceFill(['route_job_id' => $job->id])->save();
+            $jobs[] = $job;
+        }
+        if ($jobs === []) {
             $this->route($import, $user);
+        }
+        foreach ($jobs as $job) {
+            $this->settle($job);
+        }
+        if ($import->refresh()->switch_state === 'failed') {
+            throw new RuntimeException((string) ($import->switch_note ?? __('Couldn’t switch the domains.')));
         }
 
         return array_values(array_unique(array_merge(...array_map(fn (array $t) => array_column($t['domains'], 'host'), $targets))));
@@ -90,13 +114,16 @@ final class DokploySwitch
     public function back(Import $import, User $user): void
     {
         $machine = $this->machine($import);
-        if (! in_array($import->switch_state, ['switched', 'failed'], true) || ! $this->claim($import, false, ['switched', 'failed'], 'reverting')) {
+        // One stuck partway can be switched back too: taking the routes out is always safe.
+        $stale = $this->stale($import);
+        if ((! in_array($import->switch_state, ['switched', 'failed'], true) && ! $stale) || ! $this->claim($import, false, ['switched', 'failed'], 'reverting', $stale)) {
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
         try {
             $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), ['FILE' => self::file($import)], 60);
         } catch (RuntimeException $e) {
-            $import->forceFill(['switch_state' => 'failed', 'switch_note' => $e->getMessage()])->save();
+            // Nothing ran, so domains that were on ServerOS still are.
+            $import->forceFill(['switch_state' => $import->switched_at !== null ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
 
             throw $e;
         }
@@ -104,19 +131,59 @@ final class DokploySwitch
 
     /**
      * Moves the import to $to in one statement, when it's in one of $from (or
-     * has no switch yet, unless $none is false). False when another request
-     * got there first.
+     * has no switch yet, unless $none is false, or is stuck where it is, when
+     * $stale). False when another request got there first.
      *
      * @param  list<string>  $from
      */
-    private function claim(Import $import, ?bool $none, array $from, string $to): bool
+    private function claim(Import $import, ?bool $none, array $from, string $to, bool $stale = false): bool
     {
+        $state = $import->switch_state;
+        $job = $import->switch_job_id;
         $claimed = Import::query()->whereKey($import->id)
-            ->where(fn ($q) => $none === false ? $q->whereIn('switch_state', $from) : $q->whereNull('switch_state')->orWhereIn('switch_state', $from))
+            ->where(function ($q) use ($none, $from, $stale, $state, $job) {
+                $q->whereIn('switch_state', $from);
+                if ($none !== false) {
+                    $q->orWhereNull('switch_state');
+                }
+                if ($stale && $state !== null) {
+                    $q->orWhere(fn ($q) => $q->where('switch_state', $state)->where(fn ($q) => $job === null ? $q->whereNull('switch_job_id') : $q->where('switch_job_id', $job)));
+                }
+            })
             ->update(['switch_state' => $to, 'switch_job_id' => null, 'switch_note' => null, 'updated_at' => now()]);
         $import->refresh();
 
         return $claimed === 1;
+    }
+
+    /**
+     * Whether a switch said to be underway isn't: its jobs are over without
+     * word reaching it, or gone. A job the panel stopped waiting for may
+     * still run on the machine, so it counts only once its time is up.
+     */
+    private function stale(Import $import): bool
+    {
+        if (! in_array($import->switch_state, self::BUSY, true)) {
+            return false;
+        }
+        $claimedLongAgo = $import->updated_at === null || $import->updated_at->lt(now()->subMinutes(5));
+        if ($import->switch_state === 'preparing') {
+            $ids = $import->items()->where('route_state', 'joining')->whereNotNull('route_job_id')->pluck('route_job_id')->all();
+            $active = $ids !== [] && DaemonJob::query()->whereKey($ids)->whereIn('state', ['queued', 'running'])->exists();
+
+            return ! $active && $claimedLongAgo;
+        }
+        $job = $import->switch_job_id === null ? null : DaemonJob::query()->find($import->switch_job_id);
+        if ($job === null) {
+            // Claimed but not queued yet: give the request that claimed it time to finish.
+            return $claimedLongAgo;
+        }
+        if ($job->isActive()) {
+            return false;
+        }
+        $timeout = (int) ($job->command['timeout_secs'] ?? self::TIMEOUT);
+
+        return $job->state !== 'cancelled' || ($job->updated_at?->lt(now()->subSeconds($timeout + 60)) ?? true);
     }
 
     /** A switch's job finished: an app joining Dokploy's network, the adopt, or the switch itself. */
@@ -130,6 +197,10 @@ final class DokploySwitch
             $item->forceFill(['route_state' => $job->state === 'succeeded' ? 'ready' : 'failed'])->save();
             $import = $item->import;
             if ($import->switch_state !== 'preparing' || $import->items()->where('route_state', 'joining')->exists()) {
+                return;
+            }
+            // The last two apps can join at once: only one of them goes on to the routes.
+            if (! $this->claim($import, false, ['preparing'], 'adopting')) {
                 return;
             }
             $failed = $import->items()->where('route_state', 'failed')->pluck('service')->all();
@@ -172,7 +243,8 @@ final class DokploySwitch
             $import->forceFill(['switch_state' => $ok ? 'switched' : 'failed', 'switch_note' => $note, 'switched_at' => $ok ? now() : $import->switched_at])->save();
             Activity::system($import->workspace_id, $ok ? 'import.switched' : 'import.switch_failed', $import->label, $import->machine, ['note' => $ok ? end($output) : null]);
         } elseif ($import->switch_state === 'reverting') {
-            $import->forceFill(['switch_state' => $ok ? 'reverted' : 'failed', 'switch_note' => $note, 'switched_at' => $ok ? null : $import->switched_at])->save();
+            // A revert that didn't run leaves domains that were on ServerOS there.
+            $import->forceFill(['switch_state' => $ok ? 'reverted' : ($import->switched_at !== null ? 'switched' : 'failed'), 'switch_note' => $note, 'switched_at' => $ok ? null : $import->switched_at])->save();
         }
     }
 
@@ -219,8 +291,8 @@ final class DokploySwitch
         $domains = [];
         foreach ($service['domains'] as $domain) {
             $at = $domain['port'] ?? $port;
-            if (is_int($at)) {
-                $domains[] = ['host' => $domain['host'], 'path' => $domain['path'], 'port' => $at, 'https' => $domain['https']];
+            if (is_int($at) && ($host = self::host($domain)) !== null) {
+                $domains[] = ['host' => $host, 'path' => $domain['path'], 'port' => $at, 'https' => $domain['https']];
             }
         }
         if ($domains === []) {
@@ -269,9 +341,12 @@ final class DokploySwitch
         $alias = "serveros-{$item->service}-{$web}";
         $domains = [];
         foreach ($service['domains'] as $domain) {
-            if ($domain['service'] === $web && is_int($domain['port'])) {
-                $domains[] = ['host' => $domain['host'], 'path' => $domain['path'], 'port' => $domain['port'], 'https' => $domain['https']];
+            if ($domain['service'] === $web && is_int($domain['port']) && ($host = self::host($domain)) !== null) {
+                $domains[] = ['host' => $host, 'path' => $domain['path'], 'port' => $domain['port'], 'https' => $domain['https']];
             }
+        }
+        if ($domains === []) {
+            return null;
         }
         $networks = $compose['services'][$web]['networks'] ?? null;
         $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
@@ -436,6 +511,30 @@ final class DokploySwitch
     public static function revertCommand(): string
     {
         return implode("\n", ['set -e', 'rm -f "$FILE"', 'echo "Dokploy serves every domain again."']);
+    }
+
+    /**
+     * A domain's host, when it and its path go into Traefik's rule and the
+     * check as they are: plain names and paths only, so none can reach
+     * past them. Others (wildcards, say) stay on Dokploy.
+     *
+     * @param  array{host: string, path: string}  $domain
+     */
+    private static function host(array $domain): ?string
+    {
+        $host = strtolower($domain['host']);
+
+        return preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/', $host) === 1 && preg_match('#^/[A-Za-z0-9._~/%-]*$#', $domain['path']) === 1 ? $host : null;
+    }
+
+    /**
+     * Whether its domains are, or may be, on ServerOS: switching, switched,
+     * or a switch back that didn't finish. ServerOS's databases take the
+     * writes then, and its routes are still in Traefik.
+     */
+    public static function live(Import $import): bool
+    {
+        return in_array($import->switch_state, [...self::BUSY, 'switched'], true) || $import->switched_at !== null;
     }
 
     private static function file(Import $import): string

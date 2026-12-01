@@ -22,12 +22,12 @@ use Symfony\Component\Yaml\Yaml;
  *
  * @return array{0: Workspace, 1: Machine, 2: Import}
  */
-function dokploySwitchImport(bool $traefikManaged = false): array
+function dokploySwitchImport(bool $traefikManaged = false, ?Closure $gateway = null): array
 {
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
-    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    Http::fake(['127.0.0.1:8090/*' => $gateway ?? Http::response(['queued' => true], 202)]);
 
     $workspace = Workspace::factory()->create();
     $machine = Machine::factory()->for($workspace)->create(['name' => 'old-box']);
@@ -234,6 +234,127 @@ test('switching needs an admin, a moved app with a domain, and isn’t started t
     $import->forceFill(['switch_state' => null])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
         ->assertSessionHasErrors(['import' => 'No moved app has a domain to switch. Move them first, or check the notes on each.']);
+});
+
+test('apps that join straight away start the routes once, after the last of them', function () {
+    // A machine that finishes each deploy before the panel has linked it.
+    [$workspace, , $import] = dokploySwitchImport(gateway: function (GatewayRequest $request) {
+        $body = json_decode($request->body(), true);
+        if (($body['command']['job']['type'] ?? null) === 'deploy') {
+            DaemonJob::query()->whereKey($body['id'])->update(['state' => 'succeeded', 'finished_at' => now()]);
+        }
+
+        return Http::response(['queued' => true], 202);
+    });
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+
+    expect(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['deploy', 'deploy', 'adopt'])
+        ->and($import->fresh()->switch_state)->toBe('adopting')
+        ->and(ImportItem::query()->whereNotNull('route_state')->pluck('route_state', 'service')->all())->toBe(['storefront' => 'ready', 'edge' => 'ready']);
+});
+
+test('a switch that can’t send its first deploy says why, and Dokploy keeps every domain', function () {
+    [$workspace, , $import] = dokploySwitchImport(gateway: fn (GatewayRequest $request) => str_ends_with($request->url(), '/commands')
+        ? Http::response([], 500)
+        : Http::response([], 200));
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'storefront couldn’t join Dokploy’s network: The gateway could not queue the deploy job.']);
+    expect($import->fresh()->switch_state)->toBe('failed')
+        ->and(ImportItem::query()->whereNotNull('route_state')->pluck('route_state', 'service')->all())->toBe(['storefront' => 'failed'])
+        ->and(Activity::query()->where('action', 'import.switch')->exists())->toBeFalse();
+});
+
+test('a switch stuck partway can be started again or switched back once its job is over', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:tr1', 'state' => 'running', 'command' => ['timeout_secs' => 160, 'job' => ['type' => 'service_exec']]]);
+    $import->forceFill(['switch_state' => 'switching', 'switch_job_id' => $job->id])->save();
+
+    // Its job still runs: it's switching.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'It’s switching already. Wait for it to finish.']);
+
+    // Stopped, it may still run on the machine until its time is up.
+    $job->forceFill(['state' => 'cancelled', 'finished_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'Its domains aren’t switched, so there’s nothing to switch back.']);
+
+    // Over without word reaching the import: switching back takes it.
+    $this->travel(4)->minutes();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('reverting')
+        ->and($import->fresh()->switch_job_id)->not->toBe($job->id);
+    // Word of the old job, coming late, changes nothing.
+    finishSwitchJob($job->id, 'succeeded', ['exit_code' => 0]);
+    expect($import->fresh()->switch_state)->toBe('reverting');
+
+    // Claimed but never queued: after five minutes it can start again.
+    $import->forceFill(['switch_state' => 'preparing', 'switch_job_id' => null])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'It’s switching already. Wait for it to finish.']);
+    $this->travel(6)->minutes();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('preparing')
+        ->and(ImportItem::query()->where('route_state', 'joining')->whereNotNull('route_job_id')->count())->toBe(2);
+});
+
+test('a switch back that doesn’t run leaves the domains switched', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'failed', [], ['sh: can’t remove the file']);
+    expect($import->fresh()->switch_state)->toBe('switched')
+        ->and($import->fresh()->switch_note)->toContain('can’t remove the file');
+
+    // Nor when Traefik is gone before it's sent.
+    $machine->forceFill(['inventory' => ['services' => []]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])
+        ->assertSessionHasErrors('import');
+    expect($import->fresh()->switch_state)->toBe('switched');
+
+    // Its data can't be copied over, and it can't be discarded.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.']);
+    $import->forceFill(['switch_state' => 'failed'])->save();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before discarding it.']);
+});
+
+test('switching waits for a data copy that’s running', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $copy = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:pg1', 'state' => 'running', 'command' => ['job' => ['type' => 'service_exec']]]);
+    ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => 'postgres:db', 'service' => 'db', 'state' => ImportItem::DONE, 'data_state' => 'copying', 'data_job_id' => $copy->id]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'A database’s data is still copying. Wait for it to finish, then switch.']);
+    expect($import->fresh()->switch_state)->toBeNull();
+
+    $copy->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    ImportItem::query()->where('key', 'postgres:db')->update(['data_state' => 'copied']);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+});
+
+test('only plain hosts and paths are switched', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['name'] === 'storefront') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['domains'] = [
+                ['host' => 'Shop.Example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
+                ['host' => '*.example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
+                ['host' => 'x.example.com`) || Host(`evil.test', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
+                ['host' => 'api.example.com', 'path' => '/v1 x', 'port' => 3000, 'https' => true, 'service' => null],
+            ];
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    $targets = app(DokploySwitch::class)->targets($import->fresh(), $import->machine);
+    expect(collect($targets)->firstWhere('alias', 'storefront')['domains'])->toBe([['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true]]);
 });
 
 test('the switch scripts are valid shell and put everything back when a domain fails', function () {

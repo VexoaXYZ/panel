@@ -244,7 +244,7 @@ final class ActivityLine
             'import.failed' => $set('couldn’t move', $t('from Dokploy'), 'bad'),
             'import.copy' => $set('started copying the databases’ data from'),
             'import.switch' => $set('started switching the domains of the import from'),
-            'import.switch_back' => $set('switched the domains back to Dokploy for the import from', null, 'warn'),
+            'import.switch_back' => $set('started switching the domains back to Dokploy for the import from', null, 'warn'),
             'import.switched' => $set('switched the domains to ServerOS for the import from', is_string($meta['note'] ?? null) ? '('.$meta['note'].')' : null, 'good'),
             'import.switch_failed' => $set('couldn’t switch the domains for the import from', $t('(Dokploy still serves them)'), 'bad'),
             'import.data' => $set('copied the data of', $t('from Dokploy').(is_string($meta['note'] ?? null) ? ' ('.$meta['note'].')' : '')),

@@ -11,6 +11,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 /**
@@ -43,7 +44,7 @@ final class DokployData
             throw new RuntimeException('That import has nothing moved to copy into.');
         }
         // Once the domains are on ServerOS, its copies take the writes: copying would overwrite them.
-        if (in_array($import->switch_state, ['preparing', 'adopting', 'switching', 'switched', 'reverting'], true)) {
+        if (DokploySwitch::live($import)) {
             throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
         }
         // The copy's logins reach the container as settings, which older daemons can't take.
@@ -61,15 +62,23 @@ final class DokployData
             // Claimed in one statement, so two copies started at once can't both run. One
             // whose job is over without word reaching the item (stopped, or the machine
             // went quiet) can be claimed again; one whose job may still run can't.
-            $stale = $this->stale($item);
-            $claimed = ImportItem::query()->whereKey($item->id)
-                ->where(function ($q) use ($item, $stale) {
-                    $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
-                    if ($stale) {
-                        $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
-                    }
-                })
-                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
+            $stale = self::stale($item);
+            // Holding the import's row, so a switch can't start between the check and the claim.
+            $claimed = DB::transaction(function () use ($import, $item, $stale) {
+                $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+                if ($locked === null || DokploySwitch::live($locked)) {
+                    throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
+                }
+
+                return ImportItem::query()->whereKey($item->id)
+                    ->where(function ($q) use ($item, $stale) {
+                        $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
+                        if ($stale) {
+                            $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
+                        }
+                    })
+                    ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
+            });
             if ($claimed === 0) {
                 continue;
             }
@@ -185,7 +194,14 @@ final class DokployData
      * or over without the item hearing. A job the panel stopped waiting for
      * may still run on the machine, so it counts only once its time is up.
      */
-    private function stale(ImportItem $item): bool
+    /** Whether any of its databases is copying now, and not just said to be. */
+    public static function copying(Import $import): bool
+    {
+        return $import->items()->whereIn('data_state', ['adopting', 'copying'])->get()
+            ->contains(fn (ImportItem $item) => ! self::stale($item));
+    }
+
+    private static function stale(ImportItem $item): bool
     {
         if (! in_array($item->data_state, ['adopting', 'copying'], true)) {
             return false;

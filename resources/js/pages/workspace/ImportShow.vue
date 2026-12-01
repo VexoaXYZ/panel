@@ -75,6 +75,12 @@ const moving = computed(
                 ['adopting', 'copying'].includes(move.data?.state ?? ''),
         ),
 );
+// With the domains on ServerOS (or maybe, after a switch back that didn't run), its databases take the writes.
+const switchedOver = computed(
+    () =>
+        props.summary.switch?.state === 'switched' ||
+        !!props.summary.switch?.at,
+);
 // Moved apps with a domain, which Switch domains sends to ServerOS.
 const switchable = computed(() => props.switchable ?? 0);
 const switchLook: Record<string, { label: string; tone: string }> = {
@@ -534,7 +540,7 @@ function discard(): void {
                         v-if="movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
-                        :disabled="moving"
+                        :disabled="moving || switchedOver"
                         data-test="copy-data"
                         @click="confirmingCopy = true"
                     />
