@@ -524,6 +524,11 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     $http[] = ['name' => 'header@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Header(`X-Filter`, "Host(`shop.example.com`)")'];
     // Hosts in either kind of quotes are read.
     $http[] = ['name' => 'quoted@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host("admin.example.com")'];
+    // Part of a moved domain may be another app's: ServerOS takes the whole domain.
+    $http[] = ['name' => 'api@docker', 'provider' => 'docker', 'entryPoints' => ['websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/api`)'];
+    $http[] = ['name' => 'get@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) && Method(`GET`)'];
+    // All of it, as some Dokploy versions write it, is fine.
+    $http[] = ['name' => 'root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => '(Host(`shop.example.com`) || Host(`edge.example.com`)) && PathPrefix(`/`)'];
     $tcp = [
         ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
         // On a port of its own, it still stops with Traefik.
@@ -541,6 +546,8 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
         'the router hooks@file (Host(`shop.example.com`) || PathPrefix(`/hooks`))',
         'the router not@file (!Host(`shop.example.com`))',
         'the router header@file (Header(`X-Filter`, "Host(`shop.example.com`)"))',
+        'the router api@docker (Host(`shop.example.com`) && PathPrefix(`/api`))',
+        'the router get@file (Host(`shop.example.com`) && Method(`GET`))',
     ])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBe([])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\nwget: server returned error"))->toBeNull();

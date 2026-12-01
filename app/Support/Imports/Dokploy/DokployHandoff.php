@@ -723,7 +723,11 @@ final class DokployHandoff
             }
             // Every branch has to be held to its hosts: one that isn't (a path alone, a pattern, a negation) reaches other domains too.
             $loose = array_filter(explode('||', $masked), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
-            if ($hosts === [] || $loose !== [] || str_contains($masked, 'HostRegexp') || str_contains($masked, '!')) {
+            // And nothing but its hosts: a path, a header or a method makes it part of a domain, whose rest may be another app's.
+            // PathPrefix(`/`) is all of it.
+            $rest = (string) preg_replace_callback('/\bPathPrefix\(\s*\x00(\d+)\x00\s*\)/', fn (array $m) => $strings[(int) $m[1]] === '/' ? '' : $m[0], $masked);
+            $rest = trim((string) preg_replace(['/\bHost(?:SNI)?\([^)]*\)/', '/\|\||&&|[()\s]/'], '', $rest));
+            if ($hosts === [] || $loose !== [] || $rest !== '' || str_contains($masked, 'HostRegexp') || str_contains($masked, '!')) {
                 $others[] = self::t('the router :name (:rule)', ['name' => $name, 'rule' => $rule]);
 
                 continue;
