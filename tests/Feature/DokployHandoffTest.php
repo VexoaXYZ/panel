@@ -11,7 +11,9 @@ use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
 use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySnapshot;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -375,7 +377,11 @@ test('handing over waits for an app’s own deploy, and one that lands after the
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")
         ->assertSessionHasErrors(['import' => 'edge is deploying. Wait for it to finish, then hand the ports over.']);
-    $own->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    // A push held back for its turn counts too.
+    $own->forceFill(['state' => 'queued', 'held' => true])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")
+        ->assertSessionHasErrors(['import' => 'edge is deploying. Wait for it to finish, then hand the ports over.']);
+    $own->forceFill(['state' => 'succeeded', 'held' => false, 'finished_at' => now()])->save();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
@@ -395,4 +401,139 @@ test('handing over waits for an app’s own deploy, and one that lands after the
     expect($items['storefront']->fresh())->handoff_state->toBe('failed')
         ->and($items['storefront']->fresh()->handoff_note)->toBe('Another deploy of storefront came after the handoff’s, without its domains.')
         ->and($import->fresh()->handoff_state)->toBe('restoring');
+});
+
+test('two Compose apps get a host port each', function () {
+    $other = "services:\n  site:\n    image: nginx\n";
+    [$workspace, $machine, $import] = dokployHandoffImport([
+        ['kind' => 'compose', 'composeId' => 'docs', 'environmentId' => 'env', 'name' => 'docs', 'appName' => 'shop-docs-1', 'sourceType' => 'raw', 'composeFile' => $other,
+            'domains' => [['host' => 'docs.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'serviceName' => 'site']]],
+    ]);
+    $docs = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'docs',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'docs', 'repo' => '', 'files' => ['compose.yaml' => $other], 'compose_file' => 'compose.yaml', 'domains' => [], 'port' => null]]]);
+    ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => 'compose:docs', 'service' => 'docs', 'state' => ImportItem::DONE, 'daemon_job_id' => $docs->id]);
+
+    $ports = collect(app(DokployHandoff::class)->plan($import->fresh(), $machine)['targets'])->mapWithKeys(fn (array $t) => [$t['name'] => $t['deploy']['port']]);
+    expect($ports->only(['edge', 'docs'])->all())->toBe(['edge' => 20000, 'docs' => 20001]);
+});
+
+test('an import of only apps behind basic auth hands over without a switch, taking Traefik over first', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['state' => ImportItem::FAILED]);
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'] = array_values(array_filter($snapshot['projects'][0]['environments'][0]['services'], fn ($s) => $s['name'] === 'admin'));
+    $import->forceFill(['snapshot' => $snapshot, 'switch_state' => null, 'switched_at' => null])->save();
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => []]]]])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    expect(collect(dokployHandoffJobsSent())->sole())->toMatchArray(['type' => 'adopt', 'service' => 'docker:tr1']);
+
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'service_exec', 'command' => DokployHandoff::routersCommand()])
+        ->and($import->fresh()->handoff_state)->toBe('checking');
+});
+
+test('a stuck stop taken over by a hand back that fails can still be handed back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+        'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy']]]);
+    $this->travel(-10)->minutes();
+    $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => $old->id])->save();
+    $this->travelBack();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    // Traefik may have stopped: it counts as handed over until it has the ports back.
+    expect($import->fresh()->handed_at)->not->toBeNull();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+});
+
+test('a restore’s word, coming twice, is recorded once', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true]);
+    $id = $import->fresh()->handoff_job_id;
+
+    finishHandoffJob($id, 'succeeded');
+    // A new handoff marks its apps before the old word comes again.
+    ImportItem::query()->where('service', 'storefront')->update(['handoff_state' => 'waiting']);
+    finishHandoffJob($id, 'succeeded');
+
+    expect(Activity::query()->where('action', 'import.handed_back')->count())->toBe(1)
+        ->and(ImportItem::query()->where('service', 'storefront')->sole()->handoff_state)->toBe('waiting');
+});
+
+test('an app that changed while Traefik was stopping gives the ports back instead of handing over', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+
+    // edge was deployed again meanwhile, its web service now called frontend.
+    $this->travel(1)->seconds();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'edge',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'edge', 'repo' => '', 'files' => ['compose.yaml' => "services:\n  frontend:\n    image: nginx\n"], 'compose_file' => 'compose.yaml', 'domains' => []]]]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($import->fresh()->handoff_note)->toBe('edge’s Compose file has no web service to send its domains to.')
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->pluck('service')->all())->toBe(["dokploy-handoff-{$import->id}", "dokploy-handoff-{$import->id}"]);
+});
+
+test('a hand back that can’t be sent says so', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    // The machine has gone offline.
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response([], 404)]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'The daemon is offline. Reconnect it before deploying.']);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
+        ->and(Activity::query()->where('action', 'import.handoff_back')->exists())->toBeFalse();
+});
+
+test('routers whose hosts can’t be read, and TCP routers, stop the handoff', function () {
+    [, , $import] = dokployHandoffImport();
+    $handoff = app(DokployHandoff::class);
+    $http = json_decode(dokployRouters(), true);
+    $http[] = ['name' => 'wild@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostRegexp(`^.+\.example\.com$`)'];
+    $http[] = ['name' => 'path@docker', 'provider' => 'docker', 'entryPoints' => ['web'], 'rule' => 'PathPrefix(`/hooks`)'];
+    $http[] = ['name' => 'dashboard@file', 'provider' => 'file', 'entryPoints' => ['traefik'], 'rule' => 'PathPrefix(`/dashboard`)'];
+    $tcp = [['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)']];
+
+    expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)))->toBe([
+        'the router wild@file (HostRegexp(`^.+\.example\.com$`))',
+        'the router path@docker (PathPrefix(`/hooks`))',
+        'the TCP router db@file (HostSNI(`db.example.com`))',
+    ])
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]"))->toBe([]);
+});
+
+test('a switch back and a handoff starting at the same moment don’t both go ahead', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $seen = Import::query()->findOrFail($import->id);
+
+    // The handoff claims first: the switch back, having read the import before, finds nothing to claim.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'checking']);
+    expect(fn () => app(DokploySwitch::class)->back($seen, $workspace->owner))->toThrow(RuntimeException::class)
+        ->and($import->fresh()->switch_state)->toBe('switched');
+
+    // The switch back claims first: the handoff, having read the import before, finds nothing to claim.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => null, 'switch_state' => 'reverting']);
+    expect(fn () => app(DokployHandoff::class)->start($seen, $workspace->owner))->toThrow(RuntimeException::class)
+        ->and($import->fresh()->handoff_state)->toBeNull();
+});
+
+test('Traefik’s answer, coming through the daemon’s gateway, moves the handoff on', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+
+    $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]'], 'result' => ['exit_code' => 0]]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    expect($import->fresh()->handoff_state)->toBe('freeing');
 });

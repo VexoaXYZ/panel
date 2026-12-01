@@ -7468,5 +7468,10 @@
     "Dokploy’s Traefik has the ports again": "El Traefik de Dokploy vuelve a tener los puertos",
     "Not tried: the app before it didn’t get ServerOS’s proxy going.": "No se intentó: la app anterior no logró poner en marcha el proxy de ServerOS.",
     ":name is deploying. Wait for it to finish, then hand the ports over.": "Se está desplegando :name. Espera a que termine y luego traspasa los puertos.",
-    "Another deploy of :name came after the handoff’s, without its domains.": "Otro despliegue de :name llegó después del del traspaso, sin sus dominios."
+    "Another deploy of :name came after the handoff’s, without its domains.": "Otro despliegue de :name llegó después del del traspaso, sin sus dominios.",
+    "ServerOS couldn’t take over Dokploy’s Traefik to ask it: :why": "ServerOS no pudo tomar el control del Traefik de Dokploy para preguntarle: :why",
+    "It’s switching the domains. Wait for it to finish.": "Está cambiando los dominios. Espera a que termine.",
+    "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "Ya está traspasando los puertos, o los dominios se están cambiando. Espera a que termine.",
+    "the router :name (:rule)": "el router :name (:rule)",
+    "the TCP router :name (:rule)": "el router TCP :name (:rule)"
 }

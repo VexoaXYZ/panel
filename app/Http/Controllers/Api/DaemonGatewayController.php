@@ -601,7 +601,7 @@ class DaemonGatewayController extends Controller
                 app(DokployData::class)->jobFinished($job);
                 app(DokploySwitch::class)->jobFinished($job);
             }
-            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options'], true)) {
+            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options', 'adopt'], true)) {
                 app(DokployHandoff::class)->jobFinished($job);
             }
             PointCloudflareDomains::afterJob($job);

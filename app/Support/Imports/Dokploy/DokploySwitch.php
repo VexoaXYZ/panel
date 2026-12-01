@@ -149,6 +149,9 @@ final class DokploySwitch
         $job = $import->switch_job_id;
         $seen = $import->updated_at;
         $claimed = Import::query()->whereKey($import->id)
+            // Never while ServerOS's proxy has, or is taking, the ports: a handoff starting at the same moment wins or loses as a whole.
+            ->where(fn ($q) => $q->whereNull('handoff_state')->orWhereNotIn('handoff_state', [...DokployHandoff::BUSY, 'handed']))
+            ->whereNull('handed_at')
             ->where(function ($q) use ($none, $from, $stale, $state, $job, $seen) {
                 $q->whereIn('switch_state', $from);
                 if ($none !== false) {
