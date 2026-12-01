@@ -7465,5 +7465,6 @@
     "ServerOS’s proxy has ports 80 and 443": "ServerOS के प्रॉक्सी के पास पोर्ट 80 और 443 हैं",
     "The ports didn’t hand over": "पोर्ट नहीं सौंपे गए",
     "Handing the ports back to Dokploy": "पोर्ट Dokploy को वापस सौंपे जा रहे हैं",
-    "Dokploy’s Traefik has the ports again": "Dokploy के Traefik के पास फिर से पोर्ट हैं"
+    "Dokploy’s Traefik has the ports again": "Dokploy के Traefik के पास फिर से पोर्ट हैं",
+    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "कोशिश नहीं की गई: इससे पहले वाला ऐप ServerOS का प्रॉक्सी चालू नहीं कर पाया।"
 }

@@ -7465,5 +7465,6 @@
     "ServerOS’s proxy has ports 80 and 443": "Der Proxy von ServerOS hat die Ports 80 und 443",
     "The ports didn’t hand over": "Die Ports wurden nicht übergeben",
     "Handing the ports back to Dokploy": "Die Ports gehen an Dokploy zurück",
-    "Dokploy’s Traefik has the ports again": "Der Traefik von Dokploy hat die Ports wieder"
+    "Dokploy’s Traefik has the ports again": "Der Traefik von Dokploy hat die Ports wieder",
+    "Not tried: the app before it didn’t get ServerOS’s proxy going.": "Nicht versucht: Die App davor hat den Proxy von ServerOS nicht zum Laufen gebracht."
 }

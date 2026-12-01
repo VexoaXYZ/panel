@@ -353,33 +353,75 @@ final class DokployHandoff
         $this->settle($job);
     }
 
-    /** Gives every moved app its domains on ServerOS's proxy. */
+    /**
+     * Gives every moved app its domains on ServerOS's proxy: one first, which
+     * installs and starts the proxy, then the rest together (two deploys
+     * installing it at once trip over each other).
+     */
     private function route(Import $import, User $user): void
     {
         $machine = $this->machine($import);
-        $plan = $this->plan($import, $machine);
+        // One without a login first: the simplest way to get the proxy going.
+        $targets = collect($this->plan($import, $machine)['targets'])->sortBy(fn (array $t) => $t['auth'] === null ? 0 : 1)->values();
+        $first = $targets->shift();
+        if ($first === null) {
+            $this->settleRouting($import, $user);
+
+            return;
+        }
+        ImportItem::query()->whereKey($targets->map(fn (array $t) => $t['item']->id)->all())->update(['handoff_state' => 'waiting', 'handoff_job_id' => null, 'handoff_note' => null]);
+        $job = $this->send($machine, $user, $first);
+        if ($job !== null) {
+            $this->settle($job);
+        }
+        $this->settleRouting($import->fresh() ?? $import, $user);
+    }
+
+    /** Once the proxy is up (an app took a domain on it), the apps waiting for it go together. */
+    private function release(Import $import, User $user): void
+    {
+        $machine = $import->machine;
+        if ($machine === null || $import->handoff_state !== 'routing' || ! $import->items()->whereIn('handoff_state', ['locking', 'routed'])->exists()) {
+            return;
+        }
+        $waiting = $import->items()->where('handoff_state', 'waiting')->pluck('id')->all();
         $jobs = [];
-        foreach ($plan['targets'] as $target) {
-            $item = $target['item'];
-            try {
-                if ($target['auth'] !== null) {
-                    // First on a placeholder over plain HTTP, so its login is in place before its domains are.
-                    $job = $this->queue->deploy($machine, $user, [...$target['deploy'], 'domains' => [self::placeholder($item)], 'https' => false]);
-                    $state = 'guarding';
-                } else {
-                    $job = $this->queue->deploy($machine, $user, $target['deploy']);
-                    $state = 'routing';
-                }
-                ImportItem::query()->whereKey($item->id)->update(['handoff_state' => $state, 'handoff_job_id' => $job->id, 'handoff_note' => null]);
+        foreach ($this->plan($import, $machine)['targets'] as $target) {
+            if (in_array($target['item']->id, $waiting, true) && ($job = $this->send($machine, $user, $target)) !== null) {
                 $jobs[] = $job;
-            } catch (RuntimeException $e) {
-                ImportItem::query()->whereKey($item->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handoff_note' => mb_substr($e->getMessage(), 0, 1000)]);
             }
         }
         foreach ($jobs as $job) {
             $this->settle($job);
         }
-        $this->settleRouting($import->fresh() ?? $import, $user);
+    }
+
+    /**
+     * Deploys an app with its domains, or first on a placeholder over plain
+     * HTTP when it's behind basic auth, so its login is in place before its
+     * domains are. Null when it couldn't be sent: the item says why.
+     *
+     * @param  Target  $target
+     */
+    private function send(Machine $machine, User $user, array $target): ?DaemonJob
+    {
+        $item = $target['item'];
+        try {
+            if ($target['auth'] !== null) {
+                $job = $this->queue->deploy($machine, $user, [...$target['deploy'], 'domains' => [self::placeholder($item)], 'https' => false]);
+                $state = 'guarding';
+            } else {
+                $job = $this->queue->deploy($machine, $user, $target['deploy']);
+                $state = 'routing';
+            }
+            ImportItem::query()->whereKey($item->id)->update(['handoff_state' => $state, 'handoff_job_id' => $job->id, 'handoff_note' => null]);
+
+            return $job;
+        } catch (RuntimeException $e) {
+            ImportItem::query()->whereKey($item->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handoff_note' => mb_substr($e->getMessage(), 0, 1000)]);
+
+            return null;
+        }
     }
 
     private function itemFinished(ImportItem $item, DaemonJob $job): void
@@ -393,8 +435,12 @@ final class DokployHandoff
         $fail = fn (string $why) => ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', $state)
             ->update(['handoff_state' => 'failed', 'handoff_note' => mb_substr($why, 0, 1000)]);
 
+        // A deploy counts only once the proxy took it: otherwise it says why it left the proxy alone.
+        $note = is_string($job->result['proxy_note'] ?? null) && $job->result['proxy_note'] !== '' ? $job->result['proxy_note'] : null;
         if (! $ok || $user === null || $machine === null || $target === null) {
             $fail(self::why($job));
+        } elseif ($note !== null && $state !== 'locking') {
+            $fail($note);
         } elseif ($state === 'guarding') {
             // The login goes in while only the placeholder reaches the app.
             $stored = [...SiteSwitches::stored($machine, (string) $item->service), 'user' => $target['auth']['user'] ?? 'admin', 'hash' => password_hash((string) ($target['auth']['password'] ?? ''), PASSWORD_BCRYPT)];
@@ -414,14 +460,11 @@ final class DokployHandoff
                 $fail($e->getMessage());
             }
         } else {
-            // Taken only once the proxy took it: otherwise the deploy says why it left the proxy alone.
-            $note = is_string($job->result['proxy_note'] ?? null) && $job->result['proxy_note'] !== '' ? $job->result['proxy_note'] : null;
-            $note === null
-                ? ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', $state)->update(['handoff_state' => 'routed', 'handoff_note' => null])
-                : $fail($note);
+            ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', $state)->update(['handoff_state' => 'routed', 'handoff_note' => null]);
         }
 
         if ($user !== null) {
+            $this->release($import->fresh() ?? $import, $user);
             $this->settleRouting($import->fresh() ?? $import, $user);
         }
     }
@@ -445,6 +488,8 @@ final class DokployHandoff
         if ($import->handoff_state !== 'routing' || $import->items()->whereIn('handoff_state', ['guarding', 'locking', 'routing'])->exists()) {
             return;
         }
+        // The first app didn't get the proxy going, so the rest weren't tried.
+        $import->items()->where('handoff_state', 'waiting')->update(['handoff_state' => 'failed', 'handoff_note' => self::t('Not tried: the app before it didn’t get ServerOS’s proxy going.')]);
         $failed = $import->items()->where('handoff_state', 'failed')->get();
         if ($failed->isEmpty()) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'handed', 'handed_at' => now(), 'handoff_note' => __('ServerOS’s proxy has ports 80 and 443, and serves every domain.')])) {

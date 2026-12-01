@@ -138,11 +138,18 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and($helper)->not->toHaveKey('privileged')
         ->and($import->fresh()->handoff_state)->toBe('freeing');
 
-    // Then each app is deployed again with its domains; the one behind basic auth on a placeholder first.
+    // Then one app is deployed again with its domains, which gets the proxy going.
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
-    $deploys = collect(dokployHandoffJobsSent())->slice(2)->keyBy('service');
-    expect($deploys->keys()->all())->toBe(['storefront', 'edge', 'admin'])
-        ->and($deploys['storefront'])->toMatchArray(['domains' => ['shop.example.com'], 'https' => true, 'port' => 3000, 'image' => 'nginx', 'commit' => str_repeat('a', 40)])
+    $first = collect(dokployHandoffJobsSent())->slice(2)->values();
+    expect($first->pluck('service')->all())->toBe(['storefront'])
+        ->and($first[0])->toMatchArray(['domains' => ['shop.example.com'], 'https' => true, 'port' => 3000, 'image' => 'nginx', 'commit' => str_repeat('a', 40)])
+        ->and(ImportItem::query()->where('handoff_state', 'waiting')->pluck('service')->all())->toBe(['edge', 'admin']);
+
+    // Once it took them, the rest go together; the one behind basic auth on a placeholder first.
+    $items = ImportItem::query()->get()->keyBy('service');
+    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded', ['proxy_note' => null]);
+    $deploys = collect(dokployHandoffJobsSent())->slice(3)->keyBy('service');
+    expect($deploys->keys()->all())->toBe(['edge', 'admin'])
         ->and($deploys['admin'])->toMatchArray(['domains' => ['admin.serveros-handoff.invalid'], 'https' => false]);
     $edge = $deploys['edge'];
     $web = Yaml::parse($edge['files']['compose.yaml'])['services']['web'];
@@ -152,7 +159,6 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and($import->fresh()->handoff_state)->toBe('routing');
 
     $items = ImportItem::query()->get()->keyBy('service');
-    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded', ['proxy_note' => null]);
     finishHandoffJob($items['edge']->handoff_job_id, 'succeeded');
     expect($import->fresh()->handoff_state)->toBe('routing');
 
@@ -198,11 +204,8 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $items = ImportItem::query()->get()->keyBy('service');
 
+    // The first app couldn't get the proxy going, so the rest aren't tried.
     finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded', ['proxy_note' => 'Port 80 is taken by docker-proxy. The reverse proxy was left as it is.']);
-    finishHandoffJob($items['edge']->handoff_job_id, 'succeeded');
-    // It waits for the last app before it goes back.
-    expect($import->fresh()->handoff_state)->toBe('routing');
-    finishHandoffJob($items['admin']->handoff_job_id, 'failed');
 
     $restore = collect(dokployHandoffJobsSent())->last();
     $helper = Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'];
@@ -210,11 +213,29 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
         ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
         ->and($helper['command'][2])->toBe('nsenter -t 1 -m -u -i -n -p systemctl disable --now caddy 2>/dev/null || true; docker update --restart=always dokploy-traefik && docker start dokploy-traefik')
         ->and($import->fresh()->handoff_state)->toBe('restoring')
-        ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.');
+        ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.')
+        ->and($import->fresh()->handoff_note)->toContain('edge: Not tried: the app before it didn’t get ServerOS’s proxy going.')
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->pluck('service')->all())->toBe(["dokploy-handoff-{$import->id}", 'storefront', "dokploy-handoff-{$import->id}"]);
 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull()
         ->and(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0);
+});
+
+test('an app behind basic auth whose placeholder the proxy didn’t take gets no login, and it all goes back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [dokployRouters()]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $items = ImportItem::query()->get()->keyBy('service');
+    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
+    finishHandoffJob($items['edge']->fresh()->handoff_job_id, 'succeeded');
+
+    finishHandoffJob($items['admin']->fresh()->handoff_job_id, 'succeeded', ['proxy_note' => 'could not install Caddy The reverse proxy was left as it is.']);
+
+    expect(collect(dokployHandoffJobsSent())->where('type', 'site_options')->all())->toBe([])
+        ->and($items['admin']->fresh()->handoff_note)->toBe('could not install Caddy The reverse proxy was left as it is.')
+        ->and($import->fresh()->handoff_state)->toBe('restoring');
 });
 
 test('handing back stops ServerOS’s proxy and starts Traefik again', function () {
