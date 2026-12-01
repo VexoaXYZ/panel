@@ -61,24 +61,28 @@ final class DokploySwitch
         if ($targets === []) {
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
-        // Holding the import's row, so a data copy can't start between the check and the claim.
-        $claimed = DB::transaction(function () use ($import, $stale) {
+        $joining = array_values(array_filter($targets, fn (array $t) => ! $t['joined']));
+        // Holding the import's row: a data copy can't start between the check and the claim, and
+        // a deploy of an earlier try, finishing late, waits until its app is no longer marked with it.
+        $claimed = DB::transaction(function () use ($import, $stale, $targets, $joining) {
             Import::query()->whereKey($import->id)->lockForUpdate()->first();
             if (DokployData::copying($import)) {
                 throw new RuntimeException(__('A database’s data is still copying. Wait for it to finish, then switch.'));
             }
+            if (! $this->claim($import, null, ['switched', 'failed', 'reverted'], 'preparing', $stale)) {
+                return false;
+            }
+            // Every app is marked first, so one that joins straight away can't start the routes before the rest have.
+            // Written as queries: the items were read before, and a save skips a value it thinks is there already.
+            $import->items()->update(['route_state' => null, 'route_job_id' => null]);
+            $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, $joining))->update(['route_state' => 'joining']);
+            $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, array_filter($targets, fn (array $t) => $t['joined'])))->update(['route_state' => 'ready']);
 
-            return $this->claim($import, null, ['switched', 'failed', 'reverted'], 'preparing', $stale);
+            return true;
         });
         if (! $claimed) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
-        // Every app is marked first, so one that joins straight away can't start the routes before the rest have.
-        // Written as queries: the items were read before, and a save skips a value it thinks is there already.
-        $joining = array_values(array_filter($targets, fn (array $t) => ! $t['joined']));
-        $import->items()->update(['route_state' => null, 'route_job_id' => null]);
-        $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, $joining))->update(['route_state' => 'joining']);
-        $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, array_filter($targets, fn (array $t) => $t['joined'])))->update(['route_state' => 'ready']);
         $jobs = [];
         foreach ($joining as $target) {
             $item = $target['item'];
@@ -197,17 +201,27 @@ final class DokploySwitch
     public function jobFinished(DaemonJob $job): void
     {
         if ($job->kind === 'deploy') {
-            $item = ImportItem::query()->where('route_job_id', $job->id)->where('route_state', 'joining')->with('import')->first();
-            if ($item === null) {
+            $importId = ImportItem::query()->where('route_job_id', $job->id)->value('import_id');
+            if ($importId === null) {
                 return;
             }
-            $item->forceFill(['route_state' => $job->state === 'succeeded' ? 'ready' : 'failed'])->save();
-            $import = $item->import;
-            if ($import->switch_state !== 'preparing' || $import->items()->where('route_state', 'joining')->exists()) {
-                return;
-            }
-            // The last two apps can join at once: only one of them goes on to the routes.
-            if (! $this->claim($import, false, ['preparing'], 'adopting')) {
+            // Under the import's row lock, like a switch's claim: a deploy from an earlier try, finishing
+            // as a new one starts, finds its app marked afresh and changes nothing.
+            $import = DB::transaction(function () use ($job, $importId) {
+                $import = Import::query()->whereKey($importId)->lockForUpdate()->first();
+                $item = ImportItem::query()->where('route_job_id', $job->id)->where('route_state', 'joining')->first();
+                if ($import === null || $item === null) {
+                    return null;
+                }
+                $item->forceFill(['route_state' => $job->state === 'succeeded' ? 'ready' : 'failed'])->save();
+                if ($import->switch_state !== 'preparing' || $import->items()->where('route_state', 'joining')->exists()) {
+                    return null;
+                }
+
+                // The last two apps can join at once: only one of them goes on to the routes.
+                return $this->claim($import, false, ['preparing'], 'adopting') ? $import : null;
+            });
+            if ($import === null) {
                 return;
             }
             $failed = $import->items()->where('route_state', 'failed')->pluck('service')->all();

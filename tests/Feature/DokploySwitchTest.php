@@ -322,6 +322,34 @@ test('a stuck switch is taken back by one request, and not while a stopped deplo
         ->and($claim($second))->toBeFalse();
 });
 
+test('a deploy from a stuck switch, finishing late, can’t start routes alongside a retry', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+        'service' => 'storefront', 'state' => 'running', 'command' => ['job' => ['type' => 'deploy']]]);
+    $this->travel(-10)->minutes();
+    $import->forceFill(['switch_state' => 'preparing', 'switch_job_id' => null])->save();
+    $this->travelBack();
+    ImportItem::query()->where('service', 'storefront')->update(['route_state' => 'joining', 'route_job_id' => $old->id]);
+    // The machine went quiet: the panel gave up on the deploy, so the switch is stale.
+    $old->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    $seen = Import::query()->findOrFail($import->id);
+
+    // Its word arrives first: it takes the switch on, and a retry that found it stale gets nothing.
+    finishSwitchJob($old->id, 'succeeded');
+    expect($import->fresh()->switch_state)->toBe('adopting');
+    expect(fn () => app(DokploySwitch::class)->start($seen, $workspace->owner))->toThrow(RuntimeException::class, 'It’s switching already. Wait for it to finish.');
+
+    // The other way round: once a retry has marked the apps afresh, the old deploy's word changes nothing.
+    $import->forceFill(['switch_state' => 'failed'])->save();
+    ImportItem::query()->where('service', 'storefront')->update(['route_state' => 'joining', 'route_job_id' => $old->id]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+    finishSwitchJob($old->id, 'succeeded');
+    expect($import->fresh()->switch_state)->toBe('preparing')
+        ->and(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and(ImportItem::query()->where('route_state', 'joining')->count())->toBe(2);
+});
+
 test('a switch back that doesn’t run leaves the domains switched', function () {
     [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
     $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
