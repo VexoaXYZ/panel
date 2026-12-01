@@ -195,6 +195,28 @@ test('a Compose service already on Dokploy’s network without ServerOS’s name
         ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]]);
 });
 
+test('a switch whose Traefik goes away fails with the reason and can be tried again', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport();
+    foreach (DaemonJob::query()->where('kind', 'deploy')->get() as $job) {
+        $job->forceFill(['command' => ['job' => [...$job->command['job'], 'network' => 'dokploy-network']]])->save();
+    }
+    ImportItem::query()->where('key', 'compose:edge')->update(['state' => ImportItem::FAILED]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('adopting');
+
+    // Traefik stops in Dokploy before the routes are written.
+    $machine->forceFill(['inventory' => ['services' => []]])->save();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    expect($import->fresh())->switch_state->toBe('failed')
+        ->and($import->fresh()->switch_note)->toBe('Dokploy’s Traefik isn’t running on old-box, so there’s nothing to switch through.');
+
+    // Back again, Switch domains runs.
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('switching');
+});
+
 test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $member = User::factory()->create();

@@ -321,14 +321,19 @@ final class DokploySwitch
         $targets = $this->targets($import, $machine);
         $checks = array_sum(array_map(fn (array $t) => count($t['domains']), $targets));
         // Each domain gets up to 15 seconds to answer, and the job outlives them all.
-        $this->exec($import, $user, $machine, 'switching', self::switchCommand(), [
-            'FILE' => self::file($import),
-            'ROUTES' => self::routes($import, $targets),
-            'CHECKS' => implode(' ', array_merge(...array_map(fn (array $t) => array_map(
-                fn (array $d) => implode(',', [$d['host'], $d['https'] ? 'https' : 'http', $d['path']]),
-                $t['domains'],
-            ), $targets))),
-        ], 60 + $checks * 20);
+        try {
+            $this->exec($import, $user, $machine, 'switching', self::switchCommand(), [
+                'FILE' => self::file($import),
+                'ROUTES' => self::routes($import, $targets),
+                'CHECKS' => implode(' ', array_merge(...array_map(fn (array $t) => array_map(
+                    fn (array $d) => implode(',', [$d['host'], $d['https'] ? 'https' : 'http', $d['path']]),
+                    $t['domains'],
+                ), $targets))),
+            ], 60 + $checks * 20);
+        } catch (RuntimeException $e) {
+            // Nothing was written, so Dokploy still serves every domain; Switch domains can run again.
+            $import->forceFill(['switch_state' => 'failed', 'switch_note' => $e->getMessage()])->save();
+        }
     }
 
     /**
