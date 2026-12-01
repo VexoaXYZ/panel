@@ -35,6 +35,7 @@ final class DokploySnapshot
     {
         $projects = [];
         $count = 0;
+        $skipped = 0;
         foreach ($trees as $tree) {
             $project = is_array($tree['project'] ?? null) ? $tree['project'] : [];
             $environments = [];
@@ -50,7 +51,12 @@ final class DokploySnapshot
                 ];
             }
             foreach ((array) ($tree['services'] ?? []) as $row) {
-                if (! is_array($row) || $count >= self::MAX_SERVICES) {
+                if (! is_array($row)) {
+                    continue;
+                }
+                if ($count >= self::MAX_SERVICES) {
+                    $skipped++;
+
                     continue;
                 }
                 $environmentId = $row['environmentId'] ?? null;
@@ -83,8 +89,23 @@ final class DokploySnapshot
                 'name' => self::text($server['name'] ?? null, 'Server'),
                 'ip' => is_string($server['ipAddress'] ?? null) && $server['ipAddress'] !== '' ? $server['ipAddress'] : null,
             ] : null, $servers))),
-            'warnings' => array_values(array_unique($warnings)),
+            'warnings' => array_values(array_unique([...$warnings, ...self::capped($skipped)])),
         ];
+    }
+
+    /**
+     * Says so when there were more services than one import reads.
+     *
+     * @return list<string>
+     */
+    public static function capped(int $skipped): array
+    {
+        if ($skipped === 0) {
+            return [];
+        }
+        $said = __('ServerOS reads :max services at most, so :count more aren’t shown here.', ['max' => (string) self::MAX_SERVICES, 'count' => (string) $skipped]);
+
+        return [is_string($said) ? $said : 'ServerOS reads '.self::MAX_SERVICES." services at most, so {$skipped} more aren’t shown here."];
     }
 
     /**

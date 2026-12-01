@@ -42,6 +42,7 @@ final class DokployApi
 
         $trees = [];
         $count = 0;
+        $skipped = 0;
         foreach ($projects as $project) {
             if (! is_array($project) || ! is_string($project['projectId'] ?? null)) {
                 continue;
@@ -53,7 +54,12 @@ final class DokployApi
                     $list = $environment[$kind === 'application' ? 'applications' : $kind] ?? [];
                     foreach (is_array($list) ? $list : [] as $listed) {
                         $id = is_array($listed) ? ($listed[$kind.'Id'] ?? null) : null;
-                        if (! is_string($id) || $count >= DokploySnapshot::MAX_SERVICES) {
+                        if (! is_string($id)) {
+                            continue;
+                        }
+                        if ($count >= DokploySnapshot::MAX_SERVICES) {
+                            $skipped++;
+
                             continue;
                         }
                         $row = $this->get("{$kind}.one", [$kind.'Id' => $id]);
@@ -83,6 +89,7 @@ final class DokployApi
             $trees,
             is_array($servers) ? array_values(array_filter($servers, 'is_array')) : [],
             is_string($version) ? $version : (is_array($version) && is_string($version['version'] ?? null) ? $version['version'] : null),
+            DokploySnapshot::capped($skipped),
         );
     }
 

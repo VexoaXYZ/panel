@@ -469,7 +469,7 @@ function discard(): void {
                 data-test="import-warnings"
             >
                 <p class="text-[13px]/5 font-medium text-fg-primary">
-                    {{ $t('Dokploy noted when it exported this') }}
+                    {{ $t('Also worth knowing') }}
                 </p>
                 <ul class="flex list-disc flex-col gap-1 pl-5">
                     <li

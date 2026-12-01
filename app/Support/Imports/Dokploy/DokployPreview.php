@@ -114,7 +114,7 @@ final class DokployPreview
                 'gitlab' => $this->gitlab ? null : [self::INPUT, $this->t('Connect GitLab so ServerOS can build it.')],
                 'gitea' => [self::SKIP, $this->t('Apps from Gitea can’t be imported yet.')],
                 'bitbucket' => [self::SKIP, $this->t('Apps from Bitbucket can’t be imported yet.')],
-                'git' => [self::INPUT, $this->t('Add a ServerOS deploy key to :repo.', ['repo' => $service['repo'] ?? 'its repository'])],
+                'git' => [self::INPUT, $this->t('Add a ServerOS deploy key to :repo.', ['repo' => self::bare($service['repo']) ?? 'its repository'])],
                 'drop' => [self::INPUT, $this->t('It was deployed from an uploaded file. Upload its code again.')],
                 default => null,
             };
@@ -202,8 +202,8 @@ final class DokployPreview
      */
     private function from(array $service): ?string
     {
-        if ($service['repo'] !== null) {
-            return $service['branch'] === null ? $service['repo'] : "{$service['repo']} @ {$service['branch']}";
+        if (($repo = self::bare($service['repo'])) !== null) {
+            return $service['branch'] === null ? $repo : "{$repo} @ {$service['branch']}";
         }
         if ($service['image'] !== null) {
             return $service['image'];
@@ -214,6 +214,15 @@ final class DokployPreview
             'drop' => $this->t('Uploaded code'),
             default => null,
         };
+    }
+
+    /**
+     * A repository address without a username or token in it, which a git
+     * URL like https://user:token@host/repo.git carries.
+     */
+    private static function bare(?string $repo): ?string
+    {
+        return $repo === null ? null : (string) preg_replace('#^([a-z][a-z0-9+.-]*://)[^/@]*@#i', '$1', $repo);
     }
 
     private function hasGitHub(?string $repo): bool

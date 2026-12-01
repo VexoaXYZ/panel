@@ -302,6 +302,23 @@ test('a domain another app on the machine serves needs freeing first, and names 
         ->and(array_column($rows['application:app_www']['notes'], 'text'))->toContain('www.example.com is already served by www on this machine.', 'Named www-2, since that name is taken.');
 });
 
+test('a git address keeps its credentials out of the preview, and a cut-off import says so', function () {
+    $workspace = Workspace::factory()->create();
+    $services = [['kind' => 'application', 'applicationId' => 'app_git', 'environmentId' => 'env', 'name' => 'Api', 'appName' => 'api-x1',
+        'sourceType' => 'git', 'customGitUrl' => 'https://deploy:ghp_SeCrEtToKeN@git.example.com/acme/api.git', 'customGitBranch' => 'main']];
+    for ($i = 0; $i < DokploySnapshot::MAX_SERVICES + 2; $i++) {
+        $services[] = ['kind' => 'redis', 'redisId' => "rd_{$i}", 'environmentId' => 'env', 'name' => "Cache {$i}", 'appName' => "cache-{$i}"];
+    }
+    $snapshot = DokploySnapshot::make([['project' => ['projectId' => 'p', 'name' => 'Big'], 'environments' => [['environmentId' => 'env', 'name' => 'production']], 'services' => $services]]);
+
+    $preview = (new DokployPreview($snapshot, $workspace, null))->build();
+    expect(DokploySnapshot::count($snapshot))->toBe(DokploySnapshot::MAX_SERVICES)
+        ->and($preview['warnings'])->toBe(['ServerOS reads 300 services at most, so 3 more aren’t shown here.'])
+        ->and($preview['rows'][0]['from'])->toBe('https://git.example.com/acme/api.git @ main')
+        ->and($preview['rows'][0]['notes'][0]['text'])->toBe('Add a ServerOS deploy key to https://git.example.com/acme/api.git.')
+        ->and((string) json_encode($preview))->not->toContain('ghp_SeCrEtToKeN');
+});
+
 test('only workspace admins can import, and only in their own workspace', function () {
     $workspace = Workspace::factory()->create();
     $member = User::factory()->create();
