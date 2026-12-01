@@ -7268,6 +7268,7 @@
     ":count notes": ":count नोट",
     ":domain is already served by :app on this machine.": ":domain इस मशीन पर पहले से :app सर्व कर रहा है।",
     ":domain is also used by :app in this import. A domain goes to one app on a machine.": ":domain इस इम्पोर्ट में :app भी इस्तेमाल करता है। एक मशीन पर एक डोमेन एक ही ऐप को जाता है।",
+    ":machine’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.": ":machine का daemon डेटा कॉपी करने के लिए बहुत पुराना है। यह खुद अपडेट होता है, या मशीन पर “sudo serverosd update” चलाएँ।",
     ":projects, :services, :databases and :domains": ":projects, :services, :databases और :domains",
     "A Swarm stack: it runs as Compose, without its deploy: settings.": "Swarm stack: यह Compose के रूप में चलेगा, deploy: सेटिंग्स के बिना।",
     "Add a ServerOS deploy key to :repo.": ":repo में ServerOS की deploy key जोड़ें।",

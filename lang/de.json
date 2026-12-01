@@ -7268,6 +7268,7 @@
     ":count notes": ":count Hinweise",
     ":domain is already served by :app on this machine.": ":domain wird auf dieser Maschine bereits von :app bereitgestellt.",
     ":domain is also used by :app in this import. A domain goes to one app on a machine.": ":domain wird in diesem Import auch von :app verwendet. Eine Domain gehört auf einer Maschine zu einer App.",
+    ":machine’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.": "Der Daemon auf :machine ist zu alt, um Daten zu kopieren. Er aktualisiert sich selbst, oder führen Sie „sudo serverosd update“ auf der Maschine aus.",
     ":projects, :services, :databases and :domains": ":projects, :services, :databases und :domains",
     "A Swarm stack: it runs as Compose, without its deploy: settings.": "Ein Swarm-Stack: Er läuft als Compose, ohne seine deploy:-Einstellungen.",
     "Add a ServerOS deploy key to :repo.": "Fügen Sie :repo einen ServerOS-Deploy-Key hinzu.",

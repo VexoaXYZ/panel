@@ -133,6 +133,20 @@ test('a container ServerOS already manages copies straight away, and copying aga
     expect(collect(dokployCopyJobsSent())->map(fn ($j) => [$j['type'], $j['service']])->all())->toBe([['service_exec', 'docker:pg1']]);
 });
 
+test('an older daemon is told to update before copying, and a copy already claimed isn’t started twice', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.30'])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'old-box’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.']);
+    expect(dokployCopyJobsSent())->toBe([]);
+
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.53'])->save();
+    // Another request claimed Postgres a moment ago.
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying']);
+    app(DokployData::class)->start($import->fresh(), $workspace->owner);
+    expect(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1']);
+});
+
 test('copying needs an admin and something moved', function () {
     [$workspace, , $import] = dokployCopyImport();
     $member = User::factory()->create();

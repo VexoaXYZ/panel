@@ -42,14 +42,26 @@ final class DokployData
         if ($machine === null || $import->snapshot === null) {
             throw new RuntimeException('That import has nothing moved to copy into.');
         }
+        // The copy's logins reach the container as settings, which older daemons can't take.
+        if (! DaemonJobQueue::canExecEnv($machine)) {
+            throw new RuntimeException(__(':machine’s daemon is too old to copy data. It updates itself, or run “sudo serverosd update” on the machine.', ['machine' => $machine->name]));
+        }
         $services = self::services($import->snapshot);
         $started = 0;
         foreach ($import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get() as $item) {
             [$kind] = explode(':', $item->key, 2);
             $service = $services[$item->key] ?? null;
-            if ($service === null || ! isset(DokployMove::DATABASES[$kind]) || in_array($item->data_state, ['adopting', 'copying'], true)) {
+            if ($service === null || ! isset(DokployMove::DATABASES[$kind])) {
                 continue;
             }
+            // Claimed in one statement, so two copies started at once can't both run.
+            $claimed = ImportItem::query()->whereKey($item->id)
+                ->where(fn ($q) => $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']))
+                ->update(['data_state' => 'copying', 'data_job_id' => null]);
+            if ($claimed === 0) {
+                continue;
+            }
+            $item->refresh();
             if (! in_array($kind, self::ENGINES, true)) {
                 $item->forceFill(['data_state' => 'skipped', 'data_note' => __('Redis starts empty: it’s a cache. Copy it yourself if it holds more.')])->save();
 
