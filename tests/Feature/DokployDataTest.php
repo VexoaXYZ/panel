@@ -205,3 +205,18 @@ test('the copy scripts are valid shell and keep logins out of the command', func
         ->and($script)->toContain('Rows match in')->toContain('exit 3')
         ->and($script)->not->toContain('cmp ')->not->toContain('diff ');
 })->with(['postgres', 'mysql', 'mariadb', 'mongo']);
+
+test('a stuck copy is taken back by one request only', function () {
+    [, , $import] = dokployCopyImport();
+    $this->travel(-10)->minutes();
+    // Claimed, but the request that claimed it never queued the copy.
+    ImportItem::query()->where('key', 'postgres:pg')->sole()->forceFill(['data_state' => 'copying', 'data_job_id' => null])->save();
+    $this->travelBack();
+
+    // Two requests at once both find it stale; only the first takes it.
+    $first = ImportItem::query()->where('key', 'postgres:pg')->sole();
+    $second = ImportItem::query()->where('key', 'postgres:pg')->sole();
+    $claim = fn (ImportItem $item) => (new ReflectionMethod(DokployData::class, 'claim'))->invoke(app(DokployData::class), $import, $item);
+    expect($claim($first))->toBeTrue()
+        ->and($claim($second))->toBeFalse();
+});

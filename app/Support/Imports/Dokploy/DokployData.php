@@ -59,27 +59,7 @@ final class DokployData
             if ($service === null || ! isset(DokployMove::DATABASES[$kind])) {
                 continue;
             }
-            // Claimed in one statement, so two copies started at once can't both run. One
-            // whose job is over without word reaching the item (stopped, or the machine
-            // went quiet) can be claimed again; one whose job may still run can't.
-            $stale = self::stale($item);
-            // Holding the import's row, so a switch can't start between the check and the claim.
-            $claimed = DB::transaction(function () use ($import, $item, $stale) {
-                $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
-                if ($locked === null || DokploySwitch::live($locked)) {
-                    throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
-                }
-
-                return ImportItem::query()->whereKey($item->id)
-                    ->where(function ($q) use ($item, $stale) {
-                        $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
-                        if ($stale) {
-                            $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
-                        }
-                    })
-                    ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
-            });
-            if ($claimed === 0) {
+            if (! $this->claim($import, $item)) {
                 continue;
             }
             $item->refresh();
@@ -194,6 +174,37 @@ final class DokployData
      * or over without the item hearing. A job the panel stopped waiting for
      * may still run on the machine, so it counts only once its time is up.
      */
+    /**
+     * Claims a database's copy in one statement, so two copies started at
+     * once can't both run. One whose job is over without word reaching the
+     * item (stopped, or the machine went quiet) can be claimed again, as it
+     * was when found so: a claim moves updated_at on, so a second request at
+     * once finds no row. One whose job may still run can't.
+     */
+    private function claim(Import $import, ImportItem $item): bool
+    {
+        $stale = self::stale($item);
+        $seen = $item->updated_at;
+
+        // Holding the import's row, so a switch can't start between the check and the claim.
+        return DB::transaction(function () use ($import, $item, $stale, $seen) {
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($locked === null || DokploySwitch::live($locked)) {
+                throw new RuntimeException(__('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.'));
+            }
+
+            return ImportItem::query()->whereKey($item->id)
+                ->where(function ($q) use ($item, $stale, $seen) {
+                    $q->whereNull('data_state')->orWhereNotIn('data_state', ['adopting', 'copying']);
+                    if ($stale && $seen !== null) {
+                        $q->orWhere(fn ($q) => $q->where('data_state', $item->data_state)->where('updated_at', $seen)
+                            ->where(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id)));
+                    }
+                })
+                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]) === 1;
+        });
+    }
+
     /** Whether any of its databases is copying now, and not just said to be. */
     public static function copying(Import $import): bool
     {

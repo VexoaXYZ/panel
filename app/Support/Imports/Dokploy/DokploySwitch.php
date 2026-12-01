@@ -248,8 +248,12 @@ final class DokploySwitch
         if ($job->kind === 'adopt' && $import->switch_state === 'adopting') {
             $user = $job->user ?? $import->user;
             if ($job->state !== 'succeeded' || $user === null) {
-                $import->forceFill(['switch_state' => 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.')])->save();
+                $this->record($import, $job, 'adopting', ['switch_state' => 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.')]);
 
+                return;
+            }
+            // Taken off the adopt first: a switch back that took the switch over since keeps it.
+            if (! $this->record($import, $job, 'adopting', ['switch_job_id' => null])) {
                 return;
             }
             // The machine reports Traefik as ServerOS's at its next scan; the adopt says so now.
@@ -261,12 +265,31 @@ final class DokploySwitch
         $ok = $job->state === 'succeeded' && (int) ($job->result['exit_code'] ?? -1) === 0;
         $note = implode("\n", array_slice($output, -20)) ?: (is_string($job->error['message'] ?? null) ? $job->error['message'] : null);
         if ($import->switch_state === 'switching') {
-            $import->forceFill(['switch_state' => $ok ? 'switched' : 'failed', 'switch_note' => $note, 'switched_at' => $ok ? now() : $import->switched_at])->save();
-            Activity::system($import->workspace_id, $ok ? 'import.switched' : 'import.switch_failed', $import->label, $import->machine, ['note' => $ok ? end($output) : null]);
+            if ($this->record($import, $job, 'switching', ['switch_state' => $ok ? 'switched' : 'failed', 'switch_note' => $note, ...($ok ? ['switched_at' => now()] : [])])) {
+                Activity::system($import->workspace_id, $ok ? 'import.switched' : 'import.switch_failed', $import->label, $import->machine, ['note' => $ok ? end($output) : null]);
+            }
         } elseif ($import->switch_state === 'reverting') {
             // A revert that didn't run leaves domains that were on ServerOS there.
-            $import->forceFill(['switch_state' => $ok ? 'reverted' : ($import->switched_at !== null ? 'switched' : 'failed'), 'switch_note' => $note, 'switched_at' => $ok ? null : $import->switched_at])->save();
+            $this->record($import, $job, 'reverting', $ok
+                ? ['switch_state' => 'reverted', 'switch_note' => $note, 'switched_at' => null]
+                : ['switch_state' => $import->switched_at !== null ? 'switched' : 'failed', 'switch_note' => $note]);
         }
+    }
+
+    /**
+     * Writes what a job said, only while the switch still waits on that job
+     * in $from. One taken over since (a stale switch, switched back) keeps
+     * its new state, however late the old job's word comes.
+     *
+     * @param  array<string, mixed>  $set
+     */
+    private function record(Import $import, DaemonJob $job, string $from, array $set): bool
+    {
+        $recorded = Import::query()->whereKey($import->id)->where('switch_job_id', $job->id)->where('switch_state', $from)
+            ->update([...$set, 'updated_at' => now()]);
+        $import->refresh();
+
+        return $recorded === 1;
     }
 
     /**

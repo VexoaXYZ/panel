@@ -12,6 +12,7 @@ use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
@@ -349,6 +350,36 @@ test('a deploy from a stuck switch, finishing late, can’t start routes alongsi
         ->and(count(dokploySwitchJobsSent()))->toBe($sent)
         ->and(ImportItem::query()->where('route_state', 'joining')->count())->toBe(2);
 });
+
+test('an adopt or a switch from a stuck switch, finishing as it’s switched back, changes nothing', function (string $kind, string $state) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => $kind,
+        'service' => 'docker:tr1', 'state' => 'failed', 'finished_at' => now(), 'command' => ['timeout_secs' => 100, 'job' => ['type' => $kind]]]);
+    $this->travel(-10)->minutes();
+    $import->forceFill(['switch_state' => $state, 'switch_job_id' => $old->id, 'switched_at' => now()])->save();
+    $this->travelBack();
+    $old->forceFill(['state' => 'succeeded', 'result' => ['exit_code' => 0], 'log' => ['Switched 2 domains to ServerOS.']])->save();
+
+    // The old job's word comes in, and right after it has found the import, a switch back takes the stale switch over.
+    $once = true;
+    DB::listen(function ($query) use (&$once, $workspace, $import) {
+        if ($once && str_contains($query->sql, 'from "imports" where "switch_job_id"')) {
+            $once = false;
+            app(DokploySwitch::class)->back(Import::query()->findOrFail($import->id), $workspace->owner);
+        }
+    });
+    app(DokploySwitch::class)->jobFinished($old);
+
+    $after = $import->fresh();
+    expect($once)->toBeFalse()
+        ->and($after->switch_state)->toBe('reverting')
+        ->and($after->switch_job_id)->not->toBe($old->id)
+        ->and(collect(dokploySwitchJobsSent())->pluck('command')->filter()->values()->all())->toBe([DokploySwitch::revertCommand()])
+        ->and(Activity::query()->where('action', 'import.switched')->exists())->toBeFalse();
+})->with([
+    'an adopt' => ['adopt', 'adopting'],
+    'a switch' => ['service_exec', 'switching'],
+]);
 
 test('a switch back that doesn’t run leaves the domains switched', function () {
     [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
