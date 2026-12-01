@@ -115,7 +115,8 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, then rout
     // Then the routes go in, from inside Traefik's container.
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
     $exec = collect(dokploySwitchJobsSent())->last();
-    expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1'])
+    // Two domains, up to 15 seconds each, and room to spare.
+    expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'timeout_secs' => 100])
         ->and($exec['env']['FILE'])->toBe("/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.yml")
         ->and($exec['env']['CHECKS'])->toBe('shop.example.com,https,/ edge.example.com,http,/');
     $routes = Yaml::parse($exec['env']['ROUTES'])['http'];
@@ -221,5 +222,6 @@ test('the switch scripts are valid shell and put everything back when a domain f
         unlink($file);
         expect($code)->toBe(0, implode("\n", $out));
     }
-    expect(DokploySwitch::switchCommand())->toContain('rm -f "$FILE"')->toContain('exit 4')->toContain('x-served-by: serveros');
+    expect(DokploySwitch::switchCommand())->toContain('rm -f "$FILE"')->toContain('exit 4')->toContain('x-served-by: serveros')
+        ->toContain("trap '[ \"\$kept\" = 1 ] || rm -f")->toContain("trap 'exit 5' TERM INT HUP");
 });

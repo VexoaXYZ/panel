@@ -35,7 +35,8 @@ final class DokploySwitch
     /** Traefik's folder of routes, inside its container and on the machine. */
     private const ROUTES_DIR = '/etc/dokploy/traefik/dynamic';
 
-    private const TIMEOUT = 300;
+    /** The longest a switch's job may run: Traefik answers in a second, so this is a lot of domains. */
+    private const TIMEOUT = 3600;
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
@@ -55,8 +56,10 @@ final class DokploySwitch
         if ($targets === []) {
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
-
-        $import->forceFill(['switch_state' => 'preparing', 'switch_job_id' => null, 'switch_note' => null])->save();
+        // Claimed in one statement, so two switches started at once can't both run.
+        if (! $this->claim($import, null, ['switched', 'failed', 'reverted'], 'preparing')) {
+            throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
+        }
         $joining = 0;
         foreach ($targets as $target) {
             $item = $target['item'];
@@ -87,10 +90,33 @@ final class DokploySwitch
     public function back(Import $import, User $user): void
     {
         $machine = $this->machine($import);
-        if (! in_array($import->switch_state, ['switched', 'failed'], true)) {
+        if (! in_array($import->switch_state, ['switched', 'failed'], true) || ! $this->claim($import, false, ['switched', 'failed'], 'reverting')) {
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
-        $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), ['FILE' => self::file($import)]);
+        try {
+            $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), ['FILE' => self::file($import)], 60);
+        } catch (RuntimeException $e) {
+            $import->forceFill(['switch_state' => 'failed', 'switch_note' => $e->getMessage()])->save();
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Moves the import to $to in one statement, when it's in one of $from (or
+     * has no switch yet, unless $none is false). False when another request
+     * got there first.
+     *
+     * @param  list<string>  $from
+     */
+    private function claim(Import $import, ?bool $none, array $from, string $to): bool
+    {
+        $claimed = Import::query()->whereKey($import->id)
+            ->where(fn ($q) => $none === false ? $q->whereIn('switch_state', $from) : $q->whereNull('switch_state')->orWhereIn('switch_state', $from))
+            ->update(['switch_state' => $to, 'switch_job_id' => null, 'switch_note' => null, 'updated_at' => now()]);
+        $import->refresh();
+
+        return $claimed === 1;
     }
 
     /** A switch's job finished: an app joining Dokploy's network, the adopt, or the switch itself. */
@@ -293,6 +319,8 @@ final class DokploySwitch
         }
 
         $targets = $this->targets($import, $machine);
+        $checks = array_sum(array_map(fn (array $t) => count($t['domains']), $targets));
+        // Each domain gets up to 15 seconds to answer, and the job outlives them all.
         $this->exec($import, $user, $machine, 'switching', self::switchCommand(), [
             'FILE' => self::file($import),
             'ROUTES' => self::routes($import, $targets),
@@ -300,7 +328,7 @@ final class DokploySwitch
                 fn (array $d) => implode(',', [$d['host'], $d['https'] ? 'https' : 'http', $d['path']]),
                 $t['domains'],
             ), $targets))),
-        ]);
+        ], 60 + $checks * 20);
     }
 
     /**
@@ -308,7 +336,7 @@ final class DokploySwitch
      *
      * @param  array<string, string>  $env
      */
-    private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env): void
+    private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env, int $timeout): void
     {
         $traefik = self::traefik($machine);
         if ($traefik === null) {
@@ -318,9 +346,9 @@ final class DokploySwitch
             'type' => 'service_exec',
             'service' => (string) $traefik['key'],
             'command' => $command,
-            'timeout_secs' => self::TIMEOUT,
+            'timeout_secs' => min($timeout, self::TIMEOUT),
             'env' => (object) $env,
-        ], (string) $traefik['key'], self::TIMEOUT + 60);
+        ], (string) $traefik['key'], min($timeout, self::TIMEOUT) + 60);
         $import->forceFill(['switch_state' => $state, 'switch_job_id' => $job->id])->save();
         $this->settle($job);
     }
@@ -378,6 +406,10 @@ final class DokploySwitch
         return implode("\n", [
             'set -e',
             'umask 022',
+            // Unless every domain answered, the routes go again however it ends: an error, a check that failed, or being stopped.
+            'kept=0',
+            'trap \'[ "$kept" = 1 ] || rm -f "$FILE" "$FILE.tmp"\' EXIT',
+            'trap \'exit 5\' TERM INT HUP',
             'printf \'%s\n\' "$ROUTES" > "$FILE.tmp"',
             'mv "$FILE.tmp" "$FILE"',
             'failed=0; done=0',
@@ -391,6 +423,7 @@ final class DokploySwitch
             '  if [ $ok = 1 ]; then echo "$h answers from ServerOS."; done=$((done + 1)); else echo "$h didn’t answer from ServerOS."; failed=1; fi',
             'done',
             'if [ $failed = 1 ]; then rm -f "$FILE"; echo "Switched back: Dokploy serves every domain again."; exit 4; fi',
+            'kept=1',
             'if [ $done = 1 ]; then echo "Switched 1 domain to ServerOS."; else echo "Switched $done domains to ServerOS."; fi',
         ]);
     }
