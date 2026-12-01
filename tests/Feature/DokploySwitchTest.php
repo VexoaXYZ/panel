@@ -300,6 +300,28 @@ test('a switch stuck partway can be started again or switched back once its job 
         ->and(ImportItem::query()->where('route_state', 'joining')->whereNotNull('route_job_id')->count())->toBe(2);
 });
 
+test('a stuck switch is taken back by one request, and not while a stopped deploy may still run', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $deploy = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+        'service' => 'storefront', 'state' => 'cancelled', 'finished_at' => now(), 'command' => ['timeout_secs' => 900, 'job' => ['type' => 'deploy']]]);
+    $this->travel(-10)->minutes();
+    $import->forceFill(['switch_state' => 'preparing', 'switch_job_id' => null])->save();
+    $this->travelBack();
+    ImportItem::query()->where('service', 'storefront')->update(['route_state' => 'joining', 'route_job_id' => $deploy->id]);
+
+    // Stopped in the panel a moment ago, the deploy may still be running on the machine.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'It’s switching already. Wait for it to finish.']);
+
+    // Past its time, two requests at once find it stale; only the first takes it.
+    $this->travel(17)->minutes();
+    $first = Import::query()->findOrFail($import->id);
+    $second = Import::query()->findOrFail($import->id);
+    $claim = fn (Import $import) => (new ReflectionMethod(DokploySwitch::class, 'claim'))->invoke(app(DokploySwitch::class), $import, null, ['switched', 'failed', 'reverted'], 'preparing', true);
+    expect($claim($first))->toBeTrue()
+        ->and($claim($second))->toBeFalse();
+});
+
 test('a switch back that doesn’t run leaves the domains switched', function () {
     [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
     $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();

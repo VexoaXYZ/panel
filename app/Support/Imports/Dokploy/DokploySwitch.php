@@ -137,14 +137,17 @@ final class DokploySwitch
     {
         $state = $import->switch_state;
         $job = $import->switch_job_id;
+        $seen = $import->updated_at;
         $claimed = Import::query()->whereKey($import->id)
-            ->where(function ($q) use ($none, $from, $stale, $state, $job) {
+            ->where(function ($q) use ($none, $from, $stale, $state, $job, $seen) {
                 $q->whereIn('switch_state', $from);
                 if ($none !== false) {
                     $q->orWhereNull('switch_state');
                 }
-                if ($stale && $state !== null) {
-                    $q->orWhere(fn ($q) => $q->where('switch_state', $state)->where(fn ($q) => $job === null ? $q->whereNull('switch_job_id') : $q->where('switch_job_id', $job)));
+                // Only as it was when found stale: a claim moves updated_at on, so a second request at once finds no row.
+                if ($stale && $state !== null && $seen !== null) {
+                    $q->orWhere(fn ($q) => $q->where('switch_state', $state)->where('updated_at', $seen)
+                        ->where(fn ($q) => $job === null ? $q->whereNull('switch_job_id') : $q->where('switch_job_id', $job)));
                 }
             })
             ->update(['switch_state' => $to, 'switch_job_id' => null, 'switch_note' => null, 'updated_at' => now()]);
@@ -166,21 +169,28 @@ final class DokploySwitch
         $claimedLongAgo = $import->updated_at === null || $import->updated_at->lt(now()->subMinutes(5));
         if ($import->switch_state === 'preparing') {
             $ids = $import->items()->where('route_state', 'joining')->whereNotNull('route_job_id')->pluck('route_job_id')->all();
-            $active = $ids !== [] && DaemonJob::query()->whereKey($ids)->whereIn('state', ['queued', 'running'])->exists();
+            $running = $ids !== [] && DaemonJob::query()->whereKey($ids)->get()->contains(fn (DaemonJob $job) => self::mayRun($job));
 
-            return ! $active && $claimedLongAgo;
+            return ! $running && $claimedLongAgo;
         }
         $job = $import->switch_job_id === null ? null : DaemonJob::query()->find($import->switch_job_id);
         if ($job === null) {
             // Claimed but not queued yet: give the request that claimed it time to finish.
             return $claimedLongAgo;
         }
+
+        return ! self::mayRun($job);
+    }
+
+    /** Whether a job may still be running on the machine: active, or stopped by the panel and not yet past its time. */
+    private static function mayRun(DaemonJob $job): bool
+    {
         if ($job->isActive()) {
-            return false;
+            return true;
         }
         $timeout = (int) ($job->command['timeout_secs'] ?? self::TIMEOUT);
 
-        return $job->state !== 'cancelled' || ($job->updated_at?->lt(now()->subSeconds($timeout + 60)) ?? true);
+        return $job->state === 'cancelled' && ! ($job->updated_at?->lt(now()->subSeconds($timeout + 60)) ?? true);
     }
 
     /** A switch's job finished: an app joining Dokploy's network, the adopt, or the switch itself. */
