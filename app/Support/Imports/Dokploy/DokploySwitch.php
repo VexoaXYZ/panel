@@ -74,14 +74,11 @@ final class DokploySwitch
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
         // Every app is marked first, so one that joins straight away can't start the routes before the rest have.
+        // Written as queries: the items were read before, and a save skips a value it thinks is there already.
+        $joining = array_values(array_filter($targets, fn (array $t) => ! $t['joined']));
         $import->items()->update(['route_state' => null, 'route_job_id' => null]);
-        $joining = [];
-        foreach ($targets as $target) {
-            $target['item']->forceFill(['route_state' => $target['joined'] ? 'ready' : 'joining', 'route_job_id' => null])->save();
-            if (! $target['joined']) {
-                $joining[] = $target;
-            }
-        }
+        $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, $joining))->update(['route_state' => 'joining']);
+        $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, array_filter($targets, fn (array $t) => $t['joined'])))->update(['route_state' => 'ready']);
         $jobs = [];
         foreach ($joining as $target) {
             $item = $target['item'];
@@ -89,12 +86,12 @@ final class DokploySwitch
                 $job = $this->queue->deploy($machine, $user, $target['rejoin']);
             } catch (RuntimeException $e) {
                 $import->items()->where('route_state', 'joining')->whereNull('route_job_id')->update(['route_state' => null]);
-                $item->forceFill(['route_state' => 'failed'])->save();
+                $import->items()->whereKey($item->id)->update(['route_state' => 'failed']);
                 $import->forceFill(['switch_state' => 'failed', 'switch_note' => __(':app couldn’t join Dokploy’s network: :why', ['app' => (string) $item->service, 'why' => $e->getMessage()])])->save();
 
                 throw new RuntimeException((string) $import->switch_note, 0, $e);
             }
-            $item->forceFill(['route_job_id' => $job->id])->save();
+            $import->items()->whereKey($item->id)->update(['route_job_id' => $job->id]);
             $jobs[] = $job;
         }
         if ($jobs === []) {

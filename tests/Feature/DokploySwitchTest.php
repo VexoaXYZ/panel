@@ -338,6 +338,26 @@ test('switching waits for a data copy that’s running', function () {
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
 });
 
+test('switching again marks each app afresh, whatever an earlier switch left on it', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    ImportItem::query()->update(['route_state' => 'joining', 'route_job_id' => (string) Str::uuid()]);
+    $import->forceFill(['switch_state' => 'failed'])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+
+    $items = ImportItem::query()->get()->keyBy('service');
+    expect($items['storefront']->route_state)->toBe('joining')
+        ->and($items['edge']->route_state)->toBe('joining')
+        ->and($items['admin']->route_state)->toBeNull()
+        ->and(DaemonJob::query()->whereKey([$items['storefront']->route_job_id, $items['edge']->route_job_id])->where('kind', 'deploy')->count())->toBe(2);
+
+    // So their deploys finishing carry the switch on.
+    foreach ([$items['storefront'], $items['edge']] as $item) {
+        finishSwitchJob($item->route_job_id, 'succeeded');
+    }
+    expect($import->fresh()->switch_state)->toBe('adopting');
+});
+
 test('only plain hosts and paths are switched', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $snapshot = $import->snapshot;
