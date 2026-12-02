@@ -549,6 +549,20 @@ test('every way of stopping or removing the app stops its copies elsewhere and c
         ->and(stoppedOn($b))->toBeTrue();
 })->with(['stopping it', 'removing it', 'stop_service', 'remove_service', 'removing its environment', 'removing it from the project', 'removing the project', 'deleting its machine']);
 
+test('stopping the app leaves its copies elsewhere alone when the stop can’t be sent', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live);
+    $this->mock(DaemonJobQueue::class, fn ($mock) => $mock->shouldReceive('unavailable')->andReturn(null)
+        ->shouldReceive('queue')->andThrow(new RuntimeException('The gateway is down.')));
+
+    $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$web->id}/services/app:shop/actions", ['action' => 'stop'])
+        ->assertStatus(503)->assertJson(['error' => 'The gateway is down.']);
+    expect(remoteRow($b)->state)->toBe('serving')
+        ->and(AppScaling::stoppedByHand($web->fresh(), 'shop'))->toBeFalse();
+});
+
 test('deleting a machine with copies takes them out of the app’s proxy, and no machine picks it any more', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live] = nodesSetup();
     scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id, $c->id]]);

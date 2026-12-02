@@ -58,6 +58,7 @@ use Inertia\Inertia;
 use Inertia\Response;
 use PDOException;
 use RuntimeException;
+use Throwable;
 
 class MachineServiceController extends Controller
 {
@@ -317,14 +318,19 @@ class MachineServiceController extends Controller
                     }
                 }
             }
-            // Removing or stopping an app stops its copies on other machines too.
-            app(AppNodes::class)->serviceAction($machine, $found, $data['action'], $request->user());
             $record = $data['action'] === 'remove' && ! $found['managed']
                 ? $queue->queue($machine, $request->user(), 'adopt', ['type' => 'adopt', 'service' => $service, 'dry_run' => false], $service,
                     then: ['kind' => $kind, 'job' => $job, 'service' => $service])
                 : $queue->queue($machine, $request->user(), $kind, $job, $service);
         } catch (RuntimeException $e) {
             return response()->json(['error' => $e->getMessage()], 503);
+        }
+        // Removing or stopping an app stops its copies on other machines too,
+        // once that's on its way.
+        try {
+            app(AppNodes::class)->serviceAction($machine, $found, $data['action'], $request->user());
+        } catch (Throwable $e) {
+            report($e);
         }
 
         return response()->json(['jobId' => $record->id, 'state' => 'queued'], 202);
