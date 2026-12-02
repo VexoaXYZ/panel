@@ -185,7 +185,7 @@ final class Autoscaler
         }
         // Stopped by hand: it stays stopped, below its minimum too.
         if (AppScaling::stoppedByHand($machine, $app)) {
-            return $hold('Holding steady: the app was stopped. Start it again to scale it.');
+            return $hold(ScalingReason::of('Holding steady: the app was stopped. Start it again to scale it.'));
         }
         if (! $machine->isReporting()) {
             return $hold(ScalingReason::of('Holding steady: :machine isn’t reporting.', ['machine' => $machine->name]));
@@ -423,7 +423,7 @@ final class Autoscaler
         $spread = AppScaling::setting($machine, $app)['nodes'] !== [] || AppNodes::rows($machine, $app)->isNotEmpty();
         $fits = $spread ? max(0, AppScaling::plan($machine, $app, $to)['total'] - $from) : AppScaling::fits($machine, $app, $keys);
         if ($spread && $fits === 0) {
-            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason.' Holding steady: none of its machines has the memory for another copy.', 'metrics' => $metrics];
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: none of its machines has the memory for another copy.'), 'metrics' => $metrics];
         }
         if ($fits !== null && $to - $from > $fits) {
             if ($fits === 0) {

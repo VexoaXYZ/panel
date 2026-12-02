@@ -533,6 +533,7 @@ final class AppScaling
         // Over machines: each one that changes gets its own steps. Copies
         // that start come first; where others go at the same time (they
         // move to other machines), those go once the new ones serve.
+        $reason = is_string($reason) ? ScalingReason::of($reason) : $reason;
         $plan = self::plan($machine, $app, $to);
         $nodes = app(AppNodes::class);
         $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
@@ -543,6 +544,7 @@ final class AppScaling
         $machines = Machine::query()->whereIn('id', array_keys($plan['nodes']))->get()->keyBy('id');
         $first = null;
         $where = [];
+        /** @var list<array{machine: string, error: string}> $failed */
         $failed = [];
         $later = 0;
         if ($plan['here'] !== self::running($machine, $app)) {
@@ -552,7 +554,7 @@ final class AppScaling
                 'replicas' => $plan['here'],
                 'drain_secs' => self::DRAIN_SECS,
             ], $app, 600, trigger: $auto ? self::TRIGGER : null, audit: false);
-            $where[] = "{$plan['here']} on {$machine->name}";
+            $where[] = ScalingReason::of(':count on :machine.', ['count' => $plan['here'], 'machine' => $machine->name]);
         }
         foreach ([...array_keys($more), ...array_keys($fewer)] as $id) {
             $node = $machines->get($id);
@@ -564,9 +566,9 @@ final class AppScaling
                 // Kept until what replaces them serves; if none of it could
                 // be started, kept for good.
                 if (count($failed) < count($more) || $plan['here'] > self::running($machine, $app)) {
-                    $nodes->replaceLater($rows->get($id) ?? throw new RuntimeException("{$app} has no copies on {$node->name}."), $count);
+                    $nodes->replaceLater($rows->get($id) ?? throw new RuntimeException(ScalingReason::of(':app has no copies on :machine.', ['app' => $app, 'machine' => $node->name])->translated()), $count);
                     $later++;
-                    $where[] = "{$count} on {$node->name} once the new copies serve";
+                    $where[] = ScalingReason::of(':count on :machine once the new copies serve.', ['count' => $count, 'machine' => $node->name]);
                 }
 
                 continue;
@@ -575,26 +577,26 @@ final class AppScaling
                 $job = $nodes->setTarget($machine, $app, $node, $count, $user);
             } catch (RuntimeException $e) {
                 // What's started already goes on: the log says what didn't.
-                $failed[] = "{$node->name}: {$e->getMessage()}";
+                $failed[] = ['machine' => $node->name, 'error' => $e->getMessage()];
 
                 continue;
             }
             if ($job !== null) {
                 $first ??= $job;
-                $where[] = "{$count} on {$node->name}";
+                $where[] = ScalingReason::of(':count on :machine.', ['count' => $count, 'machine' => $node->name]);
             }
         }
         if ($first === null && $failed !== [] && $later === 0) {
-            throw new RuntimeException(implode(' ', $failed));
+            throw new RuntimeException(implode(' ', array_map(fn (array $f) => ScalingReason::of('Not changed on :machine: :error', $f)->translated(), $failed)));
         }
-        if ($where !== []) {
-            $reason .= ' '.ucfirst(implode(', ', $where)).'.';
+        foreach ($where as $part) {
+            $reason = $reason->then($part);
         }
-        if ($failed !== []) {
-            $reason .= ' Not changed on '.implode(' ', $failed);
+        foreach ($failed as $f) {
+            $reason = $reason->then('Not changed on :machine: :error', $f);
         }
         if ($plan['total'] !== $to) {
-            $reason .= " Only {$plan['total']} fit in the machines’ memory.";
+            $reason = $reason->then('Only :count fit in the machines’ memory.', ['count' => $plan['total']]);
         }
         self::record($machine, $app, $action, $from, $plan['total'], $reason, $metrics, $first, $auto ? null : $user);
 

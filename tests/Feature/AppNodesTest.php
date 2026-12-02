@@ -300,7 +300,7 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
     $seed($b, 'docker:b00000000001', 'serveros-shop-aaaaaaaaaaaa', 30.0);
 
     $decision = app(Autoscaler::class)->decide($web->fresh(), 'shop');
-    expect($decision['reason'])->toStartWith('CPU averaged');
+    expect($decision['reason']->english())->toStartWith('CPU averaged');
     expect($decision)->toMatchArray(['action' => 'up', 'from' => 2, 'to' => 4])
         ->and($decision['metrics']['cpu'])->toEqual(120);
 
@@ -310,7 +310,7 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
         ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toEndWith('3 on worker-b.');
 
     // While b changes, everything holds.
-    expect(app(Autoscaler::class)->decide($web->fresh(), 'shop')['reason'])->toBe('Holding steady: the last change is still being made.');
+    expect(app(Autoscaler::class)->decide($web->fresh(), 'shop')['reason']->english())->toBe('Holding steady: the last change is still being made.');
 });
 
 test('the Scaling tab lists the project’s other machines and what runs on each', function () {
@@ -483,7 +483,7 @@ test('an app that stops being safe to copy has its copies taken away at its next
     expect(collect(nodeCommands('deploy'))->where('machine', $b->uid))->toBeEmpty()
         ->and(remoteRow($b)->state)->toBe('removing')
         ->and(lastUpstreams())->toBe([])
-        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toStartWith('Copies on worker-b are stopped rather than updated:');
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toStartWith('Copies on worker-b are stopped rather than updated. ');
     finishNodeJob($web, 'upstreams');
     expect(stoppedOn($b))->toBeTrue();
     finishNodeJob($b, 'scale', ['replicas' => 0]);
@@ -557,7 +557,8 @@ test('an app stopped by hand stays stopped: the autoscaler starts no copies unti
     $this->actingAs($workspace->owner)->postJson($actions, ['action' => 'stop'])->assertStatus(202);
     $held = 'Holding steady: the app was stopped. Start it again to scale it.';
     expect(AppScaling::total($web->fresh(), 'shop'))->toBe(1)
-        ->and(app(Autoscaler::class)->decide($web->fresh(), 'shop'))->toMatchArray(['action' => 'hold', 'reason' => $held]);
+        ->and(app(Autoscaler::class)->decide($web->fresh(), 'shop'))->toMatchArray(['action' => 'hold'])
+        ->and(app(Autoscaler::class)->decide($web->fresh(), 'shop')['reason']->english())->toBe($held);
     app(Autoscaler::class)->run();
     expect(nodeCommands('deploy'))->toBe([]);
 

@@ -139,18 +139,18 @@ final class AppNodes
     public function setTarget(Machine $entry, string $app, Machine $node, int $target, User $user): ?DaemonJob
     {
         if ($node->workspace_id !== $entry->workspace_id) {
-            throw new RuntimeException("{$node->name} is in another workspace.");
+            throw new RuntimeException(ScalingReason::of(':machine is in another workspace.', ['machine' => $node->name])->translated());
         }
         $row = AppRemote::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app, 'node_machine_id' => $node->id]);
         $have = $row->exists && ! in_array($row->state, ['failed', 'lost'], true) ? (int) $row->replicas : 0;
         if ($row->exists && $row->busy()) {
-            throw new RuntimeException("{$app}’s copies on {$node->name} are still changing.");
+            throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
         }
         if ($target === $have) {
             return null;
         }
         if ($target > $have) {
-            $live = self::liveRelease($entry, $app) ?? throw new RuntimeException("{$app} has no deploy to copy.");
+            $live = self::liveRelease($entry, $app) ?? throw new RuntimeException(ScalingReason::of(':app has no deploy to copy.', ['app' => $app])->translated());
             if ($have > 0 && $row->release_id === $live['id']) {
                 $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
                 $state = 'starting';
@@ -221,7 +221,7 @@ final class AppNodes
                 return $job;
             });
         } catch (LockTimeoutException) {
-            throw new RuntimeException("{$app}’s proxy on {$entry->name} is being changed. Try again in a moment.");
+            throw new RuntimeException(ScalingReason::of(':app’s proxy on :machine is being changed. Try again in a moment.', ['app' => $app, 'machine' => $entry->name])->translated());
         }
     }
 
@@ -268,11 +268,11 @@ final class AppNodes
         if ($live === null || $row->release_id === $live['id']) {
             return;
         }
-        if (($unsafe = AppScaling::unsafe($entry, $row->service, $live['spec'])) !== null) {
+        if (($unsafe = AppScaling::unsafeReason($entry, $row->service, $live['spec'])) !== null) {
             $total = AppScaling::total($entry, $row->service);
             try {
                 $this->setTarget($entry, $row->service, $node, 0, $user);
-                AppScaling::record($entry, $row->service, 'down', $total, $total - (int) $row->replicas, "Copies on {$node->name} are stopped rather than updated: {$unsafe}");
+                AppScaling::record($entry, $row->service, 'down', $total, $total - (int) $row->replicas, ScalingReason::of('Copies on :machine are stopped rather than updated.', ['machine' => $node->name])->then($unsafe));
             } catch (RuntimeException $e) {
                 $this->fail($row, $e->getMessage(), $user);
             }
@@ -324,7 +324,7 @@ final class AppNodes
 
                     continue;
                 }
-                $this->fail($row, (string) ($job->error['message'] ?? 'The machine couldn’t make the change.'), $user, routed: $job->kind === 'upstreams');
+                $this->fail($row, is_string($job->error['message'] ?? null) ? $job->error['message'] : ScalingReason::of('The machine couldn’t make the change.'), $user, routed: $job->kind === 'upstreams');
 
                 continue;
             }
@@ -371,7 +371,7 @@ final class AppNodes
                 // Sent requests only once the network job offering exactly these is done.
                 $offered = $this->offer($project, $row->node, $user);
                 if ($offered === null) {
-                    throw new RuntimeException("{$row->node->name}’s private network couldn’t be brought up to offer them.");
+                    throw new RuntimeException(ScalingReason::of(':machine’s private network couldn’t be brought up to offer them.', ['machine' => $row->node->name])->translated());
                 }
                 $row->forceFill(['job_id' => $offered->id])->save();
                 break;
@@ -438,7 +438,7 @@ final class AppNodes
         $entries = [];
         foreach (AppRemote::query()->where('job_id', $network->id)->whereIn('state', ['exposing', 'roll_exposing'])->with(['machine', 'node'])->get() as $row) {
             if ($network->state !== 'succeeded') {
-                $this->fail($row, (string) ($network->error['message'] ?? 'The machine couldn’t bring its private network up.'), $user);
+                $this->fail($row, is_string($network->error['message'] ?? null) ? $network->error['message'] : ScalingReason::of('The machine couldn’t bring its private network up.'), $user);
 
                 continue;
             }
@@ -477,13 +477,13 @@ final class AppNodes
             $user = $row->machine->workspace?->owner;
             $quiet = $node->last_seen_at === null || $node->last_seen_at->lt(now()->subSeconds(self::LOST_AFTER));
             if ($quiet) {
-                $why = "{$node->name} stopped reporting, so its copies were taken out of the proxy.";
+                $why = ScalingReason::of(':machine stopped reporting, so its copies were taken out of the proxy.', ['machine' => $node->name]);
                 if ($row->state === 'stopping') {
                     // Out of the proxy already, and on its way out.
                     $row->delete();
                 } else {
                     // The proxy may send to them until it says otherwise.
-                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'error' => $why])->save();
+                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'error' => $why->english()])->save();
                     AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service), $why);
                     if ($user !== null) {
                         try {
@@ -512,7 +512,7 @@ final class AppNodes
                     $row->forceFill(['state' => 'failed', 'job_id' => null, 'proxy_owed' => true])->save();
                     $changed++;
                 } elseif ($stuck) {
-                    $this->fail($row, 'The machine never said how the change went.', $user);
+                    $this->fail($row, ScalingReason::of('The machine never said how the change went.'), $user);
                     $changed++;
                 }
             }
@@ -601,7 +601,7 @@ final class AppNodes
             if ($failed) {
                 $row->forceFill(['target' => $row->replicas])->save();
                 $total = AppScaling::total($entry, $app);
-                AppScaling::record($entry, $app, 'refused', $total, $total, "Copies on {$row->node->name} were kept: the copies meant to replace them didn’t start.");
+                AppScaling::record($entry, $app, 'refused', $total, $total, ScalingReason::of('Copies on :machine were kept: the copies meant to replace them didn’t start.', ['machine' => $row->node->name]));
 
                 continue;
             }
@@ -609,7 +609,7 @@ final class AppNodes
                 $this->setTarget($entry, $app, $row->node, (int) $row->target, $user);
             } catch (RuntimeException $e) {
                 $total = AppScaling::total($entry, $app);
-                AppScaling::record($entry, $app, 'refused', $total, $total, "Copies on {$row->node->name} were kept: {$e->getMessage()}");
+                AppScaling::record($entry, $app, 'refused', $total, $total, ScalingReason::of('Copies on :machine were kept: :error', ['machine' => $row->node->name, 'error' => $e->getMessage()]));
             }
         }
     }
@@ -764,13 +764,18 @@ final class AppNodes
      * stopped (`evicting`); until it can be told, they keep running, and
      * checkNodes() tells it again.
      */
-    private function fail(AppRemote $row, string $why, User $user, bool $routed = false): void
+    private function fail(AppRemote $row, ScalingReason|string $why, User $user, bool $routed = false): void
     {
         $sentTo = $routed || $row->proxy_owed || $row->serving() !== [] || ($row->old_ports ?? []) !== []
             || in_array($row->state, ['draining', 'removing', 'evicting'], true);
-        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => $sentTo, 'error' => mb_substr($why, 0, 500)])->save();
-        AppScaling::record($row->machine, $row->service, 'refused', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service),
-            "Copies on {$row->node->name}: {$why}");
+        // The machine's own words, or ours, which the log shows in its reader's language.
+        $reason = is_string($why)
+            ? ScalingReason::of('Copies on :machine: :error', ['machine' => $row->node->name, 'error' => mb_substr($why, 0, 400)])
+            : ScalingReason::of('Copies on :machine:', ['machine' => $row->node->name])->then($why);
+        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => $sentTo,
+            'error' => mb_substr(is_string($why) ? $why : $why->english(), 0, 500)])->save();
+        $total = AppScaling::total($row->machine, $row->service);
+        AppScaling::record($row->machine, $row->service, 'refused', $total, $total, $reason);
         if ($sentTo) {
             try {
                 // Taken on with the list as `evicting`, stopped once it's applied.
