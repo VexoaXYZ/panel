@@ -187,6 +187,7 @@ async function save(): Promise<void> {
         );
         if (answer.ok) {
             saves++;
+            loadError.value = null;
             fill(answer.body as unknown as Scaling);
             toast.success(
                 answer.body.jobId
