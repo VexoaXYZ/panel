@@ -21,8 +21,9 @@ use RuntimeException;
  *   target, to as many copies as would bring it back to the target (at most
  *   double, or four more), a minute after the last change at the earliest;
  * - down slowly: one copy at a time, only when every minute of the last ten
- *   was more than a tenth under the target with one copy fewer, five
- *   minutes after scaling up and three after scaling down;
+ *   was more than a tenth under the target with one copy fewer, and ten
+ *   minutes after the last change at the earliest, so those ten minutes
+ *   are all at the copies it runs now;
  * - it holds steady when any copy's usage is missing, while the app is
  *   deploying, rolling back or being scaled, when the machine isn't
  *   reporting, and when the machine hasn't the memory for another copy.
@@ -37,9 +38,8 @@ final class Autoscaler
 
     public const int UP_COOLDOWN = 60;
 
-    public const int DOWN_AFTER_UP = 300;
-
-    public const int DOWN_AFTER_DOWN = 180;
+    /** A scale down waits this long after any change: the whole window. */
+    public const int DOWN_COOLDOWN = self::DOWN_WINDOW;
 
     /** Usage older than this counts as missing. */
     public const int FRESH = 90;
@@ -185,9 +185,8 @@ final class Autoscaler
         }
 
         if ($from > $setting['min'] && $peak * $from / ($from - 1) < $target * (1 - self::TOLERANCE)) {
-            $wait = $last?->action === 'up' || ($last !== null && $last->to_replicas > $last->from_replicas) ? self::DOWN_AFTER_UP : self::DOWN_AFTER_DOWN;
-            if ($since < $wait) {
-                return $hold("CPU peaked at {$peak}% a copy, so one fewer would do, but the last change was under ".intdiv($wait, 60).' minutes ago.', $metrics);
+            if ($since < self::DOWN_COOLDOWN) {
+                return $hold("CPU peaked at {$peak}% a copy, so one fewer would do, but the last change was under ".intdiv(self::DOWN_COOLDOWN, 60).' minutes ago.', $metrics);
             }
 
             return ['action' => 'down', 'from' => $from, 'to' => $from - 1, 'reason' => "CPU peaked at {$peak}% a copy over 10 minutes: one fewer stays under the {$target}% target.", 'metrics' => $metrics];
