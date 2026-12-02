@@ -13,6 +13,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\SiteSwitches;
 use App\Support\Projects\Placement;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Symfony\Component\Yaml\Exception\ParseException;
@@ -416,7 +417,7 @@ final class DokployHandoff
         try {
             $job = $this->runHelper($machine, $user, $this->helper($import, implode(' && ', [
                 // Only on the routes that were checked: one Traefik loaded since (a new app's) would go down with it unchecked.
-                '[ "$(docker exec '.self::TRAEFIK.' sh -c \''.self::routersCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
+                '[ "$(docker exec '.self::TRAEFIK.' sh -c \''.self::routesCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
                 'docker update --restart=no '.self::TRAEFIK,
                 'docker stop -t 10 '.self::TRAEFIK,
             ])));
@@ -649,16 +650,26 @@ final class DokployHandoff
                 'docker update --restart=always '.self::TRAEFIK.' && docker start '.self::TRAEFIK,
             ]), host: true));
         } catch (RuntimeException $e) {
-            Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_note' => trim(($why ?? '')."\n".$e->getMessage()), 'updated_at' => now()]);
+            $this->waiting($import)->update(['handoff_state' => 'failed', 'handoff_note' => trim(($why ?? '')."\n".$e->getMessage()), 'updated_at' => now()]);
             $import->refresh();
 
             return $e->getMessage();
         }
-        Import::query()->whereKey($import->id)->update(['handoff_state' => 'restoring', 'handoff_job_id' => $job->id, 'handoff_note' => $why, 'updated_at' => now()]);
-        $import->refresh();
-        $this->settle($job);
+        // Linked only while the import waits for a restore: one whose answer came late doesn't take over a newer one's place.
+        if ($this->waiting($import)->update(['handoff_job_id' => $job->id, 'handoff_note' => $why, 'updated_at' => now()]) === 1) {
+            $import->refresh();
+            $this->settle($job);
+        } else {
+            $import->refresh();
+        }
 
         return null;
+    }
+
+    /** @return Builder<Import> the import, while it's restoring with no restore linked yet */
+    private function waiting(Import $import): Builder
+    {
+        return Import::query()->whereKey($import->id)->where('handoff_state', 'restoring')->whereNull('handoff_job_id');
     }
 
     /** Asks Traefik what it routes, taking it over first (which changes nothing about it) when ServerOS doesn't run it yet. */
@@ -726,17 +737,24 @@ final class DokployHandoff
      */
     public function unknownDomains(Import $import, string $output): ?array
     {
-        // Its answer, by protocol: "http:", "tcp:" and "udp:", each with its routers.
-        $parts = preg_split('/^(http|tcp|udp):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
+        // Its answer: "http:", "tcp:" and "udp:", each with its routers, and "services:", where its HTTP routers send them.
+        $parts = preg_split('/^(http|tcp|udp|services):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
         $sections = [];
         for ($i = 0; $i + 1 < count($parts); $i++) {
-            if (in_array($parts[$i], ['http', 'tcp', 'udp'], true)) {
+            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services'], true)) {
                 $sections[$parts[$i]] = $parts[++$i];
             }
         }
-        // All three, or it isn't sure what stops with Traefik.
-        if (! isset($sections['http'], $sections['tcp'], $sections['udp'])) {
+        // All of it, or it isn't sure what stops with Traefik.
+        if (! isset($sections['http'], $sections['tcp'], $sections['udp'], $sections['services'])) {
             return null;
+        }
+        $backends = [];
+        foreach (self::json($sections['services']) ?? [['broken' => true]] as $service) {
+            if (isset($service['broken'])) {
+                return null;
+            }
+            $backends[(string) ($service['name'] ?? '')] = array_map(fn ($server) => is_array($server) ? (string) ($server['url'] ?? '') : '', (array) ($service['loadBalancer']['servers'] ?? []));
         }
         $routers = self::json($sections['http']);
         $others = $routers === null ? null : [];
@@ -767,9 +785,28 @@ final class DokployHandoff
         // shop-storefront's, not shop's).
         $apps = array_values(array_unique(array_filter(array_map(fn (array $service) => $service['appName'], self::services($import->snapshot ?? [])))));
         usort($apps, fn (string $a, string $b) => strlen($b) <=> strlen($a));
-        // Exactly as Dokploy names them: "<app>-service-<n>" for an app's routes, "<app>-<n>-<service>" for a Compose app's. Anything
-        // else (another app's, missing from an export, or one of its own) isn't shown to be the moved app's.
-        $appOf = fn (string $service) => collect($apps)->first(fn (string $app) => preg_match('/^'.preg_quote($app, '/').'-(service-\d+|\d+-[a-z0-9_.-]+)(@[a-z0-9_.-]+)?$/i', $service) === 1);
+        // The app a router sends its domains to, as Dokploy sets them up: an app's routes (file) go to "<app>-service-<n>", whose
+        // servers are all http://<app>:<port>; a Compose app's (Docker labels) to "<app>-<n>-<service>", on its containers' addresses,
+        // which name nothing, so the label Dokploy writes is what ties them. Anything else (another app's, one an export left out,
+        // or a service of its own) isn't shown to be the moved app's.
+        $appOf = function (array $router) use ($apps, $backends): ?string {
+            $provider = strtolower((string) ($router['provider'] ?? ''));
+            $service = is_string($router['service'] ?? null) ? $router['service'] : '';
+            $qualified = str_contains($service, '@') ? $service : $service.'@'.$provider;
+            foreach ($apps as $app) {
+                $quoted = preg_quote($app, '/');
+                if ($provider === 'file' && preg_match('/^'.$quoted.'-service-\d+@file$/i', $qualified) === 1) {
+                    $servers = $backends[$qualified] ?? [];
+
+                    return $servers !== [] && collect($servers)->every(fn (string $url) => strtolower((string) parse_url($url, PHP_URL_HOST)) === strtolower($app)) ? $app : null;
+                }
+                if (in_array($provider, ['docker', 'swarm'], true) && preg_match('/^'.$quoted.'-\d+-[a-z0-9_.-]+@'.$provider.'$/i', $qualified) === 1) {
+                    return $app;
+                }
+            }
+
+            return null;
+        };
         foreach ($routers as $router) {
             if (! self::active($router)) {
                 continue;
@@ -818,12 +855,12 @@ final class DokployHandoff
             // A moved domain counts only where Traefik sends it to the app that moved with it: its service, which
             // Dokploy names after the app. Another app's (on a higher priority router, say) isn't what ServerOS's proxy serves.
             // One that doesn't say where it sends them can't be shown to send them there.
-            $service = is_string($router['service'] ?? null) ? $router['service'] : '';
+            $app = $appOf($router);
             foreach ($hosts as $host) {
                 $host = strtolower($host);
                 if (! isset($owners[$host])) {
                     $others[] = $host;
-                } elseif ($service === '' || ! in_array($appOf($service), $owners[$host], true)) {
+                } elseif ($app === null || ! in_array($app, $owners[$host], true)) {
                     $others[] = self::t('the router :name, sending :domain to another app', ['name' => $name, 'domain' => $host]);
                 }
             }
@@ -856,21 +893,45 @@ final class DokployHandoff
         return ($router['provider'] ?? '') !== 'internal' && ($router['status'] ?? 'enabled') !== 'disabled';
     }
 
-    /** Traefik's answer, as the stop compares it: its whitespace aside, so the job log's lines and its own output agree. */
+    /**
+     * Traefik's routes in an answer, as the stop compares them: up to its
+     * services, whitespace aside, so the job log's lines and its own output agree.
+     */
     public static function fingerprint(string $answer): string
     {
-        return hash('sha256', (string) preg_replace('/[ \t\r\n]+/', '', $answer));
+        $routes = preg_split('/^services:\s*$/m', $answer, 2)[0] ?? $answer;
+
+        return hash('sha256', (string) preg_replace('/[ \t\r\n]+/', '', $routes));
     }
 
-    /** Asks Traefik's API, in its container, for every router it has: HTTP, TCP and UDP. */
+    /** Asks Traefik's API, in its container, for every router it has (HTTP, TCP and UDP), and where its HTTP routers send them. */
     public static function routersCommand(): string
     {
-        // Chained, so one that fails fails the check, and Traefik isn't stopped.
-        return implode(' && ', array_merge(...array_map(fn (string $protocol) => [
-            "echo \"{$protocol}:\"",
-            "wget -q -T 10 -O - \"http://127.0.0.1:8080/api/{$protocol}/routers?per_page=10000\"",
+        return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services']);
+    }
+
+    /**
+     * Its routers alone, as the stop compares them: the services also say
+     * whether each server is up, which can change from one moment to the
+     * next without a route changing.
+     */
+    public static function routesCommand(): string
+    {
+        return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers']);
+    }
+
+    /**
+     * Chained, so one that fails fails the whole, and Traefik isn't stopped.
+     *
+     * @param  array<string, string>  $parts
+     */
+    private static function apiCommand(array $parts): string
+    {
+        return implode(' && ', array_merge(...array_map(fn (string $label, string $path) => [
+            "echo \"{$label}:\"",
+            "wget -q -T 10 -O - \"http://127.0.0.1:8080/api/{$path}?per_page=10000\"",
             'echo',
-        ], ['http', 'tcp', 'udp'])));
+        ], array_keys($parts), $parts)));
     }
 
     /** Runs a command in Traefik's container. */

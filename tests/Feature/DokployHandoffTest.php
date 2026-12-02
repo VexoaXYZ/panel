@@ -97,10 +97,34 @@ function finishHandoffJob(string $id, string $state, array $result = [], array $
     app(DokployHandoff::class)->jobFinished($job);
 }
 
-/** Traefik's whole answer, as the check prints it: its HTTP routers, then TCP and UDP ones. */
-function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]'): string
+/** Traefik's whole answer, as the check prints it: its HTTP routers, then TCP and UDP ones, then where its HTTP routers send them. */
+function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null): string
 {
-    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\n";
+    $services ??= dokployServices();
+
+    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\n";
+}
+
+/**
+ * Where Dokploy's routes send the moved apps' domains: an app's file
+ * services to http://<appName>:<port>, a Compose app's Docker service to
+ * its container's address.
+ *
+ * @param  list<array<string, mixed>>  $also
+ */
+function dokployServices(array $also = []): string
+{
+    $file = fn (string $name, string $url) => ['name' => "{$name}@file", 'provider' => 'file', 'loadBalancer' => ['servers' => [['url' => $url]]]];
+
+    return json_encode([
+        $file('dokploy-service-app', 'http://dokploy:3000'),
+        $file('shop-storefront-1-service-1', 'http://shop-storefront-1:3000'),
+        $file('shop-storefront-1-service-2', 'http://shop-storefront-1:3000'),
+        $file('shop-admin-1-service-1', 'http://shop-admin-1:80'),
+        $file('shop-admin-1-service-2', 'http://shop-admin-1:80'),
+        ['name' => 'shop-edge-1-3-web@docker', 'provider' => 'docker', 'loadBalancer' => ['servers' => [['url' => 'http://10.0.1.5:80']]]],
+        ...$also,
+    ]);
 }
 
 /**
@@ -142,7 +166,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     expect($free)->toMatchArray(['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'compose_file' => 'compose.yaml'])
         ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock'])
         // Only on the routes that were checked: their fingerprint, compared with Traefik's answer right before it stops.
-        ->and($helper['command'][2])->toStartWith('[ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routersCommand().'\'')
+        ->and($helper['command'][2])->toStartWith('[ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routesCommand().'\'')
         ->and($helper['command'][2])->toContain('= "'.DokployHandoff::fingerprint(traefikAnswer(dokployRouters())).'" ] || {')
         ->and($helper['command'][2])->toEndWith('&& docker update --restart=no dokploy-traefik && docker stop -t 10 dokploy-traefik')
         ->and($helper)->not->toHaveKey('privileged')
@@ -543,7 +567,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     ];
     $udp = [['name' => 'dns@docker', 'provider' => 'docker', 'entryPoints' => ['dns']]];
 
-    expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)."\nudp:\n".json_encode($udp)))->toBe([
+    expect($handoff->unknownDomains($import, "http:\n".json_encode($http)."\ntcp:\n".json_encode($tcp)."\nudp:\n".json_encode($udp)."\nservices:\n".dokployServices()))->toBe([
         'the TCP router db@file (HostSNI(`db.example.com`))',
         'the TCP router pg@file (HostSNI(`*`))',
         'the UDP router dns@docker ()',
@@ -558,7 +582,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
         'the router every@file (on every entry point)',
         'the router admin@file on admin',
     ])
-        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBe([])
+        ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]\nservices:\n".dokployServices()))->toBe([])
         ->and($handoff->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\nwget: server returned error"))->toBeNull();
 });
 
@@ -585,7 +609,7 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
     $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
-        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]'], 'result' => ['exit_code' => 0]]]],
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices()], 'result' => ['exit_code' => 0]]]],
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
@@ -822,4 +846,46 @@ test('a service named like a moved app’s, from an app an export left out, isn�
 
     expect(app(DokployHandoff::class)->unknownDomains($import, traefikAnswer(json_encode($http))))
         ->toBe(['the router shop-storefront-1-legacy-router-1@file, sending shop.example.com to another app']);
+});
+
+test('an app’s route counts only when Traefik sends it to that app', function () {
+    [, , $import] = dokployHandoffImport();
+    $http = json_decode(dokployRouters(), true);
+    // Named as storefront's, but its servers are another app's.
+    $http[] = ['name' => 'shop-storefront-1-router-9@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'shop-storefront-1-service-9'];
+    // A file service named in the Compose pattern, from an app the export left out.
+    $http[] = ['name' => 'shop-storefront-1-2-legacy-router-1@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'shop-storefront-1-2-legacy-service-1'];
+    $services = dokployServices([
+        ['name' => 'shop-storefront-1-service-9@file', 'provider' => 'file', 'loadBalancer' => ['servers' => [['url' => 'http://old-shop:3000']]]],
+        ['name' => 'shop-storefront-1-2-legacy-service-1@file', 'provider' => 'file', 'loadBalancer' => ['servers' => [['url' => 'http://shop-storefront-1-2-legacy:80']]]],
+    ]);
+
+    expect(app(DokployHandoff::class)->unknownDomains($import, traefikAnswer(json_encode($http), services: $services)))->toBe([
+        'the router shop-storefront-1-router-9@file, sending shop.example.com to another app',
+        'the router shop-storefront-1-2-legacy-router-1@file, sending shop.example.com to another app',
+    ])
+        // Without Traefik's services, nothing can be shown, and the answer isn't one.
+        ->and(app(DokployHandoff::class)->unknownDomains($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]"))->toBeNull();
+});
+
+test('a restore whose answer comes late doesn’t take a newer restore’s place', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    // A newer restore is the one the import follows.
+    $import->forceFill(['handoff_state' => 'restoring', 'handoff_job_id' => 'newer-restore', 'handed_at' => now()])->save();
+
+    (new ReflectionMethod(DokployHandoff::class, 'restore'))->invoke(app(DokployHandoff::class), $import, $workspace->owner, null);
+
+    expect($import->fresh()->handoff_job_id)->toBe('newer-restore')
+        ->and($import->fresh()->handoff_state)->toBe('restoring');
+});
+
+test('an agent can’t retry a handoff’s one-off step either', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $helper = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+        'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'repo' => '', 'files' => ['compose.yaml' => 'services: {}'], 'compose_file' => 'compose.yaml']]]);
+
+    $retry = mcpCall($workspace, mcpKey($workspace), 'retry_job', ['job' => $helper->id]);
+    expect($retry['error'])->toBeTrue()
+        ->and($retry['text'])->toContain('This step belongs to a Dokploy import’s handoff.')
+        ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
 });
