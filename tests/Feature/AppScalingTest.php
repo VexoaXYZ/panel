@@ -250,7 +250,7 @@ test('the autoscaler scales up fast when CPU is over the target, and waits a min
     expect(sentScaleJobs()[1]['replicas'])->toBe(6);
 });
 
-test('the autoscaler scales down one copy at a time, and only after a quiet ten minutes well after the last scale up', function () {
+test('the autoscaler scales down one copy at a time, and only after ten quiet minutes since the last change', function () {
     [$workspace, $machine] = scaledApp();
     autoscaleOn($machine, $workspace->owner, min: 1, max: 6, target: 60);
     setReplicas($machine, 4);
@@ -259,9 +259,17 @@ test('the autoscaler scales down one copy at a time, and only after a quiet ten 
 
     app(Autoscaler::class)->run();
     expect(sentScaleJobs())->toBe([])
-        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('CPU peaked at 10% a copy, so one fewer would do, but the last change was under 5 minutes ago.');
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('CPU peaked at 10% a copy, so one fewer would do, but the last change was under 10 minutes ago.');
 
+    // Five minutes on, still not: the ten minutes it looks at must all be at 4 copies.
     $this->travel(301)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    ServiceSample::query()->delete();
+    runningCopies($machine->fresh(), 4, cpu: 2.5);
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toBe([]);
+
+    $this->travel(300)->seconds();
     $machine->forceFill(['last_seen_at' => now()])->save();
     ServiceSample::query()->delete();
     runningCopies($machine->fresh(), 4, cpu: 2.5);
