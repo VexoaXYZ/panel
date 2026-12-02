@@ -25,6 +25,7 @@ use App\Support\Fixes\FixRunner;
 use App\Support\Health\JobAlerts;
 use App\Support\Images\ImageUpdates;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use App\Support\Integrations\GitLab\GitLabHooks;
@@ -675,6 +676,9 @@ class DaemonGatewayController extends Controller
             // A switch back may wait on a scan for Dokploy's Traefik.
             if (in_array($job->kind, ['service_exec', 'adopt', 'unadopt', 'discover'], true)) {
                 app(DokploySwitch::class)->jobFinished($job);
+            }
+            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options', 'adopt'], true)) {
+                app(DokployHandoff::class)->jobFinished($job);
             }
             PointCloudflareDomains::afterJob($job);
             app(SentryReleases::class)->jobFinished($job);

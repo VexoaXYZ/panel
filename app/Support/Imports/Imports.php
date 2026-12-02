@@ -12,6 +12,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
@@ -143,6 +144,13 @@ final class Imports
                 'joined' => app(DokploySwitch::class)->joinedStill($import),
                 // Apps leaving Dokploy's network after a switch back: the page looks again until they have, or one fails.
                 'leaving' => app(DokploySwitch::class)->leaving($import),
+            ],
+            'handoff' => $import->handoff_state === null ? null : [
+                'state' => $import->handoff_state,
+                'note' => $import->handoff_note,
+                'at' => $import->handed_at?->toIso8601String(),
+                // Stuck partway: Hand over ports, or Hand back, takes it over.
+                'stale' => app(DokployHandoff::class)->stale($import),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

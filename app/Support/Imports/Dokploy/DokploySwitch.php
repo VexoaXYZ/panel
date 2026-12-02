@@ -86,6 +86,9 @@ final class DokploySwitch
     public function start(Import $import, User $user): array
     {
         $machine = $this->machine($import);
+        if (in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null) {
+            throw new RuntimeException(__('ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.'));
+        }
         $stale = $this->stale($import);
         if (in_array($import->switch_state, self::BUSY, true) && ! $stale) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
@@ -172,6 +175,9 @@ final class DokploySwitch
     public function back(Import $import, User $user): void
     {
         $machine = $this->machine($import);
+        if (in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null) {
+            throw new RuntimeException(__('ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.'));
+        }
         // One stuck partway can be switched back too: taking the routes out is always safe.
         $stale = $this->stale($import);
         // And one switched back already, whose apps didn't all leave Dokploy's network.
@@ -260,6 +266,9 @@ final class DokploySwitch
         // A switch, or a switch back, stuck partway may have left its routes in Traefik: it counts as switched until a switch back says they're gone.
         $mayBeLive = $stale && in_array($state, [...self::WRITING, 'reverting'], true);
         $claimed = Import::query()->whereKey($import->id)
+            // Never while ServerOS's proxy has, or is taking, the ports: a handoff starting at the same moment wins or loses as a whole.
+            ->where(fn ($q) => $q->whereNull('handoff_state')->orWhereNotIn('handoff_state', [...DokployHandoff::BUSY, 'handed']))
+            ->whereNull('handed_at')
             ->where(function ($q) use ($none, $from, $stale, $state, $job, $seen) {
                 $q->whereIn('switch_state', $from);
                 if ($none !== false) {
@@ -2341,7 +2350,7 @@ final class DokploySwitch
      *
      * @param  array{host: string, path: string}  $domain
      */
-    private static function host(array $domain): ?string
+    public static function host(array $domain): ?string
     {
         $host = strtolower($domain['host']);
 
@@ -2355,7 +2364,8 @@ final class DokploySwitch
      */
     public static function live(Import $import): bool
     {
-        return in_array($import->switch_state, [...self::BUSY, 'switched'], true) || $import->switched_at !== null;
+        return in_array($import->switch_state, [...self::BUSY, 'switched'], true) || $import->switched_at !== null
+            || in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null;
     }
 
     private function machine(Import $import): Machine

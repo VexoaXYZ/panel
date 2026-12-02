@@ -321,6 +321,7 @@ Route::domain(Dashboard::host())
         Route::get('imports/{import}', [ImportController::class, 'show'])->withoutScopedBindings()->name('workspace.imports.show');
         Route::patch('imports/{import}', [ImportController::class, 'update'])->withoutScopedBindings()->name('workspace.imports.update');
         Route::post('imports/{import}/switch', [ImportController::class, 'switchDomains'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.switch');
+        Route::post('imports/{import}/handoff', [ImportController::class, 'handoff'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.handoff');
         Route::post('imports/{import}/data', [ImportController::class, 'copyData'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.data');
         Route::post('imports/{import}/move', [ImportController::class, 'move'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.move');
         Route::post('imports/{import}/read', [ImportController::class, 'read'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.read');

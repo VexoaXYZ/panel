@@ -24,6 +24,7 @@ use App\Support\Deploys\HostControl;
 use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\OpenBao\SecretReferences;
@@ -137,7 +138,7 @@ class DaemonJobQueue
         if ($noCache) {
             $job['build'] = [...(is_array($job['build'] ?? null) ? $job['build'] : ['method' => 'dockerfile']), 'no_cache' => true];
         }
-        // A caller whose service holds no data (copies for another machine) says so; others follow the app's setting.
+        // A caller whose service holds no data (copies for another machine, a one-off step) says so; others follow the app's setting.
         $job['snapshot_before'] = $snapshot ?? $machine->snapshotsBeforeDeploy((string) $job['service']);
         $database = $job['snapshot_before'] ? AppDatabase::for($machine, (string) $job['service'], (array) ($job['env'] ?? [])) : null;
         $job['snapshot_also'] = $database === null ? [] : [$database['key']];
@@ -417,6 +418,11 @@ class DaemonJobQueue
     public function retry(DaemonJob $job, User $user): DaemonJob
     {
         $command = $job->command ?? throw new RuntimeException('This deploy can’t be retried.');
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first. Here, so a workflow's redeploy
+        // and any other caller are refused too.
+        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+            throw new RuntimeException('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
+        }
         if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []))) !== null
             || ($reason = AppNodes::copyRefusal($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->service)) !== null) {
             throw new RuntimeException($reason);

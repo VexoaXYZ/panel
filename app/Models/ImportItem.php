@@ -33,6 +33,10 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property bool $routed whether its domains are, or may be, routed to it through Dokploy's Traefik
  * @property array<string, mixed>|null $route_from the network it had before a switch joined it to Dokploy's, until a switch back puts it back
  * @property CarbonImmutable|null $created_at
+ * @property string|null $handoff_state its domains on ServerOS's proxy: waiting, sending, guarding, locking, routing, routed or failed
+ * @property string|null $handoff_job_id the job putting them there
+ * @property string|null $handoff_note why it didn't
+ * @property string|null $handoff_host the placeholder domain it waits on while its basic auth login is set
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
  * @property-read DaemonJob|null $job
