@@ -358,6 +358,25 @@ test('a switch stuck partway can be started again or switched back once its job 
         ->and(ImportItem::query()->where('route_state', 'joining')->whereNotNull('route_job_id')->count())->toBe(2);
 });
 
+test('a switch whose job the machine never answers counts as stuck once the job’s time is up', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:tr1', 'state' => 'queued', 'command' => ['timeout_secs' => 100, 'job' => ['type' => 'service_exec']]]);
+    $import->forceFill(['switch_state' => 'switching', 'switch_job_id' => $job->id])->save();
+
+    // Within its time, and a little more: it may yet answer.
+    $this->travel(200)->seconds();
+    expect(Imports::present($import->fresh())['switch']['stale'])->toBeFalse();
+
+    $this->travel(30)->seconds();
+    // The machine kept reporting in meanwhile; only this job went quiet.
+    Machine::query()->whereKey($machine->id)->update(['last_seen_at' => now()]);
+    expect(Imports::present($import->fresh())['switch']['stale'])->toBeTrue();
+    // So the page stops waiting on it, and it can be switched back.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('reverting');
+});
+
 test('a stuck switch is taken back by one request, and not while a stopped deploy may still run', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $deploy = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
