@@ -395,7 +395,11 @@ final class AppNodes
                 $stuck = $job === null
                     ? $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(10))
                     : (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2))) || $job->isStale();
-                if ($stuck) {
+                if ($stuck && $row->state === 'evicting') {
+                    // The proxy may still send to them: they keep running.
+                    $row->forceFill(['state' => 'failed', 'job_id' => null])->save();
+                    $changed++;
+                } elseif ($stuck) {
                     $this->fail($row, 'The machine never said how the change went.', $user);
                     $changed++;
                 }
