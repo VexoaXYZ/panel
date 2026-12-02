@@ -10,14 +10,26 @@ final class AppReleases
     /** @var \WeakMap<Machine, array<string, string>>|null */
     private static ?\WeakMap $live = null;
 
-    /** @return array{app: string, commit: string}|null */
+    /**
+     * The app and commit of a release's container, and which copy of the
+     * release it is: 1 for the release's own, 2 and up for the copies a
+     * scaled app runs beside it (`-c2`).
+     *
+     * @return array{app: string, commit: string, copy: int}|null
+     */
     public static function parse(?string $containerName): ?array
     {
-        if (! preg_match('/^\/?serveros-(.+)-([0-9a-f]{12})(?:-b)?$/', (string) $containerName, $match)) {
+        if (! preg_match('/^\/?serveros-(.+)-([0-9a-f]{12})(?:-b)?(?:-c([0-9]+))?$/', (string) $containerName, $match)) {
             return null;
         }
 
-        return ['app' => $match[1], 'commit' => $match[2]];
+        return ['app' => $match[1], 'commit' => $match[2], 'copy' => isset($match[3]) ? (int) $match[3] : 1];
+    }
+
+    /** @param  array<string, mixed>  $service */
+    public static function isCopy(array $service): bool
+    {
+        return (self::parse(is_string($service['name'] ?? null) ? $service['name'] : null)['copy'] ?? 1) > 1;
     }
 
     /** @return array<string, string> */
@@ -60,7 +72,8 @@ final class AppReleases
     {
         $visible = [];
         foreach ($services ?? ($machine->inventory['services'] ?? []) as $service) {
-            if (! is_array($service) || self::retired($machine, $service)) {
+            // A scaled app's copies are the app: it's listed once.
+            if (! is_array($service) || self::retired($machine, $service) || self::isCopy($service)) {
                 continue;
             }
             $release = self::parse($service['name'] ?? null);
@@ -85,7 +98,7 @@ final class AppReleases
         $fallback = null;
         foreach ($machine->inventory['services'] ?? [] as $service) {
             $release = is_array($service) ? self::parse($service['name'] ?? null) : null;
-            if ($release === null || $release['app'] !== $app) {
+            if ($release === null || $release['app'] !== $app || $release['copy'] > 1) {
                 continue;
             }
             if ($release['commit'] === $live) {
