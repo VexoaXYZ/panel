@@ -540,3 +540,34 @@ test('one app’s failure is reported and the autoscaler carries on with the nex
     expect($done['up'])->toBe(1)
         ->and(DaemonJob::query()->where('kind', 'scale')->where('machine_id', $second->id)->sole()->command['job']['replicas'])->toBe(2);
 });
+
+test('a scale down needs usage over the whole ten minutes, and over its maximum goes down even after a memory refusal', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 6, target: 60);
+    setReplicas($machine, 4);
+    // Only the last two minutes reported, after a gap.
+    runningCopies($machine, 4, cpu: 2.5, seconds: 120);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+        ->toBe('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.');
+
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 3, target: 60);
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'failed',
+        'log' => [], 'error' => ['phase' => 'memory', 'message' => 'none fit'], 'finished_at' => now()->subMinute(),
+        'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 5]],
+    ]);
+    AppScaling::record($machine, 'shop', 'up', 4, 5, 'spike', job: $job);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop'))->toMatchArray(['action' => 'down', 'from' => 4, 'to' => 3]);
+});
+
+test('copies aren’t added by hand while another app on the machine is being scaled', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    runningCopies($machine, 1);
+    DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'blog', 'state' => 'running',
+        'log' => [], 'command' => ['job' => ['type' => 'scale', 'service' => 'blog', 'replicas' => 2]],
+    ]);
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2])->assertUnprocessable()
+        ->assertJsonValidationErrors(['scaling' => 'blog is being scaled on web-1. Add copies once that’s finished.']);
+});

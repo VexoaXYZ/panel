@@ -155,6 +155,10 @@ final class Autoscaler
             $changedAt = max($changedAt ?? 0, CarbonImmutable::parse($deployedAt)->getTimestamp());
         }
         $since = $changedAt === null ? PHP_INT_MAX : $now - $changedAt;
+        // Over its maximum goes down whatever memory said: fewer copies need none.
+        if ($from > $setting['max']) {
+            return ['action' => 'down', 'from' => $from, 'to' => $setting['max'], 'reason' => "Above the maximum of {$setting['max']}.", 'metrics' => null];
+        }
         if ($last?->job !== null && $last->job->state !== 'succeeded' && ($last->job->error['phase'] ?? null) === 'memory'
             && $now - ($last->job->finished_at ?? $last->created_at)->getTimestamp() < 600) {
             return $hold("Holding steady: {$machine->name} said it hasn’t the memory for another copy.");
@@ -163,9 +167,6 @@ final class Autoscaler
         $keys = AppScaling::containers($machine, $app);
         if ($from < $setting['min']) {
             return $this->up($machine, $app, $from, $setting['min'], $keys, "Below the minimum of {$setting['min']}.", null);
-        }
-        if ($from > $setting['max']) {
-            return ['action' => 'down', 'from' => $from, 'to' => $setting['max'], 'reason' => "Above the maximum of {$setting['max']}.", 'metrics' => null];
         }
 
         if (count($keys) < $from) {
@@ -200,6 +201,12 @@ final class Autoscaler
         if ($from > $setting['min'] && $peak * $from / ($from - 1) < $target * (1 - self::TOLERANCE)) {
             if ($since < self::DOWN_COOLDOWN) {
                 return $hold("CPU peaked at {$peak}% a copy, so one fewer would do, but the last change was under ".intdiv(self::DOWN_COOLDOWN, 60).' minutes ago.', $metrics);
+            }
+            // Every copy has to have reported over the whole ten minutes.
+            $earliest = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
+                ->where('ts', '>=', $now - self::DOWN_WINDOW)->groupBy('service')->selectRaw('min(ts) as first')->pluck('first');
+            if ($earliest->count() < count($keys) || $earliest->max() > $now - self::DOWN_WINDOW + ServiceSample::EVERY_SECONDS) {
+                return $hold('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.', $metrics);
             }
 
             return ['action' => 'down', 'from' => $from, 'to' => $from - 1, 'reason' => "CPU peaked at {$peak}% a copy over 10 minutes: one fewer stays under the {$target}% target.", 'metrics' => $metrics];
