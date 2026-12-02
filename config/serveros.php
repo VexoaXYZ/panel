@@ -25,6 +25,9 @@ return [
     // visitor's address comes from Cloudflare's headers.
     'tunnel' => env('SERVEROS_TUNNEL'),
 
+    // cloudflared's ready check, on its metrics port next to the panel.
+    'tunnel_ready_url' => env('SERVEROS_TUNNEL_READY_URL', 'http://cloudflared:20241/ready'),
+
     'brand' => [
         'company' => env('SERVEROS_COMPANY'),
         'address' => env('SERVEROS_COMPANY_ADDRESS'),

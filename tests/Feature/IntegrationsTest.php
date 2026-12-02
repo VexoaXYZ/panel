@@ -288,30 +288,6 @@ test('people without the permission a setting needs see the page read-only', fun
         ->and($items['docker-hub']['action'])->toBeNull();
 });
 
-test('the Integrations card shows on Home for people who can connect, until they dismiss it or follow it', function () {
-    $workspace = Workspace::factory()->create();
-    $owner = $workspace->owner;
-    $owner->forceFill(['integrations_promo_seen_at' => null])->save();
-    $viewer = integrationsMember($workspace, 'viewer');
-    $home = fn (User $user) => $this->actingAs($user)->get($workspace->url().'/')->assertOk();
-
-    $home($owner)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $home($viewer)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
-
-    $this->actingAs($owner)->post(integrationsUrl($workspace, '/integrations/promo/dismiss'))->assertRedirect();
-    expect($owner->fresh()->integrations_promo_seen_at)->not->toBeNull();
-    $home($owner)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
-
-    $member = integrationsMember($workspace, 'member');
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $this->actingAs($member)->get(integrationsUrl($workspace))->assertOk();
-    expect($member->fresh()->integrations_promo_seen_at)->toBeNull();
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $this->actingAs($member)->get(integrationsUrl($workspace).'?from=promo')->assertOk();
-    expect($member->fresh()->integrations_promo_seen_at)->not->toBeNull();
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
-});
-
 test('Integrations sits in the main sidebar under Activity, and stays lit on an account page', function () {
     $nav = (string) file_get_contents(resource_path('js/components/workspace/workspaceNav.ts'));
 

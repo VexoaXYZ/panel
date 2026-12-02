@@ -42,6 +42,8 @@ import { toast } from '@/lib/toast';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import workspaceRoutes from '@/routes/workspace';
 import integrationRoutes from '@/routes/workspace/integrations';
+import activityRoutes from '@/routes/workspace/activity';
+import logsRoutes from '@/routes/workspace/logs';
 import projectsRoutes from '@/routes/workspace/projects';
 
 export type UsagePoint = {
@@ -546,6 +548,29 @@ const links = computed<
               })
             : trans('Up to date'),
         tab: 'updates',
+    },
+    // What this machine has been saying, and what was done to it.
+    {
+        key: 'logs',
+        icon: 'file-fill',
+        label: trans('Logs'),
+        detail: '',
+        href: onWorkspace(
+            logsRoutes.index(props.workspaceSlug, {
+                query: { machine: String(props.machine.id) },
+            }),
+        ).url,
+    },
+    {
+        key: 'activity',
+        icon: 'activity-fill',
+        label: trans('Activity'),
+        detail: '',
+        href: onWorkspace(
+            activityRoutes.index(props.workspaceSlug, {
+                query: { machine: String(props.machine.id) },
+            }),
+        ).url,
     },
 ]);
 

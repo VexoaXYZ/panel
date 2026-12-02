@@ -80,6 +80,7 @@ use App\Http\Controllers\SlackLinkController;
 use App\Http\Controllers\StartWithAgentsController;
 use App\Http\Controllers\StatusIncidentController;
 use App\Http\Controllers\StatusSubscriptionController;
+use App\Http\Controllers\SupportBundleController;
 use App\Http\Controllers\TagController;
 use App\Http\Controllers\TailnetController;
 use App\Http\Controllers\ThemeShareController;
@@ -320,7 +321,6 @@ Route::domain(Dashboard::host())
         Route::get('activity', [ActivityController::class, 'index'])->name('workspace.activity.index');
         Route::get('activity/export', [ActivityController::class, 'export'])->name('workspace.activity.export');
         Route::get('integrations', [IntegrationController::class, 'index'])->name('workspace.integrations');
-        Route::post('integrations/promo/dismiss', [IntegrationController::class, 'dismissPromo'])->name('workspace.integrations.promo.dismiss');
         Route::get('integrations/discord/install', [DiscordConnectionController::class, 'install'])->middleware('throttle:10,1')->name('workspace.integrations.discord.install');
         Route::put('integrations/{integration}/discord', [DiscordConnectionController::class, 'channels'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.discord.channels');
         Route::post('integrations/{integration}/discord/test', [DiscordConnectionController::class, 'test'])->whereNumber('integration')->middleware('throttle:5,1')->name('workspace.integrations.discord.test');
@@ -572,6 +572,7 @@ Route::domain(Dashboard::host())
         Route::post('settings/panel-update/check', [PanelUpdateController::class, 'check'])->middleware('throttle:10,1')->name('workspace.panel-update.check');
         Route::post('settings/mail/test', [MailDiagnosticsController::class, 'test'])->middleware('throttle:5,1')->name('workspace.mail.test');
         Route::put('settings/panel-backups', [PanelBackupController::class, 'update'])->middleware('throttle:10,1')->name('workspace.panel-backups.update');
+        Route::get('settings/support-bundle', SupportBundleController::class)->middleware('throttle:5,1')->name('workspace.support-bundle');
         Route::delete('settings/github/{installation}', [GitHubConnectionController::class, 'destroy'])->withoutScopedBindings()->name('workspace.github.destroy');
         Route::post('settings/registries', [WorkspaceRegistryController::class, 'store'])->middleware('throttle:20,1')->name('workspace.registries.store');
         Route::delete('settings/registries/{registry}', [WorkspaceRegistryController::class, 'destroy'])->withoutScopedBindings()->name('workspace.registries.destroy');

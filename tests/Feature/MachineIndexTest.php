@@ -58,6 +58,51 @@ test('the machines page lists only the workspace machines', function () {
             ]));
 });
 
+test('the machines list sends what it shows of a scan, and the machine page the whole scan', function () {
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create();
+    $machine->forceFill(['inventory' => [
+        'scanned_at' => 1_764_000_000,
+        'complete' => true,
+        'services' => [[
+            'key' => 'systemd:nginx.service', 'name' => 'nginx.service', 'kind' => 'web', 'manager' => 'systemd', 'status' => 'running',
+            'ports' => [80, 443], 'confidence' => 90, 'exec' => '/usr/sbin/nginx -g daemon off;', 'config_paths' => ['/etc/nginx/nginx.conf'],
+            'details' => ['unit' => 'nginx.service'],
+        ]],
+        'listeners' => [['proto' => 'tcp', 'address' => '0.0.0.0', 'port' => 80, 'pid' => 812, 'exe' => '/usr/sbin/nginx']],
+        'unknown' => [],
+        'warnings' => ['docker socket unreachable'],
+        'scheduled' => [['source' => 'crontab', 'schedule' => '0 3 * * *', 'command' => 'backup.sh']],
+        'firewall' => [['port' => 22, 'action' => 'allow']],
+        'certificates' => [],
+    ]])->save();
+
+    $this->actingAs($workspace->owner)
+        ->get($workspace->url().'/machines')
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('workspace/Machines')
+            ->where('machines.0.inventory.complete', true)
+            ->where('machines.0.inventory.warnings', ['docker socket unreachable'])
+            ->where('machines.0.inventory.listeners.0.exe', '/usr/sbin/nginx')
+            ->where('machines.0.inventory.services.0', [
+                'key' => 'systemd:nginx.service', 'name' => 'nginx.service', 'kind' => 'web', 'manager' => 'systemd',
+                'status' => 'running', 'ports' => [80, 443], 'confidence' => 90,
+                'label' => null, 'icon' => null, 'found' => null, 'hidden' => false,
+            ])
+            ->missing('machines.0.inventory.scheduled')
+            ->missing('machines.0.inventory.firewall')
+            ->missing('machines.0.inventory.certificates'));
+
+    $this->actingAs($workspace->owner)
+        ->get($workspace->url("machines/{$machine->id}"))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('workspace/MachineShow')
+            ->where('machine.inventory.scheduled.0.command', 'backup.sh')
+            ->where('machine.inventory.services.0.exec', '/usr/sbin/nginx -g daemon off;'));
+});
+
 test('outsiders cannot list a workspace machines', function () {
     $workspace = Workspace::factory()->create();
 

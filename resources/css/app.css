@@ -3416,3 +3416,47 @@ html.dark {
     --tag-purple: #c084fc;
     --tag-pink: #f472b6;
 }
+
+/* Tiles and trays from before the dashboard redesign take the Home trays' look: the same
+   colours, edge, corners and shadow, so an older card and a DashTray side by side are one
+   design. A tile on its own is the tray; a tile inside a tray is the tray's inner panel.
+   This comes last so it wins over the earlier looks above. The fallbacks are for pages
+   outside the dashboard's tokens. */
+.ds-tile,
+.dark .ds-tile {
+    --tile-bg: var(--dash-bg-tray, #f6f6f6);
+    --tile-head: transparent;
+    --tile-inner: var(--dash-bg-tray-panel, #ffffff);
+    --tile-edge: var(--dash-edge-tray, #e3e3e3);
+    --tile-rule: var(--dash-edge-row, #ececec);
+
+    border-radius: 14px;
+    background-color: var(--tile-bg);
+    box-shadow:
+        var(--tile-edge) 0 0 0 0.5px,
+        var(--dash-shadow-card, 0 1px 2px rgb(0 0 0 / 0.08));
+}
+
+.ds-tile-danger,
+.dark .ds-tile-danger {
+    --tile-edge: color-mix(in srgb, var(--ds-red) 35%, transparent);
+}
+
+.ds-tray,
+.dark .ds-tray {
+    background-color: var(--dash-bg-tray, #f6f6f6);
+    box-shadow:
+        var(--dash-edge-tray, #e3e3e3) 0 0 0 0.5px,
+        var(--dash-shadow-card, 0 1px 2px rgb(0 0 0 / 0.08));
+}
+
+.ds-tray > .ds-tile,
+.dark .ds-tray > .ds-tile {
+    --tile-bg: var(--dash-bg-tray-panel, #ffffff);
+    --tile-edge: var(--dash-edge-tray-panel, #e3e3e3);
+
+    border-radius: 10px;
+    box-shadow:
+        var(--tile-edge) 0 0 0 0.5px,
+        0 -0.5px 0 var(--dash-tray-panel-lip, rgb(0 0 0 / 0.06));
+}

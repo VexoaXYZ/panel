@@ -15,6 +15,7 @@ use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Symfony\Component\Yaml\Yaml;
 
 /** @return array{0: Workspace, 1: Machine, 2: string} */
 function templateMachine(): array
@@ -73,7 +74,7 @@ test('the catalog has four hundred and fifty-one valid templates and every compo
             continue;
         }
 
-        preg_match_all('/\$\{([A-Z0-9_]+)\}/', $template->files['compose.yaml'], $m);
+        preg_match_all('/\$\{([A-Z0-9_]+)(?::?-[^}]*)?\}/', $template->files['compose.yaml'], $m);
         // Compose fills the project name in, so a template can key its names off it.
         $provided = [...array_column($template->env, 'key'), 'PORT', 'DOCKER_BRIDGE', 'COMPOSE_PROJECT_NAME'];
 
@@ -184,6 +185,33 @@ test('Supabase gets its anon and service role keys signed with the JWT secret it
         ->and($claims($env['ANON_KEY']))->toMatchArray(['role' => 'anon', 'iss' => 'supabase'])
         ->and($claims($env['SERVICE_ROLE_KEY']))->toMatchArray(['role' => 'service_role'])
         ->and($claims($env['ANON_KEY'])['exp'])->toBeGreaterThan(now()->addYears(9)->timestamp);
+});
+
+test('Supabase passes Google, GitHub and Discord sign-in settings to the auth service, off when left blank', function () {
+    [$workspace, , $url] = templateMachine();
+
+    $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'supabase',
+        'service' => 'supabase',
+        'env' => ['GITHUB_ENABLED' => 'true', 'GITHUB_CLIENT_ID' => 'gh-id', 'GITHUB_SECRET' => 'gh-secret'],
+    ])->assertAccepted();
+
+    $job = sentJob();
+    $auth = Yaml::parse($job['files']['compose.yaml'])['services']['auth']['environment'];
+
+    foreach (['GOOGLE', 'GITHUB', 'DISCORD'] as $provider) {
+        // Defaults in the compose file, so an env file from before these settings still starts.
+        expect($auth["GOTRUE_EXTERNAL_{$provider}_ENABLED"])->toBe("\${{$provider}_ENABLED:-false}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_CLIENT_ID"])->toBe("\${{$provider}_CLIENT_ID:-}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_SECRET"])->toBe("\${{$provider}_SECRET:-}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_REDIRECT_URI"])->toBe('${SUPABASE_PUBLIC_URL}/auth/v1/callback');
+    }
+
+    expect($job['env'])->toMatchArray([
+        'GITHUB_ENABLED' => 'true', 'GITHUB_CLIENT_ID' => 'gh-id', 'GITHUB_SECRET' => 'gh-secret',
+        'GOOGLE_ENABLED' => 'false', 'GOOGLE_CLIENT_ID' => '', 'GOOGLE_SECRET' => '',
+        'DISCORD_ENABLED' => 'false', 'DISCORD_CLIENT_ID' => '', 'DISCORD_SECRET' => '',
+    ]);
 });
 
 test('Appwrite gets its console and API on the domain, with its own keys and health check', function () {

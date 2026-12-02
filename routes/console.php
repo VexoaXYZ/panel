@@ -49,6 +49,7 @@ Schedule::command('ssh-access:end')->everyMinute()->withoutOverlapping(5);
 if (Edition::selfHosted()) {
     Schedule::command('daemon:sync-releases')->hourlyAt(29)->withoutOverlapping();
     Schedule::command('panel:check-updates')->hourlyAt(41)->withoutOverlapping();
+    Schedule::command('panel:check-health')->hourlyAt(47)->withoutOverlapping();
 }
 
 if (InstallPing::enabled()) {
