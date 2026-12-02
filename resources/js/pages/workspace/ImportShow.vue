@@ -42,6 +42,8 @@ const props = defineProps<{
     routes?: Record<string, { held: string | null; live: boolean }>;
     handable?: number;
     handoffProblems?: string[];
+    handoffWarnings?: string[];
+    handoffMinutes?: number;
     machines: { id: number; name: string }[];
 }>();
 
@@ -82,7 +84,7 @@ const switching = computed(
         SWITCHING.includes(props.summary.switch?.state ?? '') &&
         !switchStuck.value,
 );
-const HANDING = ['checking', 'freeing', 'routing', 'restoring'];
+const HANDING = ['checking', 'freeing', 'routing', 'verifying', 'restoring'];
 // A handoff stuck partway can be handed back or started again.
 const handoffStuck = computed(() => !!props.summary.handoff?.stale);
 const handingOff = computed(
@@ -135,6 +137,20 @@ const showHandoffProblems = computed(
             switchable.value === 0) &&
         props.summary.status === 'ready',
 );
+// What to know before handing over, such as Dokploy's own page going offline with Traefik.
+const handoffWarnings = computed(() => props.handoffWarnings ?? []);
+const showHandoffWarnings = computed(
+    () =>
+        handoffWarnings.value.length > 0 &&
+        handable.value > 0 &&
+        !handedOver.value &&
+        !handingOff.value &&
+        (props.summary.switch?.state === 'switched' ||
+            switchable.value === 0) &&
+        props.summary.status === 'ready',
+);
+// About how long the sites are down while the apps are deployed again.
+const handoffMinutes = computed(() => props.handoffMinutes ?? 0);
 const switchLook: Record<string, { label: string; tone: string }> = {
     preparing: {
         label: 'Getting the apps ready to switch',
@@ -168,6 +184,10 @@ const handoffLook: Record<string, { label: string; tone: string }> = {
         label: 'Putting the domains on ServerOS’s proxy',
         tone: 'text-fg-muted',
     },
+    verifying: {
+        label: 'Checking each domain answers from ServerOS’s proxy',
+        tone: 'text-fg-muted',
+    },
     handed: {
         label: 'ServerOS’s proxy has ports 80 and 443',
         tone: 'text-status-live',
@@ -180,6 +200,10 @@ const handoffLook: Record<string, { label: string; tone: string }> = {
     restored: {
         label: 'Dokploy’s Traefik has the ports again',
         tone: 'text-fg-muted',
+    },
+    awaiting: {
+        label: 'Waiting for the machine, to hand the ports back',
+        tone: 'text-status-down',
     },
 };
 // Databases that have moved, whose data Copy data copies.
@@ -220,6 +244,8 @@ function poll(): void {
                     'routes',
                     'handable',
                     'handoffProblems',
+                    'handoffWarnings',
+                    'handoffMinutes',
                 ],
                 onFinish: poll,
             }),
@@ -472,6 +498,8 @@ function copyData(): void {
                                 'routes',
                                 'handable',
                                 'handoffProblems',
+                                'handoffWarnings',
+                                'handoffMinutes',
                             ],
                             onFinish: poll,
                         }),
@@ -514,6 +542,8 @@ function move(): void {
                                 'routes',
                                 'handable',
                                 'handoffProblems',
+                                'handoffWarnings',
+                                'handoffMinutes',
                             ],
                             onFinish: poll,
                         }),
@@ -666,6 +696,22 @@ function discard(): void {
                     class="max-w-prose text-[12.5px]/5 text-fg-secondary"
                 >
                     {{ problem }}
+                </p>
+            </div>
+            <div
+                v-if="showHandoffWarnings"
+                class="flex flex-col gap-0.5 pt-1"
+                data-test="handoff-warnings"
+            >
+                <p class="text-[13px]/5 font-medium text-fg-muted">
+                    {{ $t('Before you hand the ports over') }}
+                </p>
+                <p
+                    v-for="warning in handoffWarnings"
+                    :key="warning"
+                    class="max-w-prose text-[12.5px]/5 text-fg-secondary"
+                >
+                    {{ warning }}
                 </p>
             </div>
             <div
@@ -1189,10 +1235,24 @@ function discard(): void {
                                         'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
                                     )
                                   : $t(
-                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',
+                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app is deployed again with its domains on ServerOS’s own proxy, which gets its own certificates over ports 80 and 443. Apps behind basic auth keep their login. Then each domain is asked for from the machine: if one doesn’t answer, or an app doesn’t take its domains, Traefik gets the ports back. Dokploy’s own page goes offline with Traefik if it has a domain: reach it on port 3000 of the machine.',
                                     )
                         }}
                     </DialogDescription>
+                    <p
+                        v-if="
+                            confirmingHandoff === 'over' && handoffMinutes > 0
+                        "
+                        class="pt-1 text-[13px]/5 font-medium text-pretty"
+                        data-test="handoff-minutes"
+                    >
+                        {{
+                            $t(
+                                'The sites are down for about :minutes min while the apps are deployed again.',
+                                { minutes: String(handoffMinutes) },
+                            )
+                        }}
+                    </p>
                 </div>
                 <div class="flex justify-end gap-2">
                     <DashButton
