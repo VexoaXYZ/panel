@@ -672,3 +672,43 @@ test('another import’s switch routes, and a moved domain sent to another app, 
         'the router shop-storefront-1-router-2@file, sending shop.example.com to another app',
     ]);
 });
+
+test('a router of an app whose name starts with a moved app’s isn’t the moved app’s', function () {
+    // Another Dokploy app, named after storefront and more, that didn't move and has no domain of its own.
+    [, , $import] = dokployHandoffImport([
+        ['kind' => 'application', 'applicationId' => 'legacy', 'environmentId' => 'env', 'name' => 'legacy', 'appName' => 'shop-storefront-1-legacy', 'sourceType' => 'docker', 'dockerImage' => 'nginx', 'domains' => []],
+    ]);
+    $http = json_decode(dokployRouters(), true);
+    $http[] = ['name' => 'shop-storefront-1-legacy-router-1@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'shop-storefront-1-legacy-service-1', 'priority' => 999];
+
+    expect(app(DokployHandoff::class)->unknownDomains($import, traefikAnswer(json_encode($http))))
+        ->toBe(['the router shop-storefront-1-legacy-router-1@file, sending shop.example.com to another app']);
+});
+
+test('the stop counts as sent before it is, and not when it can’t be', function () {
+    // What the import says at the moment the stop goes out.
+    $seen = null;
+    [$workspace, , $import] = dokployHandoffImport();
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => function (GatewayRequest $request) use (&$seen) {
+        $job = json_decode($request->body(), true)['command']['job'] ?? [];
+        if (($job['service'] ?? '') !== '' && str_starts_with($job['service'], 'dokploy-handoff-')) {
+            $seen = Import::query()->sole()->only(['handoff_state', 'handed_at']);
+        }
+
+        return Http::response(['queued' => true], 202);
+    }]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($seen['handoff_state'])->toBe('freeing')
+        ->and($seen['handed_at'])->not->toBeNull();
+
+    // The machine went offline before the stop could be sent: Traefik is as it was.
+    $import->refresh()->forceFill(['handoff_state' => 'failed', 'handed_at' => null, 'handoff_job_id' => null])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response([], 404)]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe('The daemon is offline. Reconnect it before deploying.');
+});

@@ -355,7 +355,8 @@ final class DokployHandoff
 
                 return;
             }
-            if ($this->record($import, $job, 'checking', ['handoff_job_id' => null])) {
+            // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
+            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now()])) {
                 $this->free($import, $user);
             }
 
@@ -408,11 +409,12 @@ final class DokployHandoff
                 'docker stop -t 10 '.self::TRAEFIK,
             ])));
         } catch (RuntimeException $e) {
-            $this->record($import, null, 'checking', ['handoff_state' => 'failed', 'handoff_note' => $e->getMessage()]);
+            // Never sent, so Traefik is as it was.
+            $this->record($import, null, 'freeing', ['handoff_state' => 'failed', 'handoff_note' => $e->getMessage(), 'handed_at' => null]);
 
             return;
         }
-        Import::query()->whereKey($import->id)->update(['handoff_state' => 'freeing', 'handoff_job_id' => $job->id, 'updated_at' => now()]);
+        Import::query()->whereKey($import->id)->where('handoff_state', 'freeing')->whereNull('handoff_job_id')->update(['handoff_job_id' => $job->id, 'updated_at' => now()]);
         $import->refresh();
         $this->settle($job);
     }
@@ -724,6 +726,11 @@ final class DokployHandoff
                 $owners[$domain][] = $target['appName'];
             }
         }
+        // Every app Dokploy has here, longest name first: a service is the app whose whole name starts it ("shop-storefront-…" is
+        // shop-storefront's, not shop's).
+        $apps = array_values(array_unique(array_filter(array_map(fn (array $service) => $service['appName'], self::services($import->snapshot ?? [])))));
+        usort($apps, fn (string $a, string $b) => strlen($b) <=> strlen($a));
+        $appOf = fn (string $service) => collect($apps)->first(fn (string $app) => str_starts_with($service, $app.'-'));
         foreach ($routers as $router) {
             if (! self::active($router)) {
                 continue;
@@ -777,7 +784,7 @@ final class DokployHandoff
                 $host = strtolower($host);
                 if (! isset($owners[$host])) {
                     $others[] = $host;
-                } elseif ($service === '' || ! collect($owners[$host])->contains(fn (string $app) => str_starts_with($service, $app.'-'))) {
+                } elseif ($service === '' || ! in_array($appOf($service), $owners[$host], true)) {
                     $others[] = self::t('the router :name, sending :domain to another app', ['name' => $name, 'domain' => $host]);
                 }
             }
