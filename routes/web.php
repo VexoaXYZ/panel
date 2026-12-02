@@ -319,6 +319,7 @@ Route::domain(Dashboard::host())
         Route::post('imports', [ImportController::class, 'store'])->middleware('throttle:10,1')->name('workspace.imports.store');
         Route::get('imports/{import}', [ImportController::class, 'show'])->withoutScopedBindings()->name('workspace.imports.show');
         Route::patch('imports/{import}', [ImportController::class, 'update'])->withoutScopedBindings()->name('workspace.imports.update');
+        Route::post('imports/{import}/data', [ImportController::class, 'copyData'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.data');
         Route::post('imports/{import}/move', [ImportController::class, 'move'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.move');
         Route::post('imports/{import}/read', [ImportController::class, 'read'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.read');
         Route::delete('imports/{import}', [ImportController::class, 'destroy'])->withoutScopedBindings()->name('workspace.imports.destroy');

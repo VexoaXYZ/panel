@@ -6,6 +6,7 @@ use App\Jobs\ReadImport;
 use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Imports;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Builder;
@@ -26,7 +27,7 @@ class TidyImports extends Command
             ReadImport::stop($import, $error);
             $stopped++;
         }
-        $settled = $this->settleStuck();
+        $settled = $this->settleStuck() + app(DokployData::class)->settleStuck();
         // What an import read includes every app's secrets: it isn't kept longer than it takes to move. One a service has
         // moved from, or is still moving from, stays, as what ties the moved apps to where they came from, but what it read
         // goes after a month.

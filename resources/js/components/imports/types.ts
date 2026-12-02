@@ -43,11 +43,18 @@ export type ImportPreview = {
     warnings: string[];
 };
 
+export type ImportData = {
+    state: 'adopting' | 'copying' | 'copied' | 'failed' | 'skipped';
+    note: string | null;
+    at: string | null;
+};
+
 export type ImportMove = {
     state: 'deploying' | 'done' | 'failed';
     service: string | null;
     error: string | null;
     project: string | null;
+    data: ImportData | null;
 };
 
 export type ImportSetup = {

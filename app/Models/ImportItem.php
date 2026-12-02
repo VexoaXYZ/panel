@@ -22,6 +22,10 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $daemon_job_id the deploy that moves it
  * @property string $state deploying, done or failed
  * @property string|null $error
+ * @property string|null $data_state for a database: adopting, copying, copied, failed or skipped
+ * @property string|null $data_job_id the job copying its data (adopting Dokploy's container first)
+ * @property string|null $data_note what the copy said: its row check, or why it failed
+ * @property CarbonImmutable|null $data_at when its data last copied
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
@@ -38,6 +42,11 @@ class ImportItem extends Model
     public const FAILED = 'failed';
 
     protected $guarded = ['id'];
+
+    protected function casts(): array
+    {
+        return ['data_at' => 'datetime'];
+    }
 
     /** @return BelongsTo<Import, $this> */
     public function import(): BelongsTo

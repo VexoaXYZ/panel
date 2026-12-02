@@ -12,6 +12,7 @@ import FilterPills from '@/components/dash/FilterPills.vue';
 import SearchWell from '@/components/dash/SearchWell.vue';
 import DokployReadAgainDialog from '@/components/imports/DokployReadAgainDialog.vue';
 import type {
+    ImportData,
     ImportMove,
     ImportNote,
     ImportPreview,
@@ -62,11 +63,25 @@ const importArgs = computed(() => ({
 
 const moves = computed(() => props.moves ?? {});
 // A move queued or running (before any service is deploying, or between
-// runs), or a service still deploying.
+// runs), a service still deploying, or a database's data being copied.
 const moving = computed(
     () =>
         props.summary.moving ||
-        Object.values(moves.value).some((move) => move.state === 'deploying'),
+        Object.values(moves.value).some(
+            (move) =>
+                move.state === 'deploying' ||
+                ['adopting', 'copying'].includes(move.data?.state ?? ''),
+        ),
+);
+// Databases that have moved, whose data Copy data copies.
+const DATABASE_KINDS = ['postgres', 'mysql', 'mariadb', 'mongo', 'redis'];
+const movedDatabases = computed(
+    () =>
+        (props.preview?.rows ?? []).filter(
+            (row) =>
+                DATABASE_KINDS.includes(row.kind) &&
+                moves.value[row.key]?.state === 'done',
+        ).length,
 );
 // What Move would start: ready services not moving or moved already.
 const movable = computed(
@@ -178,14 +193,17 @@ const summaryLine = computed(() => {
 const open = ref<Set<string>>(new Set());
 const attended = new Set<string>();
 const hasNotes = (row: ImportRow): boolean =>
-    row.notes.length > 0 || Boolean(moves.value[row.key]?.error);
+    row.notes.length > 0 ||
+    Boolean(moves.value[row.key]?.error) ||
+    !!moves.value[row.key]?.data?.note;
 watch(
     () =>
         (props.preview?.rows ?? [])
             .filter(
                 (row) =>
                     (row.state !== 'ready' && row.notes.length) ||
-                    Boolean(moves.value[row.key]?.error),
+                    Boolean(moves.value[row.key]?.error) ||
+                    moves.value[row.key]?.data?.state === 'failed',
             )
             .map((row) => row.key),
     (keys) => {
@@ -231,6 +249,42 @@ const moveLook: Record<ImportMove['state'], { label: string; dot: string }> = {
     done: { label: 'Moved', dot: 'bg-status-live' },
     failed: { label: 'Couldn’t move', dot: 'bg-status-down' },
 };
+
+const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
+    adopting: { label: 'Copying data', tone: 'text-fg-muted' },
+    copying: { label: 'Copying data', tone: 'text-fg-muted' },
+    copied: { label: 'Data copied', tone: 'text-status-live' },
+    failed: { label: 'Data didn’t copy', tone: 'text-status-down' },
+    skipped: { label: 'Starts empty', tone: 'text-fg-muted' },
+};
+
+const confirmingCopy = ref(false);
+const copyBusy = ref(false);
+
+function copyData(): void {
+    router.post(
+        onWorkspace(importRoutes.data(importArgs.value)).url,
+        {},
+        {
+            preserveScroll: true,
+            onStart: () => (copyBusy.value = true),
+            onSuccess: () => {
+                confirmingCopy.value = false;
+                toast.success(trans('Copying started.'));
+                setTimeout(
+                    () => router.reload({ only: ['moves'], onFinish: poll }),
+                    1500,
+                );
+            },
+            onError: (errors) =>
+                toast.error(
+                    Object.values(errors)[0] ??
+                        trans('Couldn’t start copying.'),
+                ),
+            onFinish: () => (copyBusy.value = false),
+        },
+    );
+}
 
 const confirmingMove = ref(false);
 const moveBusy = ref(false);
@@ -435,7 +489,7 @@ function discard(): void {
                 <p class="max-w-prose text-[13px]/5 text-fg-secondary">
                     {{
                         $t(
-                            'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: their data moves in a later step.',
+                            'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: Copy data brings their data over.',
                         )
                     }}
                 </p>
@@ -473,6 +527,14 @@ function discard(): void {
                         "
                         data-test="move-import"
                         @click="confirmingMove = true"
+                    />
+                    <DashButton
+                        v-if="movedDatabases > 0"
+                        icon="database-fill"
+                        :label="$t('Copy data')"
+                        :disabled="moving"
+                        data-test="copy-data"
+                        @click="confirmingCopy = true"
                     />
                 </div>
             </div>
@@ -613,6 +675,22 @@ function discard(): void {
                                         )
                                     }}</span
                                 >
+                                <span
+                                    v-if="moves[row.key]?.data"
+                                    class="font-normal"
+                                    :class="
+                                        dataLook[moves[row.key].data!.state]
+                                            .tone
+                                    "
+                                    data-test="data-state"
+                                    >·
+                                    {{
+                                        $t(
+                                            dataLook[moves[row.key].data!.state]
+                                                .label,
+                                        )
+                                    }}</span
+                                >
                             </span>
                         </DashTd>
                     </DashTr>
@@ -635,6 +713,16 @@ function discard(): void {
                                     data-test="move-error"
                                 >
                                     {{ moves[row.key].error }}
+                                </li>
+                                <li
+                                    v-if="moves[row.key]?.data?.note"
+                                    class="text-[12.5px]/5 text-pretty whitespace-pre-line"
+                                    :class="
+                                        dataLook[moves[row.key].data!.state]
+                                            .tone
+                                    "
+                                >
+                                    {{ moves[row.key].data!.note }}
                                 </li>
                                 <li
                                     v-for="(note, i) in row.notes"
@@ -679,6 +767,42 @@ function discard(): void {
         </template>
     </div>
 
+    <Dialog v-model:open="confirmingCopy">
+        <DialogContent
+            class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
+        >
+            <div class="flex flex-col gap-4 p-5">
+                <div class="flex flex-col gap-1">
+                    <DialogTitle class="text-base/6 font-semibold">{{
+                        $t('Copy the databases’ data?')
+                    }}</DialogTitle>
+                    <DialogDescription
+                        class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
+                    >
+                        {{
+                            $t(
+                                'ServerOS copies each moved database from Dokploy, replacing what its copy holds, then checks every table has the same number of rows. Dokploy keeps running and taking writes, so copy again right before switching domains.',
+                            )
+                        }}
+                    </DialogDescription>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <DashButton
+                        :label="$t('Cancel')"
+                        @click="confirmingCopy = false"
+                    />
+                    <DashButton
+                        variant="primary"
+                        :label="$t('Copy data')"
+                        :disabled="copyBusy"
+                        data-test="confirm-copy"
+                        @click="copyData"
+                    />
+                </div>
+            </div>
+        </DialogContent>
+    </Dialog>
+
     <Dialog v-model:open="confirmingMove">
         <DialogContent
             class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
@@ -693,7 +817,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: their data moves in a later step.',
+                                'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: copy their data once they’ve moved.',
                             )
                         }}
                     </DialogDescription>
