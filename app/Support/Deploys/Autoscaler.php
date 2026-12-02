@@ -350,7 +350,7 @@ final class Autoscaler
         $auto = [];
         Machine::query()->whereNotNull('app_settings')->select(['id', 'app_settings'])
             ->lazyById(500)->each(function (Machine $machine) use (&$auto) {
-                $apps = array_keys(array_filter($machine->app_settings ?? [], fn ($s) => is_array($s) && in_array($s['scaling']['mode'] ?? null, ['auto', 'manual'], true)));
+                $apps = array_keys(array_filter($machine->app_settings ?? [], fn (array $s) => in_array($s['scaling']['mode'] ?? null, ['auto', 'manual'], true)));
                 if ($apps !== []) {
                     $auto[$machine->id] = $apps;
                 }

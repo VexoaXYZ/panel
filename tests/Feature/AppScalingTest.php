@@ -17,6 +17,7 @@ use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use App\Support\Entitlements\Entitlements;
+use App\Support\Entitlements\SelfHostedEntitlements;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
@@ -707,9 +708,9 @@ test('copies that keep stopping are started again three times in half an hour, t
 
 test('a copy limit left empty in a self-hosted panel’s .env is no limit', function () {
     config()->set('serveros.self_hosted.app_copies', '');
-    expect((new App\Support\Entitlements\SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBeNull();
+    expect((new SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBeNull();
     config()->set('serveros.self_hosted.app_copies', '4');
-    expect((new App\Support\Entitlements\SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBe(4);
+    expect((new SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBe(4);
 });
 
 test('copies set by hand are never started again over a limit lowered since', function () {
@@ -718,7 +719,7 @@ test('copies set by hand are never started again over a limit lowered since', fu
     $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 5])->assertOk();
     DaemonJob::query()->where('kind', 'scale')->update(['state' => 'succeeded', 'result' => json_encode(['replicas' => 5]), 'finished_at' => now()->subMinutes(10)]);
     config()->set('serveros.self_hosted.app_copies', 3);
-    app()->instance(Entitlements::class, new App\Support\Entitlements\SelfHostedEntitlements);
+    app()->instance(Entitlements::class, new SelfHostedEntitlements);
     runningCopies($machine->fresh(), 2);
     $machine->forceFill(['inventory_scanned_at' => now()])->save();
 
