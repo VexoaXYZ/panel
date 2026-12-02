@@ -7419,5 +7419,13 @@
     "An import is still being read. Wait for it to finish, then start another.": "仍有一个导入正在读取。请等它完成后再开始下一个。",
     "Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.": "Dokploy 对 :procedure 的响应超出了 ServerOS 读取的大小。请从 Dokploy 导出项目，然后导入该文件。",
     "That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.": "这超出了 ServerOS 在一次导入中保留的内容。请从 Dokploy 导出一个项目，然后导入该文件。",
-    "That export opens up to more than ServerOS reads. Export one project at a time.": "该导出文件展开后超出了 ServerOS 读取的大小。请一次导出一个项目。"
+    "That export opens up to more than ServerOS reads. Export one project at a time.": "该导出文件展开后超出了 ServerOS 读取的大小。请一次导出一个项目。",
+    "Enter a domain like www.example.com.": "输入一个域名，例如 www.example.com。",
+    "Updating domains…": "正在更新域名…",
+    "Its image or code, settings, files and data stay as they are.": "它的镜像或代码、设置、文件和数据都保持不变。",
+    "Other domains": "其他域名",
+    "Remove :domain": "移除 :domain",
+    "www.example.com": "www.example.com",
+    "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "应用也会响应这些域名，每个都有自己的证书。把每个域名的 DNS 指向这台机器。",
+    "Edit domains": "编辑域名"
 }
