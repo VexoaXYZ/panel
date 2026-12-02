@@ -361,8 +361,9 @@ final class DokployHandoff
                 return;
             }
             // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
-            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now()])) {
-                $this->free($import, $user, self::fingerprint(implode("\n", ServiceView::output($job))));
+            $attempt = self::attempt();
+            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt])) {
+                $this->free($import, $user, self::fingerprint(implode("\n", ServiceView::output($job))), $attempt);
             }
 
             return;
@@ -404,14 +405,18 @@ final class DokployHandoff
         }
     }
 
-    /** Sets Traefik not to restart, and stops it. */
-    private function free(Import $import, User $user, string $checked): void
+    /**
+     * Sets Traefik not to restart, and stops it.
+     *
+     * @param  string  $attempt  what the move to freeing wrote, so this request knows the handoff is still its own
+     */
+    private function free(Import $import, User $user, string $checked, string $attempt): void
     {
         $machine = $this->machine($import);
-        // Still this request's: one stalled past the point a hand back may take it over sends nothing.
-        $seen = $import->updated_at;
-        $ours = fn () => Import::query()->whereKey($import->id)->where('handoff_state', 'freeing')->whereNull('handoff_job_id')->where('updated_at', $seen);
-        if ($seen === null || ! $ours()->exists()) {
+        // Still this request's: one stalled past the point a hand back may take it over sends nothing. The attempt, not the
+        // row's updated_at, says so: other writes to the import (a move recording moved_at, say) don't make it someone else's.
+        $ours = fn () => Import::query()->whereKey($import->id)->where('handoff_state', 'freeing')->whereNull('handoff_job_id')->where('handoff_attempt', $attempt);
+        if (! $ours()->exists()) {
             return;
         }
         try {
@@ -468,7 +473,7 @@ final class DokployHandoff
 
             return;
         }
-        ImportItem::query()->whereKey($targets->map(fn (array $t) => $t['item']->id)->all())->update(['handoff_state' => 'waiting', 'handoff_job_id' => null, 'handoff_note' => null]);
+        ImportItem::query()->whereKey($targets->map(fn (array $t) => $t['item']->id)->push($first['item']->id)->all())->update(['handoff_state' => 'waiting', 'handoff_job_id' => null, 'handoff_note' => null]);
         $job = $this->send($machine, $user, $first);
         if ($job !== null) {
             $this->settle($job);
@@ -498,26 +503,31 @@ final class DokployHandoff
     /**
      * Deploys an app with its domains, or first on a placeholder over plain
      * HTTP when it's behind basic auth, so its login is in place before its
-     * domains are. Null when it couldn't be sent: the item says why.
+     * domains are. Null when it couldn't be sent (the item says why), or
+     * when another request is sending it.
      *
      * @param  Target  $target
      */
     private function send(Machine $machine, User $user, array $target): ?DaemonJob
     {
         $item = $target['item'];
+        // Taken off the waiting list first: two apps finishing at once both release the rest, and each is sent once.
+        if (ImportItem::query()->whereKey($item->id)->where('handoff_state', 'waiting')->update(['handoff_state' => 'sending', 'handoff_job_id' => null]) !== 1) {
+            return null;
+        }
+        $sending = fn () => ImportItem::query()->whereKey($item->id)->where('handoff_state', 'sending');
         try {
             if ($target['auth'] !== null) {
-                $job = $this->queue->deploy($machine, $user, [...$target['deploy'], 'domains' => [self::placeholder($item)], 'https' => false]);
+                $job = $this->queue->deploy($machine, $user, [...$target['deploy'], 'domains' => [$this->placeholder($item)], 'https' => false]);
                 $state = 'guarding';
             } else {
                 $job = $this->queue->deploy($machine, $user, $target['deploy']);
                 $state = 'routing';
             }
-            ImportItem::query()->whereKey($item->id)->update(['handoff_state' => $state, 'handoff_job_id' => $job->id, 'handoff_note' => null]);
 
-            return $job;
+            return $sending()->update(['handoff_state' => $state, 'handoff_job_id' => $job->id, 'handoff_note' => null]) === 1 ? $job : null;
         } catch (RuntimeException $e) {
-            ImportItem::query()->whereKey($item->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handoff_note' => mb_substr($e->getMessage(), 0, 1000)]);
+            $sending()->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handoff_note' => mb_substr($e->getMessage(), 0, 1000)]);
 
             return null;
         }
@@ -545,9 +555,14 @@ final class DokployHandoff
             $stored = [...SiteSwitches::stored($machine, (string) $item->service), 'user' => $target['auth']['user'] ?? 'admin', 'hash' => password_hash((string) ($target['auth']['password'] ?? ''), PASSWORD_BCRYPT)];
             try {
                 $next = $this->queue->queue($machine, $user, SiteSwitches::KIND, SiteSwitches::job((string) $item->service, $stored), (string) $item->service, 120);
-                $settings = $machine->app_settings ?? [];
-                $settings[(string) $item->service] = [...($settings[(string) $item->service] ?? []), 'site' => $stored, 'site_job' => $next->id];
-                $machine->forceFill(['app_settings' => $settings])->save();
+                // Read again under a lock: another app's login, written while this one was being sent, stays.
+                DB::transaction(function () use ($machine, $item, $stored, $next) {
+                    $locked = Machine::query()->whereKey($machine->id)->lockForUpdate()->firstOrFail();
+                    $settings = $locked->app_settings ?? [];
+                    $settings[(string) $item->service] = [...($settings[(string) $item->service] ?? []), 'site' => $stored, 'site_job' => $next->id];
+                    $locked->forceFill(['app_settings' => $settings])->save();
+                });
+                $machine->refresh();
                 $this->advance($item, $job, $state, 'locking', $next);
             } catch (RuntimeException $e) {
                 $fail($e->getMessage());
@@ -584,7 +599,7 @@ final class DokployHandoff
      */
     private function settleRouting(Import $import, User $user): void
     {
-        if ($import->handoff_state !== 'routing' || $import->items()->whereIn('handoff_state', ['guarding', 'locking', 'routing'])->exists()) {
+        if ($import->handoff_state !== 'routing' || $import->items()->whereIn('handoff_state', ['sending', 'guarding', 'locking', 'routing'])->exists()) {
             return;
         }
         // The first app didn't get the proxy going, so the rest weren't tried.
@@ -644,11 +659,7 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, implode('; ', [
-                // The proxy is a service of the machine's own, reached from here through its first process.
-                "nsenter -t 1 -m -u -i -n -p systemctl disable --now {$unit} 2>/dev/null || true",
-                'docker update --restart=always '.self::TRAEFIK.' && docker start '.self::TRAEFIK,
-            ]), host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, self::restoreCommand($unit), host: true));
         } catch (RuntimeException $e) {
             $this->waiting($import)->update(['handoff_state' => 'failed', 'handoff_note' => trim(($why ?? '')."\n".$e->getMessage()), 'updated_at' => now()]);
             $import->refresh();
@@ -664,6 +675,29 @@ final class DokployHandoff
         }
 
         return null;
+    }
+
+    /**
+     * Gives the ports back to Traefik, or leaves them with the machine's proxy
+     * when Traefik can't take them: it's gone, or doesn't stay up. Either way
+     * something serves the domains. The proxy is a service of the machine's
+     * own, reached from the container through the machine's first process.
+     */
+    public static function restoreCommand(string $unit): string
+    {
+        $host = 'nsenter -t 1 -m -u -i -n -p systemctl';
+        $traefik = self::TRAEFIK;
+
+        return implode("\n", [
+            "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.')).'; exit 1; }',
+            "{$host} disable --now {$unit} 2>/dev/null || true",
+            "if docker update --restart=always {$traefik} && docker start {$traefik} && sleep 5 && [ \"$(docker inspect -f '{{.State.Running}}' {$traefik})\" = true ]; then exit 0; fi",
+            // Down, or starting and stopping: kept from coming back on its own while the proxy serves.
+            "docker update --restart=no {$traefik}; docker stop -t 10 {$traefik}",
+            "{$host} enable --now {$unit}",
+            'echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, so ServerOS’s proxy has the ports again.')),
+            'exit 1',
+        ]);
     }
 
     /** @return Builder<Import> the import, while it's restoring with no restore linked yet */
@@ -824,7 +858,8 @@ final class DokployHandoff
                 continue;
             }
             // ServerOS's own switch routes for this import go to the apps that take the domains anyway; another import's are checked like any.
-            if (str_starts_with($name, "serveros-import-{$import->id}-") || str_starts_with($name, 'dokploy-router-app')) {
+            // Only the ones in the file provider are ServerOS's or Dokploy's own: anyone can give a container's router a name like them.
+            if ((str_starts_with($name, "serveros-import-{$import->id}-") && str_ends_with($name, '@file')) || in_array($name, ['dokploy-router-app@file', 'dokploy-router-app-secure@file'], true)) {
                 continue;
             }
             $rule = (string) ($router['rule'] ?? '');
@@ -985,7 +1020,7 @@ final class DokployHandoff
             })
             ->update([
                 ...$set,
-                'handoff_state' => $to, 'handoff_job_id' => null, 'updated_at' => now(),
+                'handoff_state' => $to, 'handoff_job_id' => null, 'handoff_attempt' => self::attempt(), 'updated_at' => now(),
                 // Stuck once Traefik may have stopped: it counts as handed over until it has the ports back.
                 ...($stale && in_array($state, ['freeing', 'routing', 'restoring'], true) && $import->handed_at === null ? ['handed_at' => now()] : []),
             ]);
@@ -1054,9 +1089,24 @@ final class DokployHandoff
         return is_string($line = __($text, $replace)) ? $line : $text;
     }
 
-    private static function placeholder(ImportItem $item): string
+    /**
+     * Where an app behind basic auth waits for its login. Not guessable, since
+     * until the login lands the app answers there without one; kept on the
+     * item, so it's the same each time.
+     */
+    private function placeholder(ImportItem $item): string
     {
-        return substr(preg_replace('/[^a-z0-9-]/', '-', strtolower((string) $item->service)) ?? 'app', 0, 50).'.'.self::PLACEHOLDER;
+        $label = trim(substr((string) preg_replace('/[^a-z0-9-]/', '-', strtolower((string) $item->service)), 0, 40), '-') ?: 'app';
+        ImportItem::query()->whereKey($item->id)->whereNull('handoff_host')
+            ->update(['handoff_host' => $label.'-'.bin2hex(random_bytes(8)).'.'.self::PLACEHOLDER]);
+
+        return (string) $item->refresh()->handoff_host;
+    }
+
+    /** A new handoff attempt's token. */
+    private static function attempt(): string
+    {
+        return bin2hex(random_bytes(16));
     }
 
     private function machine(Import $import): Machine

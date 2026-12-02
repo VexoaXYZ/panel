@@ -39,9 +39,10 @@ final class HandOverImportPorts extends Tool
         ], ['import']);
     }
 
+    /** It runs a privileged container on the machine, as a command would. */
     public function scope(): string
     {
-        return Scopes::WRITE;
+        return Scopes::COMMANDS;
     }
 
     public function destructive(): bool
@@ -56,6 +57,7 @@ final class HandOverImportPorts extends Tool
 
     public function handle(McpContext $context, array $arguments): array
     {
+        $context->require(WorkspacePermission::ManageMachines);
         $data = $this->validate($arguments, ['import' => ['required', 'integer', 'min:1'], 'back' => ['sometimes', 'boolean']]);
         $import = Import::query()->where('workspace_id', $context->workspace->id)->whereKey($data['import'])->first();
         if ($import === null) {

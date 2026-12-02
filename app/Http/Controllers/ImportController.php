@@ -176,6 +176,8 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // It stops and starts containers and the machine's proxy, as root on the machine.
+        Gate::authorize('manageMachines', $workspace);
         $back = $request->boolean('back');
 
         try {

@@ -7486,5 +7486,7 @@
     "stopped a check of Dokploy’s Traefik that hadn’t changed anything, for the import from": "detuvo una comprobación del Traefik de Dokploy que no había cambiado nada, para la importación desde",
     "Stop the check?": "¿Detener la comprobación?",
     "Stop the check": "Detener la comprobación",
-    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "Aún no ha cambiado nada: el Traefik de Dokploy conserva los puertos y no se ejecuta nada en la máquina."
+    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "Aún no ha cambiado nada: el Traefik de Dokploy conserva los puertos y no se ejecuta nada en la máquina.",
+    "Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.": "El contenedor de Traefik de Dokploy ya no existe, así que el proxy de ServerOS conserva los puertos.",
+    "Dokploy’s Traefik didn’t start, so ServerOS’s proxy has the ports again.": "El Traefik de Dokploy no arrancó, así que el proxy de ServerOS vuelve a tener los puertos."
 }

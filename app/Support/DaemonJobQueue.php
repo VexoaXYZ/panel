@@ -16,6 +16,7 @@ use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppLimits;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
 use Illuminate\Support\Str;
@@ -339,6 +340,11 @@ class DaemonJobQueue
     public function retry(DaemonJob $job, User $user): DaemonJob
     {
         $command = $job->command ?? throw new RuntimeException('This deploy can’t be retried.');
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first. Here, so a workflow's redeploy
+        // and any other caller are refused too.
+        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+            throw new RuntimeException('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
+        }
         if (($reason = self::needsPlan($job->machine, $job->kind)) !== null) {
             throw new RuntimeException($reason);
         }

@@ -29,9 +29,10 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $route_state for an app with domains: joining (Dokploy's network), ready or failed
  * @property string|null $route_job_id the deploy that joins it to Dokploy's network
  * @property CarbonImmutable|null $created_at
- * @property string|null $handoff_state its domains on ServerOS's proxy: waiting, guarding, locking, routing, routed or failed
+ * @property string|null $handoff_state its domains on ServerOS's proxy: waiting, sending, guarding, locking, routing, routed or failed
  * @property string|null $handoff_job_id the job putting them there
  * @property string|null $handoff_note why it didn't
+ * @property string|null $handoff_host the placeholder domain it waits on while its basic auth login is set
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
  * @property-read DaemonJob|null $job

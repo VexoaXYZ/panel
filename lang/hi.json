@@ -7486,5 +7486,7 @@
     "stopped a check of Dokploy’s Traefik that hadn’t changed anything, for the import from": "ने इस इम्पोर्ट के लिए Dokploy के Traefik की एक जाँच रोकी, जिसने कुछ नहीं बदला था:",
     "Stop the check?": "जाँच रोकें?",
     "Stop the check": "जाँच रोकें",
-    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "अभी कुछ नहीं बदला है: पोर्ट Dokploy के Traefik के पास रहते हैं, और मशीन पर कुछ नहीं चलता।"
+    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "अभी कुछ नहीं बदला है: पोर्ट Dokploy के Traefik के पास रहते हैं, और मशीन पर कुछ नहीं चलता।",
+    "Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.": "Dokploy का Traefik कंटेनर अब नहीं है, इसलिए पोर्ट ServerOS के प्रॉक्सी के पास ही रहते हैं।",
+    "Dokploy’s Traefik didn’t start, so ServerOS’s proxy has the ports again.": "Dokploy का Traefik शुरू नहीं हुआ, इसलिए पोर्ट फिर से ServerOS के प्रॉक्सी के पास हैं।"
 }
