@@ -60,6 +60,10 @@ class ImportController extends Controller
             $label = $file->getClientOriginalName();
         }
 
+        // One read at a time: each can be large.
+        if (Imports::reading($workspace)) {
+            throw ValidationException::withMessages(['source' => __('An import is still being read. Wait for it to finish, then start another.')]);
+        }
         $machine = isset($data['machine']) ? $workspace->machines()->whereKey($data['machine'])->first() : null;
         $import = Imports::start($workspace, $request->user(), $machine, $data['source'], $label, $credentials);
         Activity::record($workspace, 'import.create', $import->label, meta: ['platform' => 'dokploy', 'source' => $import->source]);

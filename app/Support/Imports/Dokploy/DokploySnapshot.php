@@ -25,6 +25,9 @@ final class DokploySnapshot
     /** The most services one import reads. */
     public const MAX_SERVICES = 300;
 
+    /** The most an import keeps, as JSON: every service's settings and env, which is a few kilobytes each. */
+    public const MAX_BYTES = 8 * 1024 * 1024;
+
     /**
      * @param  list<array<string, mixed>>  $trees  one per project: a project row with its environments, and the services as export files list them (each with its kind and environmentId)
      * @param  list<array<string, mixed>>  $servers

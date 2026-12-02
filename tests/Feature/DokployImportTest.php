@@ -9,12 +9,14 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
+use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\ImportFailed;
 use App\Support\Imports\Scrypt;
 use App\Support\Monitors\HostResolver;
+use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -41,7 +43,8 @@ function dokployFixture(): string
  * Dokploy's API for the same Shop project the export fixture holds, trimmed
  * to the fields ServerOS reads.
  */
-function fakeDokployApi(string $base = 'https://dokploy.example.com'): void
+/** @param  array<string, string>  $env  an app's env, by its id, in place of the fixture's */
+function fakeDokployApi(string $base = 'https://dokploy.example.com', array $env = []): void
 {
     $one = [
         'application' => [
@@ -55,6 +58,14 @@ function fakeDokployApi(string $base = 'https://dokploy.example.com'): void
             'pg_shop' => ['postgresId' => 'pg_shop', 'name' => 'Shop DB', 'appName' => 'shop-db-p9q2w0', 'databaseName' => 'shop', 'databaseUser' => 'shop', 'databasePassword' => 's3cret-db-pass', 'dockerImage' => 'postgres:16', 'externalPort' => null, 'serverId' => null, 'mounts' => []],
         ],
     ];
+
+    foreach ($env as $id => $value) {
+        foreach ($one as $kind => $rows) {
+            if (isset($rows[$id])) {
+                $one[$kind][$id]['env'] = $value;
+            }
+        }
+    }
 
     Http::fake(function ($request) use ($base, $one) {
         if (($request->header('x-api-key')[0] ?? null) !== 'dk_good') {
@@ -221,7 +232,7 @@ test('a file that isn’t an export, or a short passphrase, is turned down befor
     expect(Import::query()->count())->toBe(0);
 });
 
-test('Dokploy is read through its API, service by service, and the key is kept to read it again', function () {
+test('Dokploy is read through its API, service by service, and the key isn’t kept once it’s read', function () {
     fakeDokployApi();
     $workspace = Workspace::factory()->create();
     $machine = Machine::factory()->for($workspace)->create(['name' => 'web-1']);
@@ -234,7 +245,7 @@ test('Dokploy is read through its API, service by service, and the key is kept t
     expect($import)->status->toBe(Import::READY)
         ->label->toBe('https://dokploy.example.com')
         ->version->toBe('v0.31.6')
-        ->credentials->toBe(['url' => 'https://dokploy.example.com', 'key' => 'dk_good'])
+        ->credentials->toBeNull()
         ->and($import->snapshot['projects'][0]['tags'])->toBe([['name' => 'team:web', 'color' => '#3b82f6']]);
 
     Http::assertSent(fn ($request) => $request->url() === 'https://dokploy.example.com/api/application.one?applicationId=app_store'
@@ -361,7 +372,7 @@ test('a turned-down import keeps its key and passphrase out of the session, and 
     expect($import->fresh()->status)->toBe(Import::READING);
     $this->travel(301)->seconds();
     (new ReadImport($import->id))->failed(new RuntimeException('timed out'));
-    expect($import->fresh())->status->toBe(Import::FAILED)->error->toBe('Reading it took too long. Try again.');
+    expect($import->fresh())->status->toBe(Import::FAILED)->error->toBe('Reading it took too long. Try again.')->credentials->toBeNull();
 });
 
 test('only workspace admins can import, and only in their own workspace', function () {
@@ -430,4 +441,89 @@ test('a machine running Dokploy offers the import, and the dialog picks it', fun
     $workspace->members()->attach($member, ['role' => 'member']);
     $this->actingAs($member)->get($workspace->url().'/machines/'.$dokploy->id)
         ->assertInertia(fn (Assert $p) => $p->where('dokploy', false));
+});
+
+/** An export of the given JSON, sealed with a passphrase the way Dokploy seals one. */
+function sealDokployBundle(string $json, string $passphrase): string
+{
+    $salt = random_bytes(16);
+    $iv = random_bytes(12);
+    $key = Scrypt::derive($passphrase, $salt, 32768, 8, 1, 32);
+    $data = openssl_encrypt((string) gzencode($json), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, DokployBundle::FORMAT.':1');
+
+    return (string) json_encode(['format' => DokployBundle::FORMAT, 'formatVersion' => 1, 'kdf' => ['salt' => base64_encode($salt)], 'iv' => base64_encode($iv), 'tag' => base64_encode($tag), 'data' => base64_encode((string) $data)]);
+}
+
+test('a key, an export or a passphrase isn’t kept after a read that failed either', function () {
+    fakeDokployApi();
+    $workspace = Workspace::factory()->create();
+
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'api', 'url' => 'https://dokploy.example.com', 'api_key' => 'dk_bad'])->assertRedirect();
+    expect(Import::query()->sole())->status->toBe(Import::FAILED)->credentials->toBeNull();
+});
+
+test('reads that stopped without saying so fail and drop what they were read with, and imports go after a week', function () {
+    $workspace = Workspace::factory()->create();
+    $make = fn (string $status, array $credentials = []) => Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'file', 'label' => 'shop.dokploy', 'status' => $status, 'credentials' => $credentials ?: null]);
+
+    $this->travel(-8)->days();
+    $old = $make(Import::READY);
+    $this->travelBack();
+    $this->travel(-11)->minutes();
+    $stopped = $make(Import::READING, ['bundle' => 'export', 'passphrase' => 'a long passphrase']);
+    $this->travelBack();
+    $reading = $make(Import::READING, ['bundle' => 'export', 'passphrase' => 'a long passphrase']);
+    $recent = $make(Import::READY);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect(Import::query()->find($old->id))->toBeNull()
+        ->and($stopped->fresh())->status->toBe(Import::FAILED)->credentials->toBeNull()->error->toBe('Reading it took too long. Try again.')
+        ->and($reading->fresh())->status->toBe(Import::READING)->credentials->not->toBeNull()
+        ->and($recent->fresh())->not->toBeNull();
+});
+
+test('a read that’s too large is turned down: an export that opens up too far, an answer, or what it would keep', function () {
+    // An export that opens up to more than ServerOS reads: anyone can make one, since they pick the passphrase.
+    $bundle = sealDokployBundle(json_encode(['project' => ['name' => str_repeat('a', DokployBundle::MAX_BYTES)], 'environments' => [], 'services' => []]), 'a passphrase that is long');
+    expect(fn () => DokployBundle::open($bundle, 'a passphrase that is long'))
+        ->toThrow(ImportFailed::class, 'That export opens up to more than ServerOS reads. Export one project at a time.');
+
+    // An answer from Dokploy larger than any it gives.
+    fakeDokployApi(env: ['app_store' => str_repeat('A=1'.PHP_EOL, (int) (DokployApi::MAX_RESPONSE_BYTES / 4) + 10)]);
+    $workspace = Workspace::factory()->create();
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'api', 'url' => 'https://dokploy.example.com', 'api_key' => 'dk_good'])->assertRedirect();
+    expect(Import::query()->sole())->status->toBe(Import::FAILED)
+        ->error->toBe('Dokploy’s answer for application.one was larger than ServerOS reads. Export the project from Dokploy and import the file instead.');
+
+    // Answers each small enough, which together come to more than an import keeps.
+    Import::query()->delete();
+    Http::swap(new HttpFactory);
+    $big = str_repeat('B', (int) (DokploySnapshot::MAX_BYTES / 3) + 1000);
+    fakeDokployApi(env: ['app_store' => $big, 'app_far' => $big, 'pg_shop' => $big]);
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'api', 'url' => 'https://dokploy.example.com', 'api_key' => 'dk_good'])->assertRedirect();
+    expect(Import::query()->sole())->status->toBe(Import::FAILED)
+        ->error->toBe('That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.');
+});
+
+test('a workspace reads one import at a time', function () {
+    $workspace = Workspace::factory()->create();
+    Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READING]);
+
+    $this->actingAs($workspace->owner)->post(importsUrl($workspace), ['source' => 'api', 'url' => 'https://dokploy.example.com', 'api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['source' => 'An import is still being read. Wait for it to finish, then start another.']);
+    expect(Import::query()->count())->toBe(1);
+});
+
+test('changing where an import moves to needs an admin of its own workspace', function () {
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create();
+    $member = User::factory()->create();
+    $workspace->members()->attach($member, ['role' => 'member']);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY]);
+
+    $this->actingAs($member)->patch(importsUrl($workspace, '/'.$import->id), ['machine' => $machine->id])->assertForbidden();
+    $other = Workspace::factory()->create();
+    $this->actingAs($other->owner)->patch(importsUrl($other, '/'.$import->id), ['machine' => null])->assertNotFound();
+    expect($import->fresh()->machine_id)->toBeNull();
 });

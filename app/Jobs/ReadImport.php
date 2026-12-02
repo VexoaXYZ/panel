@@ -45,6 +45,10 @@ class ReadImport implements ShouldQueue
                 'file' => self::fromFile((string) ($credentials['bundle'] ?? ''), (string) ($credentials['passphrase'] ?? '')),
                 default => throw new ImportFailed('Unknown import source.'),
             };
+            // Kept, and decrypted on every look at it, so it has to stay a reasonable size.
+            if (strlen((string) json_encode($snapshot)) > DokploySnapshot::MAX_BYTES) {
+                throw new ImportFailed(self::t('That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.'));
+            }
             if (DokploySnapshot::count($snapshot) === 0) {
                 throw new ImportFailed(self::t('Dokploy has no services to import there. Add the key of an owner or admin, who sees every project.'), $import->source === 'api' ? 'api_key' : null);
             }
@@ -55,22 +59,22 @@ class ReadImport implements ShouldQueue
                 'error' => null,
                 'error_field' => null,
                 'read_at' => now(),
-                // A file isn't needed again once it's read; an address and key are, to read it again.
-                'credentials' => $import->source === 'file' ? null : $credentials,
+                // Not kept once it's read: nothing reads it again, so a key or a passphrase would only sit there.
+                'credentials' => null,
             ])->save();
         } catch (ImportFailed $e) {
             $import->forceFill([
                 'status' => Import::FAILED,
                 'error' => $e->getMessage(),
                 'error_field' => $e->field,
-                'credentials' => $import->source === 'file' ? null : $credentials,
+                'credentials' => null,
             ])->save();
         } catch (\Throwable $e) {
             Log::warning('Reading an import failed', ['import' => $import->id, 'error' => $e->getMessage()]);
             $import->forceFill([
                 'status' => Import::FAILED,
                 'error' => self::t('Something went wrong reading it. Try again, and if it keeps happening, let us know.'),
-                'credentials' => $import->source === 'file' ? null : $credentials,
+                'credentials' => null,
             ])->save();
         }
     }
@@ -83,6 +87,7 @@ class ReadImport implements ShouldQueue
             ->where('created_at', '<', now()->subSeconds($this->timeout))->update([
                 'status' => Import::FAILED,
                 'error' => self::t('Reading it took too long. Try again.'),
+                'credentials' => null,
             ]);
     }
 

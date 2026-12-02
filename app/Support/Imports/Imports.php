@@ -15,6 +15,19 @@ use App\Support\Imports\Dokploy\DokployPreview;
  */
 final class Imports
 {
+    /** How long an import is kept: what it read includes every app's secrets, and it's a step on the way to moving, not a record. */
+    public const KEEP_DAYS = 7;
+
+    /** How long a read may say it's reading before it counts as stopped. */
+    public const READ_MINUTES = 10;
+
+    /** Whether the workspace has a read underway: one at a time, since each can be large. */
+    public static function reading(Workspace $workspace): bool
+    {
+        return Import::query()->where('workspace_id', $workspace->id)->where('status', Import::READING)
+            ->where('created_at', '>=', now()->subMinutes(self::READ_MINUTES))->exists();
+    }
+
     /**
      * Keeps what the import was given and reads it in the background. The
      * caller records it, as the page or the MCP tool it came from.

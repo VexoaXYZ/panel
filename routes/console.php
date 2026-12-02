@@ -21,6 +21,7 @@ Schedule::command('logs:prune')->hourly()->withoutOverlapping();
 Schedule::command('traffic:roll-up')->everyTenMinutes()->withoutOverlapping(10);
 Schedule::command('logs:flush-buffers')->everyMinute()->withoutOverlapping(5);
 Schedule::command('view-as:close-stale')->everyFiveMinutes()->withoutOverlapping();
+Schedule::command('imports:tidy')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('monitors:run')->everyThirtySeconds()->withoutOverlapping(5)->runInBackground();
 Schedule::command('monitors:run --prune')->dailyAt('03:17')->withoutOverlapping();
 Schedule::command('model:prune', ['--model' => [ChatPost::class]])->dailyAt('03:29')->withoutOverlapping();

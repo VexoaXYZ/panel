@@ -5,6 +5,7 @@ namespace App\Support\Imports\Dokploy;
 use App\Support\Imports\ImportFailed;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\PinnedAddress;
+use GuzzleHttp\Exception\TransferException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 
@@ -19,6 +20,9 @@ use Illuminate\Support\Facades\Http;
 final class DokployApi
 {
     private const TIMEOUT = 20;
+
+    /** The largest answer ServerOS reads from Dokploy: one service's settings are a few kilobytes. */
+    public const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
     public function __construct(private readonly string $url, private readonly string $key) {}
 
@@ -123,13 +127,28 @@ final class DokployApi
         }
 
         for ($attempt = 1; ; $attempt++) {
+            // Stopped once it's more than any answer of Dokploy's needs, so a server answering forever can't fill the panel's memory.
+            $tooLarge = false;
+            $limit = ['progress' => function ($total, $received) use (&$tooLarge) {
+                if ($received > self::MAX_RESPONSE_BYTES) {
+                    $tooLarge = true;
+                    throw new \RuntimeException('Too large.');
+                }
+            }];
             try {
-                $response = Http::withOptions($options)
+                $response = Http::withOptions([...$options, ...$limit])
                     ->withHeaders(['x-api-key' => $this->key, 'Accept' => 'application/json'])
                     ->timeout(self::TIMEOUT)
                     ->get($address, $query);
-            } catch (ConnectionException) {
-                throw new ImportFailed(self::t('ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.'), 'url');
+            } catch (\Throwable $e) {
+                if ($tooLarge) {
+                    throw new ImportFailed(self::t('Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.', ['procedure' => $procedure]));
+                }
+                if ($e instanceof ConnectionException || $e instanceof TransferException) {
+                    throw new ImportFailed(self::t('ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.'), 'url');
+                }
+
+                throw $e;
             }
             // Dokploy limits how fast a key can call it; wait out a short limit.
             $wait = (int) ($response->header('Retry-After') ?: 2);
@@ -146,6 +165,10 @@ final class DokployApi
         }
         if ($response->status() === 404 && $query === []) {
             throw new ImportFailed(self::t('That address answered, but not like Dokploy does. Check it’s the address you open Dokploy at.'), 'url');
+        }
+        // Counted as it arrives too, but a server that sends it all at once is only seen here.
+        if (strlen($response->body()) > self::MAX_RESPONSE_BYTES) {
+            throw new ImportFailed(self::t('Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.', ['procedure' => $procedure]));
         }
         if (! $response->successful()) {
             throw new ImportFailed(self::t('Dokploy answered :procedure with an error (:status).', ['procedure' => $procedure, 'status' => (string) $response->status()]));

@@ -37,6 +37,12 @@ final class ImportFromDokploy extends Tool
         ], ['url', 'api_key']);
     }
 
+    /** It calls the Dokploy address it's given. */
+    public function openWorld(): bool
+    {
+        return true;
+    }
+
     public function scope(): string
     {
         return Scopes::WRITE;
@@ -60,6 +66,9 @@ final class ImportFromDokploy extends Tool
         }
         $machine = filled($data['machine'] ?? null) ? $context->machine($data['machine']) : null;
 
+        if (Imports::reading($context->workspace)) {
+            throw new ToolError('An import is still being read. Wait for it to finish (get_import), then start another.');
+        }
         $import = Imports::start($context->workspace, $context->user, $machine, 'api', $url, ['url' => $url, 'key' => trim($data['api_key'])]);
         $context->record('import.create', $import->label, null, ['platform' => 'dokploy', 'source' => 'api']);
 

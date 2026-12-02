@@ -861,7 +861,7 @@ onBeforeUnmount(() => {
                     <p class="text-[13px]/5 text-fg-secondary">
                         {{
                             $t(
-                                'Dokploy runs on this machine. ServerOS can read its projects and show what each one becomes here.',
+                                'Dokploy runs on this machine. ServerOS can read its projects and preview what each one becomes here. Nothing on the machine changes yet.',
                             )
                         }}
                     </p>

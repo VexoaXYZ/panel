@@ -15,7 +15,8 @@ final class DokployBundle
 {
     public const FORMAT = 'dokploy-project-export';
 
-    public const MAX_BYTES = 64 * 1024 * 1024;
+    /** The most its JSON may open up to: an export holds settings, so this is already a very large one. */
+    public const MAX_BYTES = 8 * 1024 * 1024;
 
     /** The biggest file ServerOS takes. Exports are a few kilobytes: they hold settings, not data. */
     public const MAX_UPLOAD_KB = 5 * 1024;
@@ -64,7 +65,7 @@ final class DokployBundle
         if ($compressed === false) {
             throw new ImportFailed(self::t('The passphrase is wrong, or the file was changed after it was exported.'), 'passphrase');
         }
-        $json = @gzdecode($compressed, self::MAX_BYTES);
+        $json = self::inflate($compressed);
         $payload = is_string($json) ? json_decode($json, true) : null;
         if (! is_array($payload) || ! is_array($payload['project'] ?? null) || ! is_array($payload['environments'] ?? null) || ! is_array($payload['services'] ?? null)) {
             throw new ImportFailed(self::t('That Dokploy export is damaged. Export the project again.'));
@@ -78,6 +79,42 @@ final class DokployBundle
             'warnings' => array_values(array_filter((array) ($payload['warnings'] ?? []), 'is_string')),
             'exportedAt' => is_string($envelope['exportedAt'] ?? null) ? $envelope['exportedAt'] : null,
         ];
+    }
+
+    /**
+     * The export's JSON, opened a piece at a time so one that opens up to
+     * more than ServerOS reads is turned down before it's all in memory.
+     * Null when it isn't gzip.
+     *
+     * @throws ImportFailed
+     */
+    private static function inflate(string $compressed): ?string
+    {
+        $stream = @inflate_init(ZLIB_ENCODING_GZIP);
+        if ($stream === false) {
+            return null;
+        }
+        $json = '';
+        foreach (str_split($compressed, 64 * 1024) as $piece) {
+            $more = @inflate_add($stream, $piece, ZLIB_NO_FLUSH);
+            if ($more === false) {
+                return null;
+            }
+            $json .= $more;
+            if (strlen($json) > self::MAX_BYTES) {
+                throw new ImportFailed(self::t('That export opens up to more than ServerOS reads. Export one project at a time.'));
+            }
+        }
+        $rest = @inflate_add($stream, '', ZLIB_FINISH);
+        if ($rest === false) {
+            return null;
+        }
+        $json .= $rest;
+        if (strlen($json) > self::MAX_BYTES) {
+            throw new ImportFailed(self::t('That export opens up to more than ServerOS reads. Export one project at a time.'));
+        }
+
+        return $json;
     }
 
     private static function base64(mixed $value): ?string

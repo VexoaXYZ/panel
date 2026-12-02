@@ -1,6 +1,7 @@
 <?php
 
 use App\Mcp\Scopes;
+use App\Mcp\Tools\Import\ImportFromDokploy;
 use App\Mcp\Tools\ImportTools;
 use App\Models\Activity;
 use App\Models\Import;
@@ -81,4 +82,15 @@ test('importing takes a key that may change things and an admin, and stays in it
 
     $bad = mcpCall($workspace, mcpKey($workspace), 'import_from_dokploy', ['url' => 'ftp://nope', 'api_key' => 'k']);
     expect($bad['error'])->toBeTrue()->and(Import::query()->where('workspace_id', $workspace->id)->count())->toBe(0);
+});
+
+test('the import tool says it calls outside, and an agent can’t start a second read while one runs', function () {
+    expect(app(ImportFromDokploy::class)->openWorld())->toBeTrue();
+
+    $workspace = Workspace::factory()->create();
+    Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READING]);
+    $second = mcpCall($workspace, mcpKey($workspace), 'import_from_dokploy', ['url' => 'https://dokploy.example.com', 'api_key' => 'k']);
+    expect($second['error'])->toBeTrue()
+        ->and($second['text'])->toContain('An import is still being read.')
+        ->and(Import::query()->count())->toBe(1);
 });
