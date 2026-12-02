@@ -105,6 +105,11 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                             class="font-medium tracking-[-0.01em] text-fg-primary"
                             >{{ update.name }}</span
                         >
+                        <span
+                            v-if="(update.archs?.length ?? 0) > 1"
+                            class="ml-2 hidden font-ui-mono text-[11px] text-fg-muted sm:inline"
+                            >{{ update.archs!.join(', ') }}</span
+                        >
                     </DashTd>
                     <DashTd>
                         <span

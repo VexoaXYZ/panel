@@ -79,6 +79,7 @@ export type MachineOverviewData = {
             from: string | null;
             to: string | null;
             security: boolean;
+            archs?: string[];
         }[];
     };
     backup: { schedule: string; destination: string | null };

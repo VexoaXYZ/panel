@@ -460,7 +460,7 @@ test('checking for updates and reading the result', function () {
         expect($result['error'])->toBeFalse()
             ->and($result['data'])->toMatchArray(['jobId' => $jobId, 'state' => 'succeeded', 'finished' => true, 'log' => ['Reading package lists...', 'Done'], 'canPick' => true])
             ->and($result['data']['report'])->toMatchArray(['manager' => 'apt', 'total' => 2, 'securityCount' => 1, 'rebootRequired' => true, 'applied' => false])
-            ->and($result['data']['report']['packages'][0])->toBe(['name' => 'openssl', 'from' => '3.0.13-0ubuntu3.4', 'to' => '3.0.13-0ubuntu3.5', 'security' => true]);
+            ->and($result['data']['report']['packages'][0])->toBe(['name' => 'openssl', 'from' => '3.0.13-0ubuntu3.4', 'to' => '3.0.13-0ubuntu3.5', 'security' => true, 'archs' => ['amd64']]);
     }
 
     $other = machineToolsMachine($workspace, 'db-1');

@@ -68,12 +68,13 @@ final class ListPackageUpdates extends Tool
         $machineRef = fn (int $id) => ['id' => $id, 'name' => $names[$id] ?? null];
 
         $checked = $machines->whereNotNull('updates_checked_at');
+        $perMachine = fn (MachinePackageUpdate $row) => $row->machine_id.'|'.$row->name;
 
         return [
             'summary' => [
-                'updates' => $rows->count(),
+                'updates' => $rows->unique($perMachine)->count(),
                 'packages' => $rows->pluck('name')->unique()->count(),
-                'security' => $rows->where('security', true)->count(),
+                'security' => $rows->where('security', true)->unique($perMachine)->count(),
                 'machinesWithUpdates' => $rows->pluck('machine_id')->unique()->count(),
                 'machines' => $machines->count(),
                 'neverChecked' => $machines->count() - $checked->count(),
