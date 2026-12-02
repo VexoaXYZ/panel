@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Support\Audit\AuditContext;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppLimits;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Imports\Dokploy\DokployHandoff;
@@ -26,7 +27,7 @@ class DaemonJobQueue
 {
     public const DEPLOY_TIMEOUT_SECS = 1800;
 
-    public const array NEEDS_PLAN = ['deploy', 'release', 'rollback', 'service_exec', 'service_clone', 'database_query'];
+    public const array NEEDS_PLAN = ['deploy', 'release', 'rollback', 'scale', 'service_exec', 'service_clone', 'database_query'];
 
     private const array READS = ['database_query', 'service_logs', 'service_inspect', 'discover', 'file_list', 'file_read', 'package_updates', 'disk_usage', 'docker_resources', 'image_packages', 'repo_inspect'];
 
@@ -71,7 +72,7 @@ class DaemonJobQueue
      */
     public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = [], ?bool $snapshot = null): DaemonJob
     {
-        $job = SentryReleases::withRelease($machine, AppLimits::forJob($machine, $job));
+        $job = SentryReleases::withRelease($machine, AppScaling::forJob($machine, AppLimits::forJob($machine, $job)));
         // Building from scratch is for the one deploy that asks for it: the
         // next deploy copies this spec, so it's never left in.
         if (is_array($job['build'] ?? null)) {
@@ -109,8 +110,15 @@ class DaemonJobQueue
             return;
         }
 
+        // How many copies is decided now, not when it was held.
+        $command = $record->command;
+        if ($record->kind === 'deploy' && is_array($command['job'] ?? null)) {
+            $command['job'] = AppScaling::forJob($record->machine, $command['job']);
+            $record->forceFill(['command' => $command])->save();
+        }
+
         try {
-            $this->send($record->machine, $record, $record->command);
+            $this->send($record->machine, $record, $command);
         } catch (RuntimeException) {
             // send() has marked it refused, with why.
         }
@@ -350,6 +358,10 @@ class DaemonJobQueue
         }
         $session = AuditContext::viewAsSession($user);
         $command['actor'] = self::actor($user, $session);
+        // An old deploy's copies are what the app should run now.
+        if ($job->kind === 'deploy' && is_array($command['job'] ?? null)) {
+            $command['job'] = AppScaling::forJob($job->machine, $command['job']);
+        }
 
         $record = DaemonJob::query()->create([
             'id' => (string) Str::uuid(),
@@ -471,6 +483,12 @@ class DaemonJobQueue
     public static function canResolveRef(Machine $machine): bool
     {
         return self::atLeast($machine, (string) config('daemon.resolve_ref_since'));
+    }
+
+    /** Whether the daemon runs an app as several copies (the scale job). */
+    public static function canScale(Machine $machine): bool
+    {
+        return self::atLeast($machine, (string) config('daemon.scaling_since'));
     }
 
     public static function canLimitResources(Machine $machine): bool

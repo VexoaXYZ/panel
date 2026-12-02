@@ -276,8 +276,8 @@ test('a Compose app rolls back by deploying the earlier version again', function
 });
 
 test('an app redeployed beside itself is still recognised by its container', function () {
-    expect(AppReleases::parse('serveros-shop-aaaaaaaaaaaa-b'))->toBe(['app' => 'shop', 'commit' => 'aaaaaaaaaaaa'])
-        ->and(AppReleases::parse('/serveros-my-shop-aaaaaaaaaaaa'))->toBe(['app' => 'my-shop', 'commit' => 'aaaaaaaaaaaa'])
+    expect(AppReleases::parse('serveros-shop-aaaaaaaaaaaa-b'))->toBe(['app' => 'shop', 'commit' => 'aaaaaaaaaaaa', 'copy' => 1])
+        ->and(AppReleases::parse('/serveros-my-shop-aaaaaaaaaaaa'))->toBe(['app' => 'my-shop', 'commit' => 'aaaaaaaaaaaa', 'copy' => 1])
         ->and(AppReleases::parse('serveros-shop-aaaaaaaaaaaa-c'))->toBeNull();
 
     [, $machine] = rollbackSetup();

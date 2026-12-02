@@ -18,6 +18,7 @@ import AppDeployStatus from '@/components/apps/AppDeployStatus.vue';
 import AppEnvironment from '@/components/apps/AppEnvironment.vue';
 import AppJobLog from '@/components/apps/AppJobLog.vue';
 import AppSchedules from '@/components/apps/AppSchedules.vue';
+import AppScaling from '@/components/apps/AppScaling.vue';
 import type {
     AppDeploy,
     DeployJob,
@@ -325,6 +326,7 @@ const TAB_KEYS = [
     'overview',
     'deploys',
     'settings',
+    'scaling',
     'traffic',
     'logs',
     'console',
@@ -350,6 +352,11 @@ const appTabs = computed<TabItem[]>(() =>
                   key: 'settings',
                   label: trans('Settings'),
                   icon: 'settings-fill',
+              },
+              {
+                  key: 'scaling',
+                  label: trans('Scaling'),
+                  icon: 'layers-fill',
               },
           ]
         : [],
@@ -1755,6 +1762,22 @@ onBeforeUnmount(() => {
                 @log="openLog"
                 @saved="router.reload({ only: ['deploy'] })"
                 @unlocked="router.reload({ only: ['consoleLock'] })"
+            />
+        </div>
+
+        <div
+            v-else-if="tab === 'scaling' && deployState"
+            class="flex flex-col gap-3 px-6 py-4"
+        >
+            <AppScaling
+                :key="deployState.service"
+                :service="deployState.service"
+                :workspace-slug="workspace.slug"
+                :machine-id="machine.id!"
+                :machine-name="machine.name"
+                :can-manage="canManage"
+                :online="online"
+                @log="openLog"
             />
         </div>
 
