@@ -3,6 +3,7 @@
 use App\Http\Controllers\ActivityController;
 use App\Http\Controllers\AgentTaskController;
 use App\Http\Controllers\AppDeployController;
+use App\Http\Controllers\AppScalingController;
 use App\Http\Controllers\AppSentryController;
 use App\Http\Controllers\AppSiteController;
 use App\Http\Controllers\AppVersionController;
@@ -442,6 +443,8 @@ Route::domain(Dashboard::host())
         Route::get('machines/{machine}/sites/{site}/logging/{job}', [MachineTrafficController::class, 'loggingJob'])->where('site', '[A-Za-z0-9_.-]+')->name('workspace.machines.sites.logging.show');
         Route::get('machines/{machine}/traffic/files/{job}', [MachineTrafficController::class, 'fileJob'])->name('workspace.machines.traffic.files.show');
         Route::put('machines/{machine}/apps/{service}/limits', [AppVersionController::class, 'limits'])->middleware('throttle:20,1')->name('workspace.apps.limits');
+        Route::put('machines/{machine}/apps/{service}/scaling', [AppScalingController::class, 'update'])->middleware('throttle:20,1')->name('workspace.apps.scaling.update');
+        Route::get('machines/{machine}/apps/{service}/scaling', [AppScalingController::class, 'show'])->middleware('throttle:120,1')->name('workspace.apps.scaling.show');
         Route::get('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'variables'])->middleware('throttle:60,1')->name('workspace.apps.variables');
         Route::put('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'updateVariables'])->middleware('throttle:20,1')->name('workspace.apps.variables.update');
         Route::put('machines/{machine}/apps/{service}/build', [AppDeployController::class, 'build'])->middleware('throttle:20,1')->name('workspace.apps.build');
@@ -483,7 +486,7 @@ Route::domain(Dashboard::host())
             ->name('workspace.machines.services.show');
         Route::get('machines/{machine}/services/{service}/{tab}', [MachineServiceController::class, 'show'])
             ->where('service', '[A-Za-z0-9:._@-]+')
-            ->whereIn('tab', ['overview', 'deploys', 'settings', 'traffic', 'logs', 'console', 'files', 'database', 'details']);
+            ->whereIn('tab', ['overview', 'deploys', 'settings', 'scaling', 'traffic', 'logs', 'console', 'files', 'database', 'details']);
         Route::post('machines/{machine}/services/{service}/database', [MachineServiceController::class, 'database'])
             ->where('service', '[A-Za-z0-9:._@-]+')
             ->middleware('throttle:60,1')
