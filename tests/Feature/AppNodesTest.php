@@ -659,6 +659,53 @@ test('one list goes to the proxy at a time, and a change made meanwhile goes onc
     expect(stoppedOn($c))->toBeTrue();
 });
 
+test('copies taken away while a list is on its way to the proxy go with the next one', function (string $how) {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live, [23001, 23002]);
+    servingRow($web, $c, $live, [24001]);
+    $nodes = app(AppNodes::class);
+    $prefix = $project->prefix();
+
+    // A list is on its way: b down to one copy.
+    $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
+    expect(lastUpstreams())->toBe(["{$prefix}.3:23001", "{$prefix}.4:24001"]);
+
+    // c's copies go meanwhile, without a row left to say so.
+    match ($how) {
+        'its machine is deleted' => $c->delete(),
+        'its machine moves away' => $c->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save() && deployNext($web),
+    };
+    expect(remoteRow($c))->toBeNull()
+        ->and(nodeCommands('upstreams'))->toHaveCount(1);
+
+    // The list on its way still sends to c: once it's applied, one without c goes.
+    finishNodeJob($web, 'upstreams');
+    expect(nodeCommands('upstreams'))->toHaveCount(2)
+        ->and(lastUpstreams())->toBe(["{$prefix}.3:23001"]);
+})->with(['its machine is deleted', 'its machine moves away']);
+
+test('a list that never finishes is sent again with what changed while it was on its way', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    servingRow($web, $c, $live, [24001]);
+    $nodes = app(AppNodes::class);
+
+    $nodes->pushUpstreams($web, 'shop', $workspace->owner);
+    $c->delete();
+    expect(nodeCommands('upstreams'))->toHaveCount(1);
+
+    // The panel never hears back, and the list goes quiet.
+    DaemonJob::query()->where('kind', 'upstreams')->update(['created_at' => now()->subHour(), 'updated_at' => now()->subHour()]);
+    $nodes->checkNodes();
+    expect(nodeCommands('upstreams'))->toHaveCount(2)
+        ->and(lastUpstreams())->toBe(["{$project->prefix()}.3:23001"]);
+
+    // Up to date now: nothing more goes.
+    finishNodeJob($web, 'upstreams');
+    $nodes->checkNodes();
+    expect(nodeCommands('upstreams'))->toHaveCount(2);
+});
+
 test('moving copies to another machine starts the new ones before the old ones go', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live, 'url' => $url] = nodesSetup();
     scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);

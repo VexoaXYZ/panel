@@ -101,12 +101,38 @@ final class AppNodes
         return self::rows($entry, $app)->contains(fn (AppRemote $row) => $row->busy());
     }
 
-    /** The node's address on the app's project network. */
-    public static function address(Machine $entry, string $app, int $nodeId): ?string
+    /**
+     * What the entry's proxy should send to now: every copy elsewhere that
+     * serves, at its machine's address on the app's project network.
+     *
+     * @return list<string>
+     */
+    public static function remoteList(Machine $entry, string $app): array
     {
-        $member = self::project($entry, $app)?->members()->where('machine_id', $nodeId)->with('project')->first();
+        $rows = self::rows($entry, $app);
+        $project = $rows->isEmpty() ? null : self::project($entry, $app);
+        $addresses = $project === null ? collect() : $project->members()->get()
+            ->mapWithKeys(fn (ProjectMachine $member) => [$member->machine_id => $member->setRelation('project', $project)->address()]);
+        $remote = [];
+        foreach ($rows as $row) {
+            $address = $addresses->get($row->node_machine_id);
+            foreach ($address === null ? [] : $row->serving() as $port) {
+                $remote[] = "{$address}:{$port}";
+            }
+        }
 
-        return $member?->address();
+        return $remote;
+    }
+
+    /** Whether the list a job sent is what the entry's proxy should send to now. */
+    private static function sentNow(DaemonJob $job, Machine $entry, string $app): bool
+    {
+        $sent = array_values(array_filter((array) ($job->command['job']['remote'] ?? []), 'is_string'));
+        $now = self::remoteList($entry, $app);
+        sort($sent);
+        sort($now);
+
+        return $sent === $now;
     }
 
     /**
@@ -188,7 +214,9 @@ final class AppNodes
      * One list is on its way at a time: the daemon may apply two at once in
      * any order, and an older one landing last would send requests to
      * copies already gone. While one is on its way the rows wait for it to
-     * finish (`proxy_owed`), then go with the next; it's returned.
+     * finish (`proxy_owed`), then go with the next; it's returned. Copies
+     * taken away meanwhile (their rows are gone) go with the next too: when
+     * it finishes, a list that's out of date by then goes again.
      *
      * @param  list<int>  $waiting
      *
@@ -203,14 +231,7 @@ final class AppNodes
 
                     return $active;
                 }
-                $remote = [];
-                foreach (self::rows($entry, $app) as $row) {
-                    $address = self::address($entry, $app, $row->node_machine_id);
-                    foreach ($address === null ? [] : $row->serving() as $port) {
-                        $remote[] = "{$address}:{$port}";
-                    }
-                }
-                $job = $this->send($entry, $user, 'upstreams', ['type' => 'upstreams', 'service' => $app, 'remote' => $remote], $app);
+                $job = $this->send($entry, $user, 'upstreams', ['type' => 'upstreams', 'service' => $app, 'remote' => self::remoteList($entry, $app)], $app);
                 // Rows that were waiting for a list go with this one. A failed
                 // machine's copies stop once it's applied.
                 $owed = AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)
@@ -337,9 +358,12 @@ final class AppNodes
 
         if ($job->kind === 'upstreams' && is_string($job->service)) {
             $touched[$job->machine_id.'|'.$job->service] = [$job->machine, $job->service];
-            // Changes made while this list was on its way go now.
-            $owed = AppRemote::query()->where('machine_id', $job->machine_id)->where('service', $job->service)->where('proxy_owed', true)->whereNull('job_id')->exists();
-            if ($job->state === 'succeeded' && $owed) {
+            // Changes made while this list was on its way go now: rows
+            // waiting for a list, and copies taken away meanwhile, which
+            // only a list out of date shows.
+            $waiting = $job->state === 'succeeded' && AppRemote::query()->where('machine_id', $job->machine_id)->where('service', $job->service)
+                ->where('proxy_owed', true)->whereNull('job_id')->exists();
+            if ($waiting || ! self::sentNow($job, $job->machine, $job->service)) {
                 try {
                     $this->pushUpstreams($job->machine, $job->service, $user);
                 } catch (RuntimeException $e) {
@@ -545,16 +569,24 @@ final class AppNodes
         }
 
         $sent = 0;
-        $owed = AppRemote::query()->where('proxy_owed', true)->whereNull('job_id')->with('machine.workspace')->get()
-            ->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service);
-        foreach ($owed as $row) {
-            $entry = $row->machine;
+        $owed = AppRemote::query()->where('proxy_owed', true)->whereNull('job_id')->with('machine.workspace.owner')->get()
+            ->map(fn (AppRemote $row) => [$row->machine, $row->service]);
+        // A list out of date once the last one sent is over: copies taken
+        // away while it was on its way, and it never finished, or the one
+        // after it couldn't be sent.
+        $lists = DaemonJob::query()->where('kind', 'upstreams')->whereNotNull('service')->where('created_at', '>=', now()->subDay())
+            ->with('machine.workspace.owner')->orderByDesc('created_at')->get()
+            ->unique(fn (DaemonJob $job) => $job->machine_id.'|'.$job->service)
+            ->filter(fn (DaemonJob $job) => $job->machine !== null && (! $job->isActive() || $job->isStale() || $job->created_at?->lt(now()->subMinutes(30))))
+            ->reject(fn (DaemonJob $job) => self::sentNow($job, $job->machine, (string) $job->service))
+            ->map(fn (DaemonJob $job) => [$job->machine, (string) $job->service]);
+        foreach ($owed->concat($lists)->unique(fn (array $pair) => $pair[0]->id.'|'.$pair[1]) as [$entry, $app]) {
             $user = $entry->workspace?->owner;
-            if ($user === null || $this->queue->unavailable($entry, 'upstreams') !== null || self::pushing($entry, $row->service) !== null) {
+            if ($user === null || $this->queue->unavailable($entry, 'upstreams') !== null || self::pushing($entry, $app) !== null) {
                 continue;
             }
             try {
-                $this->pushUpstreams($entry, $row->service, $user);
+                $this->pushUpstreams($entry, $app, $user);
                 $sent++;
             } catch (RuntimeException $e) {
                 report($e);
