@@ -550,6 +550,16 @@ test('a scale down needs usage over the whole ten minutes, and over its maximum 
     expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
         ->toBe('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.');
 
+    // From both ends of the window, with the minutes between missing.
+    $now = now()->getTimestamp();
+    foreach (range(1, 4) as $n) {
+        foreach ([$now - 590, $now - 575] as $ts) {
+            ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => 'docker:'.str_pad((string) $n, 12, '0', STR_PAD_LEFT), 'ts' => $ts, 'cpu' => 2.5]);
+        }
+    }
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+        ->toBe('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.');
+
     autoscaleOn($machine, $workspace->owner, min: 1, max: 3, target: 60);
     $job = DaemonJob::query()->create([
         'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'failed',

@@ -202,10 +202,13 @@ final class Autoscaler
             if ($since < self::DOWN_COOLDOWN) {
                 return $hold("CPU peaked at {$peak}% a copy, so one fewer would do, but the last change was under ".intdiv(self::DOWN_COOLDOWN, 60).' minutes ago.', $metrics);
             }
-            // Every copy has to have reported over the whole ten minutes.
-            $earliest = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
-                ->where('ts', '>=', $now - self::DOWN_WINDOW)->groupBy('service')->selectRaw('min(ts) as first')->pluck('first');
-            if ($earliest->count() < count($keys) || $earliest->max() > $now - self::DOWN_WINDOW + ServiceSample::EVERY_SECONDS) {
+            // Every copy has to have reported in nearly every one of the ten
+            // minutes: a gap would hide a busy minute.
+            $minutes = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
+                ->where('ts', '>', $now - self::DOWN_WINDOW)->whereNotNull('cpu')->get(['service', 'ts'])
+                ->groupBy('service')->map(fn ($rows) => $rows->map(fn (ServiceSample $s) => intdiv($now - $s->ts, 60))->unique()->count());
+            $wanted = intdiv(self::DOWN_WINDOW, 60) - 1;
+            if ($minutes->count() < count($keys) || $minutes->min() < $wanted) {
                 return $hold('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.', $metrics);
             }
 
