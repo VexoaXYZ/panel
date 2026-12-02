@@ -356,6 +356,14 @@ final class AppScaling
                 $fail($reason);
             }
             if ($want > $running) {
+                // One app's copies at a time on a machine, so two never size
+                // into the same free memory.
+                $other = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'scale')->where('service', '!=', $app)
+                    ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
+                    ->first(fn (DaemonJob $job) => ! $job->isStale());
+                if ($other !== null) {
+                    $fail("{$other->service} is being scaled on {$machine->name}. Add copies once that’s finished.");
+                }
                 $fits = self::fits($machine, $app, self::containers($machine, $app));
                 if ($fits !== null && $want - $running > $fits) {
                     $per = self::perCopyMb($machine, $app, self::containers($machine, $app));
