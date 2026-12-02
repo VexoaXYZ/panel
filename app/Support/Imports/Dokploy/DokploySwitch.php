@@ -199,10 +199,11 @@ final class DokploySwitch
     /** Whether a job may still be running on the machine: active, or stopped by the panel and not yet past its time. */
     private static function mayRun(DaemonJob $job): bool
     {
-        if ($job->isActive()) {
-            return true;
-        }
         $timeout = (int) ($job->command['timeout_secs'] ?? self::TIMEOUT);
+        if ($job->isActive()) {
+            // One the machine never answered, quiet for longer than its whole time, isn't running either.
+            return ! ($job->updated_at?->lt(now()->subSeconds($timeout + 120)) ?? false);
+        }
 
         return $job->state === 'cancelled' && ! ($job->updated_at?->lt(now()->subSeconds($timeout + 60)) ?? true);
     }
