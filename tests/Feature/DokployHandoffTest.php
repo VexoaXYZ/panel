@@ -1767,3 +1767,25 @@ test('Traefik restarts as it did before the handoff once it has the ports back',
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")
         ->assertSessionHasErrors(['import' => 'old-box hasn’t said yet how Dokploy’s Traefik restarts, which a hand back puts back. Wait a minute for it to report its services, then try again.']);
 });
+
+test('no handoff while a database still copies, and an import handed over keeps what it read and isn’t read again mid-step', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $copying = ImportItem::query()->whereNotNull('service')->first();
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:pg1', 'state' => 'running', 'command' => ['job' => ['type' => 'service_exec']]]);
+    $copying->forceFill(['data_state' => 'copying', 'data_job_id' => $job->id])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")
+        ->assertSessionHasErrors(['import' => 'A database’s data is still copying. Wait for it to finish, then hand the ports over.']);
+    expect($import->fresh()->handoff_state)->toBeNull();
+
+    // Handed over a month ago: hand back reads it, so it stays.
+    $copying->forceFill(['data_state' => 'copied', 'data_job_id' => null])->save();
+    $import->forceFill(['label' => 'https://dokploy.example.com', 'source' => 'api', 'read_at' => now()->subDays(40), 'handoff_state' => 'handed', 'handed_at' => now()->subDays(35)])->save();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($import->fresh()->snapshot)->not->toBeNull();
+
+    $import->forceFill(['handoff_state' => 'routing'])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['import' => 'It’s handing the ports over. Wait for it to finish, then read it again.']);
+});

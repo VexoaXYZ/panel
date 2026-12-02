@@ -7581,6 +7581,8 @@
     "Hand the ports back to Dokploy?": "पोर्ट Dokploy को वापस सौंपें?",
     "It stopped partway. Hand the ports back, or hand them over again.": "यह बीच में रुक गया। पोर्ट वापस सौंपें, या फिर से सौंपें।",
     "It’s handing the ports over already. Wait for it to finish.": "पोर्ट पहले से सौंपे जा रहे हैं। इसके पूरा होने तक रुकें।",
+    "A database’s data is still copying. Wait for it to finish, then hand the ports over.": "किसी डेटाबेस का डेटा अभी कॉपी हो रहा है। इसके पूरा होने तक रुकें, फिर पोर्ट सौंपें।",
+    "It’s handing the ports over. Wait for it to finish, then read it again.": "पोर्ट सौंपे जा रहे हैं। इसके पूरा होने तक रुकें, फिर इसे फिर से पढ़ें।",
     "No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.": "किसी मूव हुए ऐप का डोमेन नहीं है, इसलिए ServerOS के प्रॉक्सी के पास चलाने को कुछ नहीं है।",
     "Nobody to run it as.": "इसे चलाने के लिए कोई उपयोगकर्ता नहीं है।",
     "ServerOS’s proxy doesn’t have the ports, so there’s nothing to hand back.": "ServerOS के प्रॉक्सी के पास पोर्ट नहीं हैं, इसलिए वापस सौंपने को कुछ नहीं है।",

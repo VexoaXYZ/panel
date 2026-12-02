@@ -7540,6 +7540,8 @@
     "Hand the ports back to Dokploy?": "将端口交还给 Dokploy？",
     "It stopped partway. Hand the ports back, or hand them over again.": "它中途停止了。请交还端口，或重新移交。",
     "It’s handing the ports over already. Wait for it to finish.": "正在移交端口。请等待完成。",
+    "A database’s data is still copying. Wait for it to finish, then hand the ports over.": "仍有数据库的数据正在复制。请等待其完成，然后再移交端口。",
+    "It’s handing the ports over. Wait for it to finish, then read it again.": "正在移交端口。请等待其完成，然后重新读取。",
     "No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.": "没有已移动的应用有域名，因此 ServerOS 的代理没有可提供服务的内容。",
     "Nobody to run it as.": "没有可用来运行它的用户。",
     "ServerOS’s proxy doesn’t have the ports, so there’s nothing to hand back.": "ServerOS 的代理没有占用这些端口，因此无需交还。",

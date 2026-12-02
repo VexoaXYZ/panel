@@ -170,6 +170,9 @@ class ImportController extends Controller
         if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
             throw ValidationException::withMessages(['import' => __('The domains are switching. Wait for it to finish, then read it again.')]);
         }
+        if (in_array($import->handoff_state, DokployHandoff::BUSY, true)) {
+            throw ValidationException::withMessages(['import' => __('It’s handing the ports over. Wait for it to finish, then read it again.')]);
+        }
 
         if ($import->source === 'api') {
             $url = DokployApi::normalise($import->label) ?? throw ValidationException::withMessages(['import' => __('ServerOS can’t read that address again. Import it again from the Projects page.')]);

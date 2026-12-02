@@ -89,7 +89,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool}|null, handoff: array{state: string, note: string|null, at: string|null, stale: bool}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [

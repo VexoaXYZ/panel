@@ -369,6 +369,10 @@ final class DokployHandoff
         if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
             throw new RuntimeException(__('It’s switching the domains. Wait for it to finish.'));
         }
+        // Once the ports move, ServerOS's databases take the writes: a copy still running would overwrite them.
+        if (DokployData::copying($import)) {
+            throw new RuntimeException(__('A database’s data is still copying. Wait for it to finish, then hand the ports over.'));
+        }
         $traefik = DokploySwitch::traefik($machine);
         if ($traefik === null) {
             throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine, so there’s nothing to hand over.', ['machine' => $machine->name]));

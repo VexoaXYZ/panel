@@ -7581,6 +7581,8 @@
     "Hand the ports back to Dokploy?": "¿Devolver los puertos a Dokploy?",
     "It stopped partway. Hand the ports back, or hand them over again.": "Se detuvo a mitad de camino. Devuelve los puertos o traspásalos de nuevo.",
     "It’s handing the ports over already. Wait for it to finish.": "Ya está traspasando los puertos. Espera a que termine.",
+    "A database’s data is still copying. Wait for it to finish, then hand the ports over.": "Todavía se están copiando los datos de una base de datos. Espera a que termine y luego cede los puertos.",
+    "It’s handing the ports over. Wait for it to finish, then read it again.": "Se están cediendo los puertos. Espera a que termine y luego vuelve a leerla.",
     "No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.": "Ninguna app movida tiene un dominio, así que el proxy de ServerOS no tiene nada que servir.",
     "Nobody to run it as.": "No hay nadie en cuyo nombre ejecutarlo.",
     "ServerOS’s proxy doesn’t have the ports, so there’s nothing to hand back.": "El proxy de ServerOS no tiene los puertos, así que no hay nada que devolver.",
