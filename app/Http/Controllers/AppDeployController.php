@@ -163,7 +163,7 @@ class AppDeployController extends Controller
         $record = DaemonJob::query()->where('machine_id', $machine->id)->whereKey($job)->first();
         $schedules = array_map(fn (array $s) => AppSchedules::TRIGGER.$s['id'], AppSchedules::of($machine, $service));
         $ours = $record !== null && (
-            (in_array($record->kind, DaemonJob::LONG_KINDS, true) && $record->service === $service)
+            (in_array($record->kind, [...DaemonJob::LONG_KINDS, 'scale'], true) && $record->service === $service)
             || ($record->kind === 'service_exec' && in_array($record->trigger, $schedules, true))
         );
         abort_unless($ours, 404);
