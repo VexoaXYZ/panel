@@ -144,18 +144,26 @@ test('deploys keep a scaled app’s copies, and say nothing for one that isn’t
     $deploy();
     expect(sentScaleJobs('deploy')[1]['replicas'])->toBe(3);
 
-    // Auto: as many as run now, within its limits.
+    // Auto: none, so the daemon keeps as many as run when the deploy starts.
     autoscaleOn($machine, $workspace->owner, 2, 5);
     setReplicas($machine, 4);
     DaemonJob::query()->where('kind', 'deploy')->where('state', 'queued')->update(['state' => 'failed']);
     $deploy();
-    expect(sentScaleJobs('deploy')[2]['replicas'])->toBe(4);
+    expect(sentScaleJobs('deploy')[2])->not->toHaveKey('replicas');
+
+    // Turned off, or no longer safe to copy, while copies still run: they go.
+    $settings = $machine->fresh()->app_settings;
+    unset($settings['shop']['scaling']);
+    $machine->forceFill(['app_settings' => $settings])->save();
+    DaemonJob::query()->where('kind', 'deploy')->where('state', 'queued')->update(['state' => 'failed']);
+    $deploy();
+    expect(sentScaleJobs('deploy')[3]['replicas'])->toBe(1);
 
     // An older daemon is sent none.
     $machine->forceFill(['daemon_version' => '0.1.1-pre.53'])->save();
     DaemonJob::query()->where('kind', 'deploy')->where('state', 'queued')->update(['state' => 'failed']);
     $deploy();
-    expect(sentScaleJobs('deploy')[3])->not->toHaveKey('replicas');
+    expect(sentScaleJobs('deploy')[4])->not->toHaveKey('replicas');
 });
 
 test('apps that aren’t safe to copy are refused, and so is an older daemon', function (array $job, ?string $version, string $message) {
@@ -384,4 +392,54 @@ test('a scaled app’s copies are listed as the app, not as services of their ow
     expect(array_column($visible, 'name'))->toBe(['serveros-shop-aaaaaaaaaaaa'])
         ->and(AppReleases::find($machine->fresh(), 'shop')['name'])->toBe('serveros-shop-aaaaaaaaaaaa')
         ->and(AppScaling::containers($machine->fresh(), 'shop'))->toHaveCount(3);
+});
+
+test('a scale up that took a while isn’t followed by another for the same spike', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 8, target: 60);
+    runningCopies($machine, 4);
+    // Asked for two minutes ago, done now: the copies' health checks were slow.
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'succeeded',
+        'log' => [], 'result' => ['replicas' => 4], 'finished_at' => now(), 'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 4]],
+    ]);
+    AppScaling::record($machine, 'shop', 'up', 2, 4, 'spike', job: $job)->forceFill(['created_at' => now()->subMinutes(2)])->save();
+    // Before it was done, 2 copies at 120%; since, 4 at 30%.
+    $now = now()->getTimestamp();
+    for ($ts = $now - 120; $ts < $now; $ts += 15) {
+        foreach (['000000000001', '000000000002'] as $id) {
+            ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => "docker:{$id}", 'ts' => $ts, 'cpu' => 30.0]);
+        }
+    }
+    $this->travel(61)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    for ($ts = $now; $ts <= $now + 61; $ts += 15) {
+        foreach (['000000000001', '000000000002', '000000000003', '000000000004'] as $id) {
+            ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => "docker:{$id}", 'ts' => $ts, 'cpu' => 7.5]);
+        }
+    }
+
+    $decision = app(Autoscaler::class)->decide($machine->fresh(), 'shop');
+    expect($decision['action'])->toBe('hold')
+        ->and($decision['metrics']['cpu'])->toEqual(30);
+});
+
+test('after the machine says it hasn’t the memory, the autoscaler waits before asking again', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 6, target: 60);
+    setReplicas($machine, 2);
+    runningCopies($machine, 2, cpu: 30.0);
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'failed',
+        'log' => [], 'error' => ['phase' => 'memory', 'message' => 'none fit'], 'finished_at' => now()->subMinutes(2),
+        'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 4]],
+    ]);
+    AppScaling::record($machine, 'shop', 'up', 2, 4, 'spike', job: $job);
+
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
+    $this->travel(9)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    ServiceSample::query()->delete();
+    runningCopies($machine->fresh(), 2, cpu: 30.0);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['action'])->toBe('up');
 });
