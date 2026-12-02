@@ -927,9 +927,12 @@ final class DokployHandoff
      */
     private static function apiCommand(array $parts): string
     {
+        // A space after each comma, which keeps it JSON: the daemon masks what looks like a password in an address
+        // ("://host:…@"), and compact JSON reads as one from a server's URL to the next "@file".
         return implode(' && ', array_merge(...array_map(fn (string $label, string $path) => [
             "echo \"{$label}:\"",
-            "wget -q -T 10 -O - \"http://127.0.0.1:8080/api/{$path}?per_page=10000\"",
+            "wget -q -T 10 -O /tmp/serveros-traefik.json \"http://127.0.0.1:8080/api/{$path}?per_page=10000\"",
+            'sed "s/,/, /g" /tmp/serveros-traefik.json',
             'echo',
         ], array_keys($parts), $parts)));
     }

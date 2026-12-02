@@ -619,7 +619,7 @@ test('a request to Traefik that fails fails the check, so Traefik isn’t stoppe
     $dir = sys_get_temp_dir().'/routers-'.Str::random(8);
     mkdir("{$dir}/bin", 0777, true);
     // Traefik answers for HTTP and UDP routers, and the TCP request fails.
-    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\ncase \"\$*\" in *tcp*) echo 'wget: server returned error: HTTP/1.1 500' >&2; exit 1;; esac\necho '[]'\n");
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\ncase \"\$*\" in *tcp*) echo 'wget: server returned error: HTTP/1.1 500' >&2; exit 1;; esac\nwhile [ \$# -gt 0 ]; do [ \"\$1\" = -O ] && out=\"\$2\"; shift; done\necho '[]' > \"\$out\"\n");
     chmod("{$dir}/bin/wget", 0755);
     exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' sh -c '.escapeshellarg(DokployHandoff::routersCommand()).' 2>&1', $out, $code);
     exec('rm -rf '.escapeshellarg($dir));
@@ -888,4 +888,24 @@ test('an agent can’t retry a handoff’s one-off step either', function () {
     expect($retry['error'])->toBeTrue()
         ->and($retry['text'])->toContain('This step belongs to a Dokploy import’s handoff.')
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
+});
+
+test('Traefik’s answer reaches the panel whole, though its servers’ addresses look like they carry a password', function () {
+    // The daemon masks "://host:…@", and compact JSON from a server's URL to the next "@file" reads as one.
+    $dir = sys_get_temp_dir().'/answer-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    $services = '[{"loadBalancer":{"servers":[{"url":"http://dokploy:3000"}]},"name":"dokploy-service-app@file","provider":"file"}]';
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\ncase \"\$*\" in *services*) body='{$services}';; *) body='[]';; esac\nwhile [ \$# -gt 0 ]; do [ \"\$1\" = -O ] && out=\"\$2\"; shift; done\nprintf '%s' \"\$body\" > \"\$out\"\n");
+    chmod("{$dir}/bin/wget", 0755);
+    $command = str_replace('/tmp/serveros-traefik.json', "{$dir}/answer.json", DokployHandoff::routersCommand());
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' sh -c '.escapeshellarg($command).' 2>&1', $out, $code);
+    exec('rm -rf '.escapeshellarg($dir));
+
+    $answer = implode("\n", $out);
+    expect($code)->toBe(0);
+    // As the daemon's pattern would mask it: nothing between "://dokploy:" and "@file" without a space.
+    expect(preg_match('/[a-z][a-z0-9+.\-]*:\/\/[^:\/\s]+:[^@\s]+@/i', $answer))->toBe(0)
+        ->and(preg_match('/[a-z][a-z0-9+.\-]*:\/\/[^:\/\s]+:[^@\s]+@/i', $services))->toBe(1);
+    [, , $import] = dokployHandoffImport();
+    expect(app(DokployHandoff::class)->unknownDomains($import, $answer))->toBe([]);
 });
