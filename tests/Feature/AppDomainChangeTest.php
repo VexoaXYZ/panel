@@ -6,6 +6,7 @@ use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Deploys\ImageDeploy;
 use App\Support\Images\ImageReference;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -22,7 +23,7 @@ function imageDigest(): string
  * @param  list<string>  $domains
  * @return array{0: Workspace, 1: Machine, 2: string, 3: array<string, mixed>}
  */
-function imageApp(array $domains = ['acme.io']): array
+function imageApp(array $domains = ['acme.io'], string $image = 'ghcr.io/acme/web:1.4', array $env = []): array
 {
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
@@ -43,7 +44,7 @@ function imageApp(array $domains = ['acme.io']): array
     ])->save();
 
     $job = [
-        ...ImageDeploy::job(['service' => 'web', 'port' => 8080, 'health_path' => '/up'], ImageReference::parse('ghcr.io/acme/web:1.4'), imageDigest(), [
+        ...ImageDeploy::job(['service' => 'web', 'port' => 8080, 'health_path' => '/up'], ImageReference::parse($image), imageDigest(), $env + [
             'APP_URL' => 'https://acme.io',
             'API_URL' => 'https://api.acme.io',
             'SECRET' => 'keep-me',
@@ -93,7 +94,7 @@ test('an image app moves to a new domain with the same image, settings, files an
         ->and($job['volumes'])->toBe($before['volumes'])
         ->and($job['port'])->toBe(8080)
         ->and($job['health']['path'])->toBe('/up')
-        ->and($job['env'])->toBe(['APP_URL' => 'https://acme.dev', 'API_URL' => 'https://api.acme.dev', 'SECRET' => 'keep-me']);
+        ->and($job['env'])->toBe(['APP_URL' => 'https://acme.dev', 'API_URL' => 'https://api.acme.io', 'SECRET' => 'keep-me']);
 });
 
 test('other domains are added beside the main one, and its wildcard and settings stay', function () {
@@ -166,4 +167,83 @@ test('over MCP, get_app says an image app’s domain can change and set_app_doma
     expect($job['domains'])->toBe(['acme.io', 'www.acme.io'])
         ->and($job['files'])->toBe($before['files'])
         ->and($job['env'])->toBe($before['env']);
+});
+
+test('moving an image app never rewrites its image, even on a registry at the old domain', function (string $image) {
+    [$workspace, , $url, $before] = imageApp(['acme.io'], $image);
+    expect($before['files'][ImageDeploy::DOCKERFILE])->toContain('acme.io/web');
+
+    $this->actingAs($workspace->owner)
+        ->postJson($url.'/apps/web/domain', ['domain' => 'acme.dev', 'move_settings' => true])
+        ->assertAccepted();
+
+    $job = sentImageDeploy();
+    expect($job['files'])->toBe($before['files'])
+        ->and($job['env']['APP_URL'])->toBe('https://acme.dev');
+})->with(['registry on the domain' => 'acme.io/web:1.4', 'registry on a subdomain' => 'registry.acme.io/web:1.4']);
+
+test('only the main domain as a whole host moves in settings, and only those settings are listed', function () {
+    [$workspace, , $url] = imageApp(['acme.io', 'www.acme.io'], env: [
+        'WWW_URL' => 'https://www.acme.io',
+        'MAIL_FROM' => 'hi@acme.io',
+        'OTHER' => 'https://acme.io.example.com',
+    ]);
+
+    $this->actingAs($workspace->owner)->get($url.'/services/app:web')
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->where('app.mentions', ['MAIL_FROM', 'APP_URL']));
+
+    $this->actingAs($workspace->owner)
+        ->postJson($url.'/apps/web/domain', ['domain' => 'acme.dev', 'move_settings' => true])
+        ->assertAccepted();
+
+    expect(sentImageDeploy()['env'])->toBe([
+        'WWW_URL' => 'https://www.acme.io',
+        'MAIL_FROM' => 'hi@acme.dev',
+        'OTHER' => 'https://acme.io.example.com',
+        'APP_URL' => 'https://acme.dev',
+        'API_URL' => 'https://api.acme.io',
+        'SECRET' => 'keep-me',
+    ]);
+});
+
+test('after a rollback, a domain change sends the version rolled back to', function () {
+    [$workspace, $machine, $url, $before] = imageApp();
+    $newer = 'sha256:'.str_repeat('d1', 32);
+
+    $this->travel(1)->minutes();
+    DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'web',
+        'state' => 'succeeded', 'log' => [],
+        'command' => ['job' => [...$before, 'commit' => ImageDeploy::commitOf($newer), 'files' => [ImageDeploy::DOCKERFILE => 'FROM ghcr.io/acme/web:1.5@'.$newer."\n"]]],
+    ]);
+    $this->travel(1)->minutes();
+    DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'rollback', 'service' => 'web',
+        'state' => 'succeeded', 'log' => [], 'result' => ['commit' => $before['commit']],
+        'command' => ['type' => 'rollback', 'service' => 'web', 'release' => substr($before['commit'], 0, 12)],
+    ]);
+    $this->travelBack();
+
+    $this->actingAs($workspace->owner)
+        ->postJson($url.'/apps/web/domain', ['domain' => 'acme.dev'])
+        ->assertAccepted();
+
+    $job = sentImageDeploy();
+    expect($job['commit'])->toBe($before['commit'])
+        ->and($job['files'])->toBe($before['files']);
+});
+
+test('checking that the main and other domains are free reads the machine’s deploys once', function () {
+    [$workspace, , $url] = imageApp();
+    $others = array_map(fn (int $i) => "w{$i}.acme.io", range(1, 20));
+
+    DB::enableQueryLog();
+    $this->actingAs($workspace->owner)
+        ->postJson($url.'/apps/web/domain', ['domain' => 'acme.io', 'others' => $others])
+        ->assertAccepted();
+
+    $reads = collect(DB::getQueryLog())->filter(fn (array $query) => str_contains($query['query'], '"service" != ?'));
+    expect($reads)->toHaveCount(1)
+        ->and(sentImageDeploy()['domains'])->toBe(['acme.io', ...$others]);
 });

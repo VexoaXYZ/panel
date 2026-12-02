@@ -58,10 +58,7 @@ final class AppDomainChange
         }
 
         DeployRequest::assertWildcard($machine, $domain, $wildcard);
-        DeployRequest::assertDomainFree($machine, $domain, $service);
-        foreach ($others as $other) {
-            DeployRequest::assertDomainFree($machine, $other, $service, 'others');
-        }
+        DeployRequest::assertDomainsFree($machine, [$domain => 'domain', ...array_fill_keys($others, 'others')], $service);
 
         $source = null;
         if (self::needsSource($job)) {
@@ -75,9 +72,14 @@ final class AppDomainChange
         $moved = [];
         if ($moveSettings && $oldMain !== null && $oldMain !== $domain) {
             $moved = AppVersionController::mentions($last);
-            $swap = fn (string $value) => str_replace($oldMain, $domain, $value);
-            $job['env'] = array_map(fn ($value) => is_string($value) ? $swap($value) : $value, $job['env'] ?? []);
-            $job['files'] = array_map(fn ($value) => is_string($value) ? $swap($value) : $value, $job['files'] ?? []);
+            $pattern = DeployRequest::hostPattern($oldMain);
+            $swap = fn ($value) => is_string($value) ? (string) preg_replace($pattern, $domain, $value) : $value;
+            $job['env'] = array_map($swap, $job['env'] ?? []);
+            // An image app's only file is FROM <image>@<digest>: the image
+            // stays where it is, whatever host its registry is on.
+            if (! AppDeploys::isImage($job)) {
+                $job['files'] = array_map($swap, $job['files'] ?? []);
+            }
         }
 
         $job['domains'] = $domains;
@@ -86,6 +88,28 @@ final class AppDomainChange
         }
 
         return ['job' => $job, 'domains' => $domains, 'moved' => $moved];
+    }
+
+    /**
+     * The deploy a domain change sends again: the version that's live, so a
+     * rolled-back app stays on the version it was rolled back to. The
+     * newest app deploy when the live one isn't known.
+     */
+    public static function liveDeployOf(Machine $machine, string $service): ?DaemonJob
+    {
+        $live = AppReleases::live($machine)[$service] ?? null;
+        $deploys = DaemonJob::query()
+            ->where('machine_id', $machine->id)
+            ->where('kind', 'deploy')
+            ->where('service', $service)
+            ->where('state', 'succeeded')
+            ->latest()
+            ->get()
+            ->filter(fn (DaemonJob $job) => AppDeploys::isApp($job->command['job'] ?? null));
+
+        $isLive = fn (DaemonJob $job) => filled($live) && str_starts_with(strtolower((string) ($job->command['job']['commit'] ?? '')), strtolower($live));
+
+        return $deploys->first($isLive) ?? $deploys->first();
     }
 
     /**

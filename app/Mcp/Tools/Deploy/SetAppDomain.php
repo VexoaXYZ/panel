@@ -73,7 +73,7 @@ final class SetAppDomain extends Tool
             'domain' => ['required', 'string', 'max:253', 'regex:'.DeployRequest::DOMAIN_PATTERN],
         ], ['domain.regex' => 'Enter a domain like app.example.com.']);
 
-        $last = Deploys::lastCodeDeploy($machine, $app);
+        $last = AppDomainChange::liveDeployOf($machine, $app);
         if ($last === null) {
             throw new ToolError('This service wasn’t deployed from code or an image.');
         }

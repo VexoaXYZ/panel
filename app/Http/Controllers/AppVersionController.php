@@ -255,7 +255,7 @@ class AppVersionController extends Controller
             'move_settings' => ['sometimes', 'boolean'],
         ], ['domain.regex' => 'Enter a domain like app.example.com.']);
 
-        $last = self::lastDeployOf($machine, $service);
+        $last = AppDomainChange::liveDeployOf($machine, $service);
         abort_if($last === null, 404, 'This service wasn’t deployed from code or an image.');
         // Before the change is built: an upload is committed again in it.
         if (($reason = $queue->unavailable($machine, 'deploy')) !== null) {
@@ -283,17 +283,18 @@ class AppVersionController extends Controller
     /** @return list<string> */
     public static function mentions(DaemonJob $deploy): array
     {
-        $domains = DeployRequest::plainDomains($deploy->command['job']['domains'] ?? []);
-        if ($domains === []) {
+        // Only the main domain moves with "Also update settings".
+        $main = DeployRequest::plainDomains($deploy->command['job']['domains'] ?? [])[0] ?? null;
+        if ($main === null) {
             return [];
         }
-
-        $mentions = fn (array $values) => array_keys(array_filter($values, fn ($value) => is_string($value) && str_replace($domains, '', $value) !== $value));
+        $pattern = DeployRequest::hostPattern($main);
+        $mentions = fn (array $values) => array_keys(array_filter($values, fn ($value) => is_string($value) && preg_match($pattern, $value) === 1));
 
         $names = $mentions($deploy->command['job']['env'] ?? []);
         foreach ($mentions($deploy->command['job']['files'] ?? []) as $file) {
             foreach (preg_split('/\R/', (string) $deploy->command['job']['files'][$file]) ?: [] as $line) {
-                if (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)=/', $line, $m) && str_replace($domains, '', $line) !== $line) {
+                if (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)=/', $line, $m) && preg_match($pattern, $line) === 1) {
                     $names[] = $m[1];
                 }
             }
