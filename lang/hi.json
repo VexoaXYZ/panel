@@ -7397,7 +7397,6 @@
     "ServerOS asks Dokploy for each project and service. This page updates when it’s done.": "ServerOS Dokploy से हर प्रोजेक्ट और सर्विस माँगता है। काम पूरा होने पर यह पेज अपडेट होगा।",
     "ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.": "ServerOS उस पते पर Dokploy तक नहीं पहुँच सका। देखें कि पता सही है और यह पैनल वहाँ पहुँच सकता है।",
     "ServerOS couldn’t read it": "ServerOS इसे पढ़ नहीं सका",
-    "ServerOS forgets what it read from Dokploy, along with the API key. Dokploy and your apps stay as they are.": "ServerOS ने Dokploy से जो पढ़ा था, उसे API key के साथ भूल जाएगा। Dokploy और आपके ऐप जैसे हैं वैसे रहेंगे।",
     "ServerOS reads :max services at most, so :count more aren’t shown here.": "ServerOS ज़्यादा से ज़्यादा :max सर्विस पढ़ता है, इसलिए :count और यहाँ नहीं दिख रहीं।",
     "ServerOS reads your Dokploy projects and shows what each one becomes here. Nothing moves and nothing on your machines changes yet.": "ServerOS आपके Dokploy प्रोजेक्ट पढ़कर दिखाता है कि यहाँ हर एक क्या बनेगा। अभी कुछ नहीं हिलता और आपकी मशीनों पर कुछ नहीं बदलता।",
     "ServerOS’s GitHub app sees only chosen repositories of :owner. Check :repo is one of them.": "ServerOS की GitHub ऐप :owner की सिर्फ़ चुनी हुई repositories देखती है। देखें कि :repo उनमें है।",
@@ -7419,5 +7418,6 @@
     "An import is still being read. Wait for it to finish, then start another.": "एक इम्पोर्ट अभी पढ़ा जा रहा है। इसके पूरा होने तक रुकें, फिर दूसरा शुरू करें।",
     "Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.": ":procedure के लिए Dokploy का जवाब ServerOS जितना पढ़ता है उससे बड़ा था। इसके बजाय Dokploy से प्रोजेक्ट एक्सपोर्ट करें और फ़ाइल इम्पोर्ट करें।",
     "That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.": "यह ServerOS एक इम्पोर्ट में जितना रखता है उससे ज़्यादा है। इसके बजाय Dokploy से एक प्रोजेक्ट एक्सपोर्ट करें और फ़ाइल इम्पोर्ट करें।",
-    "That export opens up to more than ServerOS reads. Export one project at a time.": "वह एक्सपोर्ट खुलने पर ServerOS जितना पढ़ता है उससे बड़ा हो जाता है। एक बार में एक प्रोजेक्ट एक्सपोर्ट करें।"
+    "That export opens up to more than ServerOS reads. Export one project at a time.": "वह एक्सपोर्ट खुलने पर ServerOS जितना पढ़ता है उससे बड़ा हो जाता है। एक बार में एक प्रोजेक्ट एक्सपोर्ट करें।",
+    "ServerOS forgets what it read from Dokploy. Dokploy and your apps stay as they are.": "ServerOS, Dokploy से पढ़ी गई जानकारी भूल जाता है। Dokploy और आपके ऐप जैसे हैं वैसे ही रहते हैं।"
 }
