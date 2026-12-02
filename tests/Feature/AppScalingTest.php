@@ -14,6 +14,7 @@ use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
@@ -519,4 +520,23 @@ test('a held deploy, and a deploy tried again, carry the copies the app should r
     $machine->forceFill(['app_settings' => $settings])->save();
     app(DaemonJobQueue::class)->release($held->fresh());
     expect(sentScaleJobs('deploy')[1]['replicas'])->toBe(2);
+});
+
+test('one app’s failure is reported and the autoscaler carries on with the next', function () {
+    Exceptions::fake();
+    [$workspace, $first] = scaledApp();
+    autoscaleOn($first, $workspace->owner, min: 2, max: 4);
+    [$other, $second] = scaledApp();
+    autoscaleOn($second, $other->owner, min: 2, max: 4);
+    DaemonJob::creating(function (DaemonJob $job) use ($first) {
+        if ($job->machine_id === $first->id) {
+            throw new LogicException('boom');
+        }
+    });
+
+    $done = app(Autoscaler::class)->run();
+
+    Exceptions::assertReported(LogicException::class);
+    expect($done['up'])->toBe(1)
+        ->and(DaemonJob::query()->where('kind', 'scale')->where('machine_id', $second->id)->sole()->command['job']['replicas'])->toBe(2);
 });
