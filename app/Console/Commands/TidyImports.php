@@ -29,10 +29,11 @@ class TidyImports extends Command
         }
         $settled = $this->settleStuck();
         // What an import read includes every app's secrets: it isn't kept longer than it takes to move. One a service has
-        // moved from stays, as what ties the moved apps to where they came from, but what it read goes after a month.
+        // moved from, or is still moving from, stays, as what ties the moved apps to where they came from, but what it read
+        // goes after a month.
         // Both from when it was last read: reading it again starts them again.
         $deleted = Import::query()->where(fn ($q) => $this->readBefore($q, Imports::KEEP_DAYS))
-            ->whereDoesntHave('items', fn ($q) => $q->whereNotNull('service')->where('state', ImportItem::DONE))
+            ->whereDoesntHave('items', fn ($q) => $q->whereNotNull('service')->whereIn('state', [ImportItem::DEPLOYING, ImportItem::DONE]))
             ->delete();
         Import::query()->where(fn ($q) => $this->readBefore($q, Imports::KEEP_MOVED_DAYS))->whereNotNull('snapshot')
             ->update(['snapshot' => null, 'updated_at' => now()]);

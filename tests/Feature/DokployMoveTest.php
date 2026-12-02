@@ -483,6 +483,19 @@ test('an import whose every service failed isn’t kept, and a moved one forgets
         ->and($moved->fresh())->not->toBeNull()->snapshot->toBeNull();
 });
 
+test('an import a week old whose services are all still moving is kept', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    Import::query()->whereKey($import->id)->update(['created_at' => now()->subDays(8)]);
+    expect(collect(Imports::moves($import))->pluck('state')->unique()->all())->toBe([ImportItem::DEPLOYING]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect($import->fresh())->not->toBeNull()
+        ->and(collect(Imports::moves($import))->pluck('state')->unique()->all())->toBe([ImportItem::DEPLOYING]);
+});
+
 test('once what it read is cleared, moving asks for it to be read again rather than starting', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);
