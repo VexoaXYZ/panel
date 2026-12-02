@@ -7332,5 +7332,5 @@
     "When the server backs up ServerOS, and how many it keeps.": "服务器何时备份 ServerOS，以及保留多少个备份。",
     "Backup schedule saved.": "备份计划已保存。",
     "Enter a time like 03:17.": "请输入类似 03:17 的时间。",
-    "changed the backup schedule of": "更改了备份计划："
+    "changed the backup schedule of": "更改了备份计划，对象为"
 }
