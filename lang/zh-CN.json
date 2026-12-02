@@ -7513,6 +7513,7 @@
     "A database’s data is still copying. Wait for it to finish, then switch.": "仍有数据库的数据正在复制。请等待其完成，再进行切换。",
     "Couldn’t switch the domains.": "无法切换域名。",
     "The domains are switching. Wait for it to finish, then copy.": "域名正在切换。请等待其完成，再进行复制。",
+    "The domains are switching. Wait for it to finish, then read it again.": "域名正在切换。请等待其完成，然后重新读取。",
     "It stopped partway. Switch back, or switch the domains again.": "它中途停止了。请切换回去，或重新切换域名。",
     "Dokploy’s :name isn’t running on :machine, so there’s nothing to copy from.": "Dokploy 的 :name 没有在 :machine 上运行，因此没有可复制的来源。",
     "Move the services first, then copy their data.": "请先移动服务，再复制其数据。",

@@ -7554,6 +7554,7 @@
     "A database’s data is still copying. Wait for it to finish, then switch.": "एक डेटाबेस का डेटा अभी कॉपी हो रहा है। इसके पूरा होने तक रुकें, फिर स्विच करें।",
     "Couldn’t switch the domains.": "डोमेन स्विच नहीं हो सके।",
     "The domains are switching. Wait for it to finish, then copy.": "डोमेन स्विच हो रहे हैं। इसके पूरा होने तक रुकें, फिर कॉपी करें।",
+    "The domains are switching. Wait for it to finish, then read it again.": "डोमेन बदले जा रहे हैं। इसके पूरा होने तक रुकें, फिर इसे फिर से पढ़ें।",
     "It stopped partway. Switch back, or switch the domains again.": "यह बीच में रुक गया। वापस स्विच करें, या डोमेन फिर से स्विच करें।",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine अब इस वर्कस्पेस में नहीं है। इसे ले जाने के लिए कोई दूसरी मशीन चुनें।",
     "ServerOS couldn’t make the project :name: :why": "ServerOS प्रोजेक्ट :name नहीं बना सका: :why",

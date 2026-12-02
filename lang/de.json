@@ -7554,6 +7554,7 @@
     "A database’s data is still copying. Wait for it to finish, then switch.": "Die Daten einer Datenbank werden noch kopiert. Warte, bis es fertig ist, und stelle dann um.",
     "Couldn’t switch the domains.": "Die Domains konnten nicht umgestellt werden.",
     "The domains are switching. Wait for it to finish, then copy.": "Die Domains werden umgestellt. Warte, bis es fertig ist, und kopiere dann.",
+    "The domains are switching. Wait for it to finish, then read it again.": "Die Domains werden gerade umgestellt. Warte, bis es fertig ist, und lies es dann erneut.",
     "It stopped partway. Switch back, or switch the domains again.": "Es ist auf halbem Weg stehen geblieben. Stelle zurück oder stelle die Domains erneut um.",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine ist nicht mehr in diesem Workspace. Wähle eine andere Maschine, auf die es verschoben werden soll.",
     "ServerOS couldn’t make the project :name: :why": "ServerOS konnte das Projekt :name nicht anlegen: :why",

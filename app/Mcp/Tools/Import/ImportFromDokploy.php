@@ -10,6 +10,7 @@ use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Models\Import;
 use App\Support\Imports\Dokploy\DokployApi;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 
 final class ImportFromDokploy extends Tool
@@ -97,6 +98,9 @@ final class ImportFromDokploy extends Tool
         }
         if ($import->source !== 'api') {
             throw new ToolError('That import was read from an export file, so it reads again from a new export, on the import page.');
+        }
+        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
+            throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
         }
         if ($import->status === Import::READING || Imports::reading($context->workspace)) {
             throw new ToolError('An import is still being read. Wait for it to finish (get_import), then read it again.');

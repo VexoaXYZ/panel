@@ -7554,6 +7554,7 @@
     "A database’s data is still copying. Wait for it to finish, then switch.": "Los datos de una base de datos todavía se están copiando. Espera a que termine y luego cambia.",
     "Couldn’t switch the domains.": "No se pudieron cambiar los dominios.",
     "The domains are switching. Wait for it to finish, then copy.": "Los dominios se están cambiando. Espera a que termine y luego copia.",
+    "The domains are switching. Wait for it to finish, then read it again.": "Los dominios se están cambiando. Espera a que termine y luego vuelve a leerla.",
     "It stopped partway. Switch back, or switch the domains again.": "Se detuvo a mitad de camino. Vuelve a Dokploy o cambia los dominios de nuevo.",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine ya no está en este espacio de trabajo. Elige otra máquina a la que moverlo.",
     "ServerOS couldn’t make the project :name: :why": "ServerOS no pudo crear el proyecto :name: :why",
