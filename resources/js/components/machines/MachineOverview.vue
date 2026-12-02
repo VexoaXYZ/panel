@@ -309,7 +309,7 @@ const volumes = computed(() => {
                 ? -1
                 : b.mount === '/'
                   ? 1
-                  : a.mount.localeCompare(b.mount),
+                  : b.total - a.total || a.mount.localeCompare(b.mount),
         )
         .slice(0, 3)
         .map((disk) => {

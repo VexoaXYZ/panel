@@ -622,6 +622,9 @@ class DaemonGatewayController extends Controller
             if (! is_array($disk) || ! is_string($disk['mount'] ?? null) || ! is_numeric($disk['used_bytes'] ?? null) || ! is_numeric($disk['free_bytes'] ?? null)) {
                 continue;
             }
+            if ((float) $disk['used_bytes'] + (float) $disk['free_bytes'] >= MachineDisks::ABSURD) {
+                continue;
+            }
             $mount = substr($disk['mount'], 0, 200);
             $used = max(0, (int) $disk['used_bytes']);
             $disks[$mount] = ['mount' => $mount, 'used' => $used, 'total' => $used + max(0, (int) $disk['free_bytes'])];
