@@ -235,14 +235,15 @@ final class AppScaling
         $per = self::perCopyMb($machine, $app, $keys);
         $here = self::running($machine, $app);
         $nodes = [];
-        $room = ['here' => ($f = self::fits($machine, $app, $keys)) === null ? PHP_INT_MAX : $f];
+        // Memory not reported counts as none.
+        $room = ['here' => self::fits($machine, $app, $keys) ?? 0];
         $usable = AppNodes::candidates($machine, $app)->keyBy('id');
         foreach (AppNodes::rows($machine, $app) as $row) {
             $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
         }
         foreach ($setting['nodes'] as $id) {
             $node = $usable->get($id);
-            if ($node === null || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node)) {
+            if ($node === null || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node) || AppNodes::clashes($node, $app)) {
                 continue;
             }
             $nodes[$id] ??= 0;
@@ -475,10 +476,16 @@ final class AppScaling
             if (AppNodes::project($machine, $app) === null) {
                 $fail("Copies on other machines share a project’s private network. Add {$app} to a project first.", 'nodes');
             }
+            if (! DaemonJobQueue::canRunElsewhere($machine)) {
+                $fail("{$machine->name}’s daemon is too old to share {$app}’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.", 'nodes');
+            }
             foreach ($nodes as $id) {
                 $node = $usable->get($id);
                 if ($node === null) {
                     $fail('Pick machines of the app’s project whose private network is up.', 'nodes');
+                }
+                if (AppNodes::clashes($node, $app)) {
+                    $fail("{$node->name} runs an app of its own called {$app}, which copies would replace.", 'nodes');
                 }
                 if (! DaemonJobQueue::canRunElsewhere($node)) {
                     $fail("{$node->name}’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.", 'nodes');
@@ -497,7 +504,8 @@ final class AppScaling
         if (self::changing($machine, $app)) {
             $fail("{$app} is already being scaled. Try again once that’s finished.");
         }
-        $moved = $nodes !== self::setting($machine, $app)['nodes'];
+        $sorted = fn (array $ids) => collect($ids)->sort()->values()->all();
+        $moved = $sorted($nodes) !== $sorted(self::setting($machine, $app)['nodes']);
         if ($want !== $running || $moved) {
             if (($busy = AppDeploys::busy($machine, $app)) !== null) {
                 $fail("{$app} is ".($busy->kind === 'rollback' ? 'rolling back' : 'deploying').'. Change its copies once that’s finished.');
@@ -593,15 +601,15 @@ final class AppScaling
             'here' => self::running($machine, $app),
             'inProject' => AppNodes::project($machine, $app) !== null,
             // Machines copies can run on, and what runs on each.
-            'nodes' => $candidates->map(function (Machine $node) use ($rows) {
+            'nodes' => $candidates->map(function (Machine $node) use ($rows, $app) {
                 /** @var AppRemote|null $row */
                 $row = $rows->get($node->id);
 
                 return [
                     'id' => $node->id,
                     'name' => $node->name,
-                    'usable' => DaemonJobQueue::canRunElsewhere($node),
-                    'copies' => $row === null ? 0 : (int) $row->replicas,
+                    'usable' => DaemonJobQueue::canRunElsewhere($node) && ! AppNodes::clashes($node, $app),
+                    'copies' => $row === null || in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas,
                     'state' => $row?->state,
                     'error' => $row?->error,
                 ];
@@ -609,7 +617,7 @@ final class AppScaling
                 'id' => $row->node_machine_id,
                 'name' => $row->node->name,
                 'usable' => false,
-                'copies' => (int) $row->replicas,
+                'copies' => in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas,
                 'state' => $row->state,
                 'error' => $row->error,
             ]))->values()->all(),

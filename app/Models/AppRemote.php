@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $service
  * @property int $node_machine_id
  * @property string|null $commit
+ * @property string|null $release_id the entry's deploy or rollback job the copies are of
  * @property int $replicas copies running there, as it last said
  * @property int $target copies the step under way is for
  * @property list<int>|null $ports what the app's proxy sends to

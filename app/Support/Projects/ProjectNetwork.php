@@ -64,6 +64,9 @@ class ProjectNetwork
         }
 
         if ($job->state !== 'succeeded') {
+            if ($job->user !== null) {
+                app(AppNodes::class)->networkFinished($job, $job->user);
+            }
             $member->forceFill([
                 'state' => 'failed',
                 'error' => mb_substr((string) ($job->error['message'] ?? 'The machine couldn’t set up the private network.'), 0, 500),
@@ -92,7 +95,7 @@ class ProjectNetwork
         }
 
         $this->links->retry($project, $user);
-        app(AppNodes::class)->networkUp($project, $job->machine_id, $user);
+        app(AppNodes::class)->networkFinished($job, $user);
     }
 
     /**
@@ -112,16 +115,22 @@ class ProjectNetwork
         return Machine::query()->whereIn('id', $ids->unique())->where('workspace_id', $project->workspace_id)->pluck('id');
     }
 
-    /** Brings the network on one machine of the project up again, with what it offers now. */
-    public function refresh(Project $project, Machine $machine, User $user): void
+    /**
+     * Brings the network on one machine of the project up again, with what
+     * it offers now. Null when no job could be sent.
+     */
+    public function refresh(Project $project, Machine $machine, User $user): ?DaemonJob
     {
         $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
         if ($member === null) {
             $this->sync($project, $user);
-
-            return;
+            $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
+            if ($member === null) {
+                return null;
+            }
         }
-        $this->send($member, $user);
+
+        return $this->send($member, $user);
     }
 
     /** @return array<string, mixed> */
@@ -211,22 +220,24 @@ class ProjectNetwork
         return $member;
     }
 
-    private function send(ProjectMachine $member, User $user): void
+    private function send(ProjectMachine $member, User $user): ?DaemonJob
     {
         $machine = $member->machine;
         if ($machine->workspace_id !== $member->project->workspace_id) {
-            return;
+            return null;
         }
         if ($this->queue->unavailable($machine) !== null) {
             $member->forceFill(['state' => $member->public_key === null ? 'offline' : $member->state])->save();
 
-            return;
+            return null;
         }
 
         try {
-            $this->queue->queue($machine, $user, 'network', $this->spec($member), null, 300);
+            return $this->queue->queue($machine, $user, 'network', $this->spec($member), null, 300);
         } catch (RuntimeException $e) {
             $member->forceFill(['state' => 'failed', 'error' => mb_substr($e->getMessage(), 0, 500)])->save();
+
+            return null;
         }
     }
 

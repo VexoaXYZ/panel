@@ -20,6 +20,8 @@ return new class extends Migration
             $table->string('service', 255);
             $table->foreignId('node_machine_id')->constrained('machines')->cascadeOnDelete();
             $table->string('commit', 64)->nullable();
+            // The app's own release (its deploy or rollback job) the copies are of.
+            $table->uuid('release_id')->nullable();
             $table->unsignedSmallInteger('replicas')->default(0);
             $table->unsignedSmallInteger('target')->default(0);
             // What the app's own proxy sends to now, what a step has just

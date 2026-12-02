@@ -33,7 +33,7 @@ use RuntimeException;
  *   proxy over to them, then retire the old one there.
  *
  * Each row's `state` is the step it's on and `job_id` the job it waits for;
- * jobFinished() and networkUp() move it on. A machine that stops reporting
+ * jobFinished() and networkFinished() move it on. A machine that stops reporting
  * is taken out of the proxy (checkNodes()).
  */
 final class AppNodes
@@ -130,29 +130,39 @@ final class AppNodes
         if ($row->exists && $row->busy()) {
             throw new RuntimeException("{$app}’s copies on {$node->name} are still changing.");
         }
-        $row->target = $target;
-
         if ($target === $have) {
             return null;
         }
         if ($target > $have) {
-            $commit = $this->liveCommit($entry, $app);
-            $job = $have > 0 && $row->commit === $commit
-                ? $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app)
-                : $this->deploy($entry, $app, $node, $target, $commit, false, $user);
-            $row->forceFill(['state' => 'starting', 'job_id' => $job->id, 'error' => null])->save();
+            $live = self::liveRelease($entry, $app) ?? throw new RuntimeException("{$app} has no deploy to copy.");
+            if ($have > 0 && $row->release_id === $live['id']) {
+                $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
+                $state = 'starting';
+            } else {
+                // A different version there: the new one starts beside it,
+                // and the old one goes once the entry has moved over.
+                $job = $this->deploy($live, $app, $node, $target, $have > 0, $user);
+                $state = $have > 0 ? 'rolling' : 'starting';
+            }
+            $row->forceFill(['state' => $state, 'target' => $target, 'job_id' => $job->id, 'release_id' => $live['id'], 'error' => null])->save();
 
             return $job;
         }
 
         // Fewer: the entry stops sending to them first.
+        $before = ['state' => $row->state, 'target' => $row->target, 'ports' => $row->ports];
         $row->forceFill([
             'state' => $target === 0 ? 'removing' : 'draining',
+            'target' => $target,
             'ports' => array_slice($row->serving(), 0, $target),
             'error' => null,
         ])->save();
-
-        return $this->pushUpstreams($entry, $app, $user, waiting: [$row->id]);
+        try {
+            return $this->pushUpstreams($entry, $app, $user, waiting: [$row->id]);
+        } catch (RuntimeException $e) {
+            $row->forceFill($before)->save();
+            throw $e;
+        }
     }
 
     /**
@@ -179,22 +189,32 @@ final class AppNodes
     }
 
     /**
-     * After the entry deploys a new version or rolls back: the copies
-     * elsewhere follow, one machine at a time each, without a gap.
+     * After the entry deploys or rolls back (a new version, or new
+     * settings): the copies elsewhere follow, each machine without a gap.
+     * Copies busy with a step follow once it's done.
      */
     public function roll(Machine $entry, string $app, User $user): void
     {
-        $commit = $this->liveCommit($entry, $app);
         foreach (self::rows($entry, $app) as $row) {
-            if ($row->state !== 'serving' || $row->replicas < 1 || $row->commit === $commit) {
-                continue;
-            }
-            try {
-                $job = $this->deploy($entry, $app, $row->node, (int) $row->replicas, $commit, true, $user);
-                $row->forceFill(['state' => 'rolling', 'job_id' => $job->id, 'target' => $row->replicas, 'error' => null])->save();
-            } catch (RuntimeException $e) {
-                $this->fail($row, $e->getMessage(), $user);
-            }
+            $this->follow($row, $user);
+        }
+    }
+
+    /** Starts moving a machine's copies to the entry's live release, when they're on another. */
+    private function follow(AppRemote $row, User $user): void
+    {
+        if ($row->state !== 'serving' || $row->replicas < 1) {
+            return;
+        }
+        $live = self::liveRelease($row->machine, $row->service);
+        if ($live === null || $row->release_id === $live['id']) {
+            return;
+        }
+        try {
+            $job = $this->deploy($live, $row->service, $row->node, (int) $row->replicas, true, $user);
+            $row->forceFill(['state' => 'rolling', 'job_id' => $job->id, 'target' => $row->replicas, 'release_id' => $live['id'], 'error' => null])->save();
+        } catch (RuntimeException $e) {
+            $this->fail($row, $e->getMessage(), $user);
         }
     }
 
@@ -217,7 +237,11 @@ final class AppNodes
 
                 continue;
             }
-            $this->advance($row, $job, $user);
+            try {
+                $this->advance($row, $job, $user);
+            } catch (RuntimeException $e) {
+                $this->fail($row, $e->getMessage(), $user);
+            }
         }
     }
 
@@ -237,7 +261,12 @@ final class AppNodes
                     'commit' => is_string($result['commit'] ?? null) ? $result['commit'] : $row->commit,
                     'job_id' => null,
                 ])->save();
-                $this->offer($project, $row->node, $user);
+                // Sent requests only once the network job offering exactly these is done.
+                $offered = $this->offer($project, $row->node, $user);
+                if ($offered === null) {
+                    throw new RuntimeException("{$row->node->name}’s private network couldn’t be brought up to offer them.");
+                }
+                $row->forceFill(['job_id' => $offered->id])->save();
                 break;
 
             case 'swapping':
@@ -249,6 +278,7 @@ final class AppNodes
             case 'retiring':
                 $row->forceFill(['state' => 'serving', 'old_ports' => null, 'job_id' => null])->save();
                 $this->offer($project, $row->node, $user);
+                $this->follow($row, $user);
                 break;
 
             case 'draining':
@@ -263,6 +293,7 @@ final class AppNodes
             case 'shrinking':
                 $row->forceFill(['state' => 'serving', 'ports' => $ports, 'replicas' => count($ports), 'job_id' => null])->save();
                 $this->offer($project, $row->node, $user);
+                $this->follow($row, $user);
                 break;
 
             case 'stopping':
@@ -274,72 +305,113 @@ final class AppNodes
     }
 
     /**
-     * The network on `node` was brought up with the ports offered: copies
-     * waiting to be offered are sent requests now.
+     * A network job finished on a machine: copies it was offering are sent
+     * requests now, or, if it failed, stop waiting for it.
      */
-    public function networkUp(Project $project, int $nodeId, User $user): void
+    public function networkFinished(DaemonJob $network, User $user): void
     {
         $entries = [];
-        foreach (AppRemote::query()->where('node_machine_id', $nodeId)->whereIn('state', ['exposing', 'roll_exposing'])->with('machine')->get() as $row) {
-            if (self::project($row->machine, $row->service)?->id !== $project->id) {
+        foreach (AppRemote::query()->where('job_id', $network->id)->whereIn('state', ['exposing', 'roll_exposing'])->with(['machine', 'node'])->get() as $row) {
+            if ($network->state !== 'succeeded') {
+                $this->fail($row, (string) ($network->error['message'] ?? 'The machine couldn’t bring its private network up.'), $user);
+
                 continue;
             }
             $pending = array_map('intval', $row->pending_ports ?? []);
+            $key = $row->machine_id.'|'.$row->service;
+            $entries[$key] ??= [$row->machine, $row->service, [], []];
             if ($row->state === 'exposing') {
-                $row->forceFill(['state' => 'serving', 'ports' => $pending, 'pending_ports' => null])->save();
-                $entries[$row->machine_id.'|'.$row->service] = [$row->machine, $row->service, []];
+                $row->forceFill(['state' => 'serving', 'ports' => $pending, 'pending_ports' => null, 'job_id' => null])->save();
+                $entries[$key][3][] = $row->id;
             } else {
                 $row->forceFill(['state' => 'swapping', 'old_ports' => $row->serving(), 'ports' => $pending, 'pending_ports' => null])->save();
-                $key = $row->machine_id.'|'.$row->service;
-                $entries[$key] = [$row->machine, $row->service, [...($entries[$key][2] ?? []), $row->id]];
+                $entries[$key][2][] = $row->id;
             }
         }
-        foreach ($entries as [$entry, $app, $waiting]) {
+        foreach ($entries as [$entry, $app, $waiting, $serving]) {
             try {
                 $this->pushUpstreams($entry, $app, $user, $waiting);
             } catch (RuntimeException $e) {
-                foreach (AppRemote::query()->whereIn('id', $waiting)->get() as $row) {
+                foreach (AppRemote::query()->whereIn('id', [...$waiting, ...$serving])->with(['machine', 'node'])->get() as $row) {
                     $this->fail($row, $e->getMessage(), $user);
                 }
+
+                continue;
+            }
+            foreach (AppRemote::query()->whereIn('id', $serving)->with(['machine', 'node'])->get() as $row) {
+                $this->follow($row, $user);
             }
         }
     }
 
     /**
-     * Machines that stopped reporting: their copies stop being sent
-     * requests. They come back through the autoscaler, or a change by hand.
+     * Copies on machines that stopped reporting stop being sent requests,
+     * and a step that never heard back from its job stops waiting. They
+     * come back through the autoscaler, or a change by hand.
      */
     public function checkNodes(): int
     {
-        $lost = 0;
+        $changed = 0;
         foreach (AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace', 'node'])->get() as $row) {
             $node = $row->node;
+            $user = $row->machine->workspace?->owner;
             $quiet = $node->last_seen_at === null || $node->last_seen_at->lt(now()->subSeconds(self::LOST_AFTER));
-            if (! $quiet) {
+            if ($quiet) {
+                $why = "{$node->name} stopped reporting, so its copies were taken out of the proxy.";
+                if (in_array($row->state, ['removing', 'stopping'], true)) {
+                    // On its way out anyway.
+                    $row->delete();
+                } else {
+                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'error' => $why])->save();
+                    AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service), $why);
+                }
+                if ($user !== null) {
+                    try {
+                        $this->pushUpstreams($row->machine, $row->service, $user);
+                    } catch (RuntimeException $e) {
+                        report($e);
+                    }
+                }
+                $changed++;
+
                 continue;
             }
-            $user = $row->machine->workspace?->owner;
-            $row->forceFill(['state' => 'lost', 'ports' => [], 'job_id' => null, 'error' => "{$node->name} stopped reporting, so its copies were taken out of the proxy."])->save();
-            AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service),
-                "{$node->name} stopped reporting, so its copies were taken out of the proxy.");
-            if ($user !== null) {
-                try {
-                    $this->pushUpstreams($row->machine, $row->service, $user);
-                } catch (RuntimeException $e) {
-                    report($e);
+            // A step whose job is over without a word, or went quiet.
+            if ($row->busy() && $user !== null) {
+                $job = $row->job_id === null ? null : DaemonJob::query()->find($row->job_id);
+                $stuck = $job === null
+                    ? $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(10))
+                    : (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2))) || $job->isStale();
+                if ($stuck) {
+                    $this->fail($row, 'The machine never said how the change went.', $user);
+                    $changed++;
                 }
             }
-            $lost++;
         }
 
-        return $lost;
+        return $changed;
     }
 
-    /** A step failed: its copies stop being sent requests, and the log says why. */
+    /**
+     * The app is gone or stopped on its own machine: its copies elsewhere
+     * stop too, and the machines stop offering them.
+     */
+    public function forget(Machine $entry, string $app, User $user): void
+    {
+        $project = self::project($entry, $app);
+        foreach (self::rows($entry, $app) as $row) {
+            $this->stopThere($row, $user);
+            $node = $row->node;
+            $row->delete();
+            $this->offer($project, $node, $user);
+        }
+    }
+
+    /** A step failed: its copies stop being sent requests and stop, and the log says why. */
     private function fail(AppRemote $row, string $why, User $user): void
     {
         $wasServed = $row->serving() !== [];
-        $row->forceFill(['state' => 'failed', 'ports' => [], 'job_id' => null, 'error' => mb_substr($why, 0, 500)])->save();
+        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'error' => mb_substr($why, 0, 500)])->save();
         AppScaling::record($row->machine, $row->service, 'refused', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service),
             "Copies on {$row->node->name}: {$why}");
         if ($wasServed) {
@@ -349,26 +421,84 @@ final class AppNodes
                 report($e);
             }
         }
+        $this->stopThere($row, $user);
+        $this->offer(self::project($row->machine, $row->service), $row->node, $user);
     }
 
-    /** Brings the project network on `node` up again, with the ports it offers now. */
-    private function offer(?Project $project, Machine $node, User $user): void
+    /** Stops whatever of the app runs on the row's machine, if it can be asked. */
+    private function stopThere(AppRemote $row, User $user): void
     {
-        if ($project !== null) {
-            $this->network->refresh($project, $node, $user);
+        try {
+            $this->send($row->node, $user, 'scale', ['type' => 'scale', 'service' => $row->service, 'replicas' => 0, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $row->service);
+        } catch (RuntimeException) {
+            // Offline: nothing sends it requests, and the next change there replaces it.
         }
     }
 
+    /** Brings the project network on `node` up again, with the ports it offers now. */
+    private function offer(?Project $project, Machine $node, User $user): ?DaemonJob
+    {
+        return $project === null ? null : $this->network->refresh($project, $node, $user);
+    }
+
     /**
-     * The app's live spec, as a release of copies for another machine's
+     * The release that's live on the app's own machine: the deploy (or the
+     * deploy a rollback went back to) its copies elsewhere are made from,
+     * keyed by that job, so new settings at the same commit count too.
+     *
+     * @return array{id: string, commit: string, spec: array<string, mixed>}|null
+     */
+    public static function liveRelease(Machine $entry, string $app): ?array
+    {
+        $last = DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->whereIn('kind', ['deploy', 'rollback'])
+            ->where('state', 'succeeded')->orderByDesc('finished_at')->orderByDesc('created_at')->limit(20)->get()
+            ->first(fn (DaemonJob $job) => $job->kind === 'rollback' || AppDeploys::isApp($job->command['job'] ?? null));
+        if ($last === null) {
+            return null;
+        }
+        $deploy = $last;
+        if ($last->kind === 'rollback') {
+            $commit = strtolower((string) ($last->result['commit'] ?? ''));
+            $deploy = $commit === '' ? null : DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'deploy')
+                ->where('state', 'succeeded')->latest()->limit(50)->get()
+                ->first(fn (DaemonJob $job) => AppDeploys::isApp($job->command['job'] ?? null) && str_starts_with(strtolower((string) ($job->command['job']['commit'] ?? '')), substr($commit, 0, 12)));
+            if ($deploy === null) {
+                return null;
+            }
+        }
+        $spec = (array) $deploy->command['job'];
+        unset($spec['snapshot_before'], $spec['snapshot_also'], $spec['repo_token'], $spec['registries']);
+        foreach (['env', 'files'] as $map) {
+            if (is_object($spec[$map] ?? null)) {
+                $spec[$map] = (array) $spec[$map];
+            }
+        }
+
+        return ['id' => $last->id, 'commit' => (string) ($spec['commit'] ?? ''), 'spec' => $spec];
+    }
+
+    /**
+     * Whether the machine runs an app of its own by this name, which copies
+     * under the same name would replace.
+     */
+    public static function clashes(Machine $node, string $app): bool
+    {
+        return DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])->get(['command'])
+            ->contains(fn (DaemonJob $job) => ! ($job->command['job']['elsewhere'] ?? false))
+            || ProjectNode::query()->where('machine_id', $node->id)->where('name', $app)->exists();
+    }
+
+    /**
+     * The live release, as a release of copies for another machine's
      * proxy: no domains, no release or post-deploy command (they ran on
      * the app's own machine), its own machine's limits.
+     *
+     * @param  array{id: string, commit: string, spec: array<string, mixed>}  $live
      */
-    private function deploy(Machine $entry, string $app, Machine $node, int $replicas, string $commit, bool $keepPrevious, User $user): DaemonJob
+    private function deploy(array $live, string $app, Machine $node, int $replicas, bool $keepPrevious, User $user): DaemonJob
     {
-        $spec = AppDeploys::spec($entry, $app) ?? throw new RuntimeException("{$app} has no deploy to copy.");
-        $spec = AppLimits::forJob($entry, $spec);
-        $spec['commit'] = $commit;
+        // The entry's deploy carries its limits already.
+        $spec = $live['spec'];
         unset($spec['domains'], $spec['https'], $spec['proxy'], $spec['release_command'], $spec['post_deploy_command'], $spec['snapshot_also']);
         $spec['elsewhere'] = true;
         $spec['keep_previous'] = $keepPrevious;
@@ -385,13 +515,6 @@ final class AppNodes
         }
 
         return $this->queue->queue($machine, $user, $kind, $job, $app, 600, trigger: self::TRIGGER, audit: false);
-    }
-
-    private function liveCommit(Machine $entry, string $app): string
-    {
-        $spec = AppDeploys::spec($entry, $app) ?? [];
-
-        return AppDeploys::liveCommit($entry, $app, $spec);
     }
 
     /**

@@ -21,7 +21,7 @@ use Illuminate\Support\Str;
 const NODES_COMMIT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const NODES_NEXT = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-/** @return array{workspace: Workspace, web: Machine, b: Machine, c: Machine, project: Project, url: string} */
+/** @return array{workspace: Workspace, web: Machine, b: Machine, c: Machine, project: Project, live: DaemonJob, url: string} */
 function nodesSetup(string $version = '0.1.1-pre.55'): array
 {
     config()->set('daemon.commands_enabled', true);
@@ -70,7 +70,7 @@ function nodesSetup(string $version = '0.1.1-pre.55'): array
         ])->save();
     }
 
-    return ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project,
+    return ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live,
         'url' => $workspace->url().'/machines/'.$web->id.'/apps/shop/scaling'];
 }
 
@@ -108,7 +108,7 @@ function remoteRow(Machine $node): ?AppRemote
 }
 
 test('copies go to the machine with the most room, and are added to the proxy only once that machine offers them', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project, 'url' => $url] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project, 'url' => $url, 'live' => $live] = nodesSetup();
 
     $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3, 'nodes' => [$b->id]])->assertOk();
 
@@ -143,9 +143,9 @@ test('copies go to the machine with the most room, and are added to the proxy on
 });
 
 test('fewer copies on a machine are taken out of the proxy before they stop, and 0 removes the machine', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project, 'live' => $live] = nodesSetup();
     $prefix = $project->prefix();
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT,
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 2, 'target' => 2, 'ports' => [23001, 23002], 'state' => 'serving']);
     $nodes = app(AppNodes::class);
 
@@ -169,9 +169,9 @@ test('fewer copies on a machine are taken out of the proxy before they stop, and
 });
 
 test('a new version on the app’s machine is followed on the others without a gap: start beside, offer, swap, retire', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project, 'live' => $live] = nodesSetup();
     $prefix = $project->prefix();
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT,
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 1, 'target' => 1, 'ports' => [23001], 'state' => 'serving']);
 
     // web deploys the next version.
@@ -204,11 +204,11 @@ test('a new version on the app’s machine is followed on the others without a g
 });
 
 test('a machine that fails a step, or stops reporting, is taken out of the proxy and the log says why', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live] = nodesSetup();
     $prefix = $project->prefix();
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT,
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 1, 'target' => 1, 'ports' => [23001], 'state' => 'serving']);
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $c->id, 'commit' => NODES_COMMIT,
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $c->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 1, 'target' => 1, 'ports' => [24001], 'state' => 'serving']);
 
     // A scale up on c fails: its copy there stops being sent requests.
@@ -227,7 +227,7 @@ test('a machine that fails a step, or stops reporting, is taken out of the proxy
 });
 
 test('machines outside the app’s project, or with an old daemon, are refused, as is an app in no project', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'url' => $url] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'url' => $url, 'live' => $live] = nodesSetup();
     $other = Machine::factory()->for($workspace)->create(['name' => 'elsewhere']);
 
     $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2, 'nodes' => [$other->id]])->assertUnprocessable()
@@ -243,11 +243,11 @@ test('machines outside the app’s project, or with an old daemon, are refused, 
 });
 
 test('the autoscaler counts every machine’s copies, their CPU together, and spills over to the machine with room', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c] = nodesSetup();
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
     $settings = $web->app_settings;
     $settings['shop']['scaling'] = ['mode' => 'auto', 'min' => 1, 'max' => 8, 'cpu_target' => 60, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id, $c->id]];
     $web->forceFill(['app_settings' => $settings])->save();
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT,
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 1, 'target' => 1, 'ports' => [23001], 'state' => 'serving']);
 
     // One copy on each of web and b, each at 120% of its CPU.
@@ -282,8 +282,8 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
 });
 
 test('the Scaling tab lists the project’s other machines and what runs on each', function () {
-    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'url' => $url] = nodesSetup();
-    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT,
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'url' => $url, 'live' => $live] = nodesSetup();
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 2, 'target' => 2, 'ports' => [23001, 23002], 'state' => 'serving']);
 
     $response = $this->actingAs($workspace->owner)->getJson($url)->assertOk();
@@ -294,4 +294,64 @@ test('the Scaling tab lists the project’s other machines and what runs on each
             'worker-b' => [2, 'serving', true],
             'worker-c' => [0, null, true],
         ]);
+});
+
+test('a step that can’t go on stops waiting: a failed network job, or a job that never answers', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    $nodes = app(AppNodes::class);
+
+    $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
+    finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23001, 'copies' => [], 'replicas' => 1]);
+    expect(remoteRow($b)->state)->toBe('exposing');
+    finishNodeJob($b, 'network', state: 'failed', error: ['message' => 'wg not found']);
+    expect(remoteRow($b)->only(['state', 'error']))->toBe(['state' => 'failed', 'error' => 'wg not found'])
+        // Whatever started there is stopped again.
+        ->and(collect(nodeCommands('scale'))->last())->toMatchArray(['machine' => $b->uid])
+        ->and(collect(nodeCommands('scale'))->last()['job']['replicas'])->toBe(0)
+        ->and(AppScaling::changing($web, 'shop'))->toBeFalse();
+
+    // c's deploy finishes without the panel hearing of it.
+    $nodes->setTarget($web, 'shop', $c, 1, $workspace->owner);
+    DaemonJob::query()->where('machine_id', $c->id)->where('kind', 'deploy')->update(['state' => 'succeeded', 'updated_at' => now()->subMinutes(5)]);
+    expect(AppScaling::changing($web, 'shop'))->toBeTrue();
+    $nodes->checkNodes();
+    expect(remoteRow($c)->state)->toBe('failed')
+        ->and(AppScaling::changing($web, 'shop'))->toBeFalse();
+});
+
+test('more copies on a machine that runs an older version start beside it and swap, never stopping what’s sent requests', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b] = nodesSetup();
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => 'cccccccccccccccccccccccccccccccccccccccc',
+        'release_id' => (string) Str::uuid(), 'replicas' => 1, 'target' => 1, 'ports' => [23001], 'state' => 'serving']);
+
+    app(AppNodes::class)->setTarget($web, 'shop', $b, 3, $workspace->owner);
+    expect(nodeCommands('scale'))->toBe([])
+        ->and(collect(nodeCommands('deploy'))->last()['job'])->toMatchArray(['keep_previous' => true, 'replicas' => 3, 'commit' => NODES_COMMIT])
+        ->and(remoteRow($b)->state)->toBe('rolling');
+});
+
+test('a machine running its own app of the same name, or an app machine with an old daemon, is refused', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'url' => $url] = nodesSetup();
+    DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $b->id, 'kind' => 'deploy', 'service' => 'shop', 'state' => 'succeeded', 'log' => [],
+        'command' => ['job' => ['type' => 'deploy', 'service' => 'shop', 'repo' => 'https://github.com/acme/other', 'commit' => NODES_NEXT]],
+    ]);
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2, 'nodes' => [$b->id]])->assertUnprocessable()
+        ->assertJsonValidationErrors(['nodes' => 'worker-b runs an app of its own called shop, which copies would replace.']);
+
+    $web->forceFill(['daemon_version' => '0.1.1-pre.54'])->save();
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2, 'nodes' => [$b->id]])->assertUnprocessable()
+        ->assertJsonValidationErrors(['nodes' => 'web-1’s daemon is too old to share shop’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.']);
+    expect(nodeCommands('deploy'))->toBe([]);
+});
+
+test('stopping or removing the app stops its copies on other machines', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
+        'replicas' => 2, 'target' => 2, 'ports' => [23001, 23002], 'state' => 'serving']);
+
+    app(AppNodes::class)->forget($web, 'shop', $workspace->owner);
+    expect(AppRemote::query()->count())->toBe(0)
+        ->and(nodeCommands('scale')[0])->toBe(['machine' => $b->uid, 'job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 0, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true]])
+        ->and(collect(nodeCommands('network'))->last(fn ($c) => $c['machine'] === $b->uid)['job']['expose'])->toBe([]);
 });

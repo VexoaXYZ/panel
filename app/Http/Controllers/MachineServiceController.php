@@ -21,6 +21,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppVersions;
@@ -316,6 +317,10 @@ class MachineServiceController extends Controller
                         $queue->queue($machine, $request->user(), 'service_remove', ['type' => 'service_remove', 'service' => $older['key'], 'delete_data' => false, 'delete_adopted_volumes' => false], $older['key']);
                     }
                 }
+            }
+            // Removing or stopping an app stops its copies on other machines too.
+            if (in_array($data['action'], ['remove', 'stop'], true) && is_string($found['app'] ?? null)) {
+                app(AppNodes::class)->forget($machine, $found['app'], $request->user());
             }
             $record = $data['action'] === 'remove' && ! $found['managed']
                 ? $queue->queue($machine, $request->user(), 'adopt', ['type' => 'adopt', 'service' => $service, 'dry_run' => false], $service,
