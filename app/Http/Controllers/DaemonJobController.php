@@ -10,6 +10,7 @@ use App\Support\Audit\Audited;
 use App\Support\Audit\NotAudited;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -36,6 +37,10 @@ class DaemonJobController extends Controller
 
         if (! $job->isRetryable()) {
             return response()->json(['error' => 'This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.'], 422);
+        }
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
+        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+            return response()->json(['error' => 'This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.'], 422);
         }
         if ($job->isActive() && ! $job->isStale()) {
             return response()->json(['error' => 'This deploy is still running.'], 409);

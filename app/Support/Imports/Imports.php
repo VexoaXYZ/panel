@@ -11,6 +11,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
@@ -77,6 +78,13 @@ final class Imports
                 'at' => $import->switched_at?->toIso8601String(),
                 // Stuck partway: Switch back, or Switch domains again, takes it over.
                 'stale' => in_array($import->switch_state, DokploySwitch::BUSY, true) && app(DokploySwitch::class)->stuck($import),
+            ],
+            'handoff' => $import->handoff_state === null ? null : [
+                'state' => $import->handoff_state,
+                'note' => $import->handoff_note,
+                'at' => $import->handed_at?->toIso8601String(),
+                // Stuck partway: Hand over ports, or Hand back, takes it over.
+                'stale' => app(DokployHandoff::class)->stale($import),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

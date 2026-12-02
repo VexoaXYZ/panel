@@ -11,6 +11,7 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
@@ -83,6 +84,10 @@ class ImportController extends Controller
             'moves' => fn () => Imports::moves($import),
             // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
             'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
+            // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
+            'handable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokployHandoff::class)->plan($import, $import->machine)['targets']),
+            // What has to be sorted out before Hand over ports can run: shown with it, or instead of it.
+            'handoffProblems' => fn () => $import->machine === null || $import->status !== Import::READY ? [] : app(DokployHandoff::class)->plan($import, $import->machine)['problems'],
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -162,6 +167,30 @@ class ImportController extends Controller
             throw ValidationException::withMessages(['import' => $e->getMessage()]);
         }
         Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+
+        return back();
+    }
+
+    #[Audited]
+    public function handoff(Request $request, Workspace $workspace, Import $import, DokployHandoff $handoff): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        // It stops and starts containers and the machine's proxy, as root on the machine.
+        Gate::authorize('manageMachines', $workspace);
+        $back = $request->boolean('back');
+
+        try {
+            $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        // Stopping a stuck check gives nothing back: it hadn't changed anything.
+        Activity::record($workspace, match (true) {
+            $done === 'cancelled' => 'import.handoff_cancel',
+            $back => 'import.handoff_back',
+            default => 'import.handoff',
+        }, $import->label, $import->machine);
 
         return back();
     }
