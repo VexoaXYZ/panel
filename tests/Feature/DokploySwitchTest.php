@@ -1265,3 +1265,23 @@ test('the switch scripts are valid shell', function () {
     // Nothing of an answer but its status is kept, and a redirect isn't followed.
     expect(DokploySwitch::switchCommand())->not->toContain('wget -S')->toContain("trap 'put_back; said; exit 5' TERM INT HUP");
 });
+
+test('a switched import keeps what it read past a month, and isn’t read again while a switch step runs', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    $import->forceFill(['label' => 'https://dokploy.example.com', 'source' => 'api', 'read_at' => now()->subDays(40), 'switch_state' => 'switched', 'switched_at' => now()])->save();
+    $idle = $import->replicate();
+    $idle->forceFill(['switch_state' => null, 'switched_at' => null])->save();
+    ImportItem::query()->forceCreate(['import_id' => $idle->id, 'key' => 'application:store', 'service' => 'storefront', 'state' => ImportItem::DONE]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+    // Switching back, and keeping the switched apps on Traefik's network, read it.
+    expect($import->fresh()->snapshot)->not->toBeNull()
+        ->and($idle->fresh()->snapshot)->toBeNull();
+
+    $import->forceFill(['switch_state' => 'switching'])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['import' => 'The domains are switching. Wait for it to finish, then read it again.']);
+    expect(mcpCall($workspace, mcpKey($workspace), 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_good'])['text'])
+        ->toContain('The domains are switching')
+        ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull();
+});
