@@ -643,7 +643,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS forgets what it read from Dokploy, along with the API key. Dokploy and your apps stay as they are.',
+                                'ServerOS forgets what it read from Dokploy. Dokploy and your apps stay as they are.',
                             )
                         }}
                     </DialogDescription>
