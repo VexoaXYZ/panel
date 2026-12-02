@@ -10,6 +10,7 @@ import DashTh from '@/components/dash/DashTh.vue';
 import DashTr from '@/components/dash/DashTr.vue';
 import FilterPills from '@/components/dash/FilterPills.vue';
 import SearchWell from '@/components/dash/SearchWell.vue';
+import DokployReadAgainDialog from '@/components/imports/DokployReadAgainDialog.vue';
 import type {
     ImportNote,
     ImportPreview,
@@ -189,6 +190,7 @@ function moveTo(machine: number): void {
     );
 }
 
+const readingAgain = ref(false);
 const discarding = ref(false);
 const discardBusy = ref(false);
 
@@ -210,6 +212,12 @@ function discard(): void {
         ]"
     >
         <template #actions>
+            <DashButton
+                v-if="summary.status !== 'reading'"
+                :label="$t('Read again')"
+                data-test="import-read-again"
+                @click="readingAgain = true"
+            />
             <DashButton :label="$t('Discard')" @click="discarding = true" />
         </template>
     </DashHeader>
@@ -236,6 +244,18 @@ function discard(): void {
                 data-test="import-summary"
             >
                 {{ summaryLine }}
+            </p>
+            <p
+                v-if="summary.status === 'ready' && summary.error"
+                class="max-w-prose text-[13px]/5 text-status-down"
+                data-test="import-read-error"
+            >
+                {{
+                    $t(
+                        'Reading it again didn’t work, so this is what it read before. :error',
+                        { error: summary.error },
+                    )
+                }}
             </p>
         </div>
 
@@ -483,6 +503,12 @@ function discard(): void {
             </div>
         </template>
     </div>
+
+    <DokployReadAgainDialog
+        v-model:open="readingAgain"
+        :workspace-slug="workspace.slug"
+        :summary="summary"
+    />
 
     <Dialog v-model:open="discarding">
         <DialogContent

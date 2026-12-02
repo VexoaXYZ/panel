@@ -101,6 +101,45 @@ class ImportController extends Controller
         return back();
     }
 
+    /**
+     * Reads it again, from the same Dokploy or a new export of the same
+     * project: what's read isn't kept with what it was read with, so the key,
+     * or the file and its passphrase, come again.
+     */
+    #[Audited]
+    public function read(Request $request, Workspace $workspace, Import $import): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $data = $request->validate($import->source === 'api' ? [
+            'api_key' => ['required', 'string', 'max:500'],
+        ] : [
+            'file' => ['required', 'file', 'max:'.DokployBundle::MAX_UPLOAD_KB],
+            'passphrase' => ['required', 'string', 'min:12', 'max:500'],
+        ], [
+            'passphrase.min' => __('Dokploy’s export passphrases are at least 12 characters.'),
+        ]);
+        if ($import->status === Import::READING || Imports::reading($workspace)) {
+            throw ValidationException::withMessages(['import' => __('An import is still being read. Wait for it to finish, then start another.')]);
+        }
+
+        if ($import->source === 'api') {
+            $credentials = ['url' => (string) DokployApi::normalise($import->label), 'key' => trim((string) $data['api_key'])];
+        } else {
+            /** @var UploadedFile $file */
+            $file = $data['file'];
+            $contents = (string) file_get_contents($file->getRealPath());
+            if (! DokployBundle::looksLikeOne($contents)) {
+                throw ValidationException::withMessages(['file' => __('That isn’t a Dokploy export. In Dokploy, open the project and choose Export to get a .dokploy file.')]);
+            }
+            $credentials = ['bundle' => $contents, 'passphrase' => (string) $data['passphrase']];
+        }
+        Imports::readAgain($import, $credentials);
+        Activity::record($workspace, 'import.read', $import->label, meta: ['source' => $import->source]);
+
+        return back();
+    }
+
     #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {

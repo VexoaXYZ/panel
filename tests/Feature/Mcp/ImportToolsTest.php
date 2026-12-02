@@ -10,6 +10,7 @@ use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Monitors\HostResolver;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Http;
 
 beforeEach(function () {
@@ -93,4 +94,36 @@ test('the import tool says it calls outside, and an agent can’t start a second
     expect($second['error'])->toBeTrue()
         ->and($second['text'])->toContain('An import is still being read.')
         ->and(Import::query()->count())->toBe(1);
+});
+
+test('an agent reads an import again with a new key, from the address it was read from', function () {
+    $answers = fn (string $name) => [
+        'dokploy.example.com/api/project.all*' => Http::response([[
+            'projectId' => 'prj_blog', 'name' => 'Blog',
+            'environments' => [['environmentId' => 'env_prod', 'name' => 'production', 'applications' => [], 'compose' => [],
+                'mariadb' => [['mariadbId' => 'mdb_1', 'name' => $name]], 'postgres' => [], 'mysql' => [], 'mongo' => [], 'redis' => [], 'libsql' => []]],
+        ]]),
+        'dokploy.example.com/api/mariadb.one*' => Http::response(['mariadbId' => 'mdb_1', 'name' => $name, 'appName' => 'blog-db-x1y2z3', 'databaseName' => 'blog', 'databaseRootPassword' => 'root-secret', 'dockerImage' => 'mariadb:11', 'mounts' => []]),
+        'dokploy.example.com/api/*' => Http::response(['message' => 'Not found'], 404),
+    ];
+    Http::fake($answers('Blog DB'));
+    $workspace = Workspace::factory()->create();
+    $key = mcpKey($workspace);
+    $import = Import::query()->find(mcpCall($workspace, $key, 'import_from_dokploy', ['url' => 'https://dokploy.example.com', 'api_key' => 'dk_1'])['data']['import']['id']);
+
+    Http::swap(new Factory);
+    Http::fake($answers('Blog database'));
+    $again = mcpCall($workspace, $key, 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2']);
+    expect($again['error'])->toBeFalse()
+        ->and($again['data']['import'])->toMatchArray(['id' => $import->id, 'status' => 'ready'])
+        ->and(Import::query()->count())->toBe(1)
+        ->and(mcpCall($workspace, $key, 'get_import', ['import' => $import->id])['data']['preview']['rows'][0]['name'])->toBe('Blog database');
+    Http::assertSent(fn ($request) => $request->header('x-api-key') === ['dk_2'] && str_starts_with($request->url(), 'https://dokploy.example.com/'));
+
+    // One read from an export reads again from a new export, on the page.
+    $file = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'file', 'label' => 'shop.dokploy', 'status' => Import::READY]);
+    expect(mcpCall($workspace, $key, 'import_from_dokploy', ['import' => $file->id, 'api_key' => 'dk_2'])['text'])->toContain('read from an export file');
+    // Another workspace's import isn't found.
+    $other = Workspace::factory()->create();
+    expect(mcpCall($other, mcpKey($other), 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2'])['text'])->toContain("No import #{$import->id} in this workspace");
 });

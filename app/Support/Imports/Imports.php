@@ -25,7 +25,7 @@ final class Imports
     public static function reading(Workspace $workspace): bool
     {
         return Import::query()->where('workspace_id', $workspace->id)->where('status', Import::READING)
-            ->where('created_at', '>=', now()->subMinutes(self::READ_MINUTES))->exists();
+            ->where('updated_at', '>=', now()->subMinutes(self::READ_MINUTES))->exists();
     }
 
     /**
@@ -46,6 +46,21 @@ final class Imports
             'status' => Import::READING,
             'credentials' => $credentials,
         ]);
+        ReadImport::dispatch($import->id);
+
+        return $import->refresh();
+    }
+
+    /**
+     * Reads an import again with what it's given anew (the key or the
+     * passphrase isn't kept once it's read), keeping what it read until the
+     * new read is in. Changes made in Dokploy since show in what would move.
+     *
+     * @param  array{url: string, key: string}|array{bundle: string, passphrase: string}  $credentials
+     */
+    public static function readAgain(Import $import, array $credentials): Import
+    {
+        $import->forceFill(['status' => Import::READING, 'credentials' => $credentials, 'error' => null, 'error_field' => null])->save();
         ReadImport::dispatch($import->id);
 
         return $import->refresh();

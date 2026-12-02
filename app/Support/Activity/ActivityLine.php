@@ -243,6 +243,7 @@ final class ActivityLine
             'import.update' => isset($meta['machine'])
                 ? $set('chose the machine for the import from', $t('(:name)', ['name' => $meta['machine']]))
                 : $set('cleared the machine for the import from'),
+            'import.read' => $set(($meta['source'] ?? null) === 'file' ? 'read the import again from the Dokploy export' : 'read the import again from Dokploy at'),
             'import.delete' => $set('discarded the import from', null, 'warn'),
             'tag.create' => $set('created the tag'),
             'tag.update' => isset($meta['from'])

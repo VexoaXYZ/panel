@@ -63,19 +63,10 @@ class ReadImport implements ShouldQueue
                 'credentials' => null,
             ])->save();
         } catch (ImportFailed $e) {
-            $import->forceFill([
-                'status' => Import::FAILED,
-                'error' => $e->getMessage(),
-                'error_field' => $e->field,
-                'credentials' => null,
-            ])->save();
+            self::stop($import, $e->getMessage(), $e->field);
         } catch (\Throwable $e) {
             Log::warning('Reading an import failed', ['import' => $import->id, 'error' => $e->getMessage()]);
-            $import->forceFill([
-                'status' => Import::FAILED,
-                'error' => self::t('Something went wrong reading it. Try again, and if it keeps happening, let us know.'),
-                'credentials' => null,
-            ])->save();
+            self::stop($import, self::t('Something went wrong reading it. Try again, and if it keeps happening, let us know.'));
         }
     }
 
@@ -83,12 +74,26 @@ class ReadImport implements ShouldQueue
     {
         // Only once its time is up: a second delivery of a read that's still
         // running fails too, and mustn't mark it failed under the first.
-        Import::query()->whereKey($this->importId)->where('status', Import::READING)
-            ->where('created_at', '<', now()->subSeconds($this->timeout))->update([
-                'status' => Import::FAILED,
-                'error' => self::t('Reading it took too long. Try again.'),
-                'credentials' => null,
-            ]);
+        $import = Import::query()->whereKey($this->importId)->where('status', Import::READING)
+            ->where('updated_at', '<', now()->subSeconds($this->timeout))->first();
+        if ($import !== null) {
+            self::stop($import, self::t('Reading it took too long. Try again.'));
+        }
+    }
+
+    /**
+     * A read that didn't finish. One read before keeps what it read then, so
+     * what moved from it still has where it came from: only the new read is
+     * lost, and it says why.
+     */
+    public static function stop(Import $import, string $error, ?string $field = null): void
+    {
+        $import->forceFill([
+            'status' => $import->snapshot === null ? Import::FAILED : Import::READY,
+            'error' => $error,
+            'error_field' => $field,
+            'credentials' => null,
+        ])->save();
     }
 
     /** @return Snapshot */
