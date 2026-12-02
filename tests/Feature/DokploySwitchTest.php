@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
 use App\Support\Activity\ActivityLine;
+use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
@@ -92,18 +93,94 @@ function finishSwitchJob(string $id, string $state, array $result = [], array $l
     app(DokploySwitch::class)->jobFinished($job);
 }
 
-test('switching joins the apps to Dokploy’s network, adopts Traefik, then routes each domain to ServerOS', function () {
+/**
+ * What the check says on a machine where Traefik has Dokploy's own routes
+ * for each domain, each copy's name leads to its own containers only, and
+ * each copy answers 200. $edit changes any of it first.
+ *
+ * @return list<string>
+ */
+function dokployCheckSays(Import $import, ?Closure $edit = null): array
+{
+    $import = $import->fresh();
+    $said = ['routers' => [], 'dns' => [], 'direct' => []];
+    $n = 0;
+    foreach (app(DokploySwitch::class)->targets($import, $import->machine) as $target) {
+        $app = (string) $target['item']->service;
+        foreach ($target['domains'] as $route) {
+            $n++;
+            // As Dokploy writes them: its priority is the rule's length, and an https domain's plain route sends people to https.
+            $rule = 'Host(`'.$route['host'].'`)'.($route['path'] === '/' ? '' : ' && PathPrefix(`'.$route['path'].'`)');
+            $said['routers'][$route['host']][] = ['name' => "dokploy-{$app}-router-{$n}@file", 'provider' => 'file', 'rule' => $rule, 'priority' => strlen($rule), 'entryPoints' => ['web'], 'status' => 'enabled', ...($route['https'] ? ['middlewares' => ['redirect-to-https@file']] : [])];
+            if ($route['https']) {
+                $said['routers'][$route['host']][] = ['name' => "dokploy-{$app}-router-websecure-{$n}@file", 'provider' => 'file', 'rule' => $rule, 'priority' => strlen($rule), 'entryPoints' => ['websecure'], 'status' => 'enabled', 'tls' => [...($route['tls'] ?? []), 'options' => 'default']];
+            }
+            $own = str_starts_with($route['alias'], 'serveros-') ? "serveros-{$app}-web-1" : "serveros-{$app}-abcdef1";
+            $said['dns'][$route['alias']] = ["10.0.1.{$n} {$own}.dokploy-network"];
+            $said['direct']["{$route['alias']} {$route['port']} {$route['host']} {$route['path']}"] = '200';
+        }
+    }
+    $said = $edit === null ? $said : $edit($said);
+
+    $lines = [];
+    foreach ($said['routers'] as $host => $routers) {
+        $lines[] = "@routers {$host} ".json_encode($routers);
+        $lines[] = "@tcp {$host} []";
+    }
+    foreach ($said['dns'] as $alias => $answers) {
+        foreach ($answers as $answer) {
+            $lines[] = "@dns {$alias} {$answer}";
+        }
+    }
+    foreach ($said['direct'] as $probe => $code) {
+        $lines[] = "@direct {$probe} {$code}";
+    }
+    $lines[] = 'Checked Traefik’s routes and each copy.';
+
+    return $lines;
+}
+
+/** Finishes the check the switch is waiting on, as the machine would say it. */
+function finishSwitchCheck(Import $import, ?Closure $edit = null): void
+{
+    expect($import->fresh()->switch_state)->toBe('checking');
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], dokployCheckSays($import, $edit));
+}
+
+/** The switch's apps already on Dokploy's network, under ServerOS's names: Switch domains goes straight on. */
+function dokploySwitchJoined(Import $import): void
+{
+    foreach (['storefront', 'edge'] as $service) {
+        $job = DaemonJob::query()->where('service', $service)->sole();
+        $spec = $job->command['job'];
+        $spec = $service === 'edge'
+            ? [...$spec, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      default: ~\n      dokploy-network:\n        aliases: [serveros-{$import->id}-edge-web]\nnetworks:\n  dokploy-network:\n    external: true\n"]]
+            : [...$spec, 'network' => 'dokploy-network'];
+        $job->forceFill(['command' => ['job' => $spec]])->save();
+    }
+}
+
+/** Switches the import's domains all the way, as a machine where everything answers would. */
+function dokploySwitchAll(Workspace $workspace, Import $import): void
+{
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    expect($import->fresh()->switch_state)->toBe('switched');
+}
+
+test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it and each copy, then routes each domain to ServerOS', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $owner = $workspace->owner;
 
     $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
 
-    // The app redeploys on Dokploy's network; the Compose app's web service joins it too, under its own name.
+    // The app redeploys on Dokploy's network; the Compose app's web service joins it too, under a name of the import's own.
     $deploys = collect(dokploySwitchJobsSent())->keyBy('service');
     expect($deploys->keys()->all())->toBe(['storefront', 'edge'])
         ->and($deploys['storefront'])->toMatchArray(['network' => 'dokploy-network', 'image' => 'nginx', 'port' => 3000]);
     $compose = Yaml::parse($deploys['edge']['files']['compose.yaml']);
-    expect($compose['services']['web']['networks'])->toBe(['default' => null, 'dokploy-network' => ['aliases' => ['serveros-edge-web']]])
+    expect($compose['services']['web']['networks'])->toBe(['default' => null, 'dokploy-network' => ['aliases' => ["serveros-{$import->id}-edge-web"]]])
         ->and($compose['services']['cache'])->not->toHaveKey('networks')
         ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]])
         ->and($deploys['edge']['commit'])->not->toBe(str_repeat('b', 40));
@@ -117,53 +194,67 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, then rout
     expect($adopt)->toMatchArray(['type' => 'adopt', 'service' => 'docker:tr1'])
         ->and($import->fresh()->switch_state)->toBe('adopting');
 
-    // Then the routes go in, from inside Traefik's container.
+    // Then Traefik's routes are read and each copy asked straight from its container: nothing is written yet.
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    $check = collect(dokploySwitchJobsSent())->last();
+    expect($check)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => DokploySwitch::checkCommand(), 'timeout_secs' => 100])
+        ->and($check['env'])->not->toHaveKey('ROUTES')
+        ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2")
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+
+    // Then the routes go in, from inside Traefik's container.
+    finishSwitchCheck($import);
     $exec = collect(dokploySwitchJobsSent())->last();
-    // Two domains, up to 15 seconds each, and room to spare.
-    expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'timeout_secs' => 100])
-        ->and($exec['env']['FILE'])->toBe("/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.yml")
-        ->and($exec['env']['CHECKS'])->toBe('shop.example.com,https,/ edge.example.com,http,/');
+    // Two domains, up to 15 seconds each from the copy and as long through Traefik, and room to spare.
+    expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => DokploySwitch::switchCommand(), 'timeout_secs' => 160])
+        ->and($exec['env'])->toMatchArray([
+            'MODE' => 'switch',
+            'FILE' => "/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.yml",
+            'PREV' => "/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.prev",
+            'PENDING' => "/etc/dokploy/traefik/dynamic/serveros-import-{$import->id}.pending",
+            'LOCK' => "/tmp/serveros-import-{$import->id}.lock",
+        ]);
+    // Named afresh for this switch.
+    $name = explode(' ', explode("\n", $exec['env']['PROBES'])[0])[5];
+    expect($name)->toMatch("/^serveros-import-{$import->id}-[a-z0-9]{6}-1$/");
+    $base = substr($name, 0, -2);
     $routes = Yaml::parse($exec['env']['ROUTES'])['http'];
-    expect($routes['services'])->toBe([
-        "serveros-import-{$import->id}-1" => ['loadBalancer' => ['servers' => [['url' => 'http://storefront:3000']], 'passHostHeader' => true]],
-        "serveros-import-{$import->id}-2" => ['loadBalancer' => ['servers' => [['url' => 'http://serveros-edge-web:80']], 'passHostHeader' => true]],
-    ])
-        ->and($routes['routers']["serveros-import-{$import->id}-1-websecure"])->toMatchArray(['rule' => 'Host(`shop.example.com`)', 'tls' => ['certResolver' => 'letsencrypt'], 'priority' => 100000])
-        ->and($routes['routers']["serveros-import-{$import->id}-1-web"]['middlewares'])->toBe(['serveros-served', 'redirect-to-https@file'])
-        ->and($routes['routers']["serveros-import-{$import->id}-2-web"])->toMatchArray(['rule' => 'Host(`edge.example.com`)', 'entryPoints' => ['web']])
+    expect($routes)->not->toHaveKey('middlewares')
+        ->and($routes['services'])->toBe([
+            "{$base}-1" => ['loadBalancer' => ['servers' => [['url' => 'http://storefront:3000']], 'passHostHeader' => true]],
+            "{$base}-2" => ['loadBalancer' => ['servers' => [['url' => "http://serveros-{$import->id}-edge-web:80"]], 'passHostHeader' => true]],
+        ])
+        ->and($routes['routers']["{$base}-1-websecure"])->toBe(['rule' => 'Host(`shop.example.com`)', 'entryPoints' => ['websecure'], 'service' => "{$base}-1", 'priority' => 1000001, 'tls' => ['certResolver' => 'letsencrypt']])
+        ->and($routes['routers']["{$base}-1-web"]['middlewares'])->toBe(['redirect-to-https@file'])
+        ->and($routes['routers']["{$base}-2-web"])->toBe(['rule' => 'Host(`edge.example.com`)', 'entryPoints' => ['web'], 'service' => "{$base}-2", 'priority' => 1000001])
         // The app behind basic auth stays on Dokploy.
         ->and($exec['env']['ROUTES'])->not->toContain('admin.example.com');
 
-    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['shop.example.com answers from ServerOS.', 'edge.example.com answers from ServerOS.', 'Switched 2 domains to ServerOS.']);
-    expect(Imports::present($import->fresh())['switch'])->toMatchArray(['state' => 'switched'])
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['shop.example.com/ answers from ServerOS (200).', 'edge.example.com/ answers from ServerOS (200).', '@live new', 'Switched 2 domains to ServerOS.']);
+    expect(Imports::present($import->fresh())['switch'])->toMatchArray(['state' => 'switched', 'note' => "shop.example.com/ answers from ServerOS (200).\nedge.example.com/ answers from ServerOS (200).\nSwitched 2 domains to ServerOS."])
         ->and($import->fresh()->switched_at)->not->toBeNull()
+        ->and(ImportItem::query()->where('routed', true)->pluck('service')->sort()->values()->all())->toBe(['edge', 'storefront'])
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.switched')->sole()))->toContain('switched the domains to ServerOS for the import from https://dokploy.example.com (Switched 2 domains to ServerOS.)');
 });
 
-test('a domain that doesn’t answer from ServerOS leaves them all on Dokploy, and switching back takes the routes out', function () {
-    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
-    foreach (['storefront', 'edge'] as $service) {
-        // Already on Dokploy's network: nothing to redeploy.
-        $job = DaemonJob::query()->where('service', $service)->sole();
-        $spec = $job->command['job'];
-        $spec = $service === 'edge'
-            ? [...$spec, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      default: ~\n      dokploy-network:\n        aliases: [serveros-edge-web]\nnetworks:\n  dokploy-network:\n    external: true\n"]]
-            : [...$spec, 'network' => 'dokploy-network'];
-        $job->forceFill(['command' => ['job' => $spec]])->save();
-    }
+test('a domain that doesn’t answer through Traefik leaves them all on Dokploy, and switching back takes the routes out', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    // Already on Dokploy's network: nothing to redeploy.
+    dokploySwitchJoined($import);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
     expect(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+    finishSwitchCheck($import);
 
-    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 4], ['shop.example.com answers from ServerOS.', 'edge.example.com didn’t answer from ServerOS.', 'Switched back: Dokploy serves every domain again.']);
-    expect($import->fresh())->switch_state->toBe('failed')
-        ->and($import->fresh()->switch_note)->toContain('edge.example.com didn’t answer from ServerOS.');
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 4], ['shop.example.com/ answers from ServerOS (200).', 'edge.example.com/ answered 502 through Traefik, and 200 from ServerOS’s copy.', '@live none', 'Switched back: Dokploy serves every domain again.']);
+    expect($import->fresh())->switch_state->toBe('failed')->switched_at->toBeNull()
+        ->and($import->fresh()->switch_note)->toContain('edge.example.com/ answered 502 through Traefik')->not->toContain('@live')
+        ->and(ImportItem::query()->where('routed', true)->exists())->toBeFalse();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
     $back = collect(dokploySwitchJobsSent())->last();
     expect($back['command'])->toContain('rm -f "$FILE"')->and($import->fresh()->switch_state)->toBe('reverting');
-    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['Dokploy serves every domain again.']);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect($import->fresh()->switch_state)->toBe('reverted');
 
     expect(Activity::query()->whereIn('action', ['import.switch', 'import.switch_back', 'import.switch_failed'])->orderBy('id')->pluck('action')->all())
@@ -196,7 +287,7 @@ test('a Compose service already on Dokploy’s network without ServerOS’s name
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch");
     $edge = collect(dokploySwitchJobsSent())->firstWhere('service', 'edge');
     $compose = Yaml::parse($edge['files']['compose.yaml']);
-    expect($compose['services']['web']['networks'])->toBe(['dokploy-network' => ['aliases' => ['serveros-edge-web']]])
+    expect($compose['services']['web']['networks'])->toBe(['dokploy-network' => ['aliases' => ["serveros-{$import->id}-edge-web"]]])
         ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]]);
 });
 
@@ -219,7 +310,7 @@ test('a switch whose Traefik goes away fails with the reason and can be tried ag
     // Back again, Switch domains runs.
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
-    expect($import->fresh()->switch_state)->toBe('switching');
+    expect($import->fresh()->switch_state)->toBe('checking');
 });
 
 test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {
@@ -515,25 +606,42 @@ test('switching again marks each app afresh, whatever an earlier switch left on 
     expect($import->fresh()->switch_state)->toBe('adopting');
 });
 
-test('only plain hosts and paths are switched', function () {
-    [$workspace, , $import] = dokploySwitchImport();
-    $snapshot = $import->snapshot;
+/** Changes a service in the import's snapshot, as Dokploy would have said it. */
+function dokploySwitchService(Import $import, string $name, Closure $change): void
+{
+    $snapshot = $import->fresh()->snapshot;
     foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
-        if ($service['name'] === 'storefront') {
-            $snapshot['projects'][0]['environments'][0]['services'][$i]['domains'] = [
-                ['host' => 'Shop.Example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
-                ['host' => '*.example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
-                ['host' => 'x.example.com`) || Host(`evil.test', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
-                ['host' => 'api.example.com', 'path' => '/v1 x', 'port' => 3000, 'https' => true, 'service' => null],
-                ['host' => 'health.example.com', 'path' => "/health\n", 'port' => 3000, 'https' => true, 'service' => null],
-                ['host' => "docs.example.com\n", 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
-            ];
+        if ($service['name'] === $name) {
+            $snapshot['projects'][0]['environments'][0]['services'][$i] = $change($service);
         }
     }
     $import->forceFill(['snapshot' => $snapshot])->save();
+}
 
-    $targets = app(DokploySwitch::class)->targets($import->fresh(), $import->machine);
-    expect(collect($targets)->firstWhere('alias', 'storefront')['domains'])->toBe([['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true]]);
+test('an app with a domain that isn’t a plain one stays on Dokploy with all its domains', function (string $host, string $path) {
+    [, , $import] = dokploySwitchImport();
+    dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'domains' => [
+        ['host' => 'Shop.Example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null],
+        ['host' => $host, 'path' => $path, 'port' => 3000, 'https' => true, 'service' => null],
+    ]]);
+
+    $plan = app(DokploySwitch::class)->plan($import->fresh(), $import->machine);
+    expect(collect($plan['targets'])->pluck('item.service')->all())->toBe(['edge'])
+        ->and($plan['held']['application:store'])->toStartWith('Stays on Dokploy when the domains switch: ')->toContain('isn’t a plain domain ServerOS can route');
+})->with([
+    'a wildcard' => ['*.example.com', '/'],
+    'a rule of its own' => ['x.example.com`) || Host(`evil.test', '/'],
+    'a path with a space' => ['api.example.com', '/v1 x'],
+    'a path with a line break' => ['health.example.com', "/health\n"],
+    'a host with a line break' => ["docs.example.com\n", '/'],
+]);
+
+test('a plain domain is switched as Dokploy routes it, in lower case', function () {
+    [, , $import] = dokploySwitchImport();
+    dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'domains' => [['host' => 'Shop.Example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'service' => null]]]);
+
+    $storefront = collect(app(DokploySwitch::class)->targets($import->fresh(), $import->machine))->firstWhere('item.service', 'storefront');
+    expect($storefront['domains'])->toBe([['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'alias' => 'storefront', 'tls' => ['certResolver' => 'letsencrypt']]]);
 });
 
 test('discarding waits for a switch that starts at the same moment', function () {
@@ -588,77 +696,572 @@ test('copying waits while the domains are switching', function () {
         ->assertSessionHasErrors(['import' => 'The domains are switching. Wait for it to finish, then copy.']);
 });
 
-test('a Compose app switches its service with a plain domain, past one without', function () {
+test('a Compose app switches each of its services with a domain, each under the import’s own name for it', function () {
     [, , $import] = dokploySwitchImport();
-    $snapshot = $import->snapshot;
-    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
-        if ($service['name'] === 'edge') {
-            $snapshot['projects'][0]['environments'][0]['services'][$i]['domains'] = [
-                ['host' => '*.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => 'cache'],
-                ['host' => 'edge.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => 'web'],
-            ];
-        }
-    }
-    $import->forceFill(['snapshot' => $snapshot])->save();
+    dokploySwitchService($import, 'edge', fn (array $s) => [...$s, 'domains' => [
+        ['host' => 'cache.example.com', 'path' => '/', 'port' => 6379, 'https' => false, 'service' => 'cache'],
+        ['host' => 'edge.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => 'web'],
+    ]]);
 
     $edge = collect(app(DokploySwitch::class)->targets($import->fresh(), $import->machine))->firstWhere('item.service', 'edge');
-    expect($edge['alias'])->toBe('serveros-edge-web')
-        ->and($edge['domains'])->toBe([['host' => 'edge.example.com', 'path' => '/', 'port' => 80, 'https' => false]]);
+    expect(collect($edge['domains'])->map(fn (array $d) => [$d['host'], $d['alias'], $d['port']])->all())->toBe([
+        ['cache.example.com', "serveros-{$import->id}-edge-cache", 6379],
+        ['edge.example.com', "serveros-{$import->id}-edge-web", 80],
+    ]);
+    $compose = Yaml::parse($edge['rejoin']['files']['compose.yaml']);
+    expect($compose['services']['cache']['networks']['dokploy-network']['aliases'])->toBe(["serveros-{$import->id}-edge-cache"])
+        ->and($compose['services']['web']['networks']['dokploy-network']['aliases'])->toBe(["serveros-{$import->id}-edge-web"]);
+
+    // A domain on a service the file doesn't have keeps the whole app on Dokploy.
+    dokploySwitchService($import, 'edge', fn (array $s) => [...$s, 'domains' => [...$s['domains'], ['host' => 'api.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => 'api']]]);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $import->machine)['held']['compose:edge'])
+        ->toBe('Stays on Dokploy when the domains switch: ServerOS can’t find the service api in its Compose file.');
 });
 
-test('a domain Traefik answers with a 502 of its own doesn’t count as switched', function () {
-    $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
-    mkdir("{$dir}/bin", 0777, true);
-    // Traefik marks every answer, its own 502 too, when the app doesn't answer.
-    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\nprintf '  HTTP/1.1 502 Bad Gateway\\n  X-Served-By: serveros\\n' >&2\nexit 1\n");
-    file_put_contents("{$dir}/bin/sleep", "#!/bin/sh\nexit 0\n");
-    chmod("{$dir}/bin/wget", 0755);
-    chmod("{$dir}/bin/sleep", 0755);
-    file_put_contents("{$dir}/switch.sh", DokploySwitch::switchCommand());
+test('a switch stopped in the panel may still have switched: Traefik is asked what it has, and nothing is copied over or discarded meanwhile', function (string $said, string $state, array $routed) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import);
+    $switch = collect(dokploySwitchJobsSent())->last();
 
-    $env = 'PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' FILE='.escapeshellarg("{$dir}/routes.yml").' ROUTES=routes CHECKS='.escapeshellarg('shop.example.com,https,/');
-    exec("{$env} sh ".escapeshellarg("{$dir}/switch.sh").' 2>&1', $out, $code);
+    // Stopped in the panel (or timed out, or the daemon restarted): the script may still run in Traefik's container.
+    finishSwitchJob($import->fresh()->switch_job_id, 'cancelled', [], ['shop.example.com/ answers from ServerOS (200).']);
+    $settle = collect(dokploySwitchJobsSent())->last();
+    expect($import->fresh()->switch_state)->toBe('settling')
+        ->and(DokploySwitch::live($import->fresh()))->toBeTrue()
+        // The same routes and checks, to finish what the switch started once it has ended.
+        ->and($settle)->toMatchArray(['type' => 'service_exec', 'command' => DokploySwitch::switchCommand(), 'timeout_secs' => 2 * 160 + 60])
+        ->and($settle['env'])->toMatchArray(['MODE' => 'settle', 'ROUTES' => $switch['env']['ROUTES'], 'PROBES' => $switch['env']['PROBES'], 'FILE' => $switch['env']['FILE']]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'The domains are switching. Wait for it to finish, then copy.']);
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before discarding it.']);
 
-    expect($code)->toBe(4)
-        ->and(implode("\n", $out))->toContain('shop.example.com didn’t answer from ServerOS.')
-        ->and(file_exists("{$dir}/routes.yml"))->toBeFalse();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ["@live {$said}", 'Checked what’s in Traefik.']);
+    expect($import->fresh()->switch_state)->toBe($state)
+        ->and(ImportItem::query()->where('routed', true)->pluck('service')->sort()->values()->all())->toBe($routed)
+        ->and(DokploySwitch::live($import->fresh()))->toBe($said === 'new');
+})->with([
+    'its routes went in' => ['new', 'switched', ['edge', 'storefront']],
+    'they didn’t' => ['none', 'failed', []],
+]);
 
-    // A real answer from the app, with ServerOS's mark, keeps the routes.
-    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\nprintf '  HTTP/1.1 200 OK\\n  X-Served-By: serveros\\n' >&2\n");
-    exec("{$env} sh ".escapeshellarg("{$dir}/switch.sh").' 2>&1', $out2, $code2);
-    expect($code2)->toBe(0)->and(file_get_contents("{$dir}/routes.yml"))->toBe("routes\n");
-    exec('rm -rf '.escapeshellarg($dir));
+test('a stopped switch whose machine can’t be asked counts as switched until it’s switched back', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import);
+
+    // Traefik went away as the switch stopped, so nothing can ask it what it has.
+    $machine->forceFill(['inventory' => ['services' => []]])->save();
+    finishSwitchJob($import->fresh()->switch_job_id, 'failed', [], []);
+    expect($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()
+        ->and($import->fresh()->switch_note)->toStartWith('It stopped partway, so ServerOS’s routes may still be in Traefik. Switch back, or switch the domains again.')
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2);
+
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('reverting');
 });
 
-test('a domain whose app never answers gives up in time', function () {
-    $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
-    mkdir("{$dir}/bin", 0777, true);
-    // The app takes the connection and says nothing: wget waits for its read timeout, here a second for each of the 5 it's given.
-    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\necho \"$*\" >> {$dir}/calls\ncase \" $* \" in *' -T 5 '*) sleep 1; exit 1;; esac\nsleep 600\n");
-    chmod("{$dir}/bin/wget", 0755);
-    file_put_contents("{$dir}/switch.sh", DokploySwitch::switchCommand());
+test('routes for a longer path on a host come before shorter ones, and all of them before Dokploy’s', function () {
+    [, , $import] = dokploySwitchImport();
+    dokploySwitchService($import, 'edge', fn (array $s) => [...$s, 'domains' => [['host' => 'shop.example.com', 'path' => '/api', 'port' => 80, 'https' => true, 'service' => 'web']]]);
 
-    $env = 'PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' FILE='.escapeshellarg("{$dir}/routes.yml").' ROUTES=routes CHECKS='.escapeshellarg('slow.example.com,http,/');
+    $routers = Yaml::parse(DokploySwitch::routes($import, app(DokploySwitch::class)->targets($import->fresh(), $import->machine), 'abc123'))['http']['routers'];
+    $root = $routers["serveros-import-{$import->id}-abc123-1-websecure"];
+    $api = $routers["serveros-import-{$import->id}-abc123-2-websecure"];
+    // Dokploy's priority is its rule's length.
+    expect($root['rule'])->toBe('Host(`shop.example.com`)')
+        ->and($api['rule'])->toBe('Host(`shop.example.com`) && PathPrefix(`/api`)')
+        ->and($api['priority'])->toBeGreaterThan($root['priority'])
+        ->and($root['priority'])->toBeGreaterThan(strlen('Host(`shop.example.com`) && PathPrefix(`/api`)') * 1000);
+});
+
+test('a host that also serves a path from something staying on Dokploy stays there whole', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    // The app behind basic auth stays on Dokploy, at a path of the storefront's host.
+    dokploySwitchService($import, 'admin', fn (array $s) => [...$s, 'domains' => [['host' => 'shop.example.com', 'path' => '/admin', 'port' => 80, 'https' => true, 'service' => null]]]);
+
+    $plan = app(DokploySwitch::class)->plan($import->fresh(), $import->machine);
+    expect(collect($plan['targets'])->pluck('item.service')->all())->toBe(['edge'])
+        ->and($plan['held']['application:store'])->toBe('Stays on Dokploy when the domains switch: shop.example.com also serves /admin from a service that stays there.');
+
+    // So is one with a route in Traefik that Dokploy's snapshot doesn't have.
+    dokploySwitchService($import, 'admin', fn (array $s) => [...$s, 'domains' => [['host' => 'admin.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => null]]]);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) {
+        $said['routers']['edge.example.com'][] = ['name' => 'legacy@file', 'provider' => 'file', 'rule' => 'Host(`edge.example.com`) && PathPrefix(`/legacy`)', 'priority' => 46, 'entryPoints' => ['web'], 'status' => 'enabled'];
+
+        return $said;
+    });
+    $routes = collect(dokploySwitchJobsSent())->last()['env']['ROUTES'];
+    expect($routes)->toContain('shop.example.com')->not->toContain('edge.example.com')
+        ->and(ImportItem::query()->where('key', 'compose:edge')->sole())
+        ->route_state->toBe('held')
+        ->route_note->toBe('Stays on Dokploy when the domains switch: Traefik has another route for edge.example.com (legacy@file).');
+});
+
+test('an app Traefik does more for than send it requests stays on Dokploy, and its row says why', function (array $change, string $why) {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchService($import, 'storefront', fn (array $s) => array_replace_recursive($s, $change));
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switchable', 1)
+            ->where('routes.application:store', ['held' => $why, 'live' => false])
+            ->where('routes.application:admin', ['held' => 'Stays on Dokploy when the domains switch: it has basic auth there.', 'live' => false]));
+})->with([
+    'redirects' => [['redirects' => 1], 'Stays on Dokploy when the domains switch: it has redirects there.'],
+    'a path it strips' => [['domains' => [['path' => '/shop', 'stripPath' => true]]], 'Stays on Dokploy when the domains switch: shop.example.com strips or adds to the path there.'],
+    'a path it adds' => [['domains' => [['internalPath' => '/app']]], 'Stays on Dokploy when the domains switch: shop.example.com strips or adds to the path there.'],
+    'sign-in first' => [['domains' => [['forwardAuth' => true]]], 'Stays on Dokploy when the domains switch: shop.example.com signs people in first there.'],
+    'middlewares' => [['domains' => [['middlewares' => ['ratelimit@file', 'ipallow@file']]]], 'Stays on Dokploy when the domains switch: Traefik runs middlewares for shop.example.com (ratelimit@file, ipallow@file).'],
+    'an entry point of its own' => [['domains' => [['entrypoint' => 'web-alt']]], 'Stays on Dokploy when the domains switch: shop.example.com comes in on its own entry point (web-alt).'],
+]);
+
+test('each domain keeps the certificate Dokploy gives it', function (?string $type, ?string $resolver, ?array $tls) {
+    [, , $import] = dokploySwitchImport();
+    dokploySwitchService($import, 'storefront', fn (array $s) => array_replace_recursive($s, ['domains' => [['certificate' => $type, 'certResolver' => $resolver]]]));
+
+    $routers = Yaml::parse(DokploySwitch::routes($import, app(DokploySwitch::class)->targets($import->fresh(), $import->machine), 'abc123'))['http']['routers'];
+    expect($routers["serveros-import-{$import->id}-abc123-1-websecure"]['tls'] ?? null)->toBe($tls);
+})->with([
+    'Let’s Encrypt' => ['letsencrypt', null, ['certResolver' => 'letsencrypt']],
+    'a resolver of its own' => ['custom', 'myresolver', ['certResolver' => 'myresolver']],
+    'one uploaded to Traefik' => ['custom', null, null],
+    // As Dokploy's route: none set, so Traefik's entry point decides.
+    'none' => ['none', null, null],
+]);
+
+test('Traefik’s own routes for an app can keep it on Dokploy, and the rest switch', function (Closure $edit, string $why) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, $edit);
+
+    $switch = collect(dokploySwitchJobsSent())->last();
+    expect($import->fresh()->switch_state)->toBe('switching')
+        ->and($switch['env']['ROUTES'])->toContain('edge.example.com')->not->toContain('shop.example.com')
+        ->and(ImportItem::query()->where('key', 'application:store')->sole())->route_state->toBe('held')->route_note->toBe($why);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('routes.application:store', ['held' => $why, 'live' => false]));
+})->with([
+    'a middleware added by hand' => [function (array $said) {
+        $said['routers']['shop.example.com'][1]['middlewares'] = ['ipallow@file'];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik runs middlewares for shop.example.com (ipallow@file).'],
+    'another certificate resolver' => [function (array $said) {
+        $said['routers']['shop.example.com'][1]['tls'] = ['certResolver' => 'other'];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik’s certificate settings for shop.example.com aren’t the ones Dokploy keeps.'],
+    'a route that outranks ServerOS’s' => [function (array $said) {
+        $said['routers']['shop.example.com'][] = ['name' => 'pinned@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)', 'priority' => 2000000, 'entryPoints' => ['websecure'], 'status' => 'enabled'];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com (pinned@file).'],
+    'a rule of its own' => [function (array $said) {
+        $said['routers']['shop.example.com'][] = ['name' => 'beta@docker', 'provider' => 'docker', 'rule' => 'Host(`shop.example.com`) && Header(`X-Beta`, `1`)', 'priority' => 50, 'entryPoints' => ['websecure'], 'status' => 'enabled'];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com (beta@docker).'],
+    'another service with its name on Dokploy’s network' => [function (array $said) {
+        $said['dns']['storefront'][] = '10.0.1.19 storefront.1.x8k2.dokploy-network';
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to storefront too.'],
+]);
+
+test('a copy that doesn’t answer straight from Traefik fails the switch before any route is written', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) use ($import) {
+        $said['direct']["serveros-{$import->id}-edge-web 80 edge.example.com /"] = 'none';
+        // Any answer counts, a 401 or a 404 too.
+        $said['direct']['storefront 3000 shop.example.com /'] = '401';
+
+        return $said;
+    });
+
+    expect($import->fresh())->switch_state->toBe('failed')
+        ->switch_note->toBe('edge.example.com didn’t answer from ServerOS’s copy, so nothing switched.')
+        ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+});
+
+test('a copy not on Dokploy’s network fails the switch, and so does Traefik’s API being off', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) {
+        $said['dns']['storefront'] = ['none'];
+
+        return $said;
+    });
+    expect($import->fresh())->switch_state->toBe('failed')->switch_note->toBe('storefront isn’t on Dokploy’s network, so Traefik can’t reach it. Nothing switched.');
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@api none']);
+    expect($import->fresh())->switch_state->toBe('failed')
+        ->switch_note->toBe('Traefik’s API didn’t answer, so ServerOS can’t see the routes it would go ahead of. Turn its API on (api.insecure in Traefik’s settings), or leave the domains on Dokploy.')
+        ->and(collect(dokploySwitchJobsSent())->pluck('command')->unique()->values()->all())->toBe([DokploySwitch::checkCommand()]);
+});
+
+test('a switch that fails again keeps the domains switched before', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $at = $import->fresh()->switched_at;
+
+    // Switched again, say through an agent: the new routes don't answer, so the ones before go back.
+    $this->travel(1)->minutes();
+    Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 4], ['edge.example.com/ answered 502 through Traefik, and 200 from ServerOS’s copy.', '@live prev', 'Kept the switch from before: its domains stay on ServerOS, the rest on Dokploy.']);
+
+    expect($import->fresh())->switch_state->toBe('switched')
+        ->and($import->fresh()->switched_at->toIso8601String())->toBe($at->toIso8601String())
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2)
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.switch_failed')->sole()))->toContain('(the domains switched before stay on ServerOS)');
+});
+
+test('while its domains are switched, a moved app can’t roll back, leave Dokploy’s network or be removed, nor can Traefik', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $machine->forceFill(['inventory' => ['services' => [
+        ...$machine->inventory['services'],
+        ['key' => 'docker:sf1', 'name' => 'serveros-storefront-aaaaaaaaaaaa', 'status' => 'running', 'details' => ['managed' => 'true'], 'origin' => 'created'],
+        ['key' => 'docker:sf0', 'name' => 'serveros-storefront-cccccccccccc', 'status' => 'exited', 'details' => ['managed' => 'true'], 'origin' => 'created'],
+    ]]])->save();
+    // Moved as an image, as Dokploy's docker apps are.
+    $deploy = DaemonJob::query()->where('service', 'storefront')->sole();
+    $deploy->forceFill(['command' => ['job' => [...$deploy->command['job'], 'build' => ['method' => 'image', 'image' => 'nginx']]]])->save();
+    dokploySwitchAll($workspace, $import);
+    $queue = app(DaemonJobQueue::class);
+    $owner = $workspace->owner;
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->sole()->command['job'];
+
+    expect(fn () => $queue->queue($machine, $owner, 'rollback', ['type' => 'rollback', 'service' => 'storefront', 'release' => 'cccccccccccc', 'restore' => []], 'storefront'))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.')
+        ->and(fn () => $queue->deploy($machine, $owner, [...$storefront, 'network' => 'serveros']))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.')
+        ->and(fn () => $queue->deploy($machine, $owner, [...DaemonJob::query()->where('service', 'edge')->sole()->command['job'], 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n"]]))
+        ->toThrow(RuntimeException::class, 'edge serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.');
+    // Refused jobs say so in the machine's history.
+    expect(DaemonJob::query()->where('state', 'refused')->count())->toBe(3);
+
+    $this->actingAs($owner)->postJson($workspace->url()."/machines/{$machine->id}/services/docker:sf1/actions", ['action' => 'remove', 'confirm' => 'serveros-storefront-aaaaaaaaaaaa'])
+        ->assertStatus(503)->assertJsonPath('error', 'storefront serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.');
+    $this->actingAs($owner)->postJson($workspace->url()."/machines/{$machine->id}/services/docker:tr1/actions", ['action' => 'remove', 'confirm' => 'dokploy-traefik'])
+        ->assertStatus(503)->assertJsonPath('error', 'Dokploy’s Traefik serves domains switched to ServerOS, so it can’t be removed now. Switch the domains back on the import first.');
+
+    // A deploy that keeps it on the network goes ahead (a push, say), and a release it's done with can go.
+    $queue->deploy($machine, $owner, [...$storefront, 'commit' => str_repeat('d', 40)]);
+    $queue->queue($machine, $owner, 'service_remove', ['type' => 'service_remove', 'service' => 'docker:sf0'], 'docker:sf0');
+
+    // Switched back, it's the app's own again.
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    $queue->queue($machine, $owner, 'rollback', ['type' => 'rollback', 'service' => 'storefront', 'release' => 'cccccccccccc', 'restore' => []], 'storefront');
+    expect(DaemonJob::query()->where('kind', 'rollback')->where('state', 'queued')->exists())->toBeTrue();
+});
+
+test('switching back lets Dokploy’s Traefik go when a switch adopted it, once nothing on the machine is switched', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport();
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    // As the machine reports it once adopted.
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+
+    // Another import on the machine is switched too.
+    $other = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'other', 'status' => Import::READY, 'switch_state' => 'switched', 'switched_at' => now()]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted')
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->all())->toBe([])
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+
+    // Once that one's switched back too, Traefik is Dokploy's alone again.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$other->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($other->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->values()->all())->toBe([['type' => 'unadopt', 'service' => 'docker:tr1']])
+        ->and($import->fresh()->switch_adopted)->toBeFalse();
+});
+
+test('a Traefik adopted before any switch stays adopted after switching back', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted')
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->all())->toBe([]);
+});
+
+test('the machine reporting Traefik let go marks it unmanaged at once', function () {
+    [$workspace, $machine] = dokploySwitchImport(traefikManaged: true);
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'unadopt',
+        'service' => 'docker:tr1', 'state' => 'running', 'command' => ['job' => ['type' => 'unadopt', 'service' => 'docker:tr1']]]);
+
+    $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'result' => ['removed' => []]]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    expect($machine->fresh()->inventory['services'][0]['details']['managed'])->toBe('false');
+});
+
+/**
+ * Runs one of the switch scripts as Traefik's container would, with
+ * stand-ins for what it calls: nc and ssl_client answer with the status
+ * line set for each address and host (or take their whole time), wget as
+ * Traefik's API, nslookup as Docker's DNS, and time passes only when the
+ * script sleeps or a request takes its whole time.
+ *
+ * @param  array<string, string>  $env
+ * @param  array<string, string>  $answers  by "address port host", or "tls host": a status line, or "hang"
+ * @param  array<string, string>  $files  in Traefik's folder to begin with
+ * @return array{code: int, out: string, dir: string, took: int}
+ */
+function runSwitchScript(string $script, array $env, array $answers = [], array $files = [], bool $api = true, bool $loads = true): array
+{
+    $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
+    foreach (['bin', 'dyn', 'answers'] as $sub) {
+        mkdir("{$dir}/{$sub}", 0777, true);
+    }
+    file_put_contents("{$dir}/clock", '1000');
+    foreach ($answers as $key => $line) {
+        file_put_contents("{$dir}/answers/".str_replace(' ', '_', $key), $line);
+    }
+    foreach ($files as $name => $content) {
+        file_put_contents("{$dir}/dyn/{$name}", $content);
+    }
+    if ($api) {
+        touch("{$dir}/api");
+    }
+    if ($loads) {
+        touch("{$dir}/loads");
+    }
+    $tools = [
+        'date' => 'if [ "$1" = +%s ]; then cat "$D/clock"; else /bin/date "$@"; fi',
+        'sleep' => 'echo $(( $(cat "$D/clock") + ${1%.*} )) > "$D/clock"',
+        // nc ADDR PORT -e PROG: PROG gets the answer for the address and host as the connection; port 443 goes on to ssl_client.
+        'nc' => <<<'SH'
+            while [ "$1" = -w ]; do shift 2; done
+            addr=$1; port=$2; shift 2; [ "$1" = -e ] && shift
+            echo "$addr $port $PH$PP" >> "$D/calls"
+            if [ "$port" = 443 ]; then "$@" < /dev/null > /dev/null; exit 0; fi
+            a=$(cat "$D/answers/${addr}_${port}_${PH}" 2>/dev/null)
+            if [ "$a" = hang ]; then echo $(( $(cat "$D/clock") + 8 )) > "$D/clock"; exit 124; fi
+            [ -n "$a" ] || exit 1
+            printf '%s\r\nContent-Type: text/html\r\n\r\n' "$a" | "$@" >> "$D/requests"
+            SH,
+        'ssl_client' => <<<'SH'
+            while [ $# -gt 0 ]; do [ "$1" = -n ] && h=$2; shift; done
+            cat >> "$D/requests"
+            a=$(cat "$D/answers/tls_$h" 2>/dev/null)
+            if [ "$a" = hang ]; then echo $(( $(cat "$D/clock") + 8 )) > "$D/clock"; exit 1; fi
+            [ -z "$a" ] || printf '%s\r\n\r\n' "$a"
+            SH,
+        'wget' => <<<'SH'
+            for a; do url=$a; [ "$a" = /dev/null ] && exec > /dev/null; done
+            [ -f "$D/api" ] || exit 1
+            case "$url" in
+              */api/version) echo '{"Version":"3.7"}' ;;
+              */api/http/routers/*) [ -f "$D/loads" ] || exit 1; echo '{"status":"enabled"}' ;;
+              *routers\?search=*) echo '[]' ;;
+              *) exit 1 ;;
+            esac
+            SH,
+        'nslookup' => <<<'SH'
+            for a; do q=$a; done
+            case "$q" in
+              *.) printf 'Server:\t\t127.0.0.11\nAddress:\t127.0.0.11:53\n\nName:\t%s\nAddress: 10.0.1.9\n' "${q%.}" ;;
+              *) printf '9.1.0.10.in-addr.arpa\tname = serveros-storefront-abcdef1.dokploy-network\n' ;;
+            esac
+            SH,
+    ];
+    foreach ($tools as $name => $body) {
+        file_put_contents("{$dir}/bin/{$name}", "#!/bin/sh\n{$body}\n");
+        chmod("{$dir}/bin/{$name}", 0755);
+    }
+    file_put_contents("{$dir}/script.sh", $script);
+    $env = [
+        'PATH' => "{$dir}/bin:/usr/bin:/bin", 'D' => $dir,
+        'FILE' => "{$dir}/dyn/serveros-import-7.yml", 'PREV' => "{$dir}/dyn/serveros-import-7.prev", 'PENDING' => "{$dir}/dyn/serveros-import-7.pending", 'LOCK' => "{$dir}/lock",
+        'LIMIT' => '120', 'MODE' => 'switch', 'ROUTES' => 'routes',
+        'PROBES' => "shop.example.com / http storefront 3000 serveros-import-7-abc-1\nedge.example.com /api https serveros-7-edge-web 80 serveros-import-7-abc-2",
+        ...$env,
+    ];
+    exec('env -i '.implode(' ', array_map(fn ($k, $v) => $k.'='.escapeshellarg($v), array_keys($env), $env)).' sh '.escapeshellarg("{$dir}/script.sh").' 2>&1', $out, $code);
+
+    return ['code' => $code, 'out' => implode("\n", $out), 'dir' => $dir, 'took' => (int) file_get_contents("{$dir}/clock") - 1000];
+}
+
+/** Both domains answering, straight from their copies and through Traefik. */
+function switchAnswers(string $direct = 'HTTP/1.1 200 OK', string $routed = 'HTTP/1.1 200 OK'): array
+{
+    return [
+        'storefront 3000 shop.example.com' => $direct, 'serveros-7-edge-web 80 edge.example.com' => $direct,
+        '127.0.0.1 80 shop.example.com' => $routed, 'tls edge.example.com' => $routed,
+    ];
+}
+
+test('a switch asks each copy before writing anything, and one that doesn’t answer leaves Traefik’s folder as it was', function () {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], [...switchAnswers(), 'serveros-7-edge-web 80 edge.example.com' => ''], ['serveros-import-7.yml' => "before\n"]);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('edge.example.com/api didn’t answer from ServerOS’s copy.')->toContain('@live prev')
+        // Asked as Traefik would ask it, for the domain.
+        ->and(file_get_contents("{$run['dir']}/requests"))->toContain("GET / HTTP/1.1\r\nHost: shop.example.com\r\nX-Forwarded-Proto: http\r\n")
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("before\n")
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe(["{$run['dir']}/dyn/serveros-import-7.yml"])
+        // Nothing went through Traefik.
+        ->and(file_get_contents("{$run['dir']}/calls"))->not->toContain('127.0.0.1');
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('each domain must answer through Traefik as its copy does, whatever the status', function (string $direct, string $routed, bool $switched) {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers($direct, $routed));
+
+    expect($run['code'])->toBe($switched ? 0 : 4)
+        ->and($run['out'])->toContain($switched ? '@live new' : '@live none')
+        ->and(file_exists("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe($switched)
+        ->and(glob("{$run['dir']}/dyn/*.p*"))->toBe([]);
+    if ($switched) {
+        expect(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("routes\n")
+            ->and($run['out'])->toEndWith('Switched 2 domains to ServerOS.')
+            // An https domain's copy is asked as Traefik sends it on: plain, saying it came in on https.
+            ->and(file_get_contents("{$run['dir']}/requests"))->toContain("GET /api HTTP/1.1\r\nHost: edge.example.com\r\nX-Forwarded-Proto: https\r\n");
+    }
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'both 200' => ['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK', true],
+    'both 404' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', true],
+    'both 401' => ['HTTP/1.1 401 Unauthorized', 'HTTP/1.1 401 Unauthorized', true],
+    'both 500' => ['HTTP/1.1 500 Internal Server Error', 'HTTP/1.1 500 Internal Server Error', true],
+    'a redirect, then the page' => ['HTTP/1.1 302 Found', 'HTTP/1.1 200 OK', true],
+    'Traefik’s own 502' => ['HTTP/1.1 200 OK', 'HTTP/1.1 502 Bad Gateway', false],
+    'Traefik’s own 404, from no route' => ['HTTP/1.1 200 OK', 'HTTP/1.1 404 Not Found', false],
+    'nothing through Traefik' => ['HTTP/1.1 200 OK', '', false],
+]);
+
+test('a switch that fails puts back the routes from before', function () {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(routed: 'HTTP/1.1 502 Bad Gateway'), ['serveros-import-7.yml' => "before\n"]);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('shop.example.com/ answered 502 through Traefik, and 200 from ServerOS’s copy.')->toContain("@live prev\nKept the switch from before")
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("before\n")
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe(["{$run['dir']}/dyn/serveros-import-7.yml"]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a switch Traefik doesn’t take puts everything back', function () {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(), loads: false);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('Traefik didn’t take ServerOS’s route serveros-import-7-abc-1-web.')->toContain('@live none')
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a switch ends by itself before its time is up, however many domains hang', function () {
+    $probes = implode("\n", array_map(fn (int $i) => "d{$i}.example.com / http storefront 3000 serveros-import-7-abc-{$i}", range(1, 10)));
+    $answers = [];
+    foreach (range(1, 10) as $i) {
+        $answers["storefront 3000 d{$i}.example.com"] = 'HTTP/1.1 200 OK';
+        $answers["127.0.0.1 80 d{$i}.example.com"] = 'hang';
+    }
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['PROBES' => $probes, 'LIMIT' => '60'], $answers);
+
+    // At most one request (8 seconds) and a second's wait past its time, which the job's timeout leaves 30 seconds for.
+    expect($run['code'])->toBe(4)
+        ->and($run['took'])->toBeLessThanOrEqual(60 + 9)
+        ->and($run['out'])->toContain('wasn’t checked in time.')->toContain('@live none')
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a switch that never finished is finished by the check after it', function (bool $answers, string $live, string $file) {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['MODE' => 'settle'], switchAnswers(routed: $answers ? 'HTTP/1.1 200 OK' : 'HTTP/1.1 502 Bad Gateway'), [
+        // The machine restarted halfway: the new routes are in, the ones before kept, and the mark it's partway still there.
+        'serveros-import-7.yml' => "routes\n", 'serveros-import-7.prev' => "before\n", 'serveros-import-7.pending' => '',
+    ]);
+
+    expect($run['out'])->toContain("@live {$live}")
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe($file)
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe(["{$run['dir']}/dyn/serveros-import-7.yml"]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'its routes answer' => [true, 'new', "routes\n"],
+    'they don’t' => [false, 'prev', "before\n"],
+]);
+
+test('the check after a switch that finished says what’s in Traefik', function (array $files, string $live) {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['MODE' => 'settle'], [], $files);
+
+    expect($run['code'])->toBe(0)->and($run['out'])->toBe("@live {$live}\nChecked what’s in Traefik.");
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'its routes' => [['serveros-import-7.yml' => "routes\n"], 'new'],
+    'the ones before' => [['serveros-import-7.yml' => "before\n"], 'prev'],
+    'none' => [[], 'none'],
+]);
+
+test('a switch back waits for a switch still running in Traefik’s container', function () {
+    $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
+    mkdir("{$dir}/dyn", 0777, true);
+    file_put_contents("{$dir}/dyn/serveros-import-7.yml", "routes\n");
+    file_put_contents("{$dir}/revert.sh", DokploySwitch::revertCommand());
+    // A switch stopped in the panel goes on in the container, holding the lock until it ends.
+    $holder = proc_open(['flock', "{$dir}/lock", 'sleep', '2'], [], $pipes);
+    usleep(200000);
+
     $started = microtime(true);
-    exec("timeout 60 env {$env} sh ".escapeshellarg("{$dir}/switch.sh").' 2>&1', $out, $code);
+    exec('env FILE='.escapeshellarg("{$dir}/dyn/serveros-import-7.yml").' PREV=x PENDING=y LOCK='.escapeshellarg("{$dir}/lock").' sh '.escapeshellarg("{$dir}/revert.sh").' 2>&1', $out, $code);
     $took = microtime(true) - $started;
+    proc_close($holder);
 
-    // 15 seconds for the domain, and one more try that started inside them.
-    expect($code)->toBe(4)
-        ->and($took)->toBeLessThan(25)
-        ->and(implode("\n", $out))->toContain('slow.example.com didn’t answer from ServerOS.')
-        ->and(file_exists("{$dir}/routes.yml"))->toBeFalse();
+    expect($code)->toBe(0)
+        ->and($took)->toBeGreaterThan(1.5)
+        ->and($out)->toBe(['@live none', 'Dokploy serves every domain again.'])
+        ->and(file_exists("{$dir}/dyn/serveros-import-7.yml"))->toBeFalse();
     exec('rm -rf '.escapeshellarg($dir));
 });
 
-test('the switch scripts are valid shell and put everything back when a domain fails', function () {
-    foreach ([DokploySwitch::switchCommand(), DokploySwitch::revertCommand()] as $script) {
+test('the check reads Traefik’s routes and each copy’s name, and counts any answer from a copy', function () {
+    $run = runSwitchScript(DokploySwitch::checkCommand(), ['PROBES' => 'shop.example.com / https storefront 3000 serveros-import-7-check-1'], ['storefront 3000 shop.example.com' => 'HTTP/1.1 404 Not Found']);
+
+    expect($run['code'])->toBe(0)->and(explode("\n", $run['out']))->toBe([
+        '@routers shop.example.com []',
+        '@tcp shop.example.com []',
+        '@dns storefront 10.0.1.9 serveros-storefront-abcdef1.dokploy-network',
+        '@direct storefront 3000 shop.example.com / 404',
+        'Checked Traefik’s routes and each copy.',
+    ]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+
+    $off = runSwitchScript(DokploySwitch::checkCommand(), [], [], api: false);
+    expect($off['out'])->toBe('@api none');
+    exec('rm -rf '.escapeshellarg($off['dir']));
+});
+
+test('the switch scripts are valid shell', function () {
+    foreach ([DokploySwitch::checkCommand(), DokploySwitch::switchCommand(), DokploySwitch::revertCommand()] as $script) {
         $file = tempnam(sys_get_temp_dir(), 'switch');
         file_put_contents($file, $script);
         exec('sh -n '.escapeshellarg($file).' 2>&1', $out, $code);
         unlink($file);
         expect($code)->toBe(0, implode("\n", $out));
     }
-    expect(DokploySwitch::switchCommand())->toContain('rm -f "$FILE"')->toContain('exit 4')->toContain('x-served-by: serveros')
-        ->toContain("trap '[ \"\$kept\" = 1 ] || rm -f")->toContain("trap 'exit 5' TERM INT HUP");
+    // Nothing of an answer but its status is kept, and a redirect isn't followed.
+    expect(DokploySwitch::switchCommand())->not->toContain('wget -S')->toContain("trap 'put_back; said; exit 5' TERM INT HUP");
 });

@@ -91,8 +91,10 @@ class ImportController extends Controller
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
             'canCopyData' => DokployData::enabled(),
-            // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
+            // Moved apps whose domains Switch domains would send to ServerOS.
             'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
+            // Each moved app that stays on Dokploy when the domains switch, and why, or whose domains are on ServerOS.
+            'routes' => fn () => $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
