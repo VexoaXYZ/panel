@@ -12,10 +12,12 @@ use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokployMove;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -89,6 +91,8 @@ class ImportController extends Controller
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
             'canCopyData' => DokployData::enabled(),
+            // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
+            'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -215,18 +219,48 @@ class ImportController extends Controller
     }
 
     #[Audited]
+    public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        // It runs on the machine, which takes what managing machines does.
+        Gate::authorize('manageMachines', $workspace);
+        $back = $request->boolean('back');
+
+        try {
+            $back ? $switch->back($import, $request->user()) : $switch->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+
+        return back();
+    }
+
+    #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
-        // Its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay ServerOS's.
-        // Without its machine, there's nothing left to let go of.
-        if ($import->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
-            ->when($import->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
-            throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
-        }
+        // Checked under the row's lock, so a switch or a copy can't start in between. Its routes in Traefik can only be taken
+        // out from here, and its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay
+        // ServerOS's. Without its machine, there's nothing left to let go of.
+        $discarded = DB::transaction(function () use ($import) {
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($locked !== null && DokploySwitch::live($locked)) {
+                return false;
+            }
+            if ($locked !== null && $locked->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
+                ->when($locked->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
+                throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
+            }
+            $locked?->delete();
 
-        $import->delete();
+            return true;
+        });
+        if (! $discarded) {
+            throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
+        }
         Activity::record($workspace, 'import.delete', $import->label);
 
         return to_route('workspace.projects.index', $workspace);
