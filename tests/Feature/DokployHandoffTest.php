@@ -660,9 +660,12 @@ test('another import’s switch routes, and a moved domain sent to another app, 
     $http[] = ['name' => 'serveros-import-999-1-web@file', 'provider' => 'file', 'using' => ['web'], 'rule' => 'Host(`blog.example.com`)', 'service' => 'serveros-import-999-1'];
     // A router of another app, ahead of the moved one's, for a moved domain.
     $http[] = ['name' => 'old-shop-9-router@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'old-shop-9-service', 'priority' => 999];
+    // Named after the moved app, but sending it to the other one.
+    $http[] = ['name' => 'shop-storefront-1-router-2@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'old-shop-9-service', 'priority' => 999];
 
     expect($handoff->unknownDomains($import, traefikAnswer(json_encode($http))))->toBe([
         'blog.example.com',
         'the router old-shop-9-router@file, sending shop.example.com to another app',
+        'the router shop-storefront-1-router-2@file, sending shop.example.com to another app',
     ]);
 });

@@ -769,14 +769,14 @@ final class DokployHandoff
 
                 continue;
             }
-            // A moved domain counts only on a router of the app that moved with it: Dokploy names them after the app.
-            // Another app's (a higher priority one, say) sends it somewhere ServerOS's proxy won't.
+            // A moved domain counts only where Traefik sends it to the app that moved with it: its service, which
+            // Dokploy names after the app. Another app's (on a higher priority router, say) isn't what ServerOS's proxy serves.
             $service = (string) ($router['service'] ?? $name);
             foreach ($hosts as $host) {
                 $host = strtolower($host);
                 if (! isset($owners[$host])) {
                     $others[] = $host;
-                } elseif (! collect($owners[$host])->contains(fn (string $app) => str_starts_with($name, $app.'-') || str_starts_with($service, $app.'-'))) {
+                } elseif (! collect($owners[$host])->contains(fn (string $app) => str_starts_with($service, $app.'-'))) {
                     $others[] = self::t('the router :name, sending :domain to another app', ['name' => $name, 'domain' => $host]);
                 }
             }
