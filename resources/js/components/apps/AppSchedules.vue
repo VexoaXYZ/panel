@@ -6,6 +6,7 @@ import type { AppDeploy, Schedule } from '@/components/apps/appTypes';
 import { fieldErrors, rowStatus, sendJson } from '@/components/apps/appTypes';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
+import DashUnitField from '@/components/dash/DashUnitField.vue';
 import DashTable from '@/components/dash/DashTable.vue';
 import DashTd from '@/components/dash/DashTd.vue';
 import DashTh from '@/components/dash/DashTh.vue';
@@ -693,12 +694,12 @@ const unavailable = computed(() => props.deploy.schedulesUnavailable);
                         }}
                     </p>
                 </div>
-                <div class="grid grid-cols-[1fr_120px] gap-3">
+                <div class="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
                     <div class="grid gap-2">
                         <label for="schedule-name" class="text-[13px]/5">{{
                             $t('Name (optional)')
                         }}</label>
-                        <div class="dash-field">
+                        <div class="dash-field min-w-0">
                             <input
                                 id="schedule-name"
                                 :value="editing.name ?? ''"
@@ -717,18 +718,14 @@ const unavailable = computed(() => props.deploy.schedulesUnavailable);
                         <label for="schedule-timeout" class="text-[13px]/5">{{
                             $t('Stop after')
                         }}</label>
-                        <div class="dash-field">
-                            <input
-                                id="schedule-timeout"
-                                v-model.number="editing.timeout"
-                                class="font-ui-mono"
-                                inputmode="numeric"
-                                autocomplete="off"
-                            />
-                            <span class="text-[12px] text-fg-muted">{{
-                                $t('s')
-                            }}</span>
-                        </div>
+                        <DashUnitField
+                            id="schedule-timeout"
+                            v-model.number="editing.timeout"
+                            :unit="$t('seconds')"
+                            input-class="font-ui-mono"
+                            inputmode="numeric"
+                            autocomplete="off"
+                        />
                     </div>
                 </div>
                 <p

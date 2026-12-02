@@ -5,6 +5,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashCheckbox from '@/components/dash/DashCheckbox.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
+import DashUnitField from '@/components/dash/DashUnitField.vue';
 import DashTray from '@/components/dash/DashTray.vue';
 import FilterPills from '@/components/dash/FilterPills.vue';
 import { getJson } from '@/components/integrations/incidents';
@@ -350,21 +351,16 @@ const rowHelp = 'text-[12px]/4 tracking-[-0.005em] text-fg-muted';
                         }}</span>
                     </span>
                     <span class="flex shrink-0 items-center gap-2.5">
-                        <label
+                        <DashUnitField
                             v-if="lnForm.monitors"
-                            class="flex items-center gap-1.5 text-[12.5px]/4 text-fg-muted"
-                        >
-                            <span class="dash-field w-14 font-ui-mono">
-                                <input
-                                    v-model.number="lnForm.minutes"
-                                    type="number"
-                                    min="0"
-                                    max="1440"
-                                    :aria-label="$t('Minutes')"
-                                />
-                            </span>
-                            {{ $t('min') }}
-                        </label>
+                            v-model.number="lnForm.minutes"
+                            :unit="$t('min')"
+                            :aria-label="$t('Minutes')"
+                            input-class="font-ui-mono"
+                            type="number"
+                            min="0"
+                            max="1440"
+                        />
                         <DashSwitch
                             v-model="lnForm.monitors"
                             :label="$t('Monitors that stay down')"
