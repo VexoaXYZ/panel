@@ -225,9 +225,13 @@ const machineHref = (id: number) => workspacePath(`/machines/${id}`);
                     </template>
                     <span class="flex min-w-0 items-center gap-2">
                         <BrandLogo :name="machine.provider" />
-                        <span
-                            class="max-w-[110px] shrink-0 truncate font-medium tracking-[-0.01em] text-fg-primary"
-                            >{{ machine.name }}</span
+                        <Link
+                            :href="
+                                workspacePath(`/machines/${machine.id}/backups`)
+                            "
+                            class="max-w-[110px] shrink-0 truncate font-medium tracking-[-0.01em] text-fg-primary hover:underline hover:underline-offset-4"
+                            @click.stop
+                            >{{ machine.name }}</Link
                         >
                         <span
                             class="truncate font-ui-mono text-[11.5px]/4 text-fg-faint"

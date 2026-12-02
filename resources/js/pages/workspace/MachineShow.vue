@@ -715,12 +715,6 @@ onBeforeUnmount(() => {
                     </DropdownMenuItem>
                 </DropdownMenuContent>
             </DropdownMenu>
-            <DashButton
-                v-if="canManage"
-                icon="terminal-fill"
-                :label="$t('Terminal')"
-                @click="go('terminal')"
-            />
             <TooltipProvider :delay-duration="100">
                 <Tooltip :disabled="deployBlocked === null">
                     <TooltipTrigger as-child>

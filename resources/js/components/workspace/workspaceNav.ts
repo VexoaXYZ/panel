@@ -3,7 +3,7 @@ import { usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import type { Component, ComputedRef } from 'vue';
 import type { FilledIconName } from '@/components/icons/filledIcons';
-import { docsUrl } from '@/lib/docs';
+import { usePageLoading } from '@/composables/usePageLoading';
 import { extensionIcon } from '@/lib/extensionIcons';
 import { onWorkspace, workspacePath } from '@/lib/workspaceRoute';
 import { help, home, integrations, setup } from '@/routes/workspace';
@@ -75,6 +75,7 @@ export function remainingSetupSteps(guide: SetupGuide | null): number | null {
 }
 
 export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
+    const { pendingPath } = usePageLoading();
     const page = usePage<{
         workspace?: Workspace;
         setupGuide?: SetupGuide | null;
@@ -284,15 +285,6 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                 children: developerChildren,
             },
             {
-                key: 'docs',
-                label: trans('Docs'),
-                icon: 'docs-fill',
-                href: docsUrl(page.props.docsUrl),
-                external: true,
-                section: 'other',
-                current: false,
-            },
-            {
                 key: 'help',
                 label: trans('Help'),
                 icon: 'help-fill',
@@ -369,6 +361,27 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                       : -1;
 
             items.splice(anchor === -1 ? items.length : anchor, 0, item);
+        }
+
+        // While a page is on its way, light the one that was asked for, not the one being left.
+        // A page with no sidebar entry of its own (a machine, say) leaves the lights as they are.
+        const pending = pendingPath.value;
+        if (pending !== null) {
+            const opens = (href: string) =>
+                new URL(href, window.location.href).pathname === pending;
+            const asked = items.some(
+                (item) =>
+                    (!item.external && opens(item.href)) ||
+                    (item.children ?? []).some((child) => opens(child.href)),
+            );
+            if (asked) {
+                for (const item of items) {
+                    item.current = !item.external && opens(item.href);
+                    for (const child of item.children ?? []) {
+                        child.current = opens(child.href);
+                    }
+                }
+            }
         }
 
         return items;

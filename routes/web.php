@@ -320,7 +320,6 @@ Route::domain(Dashboard::host())
         Route::get('activity', [ActivityController::class, 'index'])->name('workspace.activity.index');
         Route::get('activity/export', [ActivityController::class, 'export'])->name('workspace.activity.export');
         Route::get('integrations', [IntegrationController::class, 'index'])->name('workspace.integrations');
-        Route::post('integrations/promo/dismiss', [IntegrationController::class, 'dismissPromo'])->name('workspace.integrations.promo.dismiss');
         Route::get('integrations/discord/install', [DiscordConnectionController::class, 'install'])->middleware('throttle:10,1')->name('workspace.integrations.discord.install');
         Route::put('integrations/{integration}/discord', [DiscordConnectionController::class, 'channels'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.discord.channels');
         Route::post('integrations/{integration}/discord/test', [DiscordConnectionController::class, 'test'])->whereNumber('integration')->middleware('throttle:5,1')->name('workspace.integrations.discord.test');

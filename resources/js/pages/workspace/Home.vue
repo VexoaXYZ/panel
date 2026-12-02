@@ -14,7 +14,6 @@ import HomeNotice from '@/components/home/HomeNotice.vue';
 import HomeOverview from '@/components/home/HomeOverview.vue';
 import HomeSecurity from '@/components/home/HomeSecurity.vue';
 import HomeStartCard from '@/components/home/HomeStartCard.vue';
-import IntegrationsPromo from '@/components/home/IntegrationsPromo.vue';
 import type {
     HomeBackups as Backups,
     HomeBusy,
@@ -39,7 +38,6 @@ type Props = {
     backups: Backups;
     panelUpdate: { version: string; current: string } | null;
     supportAsk: { donateUrl: string; licenseUrl: string } | null;
-    integrationsPromo: boolean;
     licenseMachines?: {
         allowed: number;
         connected: number;
@@ -266,8 +264,7 @@ onBeforeUnmount(() => {
         </div>
     </div>
 
-    <IntegrationsPromo v-if="integrationsPromo && hasMachines" />
-    <HomeStartCard v-else-if="!hasMachines && canManage" @connect="connect" />
+    <HomeStartCard v-if="!hasMachines && canManage" @connect="connect" />
     <MachineConnector v-if="canManage" ref="connector" />
     <NewProjectDialog v-if="canManage" v-model:open="creating" />
 </template>

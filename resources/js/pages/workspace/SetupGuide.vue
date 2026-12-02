@@ -378,13 +378,6 @@ const machinesHref = computed(
 
             <RailSection :title="$t('Need a hand?')">
                 <RailRow
-                    :title="$t('Docs')"
-                    :description="workspaceAddress(page.props.docsUrl)"
-                    icon="help-fill"
-                    :href="page.props.docsUrl"
-                    external
-                />
-                <RailRow
                     :title="$t('Ask AI')"
                     :description="
                         $t('About anything in :name', { name: workspace.name })

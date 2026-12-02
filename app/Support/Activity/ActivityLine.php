@@ -225,6 +225,9 @@ final class ActivityLine
             'panel.updated' => $set('is on', $t(':to, updated from :from', ['to' => $meta['to'] ?? '', 'from' => $meta['from'] ?? '']), 'good'),
             'panel.mail_test' => ($meta['failed'] ?? false) ? $set('couldn’t send a test email to', null, 'bad') : $set('sent a test email to'),
             'panel.update_failed' => $set('couldn’t update', $t('to :version', ['version' => $meta['version'] ?? '']), 'bad'),
+            'panel.certificate_expiring' => ($meta['expired'] ?? false)
+                ? $set('has an expired HTTPS certificate', null, 'bad')
+                : $set('has an HTTPS certificate that expires', $t('in :days days', ['days' => $meta['days'] ?? 0]), 'warn'),
             'machine_group.create' => $set('created the machine group'),
             'machine_group.update' => match (true) {
                 isset($meta['from']) => $set('renamed a machine group to', $t('(was :name)', ['name' => $meta['from']])),
@@ -538,7 +541,7 @@ final class ActivityLine
             $out['detail'] = $t(($meta['reason'] ?? null) === 'left' ? 'They left the workspace.' : 'Their access expired.');
         }
 
-        if (! $a->byPerson() && in_array($a->action, ['machine.offline', 'machine.online', 'machine.disk_full', 'monitor.down', 'monitor.up', 'backup.failed', 'backup.restore_failed', 'machine.connect', 'service.down', 'service.up', 'service.crash_loop', 'workflow.run', 'workflow.failed', 'workflow.skipped', 'app.push_skipped', 'app.push_replaced', 'app.schedule_skipped', 'fix.done', 'fix.failed', 'mcp.revoke', 'domain.active', 'machine.daemon_updated', 'daemon.update_waiting', 'panel.updated', 'panel.update_failed', 'email_domain.unverified', 'cloud.suspend', 'cloud.resume', 'cloud.end', 'cloud.throttle', 'machine.ssh_access.failed', 'machine.ssh_access.end'], true)) {
+        if (! $a->byPerson() && in_array($a->action, ['machine.offline', 'machine.online', 'machine.disk_full', 'monitor.down', 'monitor.up', 'backup.failed', 'backup.restore_failed', 'machine.connect', 'service.down', 'service.up', 'service.crash_loop', 'workflow.run', 'workflow.failed', 'workflow.skipped', 'app.push_skipped', 'app.push_replaced', 'app.schedule_skipped', 'fix.done', 'fix.failed', 'mcp.revoke', 'domain.active', 'machine.daemon_updated', 'daemon.update_waiting', 'panel.updated', 'panel.update_failed', 'panel.certificate_expiring', 'email_domain.unverified', 'cloud.suspend', 'cloud.resume', 'cloud.end', 'cloud.throttle', 'machine.ssh_access.failed', 'machine.ssh_access.end'], true)) {
             $out['leads'] = true;
         }
 

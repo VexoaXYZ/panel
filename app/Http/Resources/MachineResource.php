@@ -63,6 +63,30 @@ class MachineResource extends JsonResource
         ];
     }
 
+    /**
+     * The machines list shows a scan's services, listening ports and warnings.
+     * The rest of it (scheduled tasks, firewall rules, certificates, each
+     * service's paths and details) is for the machine's own page, and sending
+     * it for every machine made the list, and its refresh, hundreds of KB.
+     *
+     * @param  array<string, mixed>|null  $inventory
+     * @return array<string, mixed>|null
+     */
+    public static function listInventory(?array $inventory): ?array
+    {
+        if ($inventory === null) {
+            return null;
+        }
+
+        $fields = array_flip(['key', 'name', 'app', 'label', 'found', 'icon', 'hidden', 'logsMuted', 'kind', 'manager', 'status', 'ports', 'confidence']);
+        $services = is_array($inventory['services'] ?? null) ? $inventory['services'] : [];
+
+        return [
+            ...array_intersect_key($inventory, array_flip(['scanned_at', 'complete', 'listeners', 'unknown', 'warnings'])),
+            'services' => array_values(array_map(fn ($service) => is_array($service) ? array_intersect_key($service, $fields) : $service, $services)),
+        ];
+    }
+
     public static function connection(Machine $machine): string
     {
         return $machine->uid === null ? 'demo' : ($machine->last_seen_at === null ? 'connecting' : ($machine->disconnected_at !== null || $machine->last_seen_at->lt(now()->subSeconds(60)) ? 'offline' : ($machine->last_seen_at->lt(now()->subSeconds(30)) ? 'degraded' : 'online')));

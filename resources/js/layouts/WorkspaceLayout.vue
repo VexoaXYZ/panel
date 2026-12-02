@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/sheet';
 import NotchToaster from '@/components/workspace/NotchToaster.vue';
 import type AssistantPanelComponent from '@/components/workspace/AssistantPanel.vue';
+import PageLoadingSkeleton from '@/components/workspace/PageLoadingSkeleton.vue';
 import WorkspacePageSkeleton from '@/components/workspace/WorkspacePageSkeleton.vue';
 import AgentsSidebar from '@/components/agents/AgentsSidebar.vue';
 import AppHeader from '@/components/workspace/shell/AppHeader.vue';
@@ -28,6 +29,7 @@ import { useAssistant } from '@/composables/useAssistant';
 import { useCommandPalette } from '@/composables/useCommandPalette';
 import { useDashShell } from '@/composables/useDashShell';
 import { useWorkspaceSwitch } from '@/composables/useWorkspaceSwitch';
+import { usePageLoading } from '@/composables/usePageLoading';
 import { usePanelUpdates } from '@/composables/usePanelUpdates';
 
 const AssistantPanel = defineAsyncComponent(
@@ -44,15 +46,18 @@ const subscriptionNotice = useSubscriptionNotice();
 usePanelUpdates();
 
 const NO_SIDEBAR = ['workspace/WorkflowEditor'];
-const OWN_HEADER = ['workspace/AgentTaskShow', 'workspace/Agents'];
+const OWN_HEADER = ['workspace/AgentTaskShow'];
 
 const page = usePage();
 const shell = useDashShell();
 const { switchingTo } = useWorkspaceSwitch();
+const { loading: pageLoading, shape: pageShape } = usePageLoading();
 const { open: searching } = useCommandPalette();
 const mobileOpen = ref(false);
 
-const inAgents = computed(() => page.component.startsWith('workspace/Agent'));
+// A task's own page keeps the agents sidebar (its other tasks, like threads). The Agents
+// overview is a page of the workspace like any other, on the workspace's sidebar.
+const inAgents = computed(() => page.component === 'workspace/AgentTaskShow');
 
 const sidebarMode = computed(
     () =>
@@ -236,6 +241,18 @@ watch(
                         <WorkspacePageSkeleton v-if="switchingTo" />
                         <slot v-else />
                     </div>
+                    <Transition
+                        enter-active-class="transition-opacity duration-150 ease-out motion-reduce:transition-none"
+                        enter-from-class="opacity-0"
+                        leave-active-class="transition-opacity duration-300 ease-out motion-reduce:transition-none"
+                        leave-to-class="opacity-0"
+                    >
+                        <PageLoadingSkeleton
+                            v-if="pageLoading && !switchingTo"
+                            :shape="pageShape"
+                            class="absolute inset-0 z-10 overflow-hidden"
+                        />
+                    </Transition>
                 </main>
             </div>
 

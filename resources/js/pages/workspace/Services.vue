@@ -11,6 +11,7 @@ import {
     useTemplateRef,
     watch,
 } from 'vue';
+import TablePagination from '@/components/dash/TablePagination.vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashHeader from '@/components/dash/DashHeader.vue';
 import DashTable from '@/components/dash/DashTable.vue';
@@ -56,6 +57,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import ConnectMachineButton from '@/components/workspace/ConnectMachineButton.vue';
 import type { ServiceTemplate } from '@/components/workspace/DeployServiceDialog.vue';
+import { usePagination } from '@/composables/usePagination';
 import { useWhenVisible } from '@/composables/useWhenVisible';
 import { describe, errorMessage, jobReason } from '@/lib/errors';
 import { toast } from '@/lib/toast';
@@ -347,6 +349,21 @@ const rows = computed<Row[]>(() => {
 
     return result;
 });
+
+// A group is one row here, so a page never splits one.
+const {
+    page: tablePage,
+    pageSize,
+    pages,
+    paged: pagedRows,
+    total: rowCount,
+} = usePagination(rows, 'services', [
+    search,
+    filter,
+    sort,
+    machineFilter,
+    grouping,
+]);
 
 const closedKey = 'serveros:services:closed-groups';
 
@@ -924,7 +941,7 @@ onBeforeUnmount(() => {
                 @open="openDeployLog(entry.machine.id, entry.jobId)"
             />
 
-            <template v-for="row in rows" :key="row.id">
+            <template v-for="row in pagedRows" :key="row.id">
                 <ServiceListRow
                     v-if="row.type === 'service'"
                     :service="row.service"
@@ -968,6 +985,12 @@ onBeforeUnmount(() => {
                 </template>
             </template>
         </DashTable>
+        <TablePagination
+            v-model:page="tablePage"
+            v-model:page-size="pageSize"
+            :total="rowCount"
+            :pages="pages"
+        />
 
         <p
             v-if="visible.length === 0 && building.length === 0"

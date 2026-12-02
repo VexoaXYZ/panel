@@ -417,7 +417,7 @@ const select =
 
         <div
             ref="viewer"
-            class="relative min-h-80 flex-1 basis-0 overflow-auto rounded-[10px] border-[0.5px] border-edge-card bg-surface-field py-3 font-ui-mono text-[12px]/[18px] shadow-field"
+            class="relative min-h-80 flex-1 basis-0 overflow-auto rounded-[14px] border-[0.5px] border-edge-tray bg-surface-tray py-3 font-ui-mono text-[12px]/[18px] shadow-card"
             role="log"
             :aria-label="$t('Service logs')"
             aria-live="off"

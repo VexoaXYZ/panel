@@ -44,7 +44,9 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { onWorkspace } from '@/lib/workspaceRoute';
+import activityRoutes from '@/routes/workspace/activity';
 import agentsRoutes from '@/routes/workspace/agents';
+import logsRoutes from '@/routes/workspace/logs';
 import machinesRoutes from '@/routes/workspace/machines';
 import monitorsRoutes from '@/routes/workspace/monitors';
 import type { Workspace, WorkspaceAccess } from '@/types';
@@ -127,6 +129,25 @@ const machineUrl = computed(() =>
           ).url
         : null,
 );
+
+// When a check fails, the next questions are what the machine logged and what changed on it.
+const machineLinks = computed(() => {
+    if (!machine.value) return [];
+    const query = { query: { machine: String(machine.value.id) } };
+
+    return [
+        {
+            label: trans('Logs'),
+            href: onWorkspace(logsRoutes.index(props.workspace.slug, query))
+                .url,
+        },
+        {
+            label: trans('Activity'),
+            href: onWorkspace(activityRoutes.index(props.workspace.slug, query))
+                .url,
+        },
+    ];
+});
 
 const agentUrl = computed(
     () =>
@@ -456,6 +477,14 @@ function figureBorder(i: number): string {
                         ></template
                     >
                 </span>
+                <template v-for="link in machineLinks" :key="link.label">
+                    <span class="mx-1.5" aria-hidden="true">·</span>
+                    <Link
+                        :href="link.href"
+                        class="hover:text-fg-secondary hover:underline hover:underline-offset-4"
+                        >{{ link.label }}</Link
+                    >
+                </template>
                 <template v-if="mutedUntil">
                     <span class="mx-1.5" aria-hidden="true">·</span>
                     <span class="text-status-pending">{{

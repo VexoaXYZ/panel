@@ -23,6 +23,7 @@ import DashTr from '@/components/dash/DashTr.vue';
 import EmptyArt from '@/components/dash/EmptyArt.vue';
 import SearchWell from '@/components/dash/SearchWell.vue';
 import StatusBadge from '@/components/dash/StatusBadge.vue';
+import TablePagination from '@/components/dash/TablePagination.vue';
 import ToolbarButton from '@/components/dash/ToolbarButton.vue';
 import FilledIcon from '@/components/icons/FilledIcon.vue';
 import type { FilledIconName } from '@/components/icons/filledIcons';
@@ -68,6 +69,7 @@ import AppButton from '@/components/workspace/AppButton.vue';
 import ConnectMachineButton from '@/components/workspace/ConnectMachineButton.vue';
 import DangerButton from '@/components/workspace/DangerButton.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
+import { usePagination } from '@/composables/usePagination';
 import { useWhenVisible } from '@/composables/useWhenVisible';
 import { fixed } from '@/lib/formatting';
 import { fieldLabel } from '@/lib/machinePolicies';
@@ -525,6 +527,26 @@ const rows = computed<(GroupRow | MachineRowEntry)[]>(() => {
 
     return out;
 });
+
+// Pages only when the list isn't grouped: groups already fold it up.
+const {
+    page: tablePage,
+    pageSize,
+    pages,
+    paged: pagedRows,
+    total: rowCount,
+} = usePagination(rows, 'machines', [
+    search,
+    environment,
+    detailFilters,
+    tagFilter,
+    tagMatch,
+    sort,
+    groupBy,
+]);
+const shownRows = computed(() =>
+    groupBy.value === 'none' ? pagedRows.value : rows.value,
+);
 
 const selectable = computed(() => visibleMachines.value.filter((m) => m.id));
 const allSelected = computed({
@@ -1130,7 +1152,7 @@ function formatBytes(bytes: number | undefined): string {
                 </DashTh>
             </template>
 
-            <template v-for="row in rows" :key="row.key">
+            <template v-for="row in shownRows" :key="row.key">
                 <DashTr
                     v-if="row.kind === 'group'"
                     clickable
@@ -1633,6 +1655,13 @@ function formatBytes(bytes: number | undefined): string {
                 <DashTd :height="43.5" class="border-r-0!" />
             </tr>
         </DashTable>
+        <TablePagination
+            v-if="groupBy === 'none'"
+            v-model:page="tablePage"
+            v-model:page-size="pageSize"
+            :total="rowCount"
+            :pages="pages"
+        />
     </template>
 
     <Dialog v-model:open="tagOpen">
