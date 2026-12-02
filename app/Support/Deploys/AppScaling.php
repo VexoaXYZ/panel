@@ -232,14 +232,16 @@ final class AppScaling
         unset($job['replicas']);
         $app = (string) ($job['service'] ?? '');
         $setting = self::setting($machine, $app);
-        if ($setting['mode'] === 'off' || ! DaemonJobQueue::canScale($machine) || self::unsafe($machine, $app, $job) !== null) {
+        if (! DaemonJobQueue::canScale($machine)) {
             return $job;
         }
-        $replicas = $setting['mode'] === 'manual'
-            ? $setting['replicas']
-            : max($setting['min'], min($setting['max'], self::running($machine, $app)));
+        // Off, or no longer safe to copy: copies that still run go.
+        if ($setting['mode'] === 'off' || self::unsafe($machine, $app, $job) !== null) {
+            return self::running($machine, $app) > 1 ? [...$job, 'replicas' => 1] : $job;
+        }
 
-        return [...$job, 'replicas' => $replicas];
+        // Auto: the daemon keeps as many as run when the deploy starts.
+        return $setting['mode'] === 'manual' ? [...$job, 'replicas' => $setting['replicas']] : $job;
     }
 
     /**
@@ -358,6 +360,7 @@ final class AppScaling
             }
         }
 
+        $old = $machine->app_settings;
         $before = self::setting($machine, $app);
         $settings = $machine->app_settings ?? [];
         $settings[$app] = $settings[$app] ?? [];
@@ -387,6 +390,7 @@ final class AppScaling
             try {
                 $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
             } catch (RuntimeException $e) {
+                $machine->forceFill(['app_settings' => $old])->save();
                 $fail($e->getMessage());
             }
         } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {

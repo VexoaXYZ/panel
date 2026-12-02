@@ -156,16 +156,23 @@ final class Autoscaler
             return $hold('Holding steady: no recent usage from '.$missing.' of '.count($keys).' '.(count($keys) === 1 ? 'copy' : 'copies').'.');
         }
 
+        // Cooldowns and usage count from when the last change was done, so
+        // usage from before the copies it started never asks for more.
+        $last = AppScalingEvent::query()->with('job')->where('machine_id', $machine->id)->where('service', $app)
+            ->whereIn('action', AppScalingEvent::CHANGES)->whereColumn('from_replicas', '!=', 'to_replicas')->latest('id')->first();
+        $changedAt = $last === null ? null : ($last->job !== null && $last->job->finished_at !== null ? $last->job->finished_at : $last->created_at)?->getTimestamp();
+        $since = $changedAt === null ? PHP_INT_MAX : $now - $changedAt;
+        if ($last?->job !== null && $last->job->state !== 'succeeded' && ($last->job->error['phase'] ?? null) === 'memory' && $since < 600) {
+            return $hold("Holding steady: {$machine->name} said it hasn’t the memory for another copy.");
+        }
+
         $target = $setting['cpuTarget'];
-        $cpu = self::utilization($machine, $app, $keys, $now - self::UP_WINDOW);
-        $peak = self::peak($machine, $app, $keys, $now - self::DOWN_WINDOW);
+        $cpu = self::utilization($machine, $app, $keys, max($now - self::UP_WINDOW, $changedAt ?? 0));
+        $peak = self::peak($machine, $app, $keys, max($now - self::DOWN_WINDOW, $changedAt ?? 0));
         if ($cpu === null || $peak === null) {
             return $hold('Holding steady: no usage reported yet.');
         }
         $metrics = ['cpu' => $cpu, 'peak' => $peak, 'target' => $target, 'copies' => $from];
-        $last = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)
-            ->whereIn('action', AppScalingEvent::CHANGES)->whereColumn('from_replicas', '!=', 'to_replicas')->latest('id')->first();
-        $since = $last?->created_at === null ? PHP_INT_MAX : $now - $last->created_at->getTimestamp();
 
         if ($cpu > $target * (1 + self::TOLERANCE) && $from < $setting['max']) {
             if ($since < self::UP_COOLDOWN) {
