@@ -319,7 +319,8 @@ class MachineServiceController extends Controller
                 }
             }
             // Removing or stopping an app stops its copies on other machines too.
-            if (in_array($data['action'], ['remove', 'stop'], true) && is_string($found['app'] ?? null)) {
+            $live = is_string($found['app'] ?? null) ? AppReleases::find($machine, $found['app']) : null;
+            if (in_array($data['action'], ['remove', 'stop'], true) && $live !== null && ($live['key'] ?? null) === ($found['key'] ?? null)) {
                 app(AppNodes::class)->forget($machine, $found['app'], $request->user());
             }
             $record = $data['action'] === 'remove' && ! $found['managed']

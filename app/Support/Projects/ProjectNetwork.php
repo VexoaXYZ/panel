@@ -123,11 +123,11 @@ class ProjectNetwork
     {
         $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
         if ($member === null) {
+            // Joining sends every member its network, this machine's too.
             $this->sync($project, $user);
-            $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
-            if ($member === null) {
-                return null;
-            }
+
+            return DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'network')
+                ->whereIn('state', ['queued', 'running'])->latest()->first();
         }
 
         return $this->send($member, $user);

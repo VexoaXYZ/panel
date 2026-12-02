@@ -31,7 +31,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class AppRemote extends Model
 {
     /** Steps that wait on a job or the network, and their order. */
-    public const array BUSY = ['starting', 'exposing', 'draining', 'shrinking', 'removing', 'stopping', 'rolling', 'roll_exposing', 'swapping', 'retiring'];
+    public const array BUSY = ['starting', 'exposing', 'draining', 'shrinking', 'removing', 'stopping', 'rolling', 'roll_exposing', 'swapping', 'retiring', 'evicting'];
 
     protected $guarded = [];
 

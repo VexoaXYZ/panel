@@ -233,6 +233,12 @@ final class AppNodes
 
         foreach (AppRemote::query()->where('job_id', $job->id)->with(['machine', 'node'])->get() as $row) {
             if ($job->state !== 'succeeded') {
+                if ($row->state === 'evicting') {
+                    // The proxy may still send to them: they keep running.
+                    $row->forceFill(['state' => 'failed', 'job_id' => null])->save();
+
+                    continue;
+                }
                 $this->fail($row, (string) ($job->error['message'] ?? 'The machine couldn’t make the change.'), $user);
 
                 continue;
@@ -294,6 +300,13 @@ final class AppNodes
                 $row->forceFill(['state' => 'serving', 'ports' => $ports, 'replicas' => count($ports), 'job_id' => null])->save();
                 $this->offer($project, $row->node, $user);
                 $this->follow($row, $user);
+                break;
+
+            case 'evicting':
+                // Out of the proxy now: safe to stop.
+                $row->forceFill(['state' => 'failed', 'job_id' => null])->save();
+                $this->stopThere($row, $user);
+                $this->offer($project, $row->node, $user);
                 break;
 
             case 'stopping':
@@ -399,27 +412,45 @@ final class AppNodes
     public function forget(Machine $entry, string $app, User $user): void
     {
         $project = self::project($entry, $app);
-        foreach (self::rows($entry, $app) as $row) {
+        $rows = self::rows($entry, $app);
+        if ($rows->isEmpty()) {
+            return;
+        }
+        foreach ($rows as $row) {
             $this->stopThere($row, $user);
             $node = $row->node;
             $row->delete();
             $this->offer($project, $node, $user);
         }
+        // Started again, it sends to its own copies only.
+        try {
+            $this->pushUpstreams($entry, $app, $user);
+        } catch (RuntimeException $e) {
+            report($e);
+        }
     }
 
-    /** A step failed: its copies stop being sent requests and stop, and the log says why. */
+    /**
+     * A step failed: its copies stop being sent requests, then stop, and
+     * the log says why. Copies the proxy may still send to are stopped
+     * only once it has stopped (`evicting`); if it can't be told, they keep
+     * running.
+     */
     private function fail(AppRemote $row, string $why, User $user): void
     {
-        $wasServed = $row->serving() !== [];
+        $sentTo = $row->serving() !== [] || ($row->old_ports ?? []) !== [];
         $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'error' => mb_substr($why, 0, 500)])->save();
         AppScaling::record($row->machine, $row->service, 'refused', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service),
             "Copies on {$row->node->name}: {$why}");
-        if ($wasServed) {
+        if ($sentTo) {
             try {
-                $this->pushUpstreams($row->machine, $row->service, $user);
+                $push = $this->pushUpstreams($row->machine, $row->service, $user);
+                $row->forceFill(['state' => 'evicting', 'job_id' => $push->id])->save();
             } catch (RuntimeException $e) {
                 report($e);
             }
+
+            return;
         }
         $this->stopThere($row, $user);
         $this->offer(self::project($row->machine, $row->service), $row->node, $user);
@@ -483,9 +514,13 @@ final class AppNodes
      */
     public static function clashes(Machine $node, string $app): bool
     {
-        return DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])->get(['command'])
-            ->contains(fn (DaemonJob $job) => ! ($job->command['job']['elsewhere'] ?? false))
-            || ProjectNode::query()->where('machine_id', $node->id)->where('name', $app)->exists();
+        // Its latest release there decides: copies' deploys go as TRIGGER.
+        $last = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
+            ->where('state', 'succeeded')->latest()->value('trigger');
+        $own = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
+            ->where('state', 'succeeded')->exists() && $last !== self::TRIGGER;
+
+        return $own || ProjectNode::query()->where('machine_id', $node->id)->where('name', $app)->exists();
     }
 
     /**

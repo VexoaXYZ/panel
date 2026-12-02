@@ -214,9 +214,14 @@ test('a machine that fails a step, or stops reporting, is taken out of the proxy
     // A scale up on c fails: its copy there stops being sent requests.
     app(AppNodes::class)->setTarget($web, 'shop', $c, 2, $workspace->owner);
     finishNodeJob($c, 'scale', state: 'failed', error: ['phase' => 'memory', 'message' => 'none fit']);
-    expect(remoteRow($c)->only(['state', 'ports', 'error']))->toBe(['state' => 'failed', 'ports' => [], 'error' => 'none fit'])
+    // Out of the proxy first; stopped only once that's done.
+    expect(remoteRow($c)->only(['state', 'ports', 'error']))->toBe(['state' => 'evicting', 'ports' => [], 'error' => 'none fit'])
         ->and(collect(nodeCommands('upstreams'))->last()['job']['remote'])->toBe(["{$prefix}.3:23001"])
-        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Copies on worker-c: none fit');
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Copies on worker-c: none fit')
+        ->and(collect(nodeCommands('scale'))->filter(fn ($c) => $c['job']['replicas'] === 0))->toBeEmpty();
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($c)->state)->toBe('failed')
+        ->and(collect(nodeCommands('scale'))->last())->toBe(['machine' => $c->uid, 'job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 0, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true]]);
 
     // b goes quiet.
     $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
@@ -263,7 +268,7 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
     $seed($web, 'docker:web000000001', 'serveros-shop-aaaaaaaaaaaa', 30.0);
     DaemonJob::query()->create([
         'id' => (string) Str::uuid(), 'machine_id' => $b->id, 'kind' => 'deploy', 'service' => 'shop', 'state' => 'succeeded', 'log' => [],
-        'result' => ['replicas' => 1], 'finished_at' => now()->subHour(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'shop', 'repo' => 'https://github.com/acme/shop', 'commit' => NODES_COMMIT, 'elsewhere' => true]],
+        'trigger' => AppNodes::TRIGGER, 'result' => ['replicas' => 1], 'finished_at' => now()->subHour(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'shop', 'repo' => 'https://github.com/acme/shop', 'commit' => NODES_COMMIT, 'elsewhere' => true]],
     ])->forceFill(['created_at' => now()->subHour()])->save();
     $seed($b, 'docker:b00000000001', 'serveros-shop-aaaaaaaaaaaa', 30.0);
 
@@ -352,6 +357,8 @@ test('stopping or removing the app stops its copies on other machines', function
 
     app(AppNodes::class)->forget($web, 'shop', $workspace->owner);
     expect(AppRemote::query()->count())->toBe(0)
+        // Started again, the app sends to its own copies only.
+        ->and(collect(nodeCommands('upstreams'))->last())->toBe(['machine' => $web->uid, 'job' => ['type' => 'upstreams', 'service' => 'shop', 'remote' => []]])
         ->and(nodeCommands('scale')[0])->toBe(['machine' => $b->uid, 'job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 0, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true]])
         ->and(collect(nodeCommands('network'))->last(fn ($c) => $c['machine'] === $b->uid)['job']['expose'])->toBe([]);
 });
