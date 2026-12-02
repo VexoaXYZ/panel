@@ -12,7 +12,7 @@ return new class extends Migration
             $table->string('handoff_attempt', 32)->nullable()->after('handoff_job_id');
         });
         Schema::table('import_items', function (Blueprint $table) {
-            $table->string('handoff_host', 64)->nullable()->after('handoff_note');
+            $table->string('handoff_host')->nullable()->after('handoff_note');
         });
     }
 

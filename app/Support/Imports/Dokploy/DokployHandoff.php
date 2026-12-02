@@ -1075,6 +1075,11 @@ final class DokployHandoff
     private static function why(DaemonJob $job): string
     {
         $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : null;
+        // A step of the handoff's own says why it stopped in its last lines, plainer than how its container exited.
+        $said = array_values(array_filter((array) ($job->error['output_tail'] ?? []), 'is_string'));
+        if ($said !== [] && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
+            return implode("\n", array_slice($said, -3));
+        }
 
         return $message ?? (implode("\n", array_slice(ServiceView::output($job), -6)) ?: __('it stopped (:state).', ['state' => $job->state]));
     }

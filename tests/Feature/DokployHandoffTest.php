@@ -416,6 +416,26 @@ test('a hand back that fails after Traefik stopped can be tried again', function
     expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull();
 });
 
+test('a hand back that can’t give Traefik the ports says why, in the script’s words', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    // The first app doesn't take its domains, so the ports go back to Traefik.
+    finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'failed');
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+
+    // As the machine reports it: how the container exited, and what the script said last.
+    $job = DaemonJob::query()->findOrFail($import->fresh()->handoff_job_id);
+    $job->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['message' => 'serveros-dokploy-handoff-1-handoff-1 exited 1 after starting',
+        'output_tail' => ['Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.']]])->save();
+    app(DokployHandoff::class)->jobFinished($job);
+
+    expect($import->fresh())->handoff_state->toBe('failed')
+        ->handoff_note->toContain('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.')
+        ->handoff_note->not->toContain('exited 1 after starting');
+});
+
 test('handing over waits for an app’s own deploy, and one that lands after the handoff’s sends it all back', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $own = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'edge',
