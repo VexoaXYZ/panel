@@ -249,6 +249,7 @@ final class ActivityLine
             'import.switch_failed' => $set('couldn’t switch the domains for the import from', $t('(Dokploy still serves them)'), 'bad'),
             'import.handoff' => $set('started handing ports 80 and 443 to ServerOS for the import from'),
             'import.handoff_back' => $set('started handing ports 80 and 443 back to Dokploy for the import from', null, 'warn'),
+            'import.handoff_cancel' => $set('stopped a check of Dokploy’s Traefik that hadn’t changed anything, for the import from'),
             'import.handed' => $set('handed ports 80 and 443 to ServerOS for the import from', null, 'good'),
             'import.handed_back' => $set('handed ports 80 and 443 back to Dokploy for the import from', null, 'warn'),
             'import.handoff_failed' => $set('couldn’t hand ports 80 and 443 over for the import from', null, 'bad'),

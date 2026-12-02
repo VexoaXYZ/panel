@@ -7480,5 +7480,11 @@
     "the router :name, sending :domain to another app": "राउटर :name, जो :domain को किसी दूसरे ऐप पर भेजता है",
     "Before the ports can be handed over": "पोर्ट सौंपे जा सकें, उससे पहले",
     "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "ServerOS का प्रॉक्सी रुक जाता है, और Dokploy का Traefik फिर से चलता है और पहले की तरह मशीन के साथ रीस्टार्ट होता है। स्विच हुए डोमेन Traefik के ज़रिए ServerOS के ऐप पर ही रहते हैं। बेसिक ऑथ वाले ऐप अपनी Dokploy कॉपी पर लौट जाते हैं।",
-    "A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.": "हैंडऑफ़ अपने हाथ में लिए जाने के बाद Dokploy के Traefik को रोकने का आदेश गया, इसलिए उसे फिर से चालू कर दिया गया है।"
+    "A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.": "हैंडऑफ़ अपने हाथ में लिए जाने के बाद Dokploy के Traefik को रोकने का आदेश गया, इसलिए उसे फिर से चालू कर दिया गया है।",
+    "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again.": "Dokploy के Traefik में ऐसे रूट हैं जो जाँच के समय नहीं थे, इसलिए उसे रोका नहीं गया। उन्हें फिर से जाँचने के लिए पोर्ट फिर से सौंपें।",
+    "This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.": "यह चरण Dokploy इम्पोर्ट के हैंडऑफ़ का हिस्सा है। इसके बजाय इम्पोर्ट पर पोर्ट सौंपें या वापस सौंपें का इस्तेमाल करें।",
+    "stopped a check of Dokploy’s Traefik that hadn’t changed anything, for the import from": "ने इस इम्पोर्ट के लिए Dokploy के Traefik की एक जाँच रोकी, जिसने कुछ नहीं बदला था:",
+    "Stop the check?": "जाँच रोकें?",
+    "Stop the check": "जाँच रोकें",
+    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "अभी कुछ नहीं बदला है: पोर्ट Dokploy के Traefik के पास रहते हैं, और मशीन पर कुछ नहीं चलता।"
 }

@@ -13,6 +13,7 @@ use App\Models\DeploySource;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\BuildSettings;
+use App\Support\Imports\Dokploy\DokployHandoff;
 
 final class RedeployApp extends Tool
 {
@@ -82,6 +83,10 @@ final class RedeployApp extends Tool
             }
         }
 
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
+        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+            throw new ToolError('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
+        }
         if (! $job->isRetryable()) {
             throw new ToolError('This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.');
         }

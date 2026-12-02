@@ -179,11 +179,16 @@ class ImportController extends Controller
         $back = $request->boolean('back');
 
         try {
-            $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
+            $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
         } catch (\RuntimeException $e) {
             throw ValidationException::withMessages(['import' => $e->getMessage()]);
         }
-        Activity::record($workspace, $back ? 'import.handoff_back' : 'import.handoff', $import->label, $import->machine);
+        // Stopping a stuck check gives nothing back: it hadn't changed anything.
+        Activity::record($workspace, match (true) {
+            $done === 'cancelled' => 'import.handoff_cancel',
+            $back => 'import.handoff_back',
+            default => 'import.handoff',
+        }, $import->label, $import->machine);
 
         return back();
     }

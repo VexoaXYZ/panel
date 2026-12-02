@@ -7480,5 +7480,11 @@
     "the router :name, sending :domain to another app": "der Router :name, der :domain an eine andere App leitet",
     "Before the ports can be handed over": "Bevor die Ports übergeben werden können",
     "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "Der Proxy von ServerOS stoppt, und der Traefik von Dokploy startet wieder und startet wie zuvor mit der Maschine neu. Umgestellte Domains bleiben über Traefik auf den Apps von ServerOS. Apps mit Basic Auth gehen zurück zu ihren Kopien in Dokploy.",
-    "A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.": "Ein Stopp des Traefik von Dokploy ging raus, nachdem die Übergabe übernommen wurde, also wurde er wieder gestartet."
+    "A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.": "Ein Stopp des Traefik von Dokploy ging raus, nachdem die Übergabe übernommen wurde, also wurde er wieder gestartet.",
+    "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again.": "Der Traefik von Dokploy hat Routen, die er bei der Prüfung nicht hatte, also wurde er nicht gestoppt. Übergib die Ports erneut, um sie erneut zu prüfen.",
+    "This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.": "Dieser Schritt gehört zur Übergabe eines Dokploy-Imports. Nutze stattdessen Ports übergeben oder Zurückgeben im Import.",
+    "stopped a check of Dokploy’s Traefik that hadn’t changed anything, for the import from": "hat eine Prüfung des Traefik von Dokploy gestoppt, die nichts geändert hatte, für den Import von",
+    "Stop the check?": "Die Prüfung stoppen?",
+    "Stop the check": "Prüfung stoppen",
+    "Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.": "Noch hat sich nichts geändert: Der Traefik von Dokploy behält die Ports, und auf der Maschine läuft nichts."
 }

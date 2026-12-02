@@ -44,6 +44,9 @@ final class DokployHandoff
     /** Partway through handing the ports over, or back. */
     public const BUSY = ['checking', 'freeing', 'routing', 'restoring'];
 
+    /** The one-off containers' service names start with it. */
+    public const HELPER_PREFIX = 'dokploy-handoff-';
+
     /** Dokploy's Traefik container. */
     public const TRAEFIK = 'dokploy-traefik';
 
@@ -278,7 +281,8 @@ final class DokployHandoff
     }
 
     /** Hands the ports back to Dokploy's Traefik. */
-    public function back(Import $import, User $user): void
+    /** @return 'cancelled'|'restoring' whether it only stopped a check that hadn't changed anything, or is giving the ports back */
+    public function back(Import $import, User $user): string
     {
         $machine = $this->machine($import);
         $stale = $this->stale($import);
@@ -288,22 +292,22 @@ final class DokployHandoff
         }
         // Stuck while asking Traefik, before anything changed: there's nothing to give back, so nothing runs on the machine.
         if ($stale && $import->handoff_state === 'checking' && $import->handed_at === null) {
-            if (! $this->claim($import, [], 'restored', true)) {
+            if (! $this->claim($import, [], 'restored', true, set: ['handoff_note' => self::t('Stopped before anything changed: Dokploy’s Traefik kept the ports.')])) {
                 throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
             }
-            Import::query()->whereKey($import->id)->update(['handoff_note' => self::t('Stopped before anything changed: Dokploy’s Traefik kept the ports.')]);
-            $import->refresh();
 
-            return;
+            return 'cancelled';
         }
         if (! $this->claim($import, $from, 'restoring', $stale)) {
             throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
         }
         // Kept as failed, to try again; said here too, since nothing was sent.
-        $error = $this->restore($import, $user, $machine, null);
+        $error = $this->restore($import, $user, null);
         if ($error !== null) {
             throw new RuntimeException($error);
         }
+
+        return 'restoring';
     }
 
     /** One of the handoff's jobs finished. */
@@ -357,7 +361,7 @@ final class DokployHandoff
             }
             // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
             if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now()])) {
-                $this->free($import, $user);
+                $this->free($import, $user, self::fingerprint(implode("\n", ServiceView::output($job))));
             }
 
             return;
@@ -367,7 +371,7 @@ final class DokployHandoff
             if (! $ok || $user === null) {
                 // It may have stopped Traefik before it failed: start it again.
                 if ($this->record($import, $job, 'freeing', ['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now()])) {
-                    $this->restore($import, $user ?? $import->user, $this->machine($import), __('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]));
+                    $this->restore($import, $user ?? $import->user, __('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]));
                 }
 
                 return;
@@ -400,7 +404,7 @@ final class DokployHandoff
     }
 
     /** Sets Traefik not to restart, and stops it. */
-    private function free(Import $import, User $user): void
+    private function free(Import $import, User $user, string $checked): void
     {
         $machine = $this->machine($import);
         // Still this request's: one stalled past the point a hand back may take it over sends nothing.
@@ -411,6 +415,8 @@ final class DokployHandoff
         }
         try {
             $job = $this->runHelper($machine, $user, $this->helper($import, implode(' && ', [
+                // Only on the routes that were checked: one Traefik loaded since (a new app's) would go down with it unchecked.
+                '[ "$(docker exec '.self::TRAEFIK.' sh -c \''.self::routersCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
                 'docker update --restart=no '.self::TRAEFIK,
                 'docker stop -t 10 '.self::TRAEFIK,
             ])));
@@ -427,11 +433,12 @@ final class DokployHandoff
 
             return;
         }
-        // Taken over while it was being sent: the stop goes out with nothing following it, so once the import is idle, it's undone.
+        // Taken over while it was being sent: the stop goes out with nothing following it, so it's undone.
         $import->refresh();
-        if (in_array($import->handoff_state, ['restored', 'failed'], true)
-            && Import::query()->whereKey($import->id)->whereIn('handoff_state', ['restored', 'failed'])->update(['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now(), 'updated_at' => now()]) === 1) {
-            $this->restore($import->refresh(), $user, $machine, self::t('A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.'));
+        // A restore that's on its way already may run before it: this one, sent after the stop, runs after it, and becomes the one followed.
+        if (in_array($import->handoff_state, ['restored', 'failed', 'restoring'], true)
+            && Import::query()->whereKey($import->id)->whereIn('handoff_state', ['restored', 'failed', 'restoring'])->update(['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now(), 'updated_at' => now()]) === 1) {
+            $this->restore($import->refresh(), $user, self::t('A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.'));
         }
     }
 
@@ -447,7 +454,7 @@ final class DokployHandoff
         // Something changed since it was checked (an app redeployed differently, say): Traefik gets the ports back.
         if ($plan['problems'] !== []) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user, $machine, implode("\n", $plan['problems']));
+                $this->restore($import, $user, implode("\n", $plan['problems']));
             }
 
             return;
@@ -605,7 +612,7 @@ final class DokployHandoff
         // Something changed since it was checked, so it may not serve everything it should: back to Traefik.
         if ($failed->isEmpty() && $plan['problems'] !== []) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user, $this->machine($import), implode("\n", $plan['problems']));
+                $this->restore($import, $user, implode("\n", $plan['problems']));
             }
 
             return;
@@ -619,7 +626,7 @@ final class DokployHandoff
         }
         $why = $failed->map(fn (ImportItem $item) => "{$item->service}: {$item->handoff_note}")->implode("\n");
         if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-            $this->restore($import, $user, $this->machine($import), __("These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps", ['apps' => $why]));
+            $this->restore($import, $user, __("These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps", ['apps' => $why]));
         }
     }
 
@@ -627,10 +634,12 @@ final class DokployHandoff
      * Stops ServerOS's proxy and starts Traefik again, restarting with the
      * machine as before. Returns why it couldn't be sent, if it couldn't.
      */
-    private function restore(Import $import, ?User $user, Machine $machine, ?string $why): ?string
+    private function restore(Import $import, ?User $user, ?string $why): ?string
     {
-        $unit = self::UNITS[$machine->proxy ?? 'caddy'] ?? 'caddy';
         try {
+            // Found here, so a machine that can't take it (gone, or its daemon too old) ends failed, with Hand back still open.
+            $machine = $this->machine($import);
+            $unit = self::UNITS[$machine->proxy ?? 'caddy'] ?? 'caddy';
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
@@ -676,14 +685,7 @@ final class DokployHandoff
      */
     private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
     {
-        $service = (string) $spec['service'];
-        if ($machine->snapshotsBeforeDeploy($service)) {
-            $settings = $machine->app_settings ?? [];
-            $settings[$service] = [...($settings[$service] ?? []), 'snapshot_before' => false];
-            $machine->forceFill(['app_settings' => $settings])->save();
-        }
-
-        return $this->queue->deploy($machine, $user, $spec);
+        return $this->queue->deploy($machine, $user, $spec, snapshot: false);
     }
 
     /**
@@ -702,7 +704,7 @@ final class DokployHandoff
 
         return [
             'type' => 'deploy',
-            'service' => "dokploy-handoff-{$import->id}",
+            'service' => self::HELPER_PREFIX.$import->id,
             'repo' => '',
             'commit' => sha1("dokploy-handoff\n".$file),
             'files' => ['compose.yaml' => $file],
@@ -765,7 +767,9 @@ final class DokployHandoff
         // shop-storefront's, not shop's).
         $apps = array_values(array_unique(array_filter(array_map(fn (array $service) => $service['appName'], self::services($import->snapshot ?? [])))));
         usort($apps, fn (string $a, string $b) => strlen($b) <=> strlen($a));
-        $appOf = fn (string $service) => collect($apps)->first(fn (string $app) => str_starts_with($service, $app.'-'));
+        // Exactly as Dokploy names them: "<app>-service-<n>" for an app's routes, "<app>-<n>-<service>" for a Compose app's. Anything
+        // else (another app's, missing from an export, or one of its own) isn't shown to be the moved app's.
+        $appOf = fn (string $service) => collect($apps)->first(fn (string $app) => preg_match('/^'.preg_quote($app, '/').'-(service-\d+|\d+-[a-z0-9_.-]+)(@[a-z0-9_.-]+)?$/i', $service) === 1);
         foreach ($routers as $router) {
             if (! self::active($router)) {
                 continue;
@@ -852,6 +856,12 @@ final class DokployHandoff
         return ($router['provider'] ?? '') !== 'internal' && ($router['status'] ?? 'enabled') !== 'disabled';
     }
 
+    /** Traefik's answer, as the stop compares it: its whitespace aside, so the job log's lines and its own output agree. */
+    public static function fingerprint(string $answer): string
+    {
+        return hash('sha256', (string) preg_replace('/[ \t\r\n]+/', '', $answer));
+    }
+
     /** Asks Traefik's API, in its container, for every router it has: HTTP, TCP and UDP. */
     public static function routersCommand(): string
     {
@@ -888,7 +898,11 @@ final class DokployHandoff
      *
      * @param  list<string>  $from
      */
-    private function claim(Import $import, array $from, string $to, bool $stale, bool $none = false, ?\Closure $also = null): bool
+    /**
+     * @param  list<string>  $from
+     * @param  array<string, mixed>  $set  more to write in the same statement
+     */
+    private function claim(Import $import, array $from, string $to, bool $stale, bool $none = false, ?\Closure $also = null, array $set = []): bool
     {
         $state = $import->handoff_state;
         $job = $import->handoff_job_id;
@@ -906,6 +920,7 @@ final class DokployHandoff
                 }
             })
             ->update([
+                ...$set,
                 'handoff_state' => $to, 'handoff_job_id' => null, 'updated_at' => now(),
                 // Stuck once Traefik may have stopped: it counts as handed over until it has the ports back.
                 ...($stale && in_array($state, ['freeing', 'routing', 'restoring'], true) && $import->handed_at === null ? ['handed_at' => now()] : []),

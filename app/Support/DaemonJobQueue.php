@@ -68,7 +68,7 @@ class DaemonJobQueue
      *
      * @throws RuntimeException
      */
-    public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = []): DaemonJob
+    public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = [], ?bool $snapshot = null): DaemonJob
     {
         $job = SentryReleases::withRelease($machine, AppLimits::forJob($machine, $job));
         // Building from scratch is for the one deploy that asks for it: the
@@ -79,7 +79,8 @@ class DaemonJobQueue
         if ($noCache) {
             $job['build'] = [...(is_array($job['build'] ?? null) ? $job['build'] : ['method' => 'dockerfile']), 'no_cache' => true];
         }
-        $job['snapshot_before'] = $machine->snapshotsBeforeDeploy((string) $job['service']);
+        // A caller whose service holds no data (a one-off step) says so; others follow the app's setting.
+        $job['snapshot_before'] = $snapshot ?? $machine->snapshotsBeforeDeploy((string) $job['service']);
         $database = $job['snapshot_before'] ? AppDatabase::for($machine, (string) $job['service'], (array) ($job['env'] ?? [])) : null;
         $job['snapshot_also'] = $database === null ? [] : [$database['key']];
 

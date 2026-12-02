@@ -65,13 +65,15 @@ final class HandOverImportPorts extends Tool
 
         try {
             $domains = $back ? [] : $this->handoff->start($import, $context->user);
-            if ($back) {
-                $this->handoff->back($import, $context->user);
-            }
+            $done = $back ? $this->handoff->back($import, $context->user) : null;
         } catch (\RuntimeException $e) {
             throw new ToolError($e->getMessage());
         }
-        $context->record($back ? 'import.handoff_back' : 'import.handoff', $import->label, $import->machine);
+        $context->record(match (true) {
+            $done === 'cancelled' => 'import.handoff_cancel',
+            $back => 'import.handoff_back',
+            default => 'import.handoff',
+        }, $import->label, $import->machine);
 
         return [
             'import' => Imports::present($import->refresh()),

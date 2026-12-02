@@ -81,6 +81,13 @@ const handingOff = computed(
         !handoffStuck.value,
 );
 // ServerOS's proxy has the ports (or may, after a hand back that didn't finish).
+// Stuck before Traefik was touched: Hand back only stops the check.
+const cancelsCheck = computed(
+    () =>
+        handoffStuck.value &&
+        props.summary.handoff?.state === 'checking' &&
+        !props.summary.handoff?.at,
+);
 const handedOver = computed(
     () =>
         props.summary.handoff?.state === 'handed' ||
@@ -1050,21 +1057,27 @@ function discard(): void {
             <div class="flex flex-col gap-4 p-5">
                 <div class="flex flex-col gap-1">
                     <DialogTitle class="text-base/6 font-semibold">{{
-                        confirmingHandoff === 'back'
-                            ? $t('Hand the ports back to Dokploy?')
-                            : $t('Hand ports 80 and 443 to ServerOS?')
+                        confirmingHandoff === 'back' && cancelsCheck
+                            ? $t('Stop the check?')
+                            : confirmingHandoff === 'back'
+                              ? $t('Hand the ports back to Dokploy?')
+                              : $t('Hand ports 80 and 443 to ServerOS?')
                     }}</DialogTitle>
                     <DialogDescription
                         class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
                     >
                         {{
-                            confirmingHandoff === 'back'
+                            confirmingHandoff === 'back' && cancelsCheck
                                 ? $t(
-                                      'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
+                                      'Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.',
                                   )
-                                : $t(
-                                      'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',
-                                  )
+                                : confirmingHandoff === 'back'
+                                  ? $t(
+                                        'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
+                                    )
+                                  : $t(
+                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',
+                                    )
                         }}
                     </DialogDescription>
                 </div>
@@ -1076,9 +1089,11 @@ function discard(): void {
                     <DashButton
                         variant="primary"
                         :label="
-                            confirmingHandoff === 'back'
-                                ? $t('Hand back')
-                                : $t('Hand over ports')
+                            confirmingHandoff === 'back' && cancelsCheck
+                                ? $t('Stop the check')
+                                : confirmingHandoff === 'back'
+                                  ? $t('Hand back')
+                                  : $t('Hand over ports')
                         "
                         :disabled="handoffBusy"
                         data-test="confirm-handoff"
