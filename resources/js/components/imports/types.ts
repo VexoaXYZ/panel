@@ -10,6 +10,20 @@ export type ImportSummary = {
     machine: number | null;
     cleared: boolean;
     readAt: string | null;
+    switch: {
+        state:
+            | 'preparing'
+            | 'adopting'
+            | 'switching'
+            | 'switched'
+            | 'failed'
+            | 'reverting'
+            | 'reverted';
+        note: string | null;
+        at: string | null;
+        // Stuck partway: Switch back, or Switch domains again, takes it over.
+        stale: boolean;
+    } | null;
     createdAt: string | null;
 };
 

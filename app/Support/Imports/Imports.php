@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokployPreview;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
 use App\Support\Projects\ProjectNetwork;
 use RuntimeException;
@@ -87,7 +88,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -102,6 +103,13 @@ final class Imports
             'machine' => $import->machine_id,
             'cleared' => self::cleared($import),
             'readAt' => $import->read_at?->toIso8601String(),
+            'switch' => $import->switch_state === null ? null : [
+                'state' => $import->switch_state,
+                'note' => $import->switch_note,
+                'at' => $import->switched_at?->toIso8601String(),
+                // Stuck partway: Switch back, or Switch domains again, takes it over.
+                'stale' => in_array($import->switch_state, DokploySwitch::BUSY, true) && app(DokploySwitch::class)->stuck($import),
+            ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];
     }
