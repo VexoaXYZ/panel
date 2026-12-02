@@ -2,11 +2,13 @@
 
 namespace App\Console\Commands;
 
+use App\Jobs\ReadImport;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Support\DaemonJobQueue;
 use App\Support\Imports\Imports;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 
 class TidyImports extends Command
 {
@@ -17,26 +19,37 @@ class TidyImports extends Command
     public function handle(): int
     {
         // A read whose worker died never says it failed, and would keep its key or export and passphrase.
-        $stopped = Import::query()->where('status', Import::READING)
-            ->where('created_at', '<', now()->subMinutes(Imports::READ_MINUTES))
-            ->update([
-                'status' => Import::FAILED,
-                'error' => is_string($line = __('Reading it took too long. Try again.')) ? $line : 'Reading it took too long. Try again.',
-                'credentials' => null,
-                'updated_at' => now(),
-            ]);
+        // One read again keeps what it read before.
+        $stopped = 0;
+        $error = is_string($line = __('Reading it took too long. Try again.')) ? $line : 'Reading it took too long. Try again.';
+        foreach (Import::query()->where('status', Import::READING)->where('updated_at', '<', now()->subMinutes(Imports::READ_MINUTES))->get() as $import) {
+            ReadImport::stop($import, $error);
+            $stopped++;
+        }
         $settled = $this->settleStuck();
         // What an import read includes every app's secrets: it isn't kept longer than it takes to move. One a service has
         // moved from stays, as what ties the moved apps to where they came from, but what it read goes after a month.
-        $deleted = Import::query()->where('created_at', '<', now()->subDays(Imports::KEEP_DAYS))
+        // Both from when it was last read: reading it again starts them again.
+        $deleted = Import::query()->where(fn ($q) => $this->readBefore($q, Imports::KEEP_DAYS))
             ->whereDoesntHave('items', fn ($q) => $q->whereNotNull('service')->where('state', ImportItem::DONE))
             ->delete();
-        Import::query()->where('created_at', '<', now()->subDays(Imports::KEEP_MOVED_DAYS))->whereNotNull('snapshot')
+        Import::query()->where(fn ($q) => $this->readBefore($q, Imports::KEEP_MOVED_DAYS))->whereNotNull('snapshot')
             ->update(['snapshot' => null, 'updated_at' => now()]);
 
         $this->info("Failed {$stopped} stopped ".($stopped === 1 ? 'read' : 'reads').", settled {$settled} stuck ".($settled === 1 ? 'move' : 'moves').", deleted {$deleted} old ".($deleted === 1 ? 'import' : 'imports').'.');
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Imports last read (or, never read, made) more than so many days ago.
+     *
+     * @param  Builder<Import>  $query
+     */
+    private function readBefore($query, int $days): void
+    {
+        $query->where('read_at', '<', now()->subDays($days))
+            ->orWhere(fn ($q) => $q->whereNull('read_at')->where('created_at', '<', now()->subDays($days)));
     }
 
     /**
