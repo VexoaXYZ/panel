@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Jobs\ReadImport;
+use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Support\DaemonJobQueue;
@@ -57,15 +58,17 @@ class TidyImports extends Command
      * them (the panel stopped waiting, or the machine never answered), or
      * never went out (the worker stopped first): settled from their job, so
      * they don't stay moving for ever. A deploy the panel stopped waiting for
-     * may still run on the machine, so it's left until its time is up.
+     * may still run on the machine, so it's left until its time is up. One
+     * whose worker stopped after its deploy went out but before it was noted
+     * is found by its service, and settled from that.
      */
     private function settleStuck(): int
     {
         $settled = 0;
         $items = ImportItem::query()->where('state', ImportItem::DEPLOYING)
-            ->where('updated_at', '<', now()->subMinutes(Imports::READ_MINUTES))->with('job', 'node')->get();
+            ->where('updated_at', '<', now()->subMinutes(Imports::READ_MINUTES))->with('job', 'node', 'import')->get();
         foreach ($items as $item) {
-            $job = $item->job;
+            $job = $item->job ?? $this->unnoted($item);
             if ($job !== null && (($job->isActive() && ! $job->isStale())
                 || ($job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(DaemonJobQueue::DEPLOY_TIMEOUT_SECS + 60))))) {
                 continue;
@@ -83,5 +86,27 @@ class TidyImports extends Command
         }
 
         return $settled;
+    }
+
+    /**
+     * The deploy that went out for an item whose worker stopped before
+     * noting it: its service's, on its machine, made since the item last
+     * changed. Noted now, so its word settles the item like any other.
+     */
+    private function unnoted(ImportItem $item): ?DaemonJob
+    {
+        $machine = $item->node->machine_id ?? $item->import->machine_id;
+        if ($item->service === null || $machine === null || $item->updated_at === null) {
+            return null;
+        }
+        $job = DaemonJob::query()->where('machine_id', $machine)->where('kind', 'deploy')->where('service', $item->service)
+            ->where('created_at', '>=', $item->updated_at)
+            ->whereNotIn('id', ImportItem::query()->whereNotNull('daemon_job_id')->select('daemon_job_id'))
+            ->oldest()->first();
+        if ($job !== null) {
+            $item->forceFill(['daemon_job_id' => $job->id])->save();
+        }
+
+        return $job;
     }
 }

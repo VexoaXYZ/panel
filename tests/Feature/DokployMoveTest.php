@@ -354,13 +354,14 @@ test('a service tried again never takes the name another service of the import m
     expect($items['postgres:pg1']->service)->toBe('db')->and($items['postgres:pg2']->service)->toBe('db-2');
 
     // The first fails, the second moves; the failed one is still on the machine while it's taken off.
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:old', 'name' => 'db', 'details' => ['compose_project' => 'serveros-db']]]]])->save();
     $first = DaemonJob::query()->findOrFail($items['postgres:pg1']->daemon_job_id);
     $first->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
     Imports::jobFinished($first);
     $second = DaemonJob::query()->findOrFail($items['postgres:pg2']->daemon_job_id);
     $second->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
     Imports::jobFinished($second);
-    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:old', 'name' => 'db', 'details' => ['compose_project' => 'serveros-db']]]]])->save();
+    expect(DaemonJob::query()->where('kind', 'service_remove')->where('service', 'docker:old')->where('state', 'queued')->exists())->toBeTrue();
 
     Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
@@ -412,7 +413,9 @@ test('a service stuck moving is settled from its deploy', function () {
     // shop-db's deploy finished without word reaching the item; web's was stopped long ago; edge never went out.
     DaemonJob::query()->whereKey($items['shop-db']->daemon_job_id)->update(['state' => 'succeeded', 'finished_at' => now()]);
     DaemonJob::query()->whereKey($items['web']->daemon_job_id)->update(['state' => 'cancelled', 'finished_at' => now()->subHour(), 'updated_at' => now()->subHour()]);
+    $edge = $items['edge']->daemon_job_id;
     $items['edge']->forceFill(['daemon_job_id' => null])->save();
+    DaemonJob::query()->whereKey($edge)->delete();
     // storefront's is still running: left alone.
     ImportItem::query()->whereIn('id', $items->pluck('id'))->update(['updated_at' => now()->subMinutes(20)]);
 
@@ -424,6 +427,44 @@ test('a service stuck moving is settled from its deploy', function () {
         ->and($moves['compose:cmp_edge'])->toMatchArray(['state' => ImportItem::FAILED, 'error' => 'Its deploy didn’t start. Move it again.'])
         ->and($moves['application:app_store']['state'])->toBe(ImportItem::DEPLOYING)
         ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('edge');
+});
+
+test('a deploy whose worker stopped before noting it is settled from it, and trying it again keeps its name', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('service');
+    // The worker stopped between sending each deploy and noting it on its item.
+    $unnoted = fn (string $service) => tap(DaemonJob::query()->findOrFail($items[$service]->daemon_job_id), function (DaemonJob $job) use ($items, $service) {
+        ImportItem::query()->whereKey($items[$service]->id)->update(['daemon_job_id' => null, 'updated_at' => now()->subMinutes(20)]);
+        $job->forceFill(['created_at' => now()->subMinutes(19)])->save();
+    });
+    $web = $unnoted('web');
+    $store = $unnoted('storefront');
+    $db = $unnoted('shop-db');
+    // web's failed, and is on the machine; storefront's is still going; shop-db's moved.
+    $web->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['message' => 'health check failed']])->save();
+    $db->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:web1', 'name' => 'serveros-web-1', 'details' => ['compose_project' => 'serveros-web']]]]])->save();
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    $moves = Imports::moves($import);
+    expect($moves['postgres:pg_shop']['state'])->toBe(ImportItem::DONE)
+        ->and($moves['application:app_store']['state'])->toBe(ImportItem::DEPLOYING)
+        ->and($items['storefront']->fresh()->daemon_job_id)->toBe($store->id)
+        ->and($moves['application:app_www'])->toMatchArray(['state' => ImportItem::FAILED, 'error' => 'health check failed']);
+    $remove = DaemonJob::query()->where('kind', 'service_remove')->where('service', 'docker:web1')->sole();
+
+    // Not while what it left is being taken off: that would take the new copy's data with it.
+    expect(collect(Imports::preview($import->fresh())['rows'])->firstWhere('key', 'application:app_www')['target'])->toBe('web-2');
+
+    // Once it's off, web goes back under its own name, not beside itself as web-2.
+    $remove->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202), 'api.github.com/*' => Http::response(['sha' => MOVE_COMMIT])]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['web'])
+        ->and(Imports::moves($import)['application:app_www'])->toMatchArray(['state' => ImportItem::DEPLOYING, 'service' => 'web']);
 });
 
 test('an import whose every service failed isn’t kept, and a moved one forgets what it read after a month', function () {

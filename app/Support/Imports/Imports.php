@@ -122,15 +122,44 @@ final class Imports
     /**
      * The name each service this import is moving, or has moved, has on the
      * machine, by its preview key: it keeps that name on every run, and
-     * nothing else in the import gets it.
+     * nothing else in the import gets it. One that failed keeps its name too,
+     * so trying it again replaces what it left rather than making a "-2"
+     * beside it, unless the name isn't its own any more.
      *
      * @return array<string, string>
      */
     public static function pinned(Import $import): array
     {
-        return $import->items()->whereNotNull('service')->whereIn('state', [ImportItem::DEPLOYING, ImportItem::DONE])
-            ->where('key', 'not like', 'project:%')->where('key', 'not like', 'environment:%')
-            ->pluck('service', 'key')->filter(fn ($name) => is_string($name))->all();
+        $machine = $import->machine;
+        $pinned = [];
+        $items = $import->items()->whereNotNull('service')->whereIn('state', [ImportItem::DEPLOYING, ImportItem::DONE, ImportItem::FAILED])
+            ->where('key', 'not like', 'project:%')->where('key', 'not like', 'environment:%')->get(['key', 'service', 'state', 'daemon_job_id']);
+        foreach ($items as $item) {
+            if (is_string($item->service) && ($item->state !== ImportItem::FAILED || ($machine !== null && self::stillItsName($machine, $item)))) {
+                $pinned[$item->key] = $item->service;
+            }
+        }
+
+        return $pinned;
+    }
+
+    /**
+     * Whether a service that failed to move can be tried again under its
+     * name: its own deploy was the last to that name (or none went out and
+     * nothing else has it), and what it left isn't still being taken off,
+     * which would take a new copy's data with it.
+     */
+    private static function stillItsName(Machine $machine, ImportItem $item): bool
+    {
+        $name = (string) $item->service;
+        $latest = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->where('service', $name)->latest()->first(['id']);
+        if ($latest !== null ? $latest->id !== $item->daemon_job_id : in_array($name, Placement::taken($machine)['services'], true)) {
+            return false;
+        }
+        $left = array_column(Placement::containers($machine, $name), 'key');
+
+        return $left === [] || ! DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'service_remove')
+            ->whereIn('state', ['queued', 'running'])->whereIn('service', $left)->exists();
     }
 
     /**
