@@ -167,11 +167,15 @@ function submit(): void {
                 >
 
                 <div class="flex justify-end gap-2">
-                    <DashButton :label="$t('Cancel')" @click="open = false" />
+                    <DashButton
+                        :label="$t('Cancel')"
+                        :disabled="busy"
+                        @click="open = false"
+                    />
                     <DashButton
                         type="submit"
                         variant="primary"
-                        :label="busy ? $t('Starting…') : $t('Read it again')"
+                        :label="busy ? $t('Starting…') : $t('Read again')"
                         :disabled="busy || !ready"
                     />
                 </div>

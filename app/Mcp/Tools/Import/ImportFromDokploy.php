@@ -35,7 +35,7 @@ final class ImportFromDokploy extends Tool
             'url' => Schema::string('The address Dokploy opens at, like https://dokploy.example.com. Not needed with import.', maxLength: 500),
             'api_key' => Schema::string('A Dokploy API key.', maxLength: 500),
             'machine' => Schema::machine('The machine the services would move to: its id or name. Leave it out to choose later.'),
-            'import' => Schema::integer('An import read from Dokploy’s address before, to read again from the same address.', minimum: 1),
+            'import' => Schema::integer('An import read from Dokploy’s address before, to read again from the same address. Not with url or machine.', minimum: 1),
         ], ['api_key']);
     }
 
@@ -61,7 +61,7 @@ final class ImportFromDokploy extends Tool
             'url' => ['required_without:import', 'nullable', 'string', 'max:500'],
             'api_key' => ['required', 'string', 'max:500'],
             'machine' => ['sometimes', 'nullable'],
-            'import' => ['sometimes', 'integer', 'min:1'],
+            'import' => ['sometimes', 'integer', 'min:1', 'prohibits:url,machine'],
         ]);
         if (isset($data['import'])) {
             return $this->readAgain($context, (int) $data['import'], trim($data['api_key']));
@@ -69,6 +69,9 @@ final class ImportFromDokploy extends Tool
         $url = DokployApi::normalise($data['url']);
         if ($url === null) {
             throw new ToolError('That isn’t an address ServerOS can read. Give the one Dokploy opens at, like https://dokploy.example.com.');
+        }
+        if (mb_strlen($url) > 255) {
+            throw new ToolError('That address is too long. Give the one Dokploy opens at, like https://dokploy.example.com.');
         }
         $machine = filled($data['machine'] ?? null) ? $context->machine($data['machine']) : null;
 
@@ -98,7 +101,8 @@ final class ImportFromDokploy extends Tool
         if ($import->status === Import::READING || Imports::reading($context->workspace)) {
             throw new ToolError('An import is still being read. Wait for it to finish (get_import), then read it again.');
         }
-        $import = Imports::readAgain($import, ['url' => (string) DokployApi::normalise($import->label), 'key' => $key]);
+        $url = DokployApi::normalise($import->label) ?? throw new ToolError('ServerOS can’t read that address again. Import it again with import_from_dokploy and its address.');
+        $import = Imports::readAgain($import, ['url' => $url, 'key' => $key]);
         $context->record('import.read', $import->label, null, ['source' => 'api']);
 
         return [

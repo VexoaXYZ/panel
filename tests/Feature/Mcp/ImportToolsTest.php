@@ -127,3 +127,15 @@ test('an agent reads an import again with a new key, from the address it was rea
     $other = Workspace::factory()->create();
     expect(mcpCall($other, mcpKey($other), 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2'])['text'])->toContain("No import #{$import->id} in this workspace");
 });
+
+test('an agent reads an import again only from its own address, and not while a read runs', function () {
+    $workspace = Workspace::factory()->create();
+    $key = mcpKey($workspace);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY]);
+
+    expect(mcpCall($workspace, $key, 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2', 'url' => 'https://elsewhere.example.com'])['error'])->toBeTrue();
+
+    Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://other.example.com', 'status' => Import::READING]);
+    expect(mcpCall($workspace, $key, 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2'])['text'])->toContain('An import is still being read')
+        ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull();
+});

@@ -49,6 +49,11 @@ class ReadImport implements ShouldQueue
             if (strlen((string) json_encode($snapshot)) > DokploySnapshot::MAX_BYTES) {
                 throw new ImportFailed(self::t('That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.'));
             }
+            // A new export of the same project, not another one in its place.
+            $before = array_column($import->snapshot['projects'] ?? [], 'id');
+            if ($import->source === 'file' && $before !== [] && array_intersect($before, array_column($snapshot['projects'], 'id')) === []) {
+                throw new ImportFailed(self::t('That export is of another project. Export the same project from Dokploy, then read it again.'), 'file');
+            }
             if (DokploySnapshot::count($snapshot) === 0) {
                 throw new ImportFailed(self::t('Dokploy has no services to import there. Add the key of an owner or admin, who sees every project.'), $import->source === 'api' ? 'api_key' : null);
             }
@@ -88,12 +93,12 @@ class ReadImport implements ShouldQueue
      */
     public static function stop(Import $import, string $error, ?string $field = null): void
     {
-        $import->forceFill([
-            'status' => $import->snapshot === null ? Import::FAILED : Import::READY,
-            'error' => $error,
-            'error_field' => $field,
-            'credentials' => null,
-        ])->save();
+        $set = ['error' => $error, 'error_field' => $field, 'credentials' => null, 'updated_at' => now()];
+        // Only a read still underway: one that finished meanwhile keeps what it found.
+        $reading = fn () => Import::query()->whereKey($import->id)->where('status', Import::READING);
+        $reading()->whereNull('snapshot')->update([...$set, 'status' => Import::FAILED]);
+        $reading()->whereNotNull('snapshot')->update([...$set, 'status' => Import::READY]);
+        $import->refresh();
     }
 
     /** @return Snapshot */

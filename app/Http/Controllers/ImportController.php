@@ -47,6 +47,10 @@ class ImportController extends Controller
             if ($url === null) {
                 throw ValidationException::withMessages(['url' => __('Enter the address you open Dokploy at, like https://dokploy.example.com.')]);
             }
+            // It's kept as the import's label, to read it again from.
+            if (mb_strlen($url) > 255) {
+                throw ValidationException::withMessages(['url' => __('That address is too long. Use the one Dokploy opens at, like https://dokploy.example.com.')]);
+            }
             $credentials = ['url' => $url, 'key' => trim((string) $data['api_key'])];
             $label = $url;
         } else {
@@ -93,6 +97,9 @@ class ImportController extends Controller
         $data = $request->validate([
             'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
         ]);
+        if ($import->status === Import::READING) {
+            throw ValidationException::withMessages(['machine' => __('Wait until it’s read, then change it.')]);
+        }
 
         $import->forceFill(['machine_id' => $data['machine'] ?? null])->save();
         $import->load('machine');
@@ -124,7 +131,8 @@ class ImportController extends Controller
         }
 
         if ($import->source === 'api') {
-            $credentials = ['url' => (string) DokployApi::normalise($import->label), 'key' => trim((string) $data['api_key'])];
+            $url = DokployApi::normalise($import->label) ?? throw ValidationException::withMessages(['import' => __('ServerOS can’t read that address again. Import it again from the Projects page.')]);
+            $credentials = ['url' => $url, 'key' => trim((string) $data['api_key'])];
         } else {
             /** @var UploadedFile $file */
             $file = $data['file'];

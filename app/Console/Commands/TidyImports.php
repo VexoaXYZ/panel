@@ -24,7 +24,9 @@ class TidyImports extends Command
             $stopped++;
         }
         // What an import read includes every app's secrets: it isn't kept longer than it takes to move.
-        $deleted = Import::query()->where('created_at', '<', now()->subDays(Imports::KEEP_DAYS))->delete();
+        // From when it was last read: reading it again starts the week again.
+        $deleted = Import::query()->where(fn ($q) => $q->where('read_at', '<', now()->subDays(Imports::KEEP_DAYS))
+            ->orWhere(fn ($q) => $q->whereNull('read_at')->where('created_at', '<', now()->subDays(Imports::KEEP_DAYS))))->delete();
 
         $this->info("Failed {$stopped} stopped ".($stopped === 1 ? 'read' : 'reads').", deleted {$deleted} old ".($deleted === 1 ? 'import' : 'imports').'.');
 

@@ -213,7 +213,13 @@ function discard(): void {
     >
         <template #actions>
             <DashButton
-                v-if="summary.status !== 'reading'"
+                v-if="
+                    summary.status !== 'reading' &&
+                    !(
+                        summary.status === 'failed' &&
+                        summary.errorField === 'url'
+                    )
+                "
                 :label="$t('Read again')"
                 data-test="import-read-again"
                 @click="readingAgain = true"
