@@ -251,7 +251,7 @@ const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
     copying: { label: 'Copying data', tone: 'text-fg-muted' },
     copied: { label: 'Data copied', tone: 'text-status-live' },
     failed: { label: 'Data didn’t copy', tone: 'text-status-down' },
-    skipped: { label: 'Starts empty', tone: 'text-fg-muted' },
+    skipped: { label: 'Not copied', tone: 'text-fg-muted' },
 };
 
 const confirmingCopy = ref(false);
@@ -771,7 +771,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS copies each moved database from Dokploy, replacing what its copy holds, then checks every table has the same number of rows. Dokploy keeps running and taking writes, so copy again right before switching domains.',
+                                'Each moved database’s copy on ServerOS is emptied and filled with Dokploy’s data, then every table’s rows are checked. Anything written to those copies on ServerOS is lost. A database whose apps have a domain on ServerOS is skipped. Dokploy keeps taking writes, so copy again right before switching domains.',
                             )
                         }}
                     </DialogDescription>
@@ -782,8 +782,8 @@ function discard(): void {
                         @click="confirmingCopy = false"
                     />
                     <DashButton
-                        variant="primary"
-                        :label="$t('Copy data')"
+                        variant="danger"
+                        :label="$t('Replace their data')"
                         :disabled="copyBusy"
                         data-test="confirm-copy"
                         @click="copyData"
