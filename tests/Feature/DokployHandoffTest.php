@@ -11,6 +11,8 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
+use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppVersions;
 use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Dokploy\DokploySwitch;
@@ -1103,6 +1105,37 @@ test('a workflow can’t redeploy a handoff’s one-off step', function () {
     expect($run->steps['d']['state'])->toBe('failed')
         ->and($run->steps['d']['message'])->toBe('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.')
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
+});
+
+test('a handoff’s one-off step can’t be rolled back to, or deployed any way but by the handoff', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $service = "dokploy-handoff-{$import->id}";
+    // The stop, then a restore: rolling back to the stop would stop Traefik with nothing behind it.
+    $spec = fn (string $what) => ['type' => 'deploy', 'service' => $service, 'repo' => '', 'files' => ['compose.yaml' => "services: {handoff: {image: docker:27-cli, command: [sh, -c, {$what}]}}"], 'compose_file' => 'compose.yaml', 'commit' => sha1($what)];
+    foreach (['stop', 'restore'] as $i => $what) {
+        DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => $service,
+            'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $spec($what)], 'created_at' => now()->subMinutes(5 - $i)]);
+    }
+
+    // Nothing offers it: no versions, and no retry.
+    expect(AppVersions::for($machine, $service))->toBe([])
+        ->and(DaemonJob::query()->where('service', $service)->get()->contains(fn (DaemonJob $job) => $job->isRetryable()))->toBeFalse();
+    // Asked for anyway, on the page, it's refused.
+    $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$machine->id}/apps/{$service}/rollback", ['commit' => sha1('stop'), 'confirm' => $service])
+        ->assertStatus(409)->assertJson(['error' => 'This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.']);
+    // And any other way into a deploy is refused too.
+    expect(fn () => app(DaemonJobQueue::class)->deploy($machine, $workspace->owner, $spec('stop')))
+        ->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.')
+        ->and(fn () => app(DaemonJobQueue::class)->queue($machine, $workspace->owner, 'deploy', $spec('stop'), $service))
+        ->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.')
+        ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
+
+    // The handoff itself still sends its steps.
+    $job = app(DaemonJobQueue::class)->deployHandoffStep($machine, $workspace->owner, $spec('stop'));
+    expect(collect(dokployHandoffJobsSent())->sole()['service'])->toBe($service)
+        ->and($job->command['job']['snapshot_before'])->toBeFalse()
+        // And only that one: the next deploy is refused again.
+        ->and(fn () => app(DaemonJobQueue::class)->deploy($machine, $workspace->owner, $spec('stop')))->toThrow(RuntimeException::class);
 });
 
 test('routers named like Dokploy’s or ServerOS’s own, from another provider, are checked like any', function () {

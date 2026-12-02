@@ -749,7 +749,7 @@ final class DokployHandoff
      */
     private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
     {
-        return $this->queue->deploy($machine, $user, $spec, snapshot: false);
+        return $this->queue->deployHandoffStep($machine, $user, $spec);
     }
 
     /**
