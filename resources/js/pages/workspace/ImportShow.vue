@@ -298,25 +298,6 @@ function discard(): void {
                 @click="readingAgain = true"
             />
             <DashButton :label="$t('Discard')" @click="discarding = true" />
-            <DashButton
-                v-if="
-                    summary.status === 'ready' &&
-                    preview &&
-                    (movable > 0 || !Object.keys(moves).length)
-                "
-                variant="primary"
-                icon="upload-fill"
-                :label="
-                    movable === 1
-                        ? $t('Move 1 service')
-                        : $t('Move :count services', {
-                              count: String(movable),
-                          })
-                "
-                :disabled="!movable || !summary.machine"
-                data-test="move-import"
-                @click="confirmingMove = true"
-            />
         </template>
     </DashHeader>
 
@@ -429,19 +410,40 @@ function discard(): void {
                         )
                     }}
                 </p>
-                <label class="flex shrink-0 items-center gap-2">
-                    <span class="text-[13px]/5 text-fg-muted">{{
-                        $t('Move to')
-                    }}</span>
-                    <SelectMenu
-                        :model-value="summary.machine ?? 0"
-                        class="ds-raised-button h-8 w-52 text-[13px]"
-                        :options="machineOptions"
-                        :aria-label="$t('Move to')"
-                        :disabled="Object.keys(moves).length > 0"
-                        @update:model-value="moveTo"
+                <div class="flex shrink-0 flex-wrap items-center gap-2">
+                    <label class="flex shrink-0 items-center gap-2">
+                        <span class="text-[13px]/5 text-fg-muted">{{
+                            $t('Move to')
+                        }}</span>
+                        <SelectMenu
+                            :model-value="summary.machine ?? 0"
+                            class="ds-raised-button h-8 w-52 text-[13px]"
+                            :options="machineOptions"
+                            :aria-label="$t('Move to')"
+                            :disabled="Object.keys(moves).length > 0"
+                            @update:model-value="moveTo"
+                        />
+                    </label>
+                    <DashButton
+                        v-if="
+                            summary.status === 'ready' &&
+                            preview &&
+                            (movable > 0 || !Object.keys(moves).length)
+                        "
+                        variant="primary"
+                        icon="upload-fill"
+                        :label="
+                            movable === 1
+                                ? $t('Move 1 service')
+                                : $t('Move :count services', {
+                                      count: String(movable),
+                                  })
+                        "
+                        :disabled="!movable || !summary.machine"
+                        data-test="move-import"
+                        @click="confirmingMove = true"
                     />
-                </label>
+                </div>
             </div>
 
             <div
