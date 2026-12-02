@@ -201,7 +201,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock'])
         // It says it's done on the machine's loopback, where the deploy's health check asks for as long as the stop may take.
         ->and($helper['network_mode'])->toBe('host')
-        ->and($helper['command'][2])->toBe(DokployHandoff::step($stop, 47100, 120))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step($stop, 47100, 120))
         ->and($free['health'])->toMatchArray(['path' => '/', 'expected_status' => 200, 'start_period_secs' => 120, 'retries' => 1])
         // Only on the routes that were checked: their fingerprint, compared with Traefik's answer right before it stops.
         ->and($stop)->toStartWith('[ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routesCommand().'\'')
@@ -264,7 +264,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     expect($import->fresh()->handoff_state)->toBe('verifying')
         ->and($verify['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper['network_mode'])->toBe('host')
-        ->and($helper['command'][2])->toBe(DokployHandoff::step(DokployHandoff::verifyCommand([['https', 'shop.example.com'], ['http', 'edge.example.com'], ['http', 'admin.example.com']], 210), $verify['port'], 240));
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::verifyCommand([['https', 'shop.example.com'], ['http', 'edge.example.com'], ['http', 'admin.example.com']], 210), $verify['port'], 240));
 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect(Imports::present($import->fresh())['handoff'])->toMatchArray(['state' => 'handed', 'stale' => false])
@@ -304,7 +304,7 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
     $helper = Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'];
     expect($restore['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
-        ->and($helper['command'][2])->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 150))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 150))
         ->and($import->fresh()->handoff_state)->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.')
         ->and($import->fresh()->handoff_note)->toContain('edge: Not tried: the app before it didn’t get ServerOS’s proxy going.')
@@ -343,7 +343,7 @@ test('handing back stops ServerOS’s proxy and starts Traefik again', function 
         ->assertSessionHasErrors(['import' => 'ServerOS’s proxy has the ports already.']);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
-    expect(Yaml::parse(collect(dokployHandoffJobsSent())->sole()['files']['compose.yaml'])['services']['handoff']['command'][2])->toContain('docker start dokploy-traefik')
+    expect(composeInterpolated(Yaml::parse(collect(dokployHandoffJobsSent())->sole()['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik')
         ->and($import->fresh()->handoff_state)->toBe('restoring');
 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
@@ -842,7 +842,7 @@ test('a stop sent after a hand back took the handoff over is undone', function (
     }]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
 
-    $helpers = collect(dokployHandoffJobsSent())->where('type', 'deploy')->map(fn ($job) => Yaml::parse($job['files']['compose.yaml'])['services']['handoff']['command'][2])->values();
+    $helpers = collect(dokployHandoffJobsSent())->where('type', 'deploy')->map(fn ($job) => composeInterpolated(Yaml::parse($job['files']['compose.yaml'])['services']['handoff']['command'][2]))->values();
     expect($helpers->all())->toHaveCount(2)
         ->and($helpers[0])->toContain('docker stop')
         ->and($helpers[1])->toContain('docker start dokploy-traefik')
@@ -883,7 +883,7 @@ test('a stop that goes out while a hand back is restoring is undone after it', f
 
     $sent = collect(dokployHandoffJobsSent())->where('type', 'deploy')->values();
     expect($sent)->toHaveCount(2)
-        ->and(Yaml::parse($sent[1]['files']['compose.yaml'])['services']['handoff']['command'][2])->toContain('docker start dokploy-traefik');
+        ->and(composeInterpolated(Yaml::parse($sent[1]['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik');
     // The restore that follows is this one, sent after the stop.
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull();
@@ -1005,7 +1005,13 @@ test('Traefik’s answer reaches the panel whole, though its servers’ addresse
  *                                                                 while the proxy's unit is still active, or holding the ports
  * @return array{code: int, output: string, calls: list<string>}
  */
-function runRestoreScript(string $mode, string $restart = 'always'): array
+/** What Compose leaves of a command: $$ becomes $, and any other $name or ${name} its value, empty here. */
+function composeInterpolated(string $command): string
+{
+    return (string) preg_replace_callback('/\$\$|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*/', fn (array $m) => $m[0] === '$$' ? '$' : '', $command);
+}
+
+function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true): array
 {
     $dir = sys_get_temp_dir().'/restore-'.Str::random(8);
     mkdir("{$dir}/bin", 0777, true);
@@ -1022,7 +1028,7 @@ function runRestoreScript(string $mode, string $restart = 'always'): array
         'nsenter' => <<<'SH'
             #!/bin/sh
             echo "nsenter $*" >> "$CALLS"
-            case "$*" in *is-active*) [ "$MODE" = serving ] && exit 0; exit 3;; esac
+            case "$*" in *is-active*) [ "$MODE" = serving ] && exit 0; exit 3;; *" cat "*) [ "$UNIT" = 1 ] || exit 1;; esac
             exit 0
             SH,
         'netstat' => <<<'SH'
@@ -1040,8 +1046,9 @@ function runRestoreScript(string $mode, string $restart = 'always'): array
         chmod("{$dir}/bin/{$bin}", 0755);
     }
     touch("{$dir}/calls");
-    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode)
-        .' sh -c '.escapeshellarg(DokployHandoff::restoreCommand('caddy', $restart)).' 2>&1', $out, $code);
+    // As the machine's shell gets it: through the Compose file the step is deployed with.
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode).' UNIT='.($unit ? '1' : '0')
+        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart)))).' 2>&1', $out, $code);
     $calls = array_values(array_filter(explode("\n", (string) file_get_contents("{$dir}/calls"))));
     exec('rm -rf '.escapeshellarg($dir));
 
@@ -1070,6 +1077,14 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
     }
     // Not at once: it's given half a minute to take the ports.
     expect(collect(runRestoreScript('held')['calls'])->filter(fn (string $call) => $call === 'sleep 2')->count())->toBe(15);
+
+    // With no proxy installed to take them, Traefik isn't stopped again: nothing would be left on the ports.
+    $none = runRestoreScript('down', unit: false);
+    expect($none['code'])->toBe(1)
+        ->and($none['output'])->toBe('ServerOS’s proxy isn’t on this machine, so Dokploy’s Traefik was left running. Check its domains answer.')
+        ->and($none['calls'])->not->toContain('docker update --restart=no dokploy-traefik')
+        ->and($none['calls'])->not->toContain('docker stop -t 10 dokploy-traefik')
+        ->and($none['calls'])->not->toContain($enable);
 
     // It runs, and has the ports: the proxy stays stopped, and Traefik restarts as it did before the handoff.
     $ok = runRestoreScript('ok', 'unless-stopped');
@@ -1690,7 +1705,7 @@ test('a machine that goes offline with Traefik stopped gets the ports back as so
     $restore = collect(dokployHandoffJobsSent())->last();
     expect($import->fresh()->handoff_state)->toBe('restoring')
         ->and($restore['service'])->toBe("dokploy-handoff-{$import->id}")
-        ->and(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2])->toContain('docker start dokploy-traefik');
+        ->and(composeInterpolated(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik');
 });
 
 test('a restore that can’t reach the machine waits for it, and the watchdog sends it once it’s back', function () {
@@ -1748,7 +1763,7 @@ test('Traefik restarts as it did before the handoff once it has the ports back',
 
     // The stop goes ahead only while it still restarts that way.
     $stop = collect(dokployHandoffJobsSent())->last();
-    expect(Yaml::parse($stop['files']['compose.yaml'])['services']['handoff']['command'][2])
+    expect(composeInterpolated(Yaml::parse($stop['files']['compose.yaml'])['services']['handoff']['command'][2]))
         ->toContain('[ "$(docker inspect -f \'{{.HostConfig.RestartPolicy.Name}}\' dokploy-traefik)" = "unless-stopped" ]');
 
     // It said so, and stopped: the restore puts back how it restarts.
@@ -1757,7 +1772,7 @@ test('Traefik restarts as it did before the handoff once it has the ports back',
     ]])]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
     $restore = collect(dokployHandoffJobsSent())->last();
-    expect(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2])->toContain('docker update --restart=unless-stopped dokploy-traefik && docker start dokploy-traefik')
+    expect(composeInterpolated(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker update --restart=unless-stopped dokploy-traefik && docker start dokploy-traefik')
         // In the script's own words, without the container's name the daemon puts before each line.
         ->and($import->fresh()->handoff_note)->toBe('Couldn’t stop Dokploy’s Traefik: Dokploy’s Traefik restarts differently than when it was checked, so it wasn’t stopped. Hand over the ports again to check it again.');
 
@@ -1788,4 +1803,20 @@ test('no handoff while a database still copies, and an import handed over keeps 
     $import->forceFill(['handoff_state' => 'routing'])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
         ->assertSessionHasErrors(['import' => 'It’s handing the ports over. Wait for it to finish, then read it again.']);
+});
+
+test('every step reaches the machine’s shell as written, through the Compose file it’s deployed with', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    // The stop, the first step that goes out as a Compose file.
+    $step = collect(dokployHandoffJobsSent())->last();
+    $command = Yaml::parse($step['files']['compose.yaml'])['services']['handoff']['command'][2];
+    $shell = composeInterpolated($command);
+    // Its own variables survive: Compose would have emptied an unescaped $end, and BusyBox then stops with "out of range".
+    expect($shell)->toContain('end=$(( $(date +%s) + ')->toContain('[ "$(date +%s)" -lt "$end" ]')->toContain(') || exit $?')
+        ->and(str_replace('$$', '', $command))->not->toContain('$');
+    exec('sh -n -c '.escapeshellarg($shell).' 2>&1', $out, $code);
+    expect($code)->toBe(0);
 });

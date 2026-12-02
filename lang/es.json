@@ -5441,6 +5441,7 @@
     "ServerOS’s proxy has ports 80 and 443, and every domain answered from the machine, over HTTPS with a valid certificate where it had one.": "El proxy de ServerOS tiene los puertos 80 y 443, y cada dominio respondió desde la máquina, por HTTPS con un certificado válido donde lo tenía.",
     "ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.": "El proxy de ServerOS tiene los puertos 80 y 443. Devuélvelos primero al Traefik de Dokploy.",
     "ServerOS’s proxy has the ports already.": "El proxy de ServerOS ya tiene los puertos.",
+    "ServerOS’s proxy isn’t on this machine, so Dokploy’s Traefik was left running. Check its domains answer.": "El proxy de ServerOS no está en esta máquina, así que el Traefik de Dokploy se dejó en marcha. Comprueba que sus dominios responden.",
     "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "El proxy de ServerOS se detiene, y el Traefik de Dokploy vuelve a arrancar y se reinicia con la máquina, como antes. Los dominios cambiados siguen en las apps de ServerOS, a través de Traefik. Las apps con autenticación básica vuelven a sus copias de Dokploy.",
     "ServerOS’s setup for a framework": "Configuración de ServerOS para un framework",
     "Servers": "Servidores",

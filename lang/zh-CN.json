@@ -5441,6 +5441,7 @@
     "ServerOS’s proxy has ports 80 and 443, and every domain answered from the machine, over HTTPS with a valid certificate where it had one.": "ServerOS 的代理已拥有 80 和 443 端口，每个域名都已从机器上响应，原本使用 HTTPS 的域名均使用有效证书。",
     "ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.": "ServerOS 的代理占用着端口 80 和 443。请先将它们交还给 Dokploy 的 Traefik。",
     "ServerOS’s proxy has the ports already.": "ServerOS 的代理已经接管了端口。",
+    "ServerOS’s proxy isn’t on this machine, so Dokploy’s Traefik was left running. Check its domains answer.": "此机器上没有 ServerOS 的代理，因此 Dokploy 的 Traefik 保持运行。请检查其域名是否有响应。",
     "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "ServerOS 的代理会停止，Dokploy 的 Traefik 会重新启动，并像以前一样随机器重启。已切换的域名仍通过 Traefik 指向 ServerOS 的应用。使用基本身份验证的应用会回到其在 Dokploy 中的副本。",
     "ServerOS’s setup for a framework": "ServerOS 的框架配置",
     "Servers": "服务器",

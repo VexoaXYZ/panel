@@ -1143,9 +1143,14 @@ final class DokployHandoff
             '  done',
             'fi',
             // Down, starting and stopping, or the ports not its: kept from coming back on its own while the proxy serves.
-            "docker update --restart=no {$traefik}; docker stop -t 10 {$traefik}",
-            "{$host} enable --now {$unit}",
-            'echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.')),
+            // Only when there's a proxy to serve: with none installed, Traefik stopping would leave nothing on the ports.
+            "if {$host} cat {$unit} >/dev/null 2>&1; then",
+            "  docker update --restart=no {$traefik}; docker stop -t 10 {$traefik}",
+            "  {$host} enable --now {$unit}",
+            '  echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.')),
+            'else',
+            '  echo '.escapeshellarg(self::t('ServerOS’s proxy isn’t on this machine, so Dokploy’s Traefik was left running. Check its domains answer.')),
+            'fi',
             'exit 1',
         ]);
     }
@@ -1195,7 +1200,7 @@ final class DokployHandoff
     private function helper(Import $import, Machine $machine, string $command, int $seconds, bool $host = false): array
     {
         $port = self::signalPort($machine);
-        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'network_mode' => 'host', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock'], 'command' => ['sh', '-c', self::step($command, $port, $seconds)]];
+        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'network_mode' => 'host', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock'], 'command' => ['sh', '-c', self::composeCommand(self::step($command, $port, $seconds))]];
         if ($host) {
             $service += ['pid' => 'host', 'privileged' => true];
         }
@@ -1213,6 +1218,12 @@ final class DokployHandoff
             // Failed tries don't count while it may still be working; after that, one more.
             'health' => ['path' => '/', 'expected_status' => 200, 'timeout_secs' => 5, 'retries' => 1, 'start_period_secs' => $seconds, 'interval_secs' => 2],
         ];
+    }
+
+    /** A script as a Compose file carries it: Compose fills in $name from its own environment before the shell sees it, and $$ is how the script keeps its $. */
+    public static function composeCommand(string $script): string
+    {
+        return str_replace('$', '$$', $script);
     }
 
     /** A step's command, followed, once it succeeds, by its word on the port. One that fails exits, and never says it. */
