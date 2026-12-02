@@ -451,3 +451,72 @@ test('after the machine says it hasn’t the memory, the autoscaler waits before
     runningCopies($machine->fresh(), 2, cpu: 30.0);
     expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['action'])->toBe('up');
 });
+
+test('a change that matches what runs still waits for a scale being made', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    runningCopies($machine, 1);
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3])->assertOk();
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 1])->assertUnprocessable()
+        ->assertJsonValidationErrors(['scaling' => 'shop is already being scaled. Try again once that’s finished.']);
+    expect(AppScaling::setting($machine->fresh(), 'shop')['replicas'])->toBe(3);
+});
+
+test('holds that differ only in their numbers count up one row', function () {
+    [, $machine] = scaledApp();
+    AppScaling::record($machine, 'shop', 'hold', 3, 3, 'CPU is 54.2% a copy, near the 60% target.', ['cpu' => 54.2]);
+    AppScaling::record($machine, 'shop', 'hold', 3, 3, 'CPU is 51.9% a copy, near the 60% target.', ['cpu' => 51.9]);
+
+    $event = AppScalingEvent::query()->sole();
+    expect($event->repeats)->toBe(2)
+        ->and($event->reason)->toBe('CPU is 51.9% a copy, near the 60% target.')
+        ->and($event->metrics['cpu'])->toEqual(51.9);
+});
+
+test('the autoscaler waits on a memory refusal below the minimum too, and while another app on the machine scales', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 3, max: 6, target: 60);
+    runningCopies($machine, 1, cpu: 1.0);
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'failed',
+        'log' => [], 'error' => ['phase' => 'memory', 'message' => 'none fit'], 'finished_at' => now()->subMinute(),
+        'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 3]],
+    ]);
+    AppScaling::record($machine, 'shop', 'up', 1, 3, 'Below the minimum of 3.', job: $job);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
+
+    $this->travel(11)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'blog', 'state' => 'running',
+        'log' => [], 'command' => ['job' => ['type' => 'scale', 'service' => 'blog', 'replicas' => 2]],
+    ]);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Below the minimum of 3. Holding steady: blog is being scaled on web-1.');
+});
+
+test('a deploy counts as a change, so new copies’ first minutes never scale an app down', function () {
+    [$workspace, $machine, , $live] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 6, target: 60);
+    setReplicas($machine, 4);
+    runningCopies($machine, 4, cpu: 2.5);
+    $live->forceFill(['finished_at' => now()->subMinutes(2), 'result' => ['replicas' => 4]])->save();
+
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+        ->toBe('CPU peaked at 10% a copy, so one fewer would do, but the last change was under 10 minutes ago.');
+});
+
+test('a held deploy, and a deploy tried again, carry the copies the app should run now', function () {
+    [$workspace, $machine, , $live] = scaledApp();
+    $settings = ['shop' => ['scaling' => ['mode' => 'manual', 'replicas' => 3]]];
+    $machine->forceFill(['app_settings' => $settings])->save();
+    $live->forceFill(['command' => ['job' => [...$live->command['job'], 'replicas' => 9]]])->save();
+
+    app(DaemonJobQueue::class)->retry($live->fresh(), $workspace->owner);
+    expect(sentScaleJobs('deploy')[0]['replicas'])->toBe(3);
+
+    $held = app(DaemonJobQueue::class)->deploy($machine->fresh(), $workspace->owner, $live->command['job'], hold: true);
+    $settings['shop']['scaling']['replicas'] = 2;
+    $machine->forceFill(['app_settings' => $settings])->save();
+    app(DaemonJobQueue::class)->release($held->fresh());
+    expect(sentScaleJobs('deploy')[1]['replicas'])->toBe(2);
+});
