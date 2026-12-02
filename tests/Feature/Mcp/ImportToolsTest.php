@@ -134,12 +134,12 @@ test('an agent moves a Compose app only with a key that may run commands', funct
     $workspace = Workspace::factory()->create();
     $machine = Machine::factory()->for($workspace)->create(['name' => 'web-1']);
     $machine->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.53', 'facts' => ['docker_version' => '28.5.0']])->save();
-    // Its text passes every check, and still mounts the machine's whole disk.
+    // Its text passes every check, and still sees every process on the machine as root.
     $snapshot = DokploySnapshot::make([[
         'project' => ['projectId' => 'p', 'name' => 'Edge'],
         'environments' => [['environmentId' => 'e', 'name' => 'production']],
         'services' => [['kind' => 'compose', 'composeId' => 'c1', 'environmentId' => 'e', 'name' => 'edge', 'appName' => 'edge-x1', 'sourceType' => 'raw', 'composeType' => 'docker-compose',
-            'composeFile' => "services:\n  web:\n    image: alpine\n    volumes:\n      - /:/host\n"]],
+            'composeFile' => "services:\n  web:\n    image: alpine\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"]],
     ]]);
     $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot]);
 

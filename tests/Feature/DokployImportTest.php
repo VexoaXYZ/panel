@@ -177,8 +177,8 @@ test('an export file is read in the background into a preview of every service, 
         ->and(array_column($rows['application:app_store']['notes'], 'text'))->toBe([
             'Connect GitHub for acme so ServerOS can build it.',
             'Builds with Railpack instead of Nixpacks.',
-            'Keeps its bind mount of /srv/shop/uploads at /app/public/uploads.',
-            'Keeps its file at /app/public/robots.txt.',
+            'Its bind mount of /srv/shop/uploads at /app/public/uploads doesn’t come along, so it starts without those files.',
+            'Its file at /app/public/robots.txt doesn’t come along. Add it again after it moves.',
             'Preview deployments become this project’s previews.',
         ])
         ->and($rows['application:app_admin'])->toMatchArray(['state' => 'skip', 'from' => 'acme/admin @ main'])

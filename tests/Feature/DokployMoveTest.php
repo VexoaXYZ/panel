@@ -444,3 +444,76 @@ test('a Compose file that publishes ports or names its containers says so, and o
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
     expect(collect(movedDeploys())->firstWhere('service', 'edge')['files']['compose.yaml'])->toBe($file);
 });
+
+/** The import's Compose service, with another Compose file. */
+function withCompose(Import $import, string $file): Import
+{
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['kind'] === 'compose') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['composeFile'] = $file;
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    return $import;
+}
+
+test('a Compose app on data Dokploy’s copy also uses waits, and isn’t deployed', function (string $file, string $what) {
+    [$workspace, $machine] = moveMachine();
+    $import = withCompose(movableImport($workspace, $machine), $file);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
+    expect($row['state'])->toBe('input')
+        ->and($row['notes'][0])->toBe(['tone' => 'input', 'text' => "Its Compose file uses {$what}, which Dokploy’s copy also uses, and two copies on the same files can corrupt them. Give it volumes of its own in Dokploy, then read it again."]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web'])
+        ->and(Imports::moves($import))->not->toHaveKey('compose:cmp_edge');
+})->with([
+    'a host path' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - /srv/pg:/var/lib/postgresql/data\n", '/srv/pg'],
+    'a host path, long form' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - type: bind\n        source: /srv/pg\n        target: /var/lib/postgresql/data\n", '/srv/pg'],
+    'a path from a variable' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - \${DATA_DIR}:/var/lib/postgresql/data\n", '${DATA_DIR}'],
+    'an external volume' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    external: true\n", 'pg'],
+    'a named volume' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    name: shop-pg\n", 'pg'],
+]);
+
+test('a Compose app with volumes of its own moves, and says they start empty', function () {
+    [$workspace, $machine] = moveMachine();
+    $file = "services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\n      - ./conf:/etc/conf\n      - /tmp/scratch\nvolumes:\n  pg: {}\n";
+    $import = withCompose(movableImport($workspace, $machine), $file);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
+    expect($row['state'])->toBe('ready')
+        ->and($row['notes'])->toContain(['tone' => 'warn', 'text' => 'Its volumes start empty here. Their files stay with Dokploy’s copy.']);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(collect(movedDeploys())->firstWhere('service', 'edge')['files']['compose.yaml'])->toBe($file);
+});
+
+test('an app’s bind mounts and files are said not to come along, and its volumes to start empty', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][1]['services'] as $i => $service) {
+        if ($service['name'] === 'web') {
+            $snapshot['projects'][0]['environments'][1]['services'][$i]['mounts'] = [
+                ['type' => 'bind', 'name' => null, 'hostPath' => '/srv/web/uploads', 'filePath' => null, 'content' => null, 'mountPath' => '/usr/share/nginx/html/uploads'],
+                ['type' => 'file', 'name' => null, 'hostPath' => null, 'filePath' => 'nginx.conf', 'content' => 'server {}', 'mountPath' => '/etc/nginx/conf.d/default.conf'],
+                ['type' => 'volume', 'name' => 'web-cache', 'hostPath' => null, 'filePath' => null, 'content' => null, 'mountPath' => '/var/cache/nginx'],
+            ];
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'application:app_www');
+    expect($row['state'])->toBe('ready')
+        ->and($row['notes'])->toBe([
+            ['tone' => 'warn', 'text' => 'Its bind mount of /srv/web/uploads at /usr/share/nginx/html/uploads doesn’t come along, so it starts without those files.'],
+            ['tone' => 'warn', 'text' => 'Its file at /etc/nginx/conf.d/default.conf doesn’t come along. Add it again after it moves.'],
+            ['tone' => 'warn', 'text' => 'Its volume at /var/cache/nginx starts empty here. Its files stay with Dokploy’s copy.'],
+        ]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->toBe([['name' => 'nginx', 'path' => '/var/cache/nginx']]);
+});

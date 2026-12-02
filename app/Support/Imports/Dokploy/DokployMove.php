@@ -366,6 +366,10 @@ final class DokployMove
         if (! is_array($compose) || ! is_array($compose['services'] ?? null)) {
             throw new RuntimeException(__('ServerOS couldn’t read its Compose file.'));
         }
+        // Its preview waits on this too: two copies on one data directory corrupt it.
+        if (($shared = DokployPreview::composeData($service['composeFile'])['shared']) !== []) {
+            throw new RuntimeException(DokployPreview::sharesData($shared));
+        }
         $original = $compose;
         foreach ($compose['services'] as $key => $definition) {
             if (! is_array($definition)) {

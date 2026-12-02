@@ -153,6 +153,15 @@ final class DokployPreview
         if ($kind === 'compose' && self::clashes($service['composeFile'])) {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.')];
         }
+        if ($kind === 'compose') {
+            $data = self::composeData($service['composeFile']);
+            if ($data['shared'] !== []) {
+                $needs[] = self::sharesData($data['shared']);
+            }
+            if ($data['own']) {
+                $notes[] = ['tone' => 'warn', 'text' => $this->t('Its volumes start empty here. Their files stay with Dokploy’s copy.')];
+            }
+        }
         if ($kind === 'compose' && $service['composeType'] === 'stack') {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('A Swarm stack: it runs as Compose, without its deploy: settings.')];
         }
@@ -162,12 +171,17 @@ final class DokployPreview
         if ($service['replicas'] > 1) {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('Runs as one container instead of :count replicas.', ['count' => (string) $service['replicas']])];
         }
+        // Only a named volume comes along, as a new one of the app's own: what's in Dokploy's stays there. A database's
+        // data moves in a later step.
         foreach ($service['mounts'] as $mount) {
-            if ($mount['type'] === 'bind') {
-                $notes[] = ['tone' => 'info', 'text' => $this->t('Keeps its bind mount of :from at :to.', ['from' => (string) $mount['hostPath'], 'to' => $mount['mountPath']])];
-            } elseif ($mount['type'] === 'file') {
-                $notes[] = ['tone' => 'info', 'text' => $this->t('Keeps its file at :path.', ['path' => $mount['mountPath']])];
+            if ($mount['type'] === 'volume' && isset(DokployMove::DATABASES[$kind])) {
+                continue;
             }
+            $notes[] = ['tone' => 'warn', 'text' => match ($mount['type']) {
+                'bind' => $this->t('Its bind mount of :from at :to doesn’t come along, so it starts without those files.', ['from' => (string) $mount['hostPath'], 'to' => $mount['mountPath']]),
+                'file' => $this->t('Its file at :path doesn’t come along. Add it again after it moves.', ['path' => $mount['mountPath']]),
+                default => $this->t('Its volume at :path starts empty here. Its files stay with Dokploy’s copy.', ['path' => $mount['mountPath']]),
+            }];
         }
         $published = array_map(fn (array $p) => $p['published'], $service['ports']);
         if ($service['externalPort'] !== null) {
@@ -308,6 +322,66 @@ final class DokployPreview
         }
 
         return false;
+    }
+
+    /**
+     * Where a Compose file keeps its data. Shared: host paths it mounts (an
+     * absolute one, or one from a variable) and volumes it takes from outside
+     * the file or gives a name of its own, which Dokploy's running copy has
+     * open too. Own: volumes and folders next to the file, which a copy here
+     * gets new and empty.
+     *
+     * @return array{shared: list<string>, own: bool}
+     */
+    public static function composeData(?string $file): array
+    {
+        try {
+            $compose = $file === null ? null : Yaml::parse($file);
+        } catch (ParseException) {
+            return ['shared' => [], 'own' => false];
+        }
+        if (! is_array($compose)) {
+            return ['shared' => [], 'own' => false];
+        }
+        $shared = [];
+        foreach (is_array($compose['volumes'] ?? null) ? $compose['volumes'] : [] as $name => $definition) {
+            if (is_array($definition) && (! empty($definition['external']) || isset($definition['name']))) {
+                $shared[] = (string) $name;
+            }
+        }
+        $own = false;
+        foreach ((array) ($compose['services'] ?? []) as $definition) {
+            foreach (is_array($definition) ? (array) ($definition['volumes'] ?? []) : [] as $volume) {
+                // "source:target[:mode]", or { type, source, target }; a target alone is an anonymous volume.
+                [$type, $source] = is_array($volume)
+                    ? [(string) ($volume['type'] ?? 'volume'), is_scalar($volume['source'] ?? null) ? (string) $volume['source'] : null]
+                    : [null, str_contains((string) $volume, ':') ? explode(':', (string) $volume, 2)[0] : null];
+                if ($source === null || $source === '' || $type === 'tmpfs') {
+                    continue;
+                }
+                $type ??= preg_match('#^[/.~$]#', $source) === 1 ? 'bind' : 'volume';
+                if ($type === 'bind' && preg_match('#^[/~$]#', $source) === 1) {
+                    $shared[] = $source;
+                } elseif (! in_array($source, $shared, true)) {
+                    $own = true;
+                }
+            }
+        }
+
+        return ['shared' => array_values(array_unique($shared)), 'own' => $own];
+    }
+
+    /**
+     * Why a Compose app with data Dokploy's copy has open waits.
+     *
+     * @param  list<string>  $shared
+     */
+    public static function sharesData(array $shared): string
+    {
+        $text = 'Its Compose file uses :what, which Dokploy’s copy also uses, and two copies on the same files can corrupt them. Give it volumes of its own in Dokploy, then read it again.';
+        $line = __($text, ['what' => implode(', ', $shared)]);
+
+        return is_string($line) ? $line : str_replace(':what', implode(', ', $shared), $text);
     }
 
     private static function slug(string $name, string $fallback): string
