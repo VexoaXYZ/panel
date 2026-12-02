@@ -629,7 +629,7 @@ final class AppNodes
         $lists = DaemonJob::query()->where('kind', 'upstreams')->whereNotNull('service')->where('created_at', '>=', now()->subDay())
             ->with('machine.workspace.owner')->orderByDesc('created_at')->get()
             ->unique(fn (DaemonJob $job) => $job->machine_id.'|'.$job->service)
-            ->filter(fn (DaemonJob $job) => $job->machine !== null && (! $job->isActive() || $job->isStale() || $job->created_at?->lt(now()->subMinutes(30))))
+            ->filter(fn (DaemonJob $job) => ! $job->isActive() || $job->isStale() || $job->created_at?->lt(now()->subMinutes(30)))
             ->reject(fn (DaemonJob $job) => self::sentNow($job, $job->machine, (string) $job->service))
             ->map(fn (DaemonJob $job) => [$job->machine, (string) $job->service]);
         foreach ($owed->concat($lists)->unique(fn (array $pair) => $pair[0]->id.'|'.$pair[1]) as [$entry, $app]) {
