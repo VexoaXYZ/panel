@@ -14,7 +14,9 @@ export type ImportSummary = {
         state:
             | 'preparing'
             | 'adopting'
+            | 'checking'
             | 'switching'
+            | 'settling'
             | 'switched'
             | 'failed'
             | 'reverting'
