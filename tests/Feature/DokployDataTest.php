@@ -9,6 +9,7 @@ use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Models\Machine;
+use App\Models\Project;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
@@ -22,7 +23,8 @@ use Illuminate\Support\Str;
 
 /**
  * A machine running Dokploy's Postgres, MySQL and Redis containers, and an
- * import whose databases have moved next to them.
+ * import whose databases have moved next to them, into ServerOS containers
+ * the machine reports.
  *
  * @return array{0: Workspace, 1: Machine, 2: Import}
  */
@@ -43,6 +45,9 @@ function dokployCopyImport(bool $managed = false): array
             ['key' => 'docker:pg0', 'name' => 'shop-db-k2j8x1.1.old999', 'manager' => 'docker', 'status' => 'exited', 'details' => []],
             ['key' => 'docker:pg1', 'name' => 'shop-db-k2j8x1.1.abc123', 'manager' => 'docker', 'status' => 'running', 'details' => $managed ? ['managed' => 'true'] : []],
             ['key' => 'docker:my1', 'name' => 'blog-db-q9w8e7.1.def456', 'manager' => 'docker', 'details' => []],
+            // The moved copies, as ServerOS runs them.
+            ['key' => 'docker:aaaaaaaaaaaa', 'name' => 'serveros-shop-db-1a2b3c4', 'manager' => 'docker', 'status' => 'running', 'details' => ['managed' => 'true']],
+            ['key' => 'docker:bbbbbbbbbbbb', 'name' => 'serveros-blog-db-5d6e7f8', 'manager' => 'docker', 'status' => 'running', 'details' => ['managed' => 'true']],
         ]],
     ])->save();
 
@@ -54,16 +59,18 @@ function dokployCopyImport(bool $managed = false): array
             ['kind' => 'mysql', 'mysqlId' => 'my', 'environmentId' => 'env', 'name' => 'blog-db', 'appName' => 'blog-db-q9w8e7', 'databaseName' => 'blog', 'databaseUser' => 'blog', 'databasePassword' => 'my-secret', 'databaseRootPassword' => 'root-secret'],
             ['kind' => 'redis', 'redisId' => 'rd', 'environmentId' => 'env', 'name' => 'cache', 'appName' => 'cache-z1', 'databasePassword' => 'rd-secret'],
             ['kind' => 'mariadb', 'mariadbId' => 'gone', 'environmentId' => 'env', 'name' => 'old-db', 'appName' => 'old-db-x0', 'databaseName' => 'old', 'databaseRootPassword' => 'x'],
+            ['kind' => 'application', 'applicationId' => 'web', 'environmentId' => 'env', 'name' => 'web', 'appName' => 'web-a1'],
         ],
     ]]);
     $import = Import::query()->forceCreate([
         'workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id,
         'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot,
     ]);
-    foreach (['postgres:pg' => ['shop-db', 5433], 'mysql:my' => ['blog-db', 3306], 'redis:rd' => ['cache', 6379], 'mariadb:gone' => ['old-db', 3307]] as $key => [$service, $port]) {
+    $project = Project::query()->forceCreate(['workspace_id' => $workspace->id, 'uid' => Str::lower(Str::random(12)), 'name' => 'Shop']);
+    foreach (['postgres:pg' => ['shop-db', 5433], 'mysql:my' => ['blog-db', 3306], 'redis:rd' => ['cache', 6379], 'mariadb:gone' => ['old-db', 3307], 'application:web' => ['web', 3000]] as $key => [$service, $port]) {
         $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => $service,
             'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => $service, 'port' => $port]]]);
-        ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => $key, 'service' => $service, 'state' => ImportItem::DONE, 'daemon_job_id' => $job->id]);
+        ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => $key, 'project_id' => $project->id, 'service' => $service, 'state' => ImportItem::DONE, 'daemon_job_id' => $job->id]);
     }
 
     return [$workspace, $machine, $import];
@@ -88,7 +95,12 @@ function finishCopyJob(string $id, string $state, array $result = [], array $log
     return $job;
 }
 
-test('copying adopts Dokploy’s database container, then copies into the moved one and checks the rows', function () {
+function copyJobOf(string $key): string
+{
+    return (string) ImportItem::query()->where('key', $key)->value('data_job_id');
+}
+
+test('copying adopts Dokploy’s database container, copies into the ServerOS one the machine reports, checks the rows and lets go after', function () {
     [$workspace, $machine, $import] = dokployCopyImport();
     $owner = $workspace->owner;
 
@@ -101,41 +113,82 @@ test('copying adopts Dokploy’s database container, then copies into the moved 
         ->and($moves['redis:rd']['data'])->toMatchArray(['state' => 'skipped', 'note' => 'Redis starts empty: it’s a cache. Copy it yourself if it holds more.'])
         ->and($moves['mariadb:gone']['data'])->toMatchArray(['state' => 'failed', 'note' => 'Dokploy’s old-db isn’t running on old-box, so there’s nothing to copy from.']);
 
-    // Once adopted, the copy runs in Dokploy's container, with both logins as settings, not in the command.
-    finishCopyJob(ImportItem::query()->where('key', 'postgres:pg')->value('data_job_id'), 'succeeded');
+    // Once adopted, the copy runs in Dokploy's container, with both logins as settings, and the ServerOS container it must reach.
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded');
     $exec = collect(dokployCopyJobsSent())->last();
     expect($exec)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:pg1', 'timeout_secs' => 3600])
         ->and($exec['env'])->toBe([
-            'TARGET_HOST' => '172.17.0.1', 'TARGET_PORT' => '5433',
+            'TARGET_HOST' => '172.17.0.1', 'TARGET_PORT' => '5433', 'TARGET_ID' => 'aaaaaaaaaaaa',
             'SOURCE_USER' => 'shop', 'SOURCE_PASSWORD' => 'pg-secret', 'SOURCE_DB' => 'shop',
             'TARGET_USER' => 'shop', 'TARGET_PASSWORD' => 'pg-secret', 'TARGET_DB' => 'shop',
         ])
         ->and($exec['command'])->toContain('pg_dump')->not->toContain('pg-secret')
         ->and(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('copying');
 
-    finishCopyJob(ImportItem::query()->where('key', 'postgres:pg')->value('data_job_id'), 'succeeded', ['exit_code' => 0], ['$ sh', 'Rows match in 3 tables.']);
-    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => 'Rows match in 3 tables.'])
-        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.data')->sole()))->toContain('copied the data of shop-db from Dokploy (Rows match in 3 tables.)');
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 0], ['$ sh', 'serveros-copy other analytics', 'serveros-copy other logs', 'serveros-copy rows 3']);
+    $note = 'Rows match in 3 tables. Not copied: analytics, logs, also on Dokploy’s server. Move them yourself if apps use them.';
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => $note])
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.data')->sole()))->toContain("copied the data of shop-db from Dokploy ({$note})")
+        // Dokploy's container is let go of again.
+        ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:pg1'])
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeFalsy();
 
-    // A copy whose rows don't match fails, saying which.
-    finishCopyJob(ImportItem::query()->where('key', 'mysql:my')->value('data_job_id'), 'succeeded');
-    finishCopyJob(ImportItem::query()->where('key', 'mysql:my')->value('data_job_id'), 'succeeded', ['exit_code' => 3], ['The row counts differ. In Dokploy:', 'posts 2', 'In ServerOS:', 'posts 1']);
-    expect(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => "The row counts differ. In Dokploy:\nposts 2\nIn ServerOS:\nposts 1"]);
+    // A copy whose rows don't match fails, saying which, and lets go too.
+    finishCopyJob(copyJobOf('mysql:my'), 'succeeded');
+    finishCopyJob(copyJobOf('mysql:my'), 'succeeded', ['exit_code' => 3], ['serveros-copy other analytics', 'The row counts differ. In Dokploy’s dump:', 'posts 2', 'In ServerOS:', 'posts 1']);
+    expect(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => "The row counts differ. In Dokploy’s dump:\nposts 2\nIn ServerOS:\nposts 1"])
+        ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:my1']);
 
     expect(ActivityLine::sentence(Activity::query()->where('action', 'import.copy')->sole()))->toContain("{$owner->name} started copying the databases’ data from https://dokploy.example.com");
 });
 
-test('a container ServerOS already manages copies straight away, and copying again replaces the data', function () {
+test('a container ServerOS already managed copies straight away, isn’t let go of after, and copying again replaces the data', function () {
     [$workspace, , $import] = dokployCopyImport(managed: true);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data");
     expect(collect(dokployCopyJobsSent())->map(fn ($j) => [$j['type'], $j['service']])->all())->toBe([['service_exec', 'docker:pg1'], ['adopt', 'docker:my1']]);
-    finishCopyJob(ImportItem::query()->where('key', 'postgres:pg')->value('data_job_id'), 'succeeded', ['exit_code' => 0], ['Rows match in 3 tables.']);
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 0], ['serveros-copy rows 1']);
+    expect(Imports::moves($import)['postgres:pg']['data']['note'])->toBe('Rows match in 1 table.')
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('unadopt');
 
     // While one copy runs, another isn't started for it.
     Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data");
     expect(collect(dokployCopyJobsSent())->map(fn ($j) => [$j['type'], $j['service']])->all())->toBe([['service_exec', 'docker:pg1']]);
+});
+
+test('nothing is copied into a ServerOS copy the machine doesn’t report running, and the port is its latest deploy’s', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    $inventory = $machine->inventory;
+    // Stopped, then gone.
+    $inventory['services'][3]['status'] = 'exited';
+    unset($inventory['services'][4]);
+    $machine->forceFill(['inventory' => $inventory])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data");
+    finishCopyJob(copyJobOf('mysql:my'), 'succeeded');
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => 'ServerOS’s shop-db isn’t running on old-box. Start it, then copy the data again.'])
+        ->and(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => 'ServerOS’s blog-db isn’t running on old-box. Start it, then copy the data again.'])
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('service_exec');
+
+    // Running again, on the port it was deployed with since.
+    $inventory['services'][3]['status'] = 'running';
+    $machine->forceFill(['inventory' => $inventory])->save();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'shop-db',
+        'state' => 'succeeded', 'finished_at' => now(), 'created_at' => now()->addMinute(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'shop-db', 'port' => 5544]]]);
+    app(DokployData::class)->start($import->fresh(), $workspace->owner);
+    expect(collect(dokployCopyJobsSent())->where('type', 'service_exec')->last()['env'])->toMatchArray(['TARGET_PORT' => '5544', 'TARGET_ID' => 'aaaaaaaaaaaa']);
+});
+
+test('a database whose apps serve from ServerOS with a domain isn’t copied over', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'web',
+        'state' => 'succeeded', 'finished_at' => now(), 'created_at' => now()->addMinute(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'web', 'port' => 3000, 'domains' => ['shop.example.com']]]]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data")
+        ->assertSessionHasErrors(['import' => 'No copy started. Each database’s row says why.']);
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'skipped', 'note' => 'Not copied: web serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.'])
+        ->and(dokployCopyJobsSent())->toBe([]);
 });
 
 test('an older daemon is told to update before copying, and a copy already claimed isn’t started twice', function () {
@@ -152,16 +205,36 @@ test('an older daemon is told to update before copying, and a copy already claim
     expect(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1']);
 });
 
-test('a copy whose job ended without word can be started again, but not one that may still run', function () {
+test('an adopt the machine and settle() both report starts one copy', function () {
+    [$workspace, , $import] = dokployCopyImport();
+    app(DokployData::class)->start($import, $workspace->owner);
+    $adopt = DaemonJob::query()->findOrFail(copyJobOf('postgres:pg'));
+    $adopt->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+
+    // The other one's word comes in after this one has read the item, still adopting, and before it moves it on.
+    $data = app(DokployData::class);
+    $raced = false;
+    ImportItem::retrieved(function (ImportItem $item) use (&$raced, $adopt, $data) {
+        if (! $raced && $item->data_job_id === $adopt->id) {
+            $raced = true;
+            $data->jobFinished($adopt);
+        }
+    });
+    $data->jobFinished($adopt);
+
+    expect(collect(dokployCopyJobsSent())->where('type', 'service_exec')->where('service', 'docker:pg1')->count())->toBe(1);
+});
+
+test('a copy whose job ended without word, or whose machine went quiet for longer than it may run, can be started again, but not one that may still run', function () {
     [$workspace, $machine, $import] = dokployCopyImport(managed: true);
     $job = fn (string $state, $at) => DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
-        'service' => 'docker:pg1', 'state' => $state, 'created_at' => $at, 'updated_at' => $at, 'command' => ['job' => ['type' => 'service_exec']]]);
+        'service' => 'docker:pg1', 'state' => $state, 'created_at' => $at, 'updated_at' => $at, 'command' => ['timeout_secs' => 3660, 'job' => ['type' => 'service_exec']]]);
     $copying = fn (DaemonJob $j) => ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_job_id' => $j->id]);
     $sent = fn () => collect(dokployCopyJobsSent())->where('type', 'service_exec')->pluck('service')->all();
     $data = app(DokployData::class);
 
-    // Still running on the machine: left alone.
-    $copying($job('running', now()));
+    // Still running on the machine: left alone, even when it's been quiet a while (a big dump says nothing).
+    $copying($job('running', now()->subMinutes(30)));
     $data->start($import->fresh(), $workspace->owner);
     expect($sent())->toBe([]);
 
@@ -172,6 +245,12 @@ test('a copy whose job ended without word can be started again, but not one that
 
     // Its job finished, but the item never heard: it's copied again.
     $copying($job('failed', now()));
+    $data->start($import->fresh(), $workspace->owner);
+    expect($sent())->toBe(['docker:pg1']);
+
+    // Said to run, but nothing heard for longer than the job may take: the machine died or its daemon restarted.
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $copying($job('running', now()->subSeconds(3660 + 121)));
     $data->start($import->fresh(), $workspace->owner);
     expect($sent())->toBe(['docker:pg1']);
 });
@@ -235,14 +314,16 @@ test('an agent copies data only with a key that may run commands', function () {
         ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->toBe(['adopt', 'adopt']);
 });
 
-test('a copy stuck adopting or copying is settled from its job', function () {
+test('a copy stuck adopting or copying is settled from its job, or failed once its machine went quiet, and what it adopted is let go of', function () {
     [$workspace, $machine, $import] = dokployCopyImport();
-    $job = fn (string $state, array $result = [], array $log = []) => DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id,
-        'kind' => 'service_exec', 'service' => 'docker:pg1', 'state' => $state, 'result' => $result, 'log' => $log, 'command' => ['job' => ['type' => 'service_exec']]]);
-    // Postgres's copy finished without word reaching it; MySQL's adopt never went out; MariaDB's copy is still running.
-    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_job_id' => $job('succeeded', ['exit_code' => 0], ['Rows match in 2 tables.'])->id]);
+    $job = fn (string $state, array $result = [], array $log = [], $at = null) => DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id,
+        'kind' => 'service_exec', 'service' => 'docker:pg1', 'state' => $state, 'result' => $result, 'log' => $log, 'created_at' => $at ?? now(), 'updated_at' => $at ?? now(), 'command' => ['timeout_secs' => 3660, 'job' => ['type' => 'service_exec']]]);
+    // Postgres's copy finished without word reaching it; MySQL's adopt never went out; MariaDB's copy is still running;
+    // Redis's (as if it had one) is said to run on a machine that's said nothing for longer than it may take.
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_adopted' => true, 'data_job_id' => $job('succeeded', ['exit_code' => 0], ['serveros-copy rows 2'])->id]);
     ImportItem::query()->where('key', 'mysql:my')->update(['data_state' => 'adopting', 'data_job_id' => null]);
     ImportItem::query()->where('key', 'mariadb:gone')->update(['data_state' => 'copying', 'data_job_id' => $job('running')->id]);
+    ImportItem::query()->where('key', 'redis:rd')->update(['data_state' => 'copying', 'data_job_id' => $job('running', at: now()->subSeconds(3660 + 121))->id]);
     ImportItem::query()->update(['updated_at' => now()->subMinutes(20)]);
 
     $this->artisan('imports:tidy')->assertSuccessful();
@@ -250,8 +331,32 @@ test('a copy stuck adopting or copying is settled from its job', function () {
     $moves = Imports::moves($import);
     expect($moves['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => 'Rows match in 2 tables.'])
         ->and($moves['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => 'The copy didn’t start. Copy the data again.'])
-        ->and($moves['mariadb:gone']['data']['state'])->toBe('copying');
+        ->and($moves['mariadb:gone']['data']['state'])->toBe('copying')
+        ->and($moves['redis:rd']['data'])->toMatchArray(['state' => 'failed', 'note' => 'old-box stopped reporting on the copy. Copy the data again.'])
+        ->and(dokployCopyJobsSent())->toBe([['type' => 'unadopt', 'service' => 'docker:pg1']]);
 });
+
+test('a container the panel couldn’t let go of is let go of by imports:tidy', function () {
+    [$workspace, , $import] = dokployCopyImport();
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => true]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect(dokployCopyJobsSent())->toBe([['type' => 'unadopt', 'service' => 'docker:pg1']])
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeFalsy();
+});
+
+test('how a copy stopped is said plainly', function (int $code, string $note) {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    app(DokployData::class)->start($import, $workspace->owner);
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => $code], ['something went wrong']);
+
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => $note]);
+})->with([
+    'not ServerOS’s container' => [4, 'Nothing changed: the database on shop-db’s port isn’t ServerOS’s shop-db, so ServerOS didn’t empty it. Check shop-db is running, then copy the data again.'],
+    'an earlier copy still running' => [5, 'An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.'],
+    'out of time' => [124, 'The copy took longer than an hour and stopped itself.'],
+]);
 
 test('a MySQL database whose name would break out of its quotes isn’t copied', function () {
     [$workspace, , $import] = dokployCopyImport();
@@ -264,13 +369,13 @@ test('a MySQL database whose name would break out of its quotes isn’t copied',
     $import->forceFill(['snapshot' => $snapshot])->save();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data");
-    finishCopyJob(ImportItem::query()->where('key', 'mysql:my')->value('data_job_id'), 'succeeded');
+    finishCopyJob(copyJobOf('mysql:my'), 'succeeded');
 
     expect(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => 'ServerOS can’t copy a database whose name has a backtick in it.'])
         ->and(collect(dokployCopyJobsSent())->where('type', 'service_exec')->pluck('service')->all())->toBe([]);
 });
 
-test('the copy scripts are valid shell and keep logins out of the command', function (string $kind) {
+test('the copy scripts are valid shell, stream the dump and keep logins out of the command', function (string $kind) {
     $script = DokployData::command($kind);
     $file = tempnam(sys_get_temp_dir(), 'copy');
     file_put_contents($file, $script);
@@ -278,6 +383,202 @@ test('the copy scripts are valid shell and keep logins out of the command', func
     unlink($file);
 
     expect($code)->toBe(0, implode("\n", $out))
-        ->and($script)->toContain('Rows match in')->toContain('exit 3')
-        ->and($script)->not->toContain('cmp ')->not->toContain('diff ');
+        ->and($script)->toContain('serveros-copy rows')->toContain('exit 3')->toContain('timeout -k 10')
+        ->and($script)->not->toContain('cmp ')->not->toContain('diff ')
+        // Nothing waits on a process it started in the background: the database is the container's first process, which would reap it.
+        ->and($script)->not->toMatch('/&\s*$/m')->not->toContain('kill ')
+        // The dump goes into a pipe, never a file in Dokploy's container.
+        ->and($script)->not->toContain('--archive=')->not->toMatch('/(pg_dump|mysqldump|mariadb-dump)[^|\n]*(>| -f |--file|--result-file)/');
 })->with(['postgres', 'mysql', 'mariadb', 'mongo']);
+
+test('MySQL’s copy keeps events', function () {
+    expect(DokployData::command('mysql'))->toContain('--events')
+        ->and(DokployData::command('mariadb'))->toContain('--events');
+});
+
+/*
+ * The scripts themselves, run with stand-ins for the database clients: what
+ * they'd do in Dokploy's container, short of the databases.
+ */
+
+/**
+ * Runs a copy script with stand-in clients and returns its exit code, its
+ * output, and what the stand-ins saw.
+ *
+ * @param  array<string, string>  $env
+ * @param  array<string, string>  $stubs  client name => shell script body
+ * @return array{code: int, out: string, calls: string, loaded: string|null}
+ */
+function runCopyScript(string $kind, array $env, array $stubs): array
+{
+    $dir = sys_get_temp_dir().'/copy-test-'.Str::random(8);
+    mkdir("{$dir}/bin", 0700, true);
+    foreach ($stubs as $name => $body) {
+        file_put_contents("{$dir}/bin/{$name}", "#!/bin/sh\necho \"{$name} \$*\" >> \"\$STUB/calls\"\n{$body}\n");
+        chmod("{$dir}/bin/{$name}", 0755);
+    }
+    file_put_contents("{$dir}/script.sh", DokployData::command($kind));
+    $env = ['PATH' => "{$dir}/bin:".getenv('PATH'), 'STUB' => $dir, 'TARGET_HOST' => '172.17.0.1', 'TARGET_PORT' => '5433', 'TARGET_ID' => 'aaaaaaaaaaaa'] + $env;
+    $process = proc_open(['sh', "{$dir}/script.sh"], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
+    $out = stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+    $code = proc_close($process);
+    $result = ['code' => $code, 'out' => $out, 'calls' => (string) @file_get_contents("{$dir}/calls"), 'loaded' => is_file("{$dir}/loaded") ? (string) file_get_contents("{$dir}/loaded") : null];
+    exec('rm -rf '.escapeshellarg($dir));
+
+    return $result;
+}
+
+/** @return array<string, string> stand-ins for psql and pg_dump: the dump, and ServerOS's copy saying where it is and what it holds */
+function postgresStubs(string $seen, string $target): array
+{
+    $dump = <<<'SQL'
+        SET statement_timeout = 0;
+        CREATE TABLE public.users (id integer, bio text);
+        COPY public.users (id, bio) FROM stdin;
+        1	a line\nCOPY fake (x) FROM stdin;
+        2	b
+        \.
+        COPY public."Odd Name" (x) FROM stdin;
+        \.
+        COPY app.orders (id) FROM stdin;
+        1
+        2
+        3
+        \.
+        SQL;
+
+    return [
+        'pg_dump' => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
+        'psql' => <<<SH
+            case "\$*" in
+              *pg_read_file*) echo '{$seen}' ;;
+              *"serveros-copy other"*) echo 'serveros-copy other analytics' ;;
+              *"-f -"*) cat > "\$STUB/loaded" ;;
+              *qt.sql*) printf '%s\\n' '{$target}' | tr '|' '\\n' ;;
+              *q.sql*) echo generated ;;
+            esac
+            SH,
+    ];
+}
+
+function postgresEnv(): array
+{
+    return ['SOURCE_USER' => 'shop', 'SOURCE_PASSWORD' => 'pw', 'SOURCE_DB' => 'shop', 'TARGET_USER' => 'shop', 'TARGET_PASSWORD' => 'pw', 'TARGET_DB' => 'shop'];
+}
+
+test('the Postgres copy streams the dump into ServerOS’s copy, after checking in the same session that it’s ServerOS’s container, and counts the rows from the dump', function () {
+    $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+
+    expect($run['code'])->toBe(0, $run['out'])
+        ->and($run['out'])->toContain("serveros-copy other analytics\n")->toContain("serveros-copy rows 3\n");
+    // The session that loads it checks where it is, then empties it, then loads what the dump sends.
+    $loaded = (string) $run['loaded'];
+    expect(strpos($loaded, "is distinct from current_setting('serveros.copy_target')"))->toBeLessThan(strpos($loaded, 'drop schema'))
+        ->and(strpos($loaded, 'drop schema'))->toBeLessThan(strpos($loaded, 'COPY public.users'))
+        ->and($run['calls'])->toContain('-v serveros_copy_target=aaaaaaaaaaaa -f -')
+        // Dokploy's database is read once, by the dump: its rows aren't counted.
+        ->and(substr_count($run['calls'], '-h 127.0.0.1'))->toBe(2)
+        ->and($run['calls'])->not->toMatch('/127\.0\.0\.1[^\n]*q\.sql/');
+});
+
+test('the Postgres copy changes nothing when ServerOS’s port leads to another container', function () {
+    $run = runCopyScript('postgres', postgresEnv(), postgresStubs('dddddddddddd', 'public.users 2'));
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('The database on port 5433 isn’t in ServerOS’s container, so nothing changed.')
+        ->and($run['loaded'])->toBeNull()
+        ->and($run['calls'])->not->toContain('pg_dump');
+});
+
+test('the Postgres copy fails, saying which, when ServerOS’s copy doesn’t hold the dump’s rows', function () {
+    $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 1|public."Odd Name" 0|app.orders 3'));
+
+    expect($run['code'])->toBe(3)
+        ->and($run['out'])->toContain("The row counts differ. In Dokploy’s dump:\npublic.users 2\nIn ServerOS:\npublic.users 1\n");
+});
+
+test('a copy refuses while an earlier one from the same container still runs, and takes over a lock older than any copy', function () {
+    $lock = '/tmp/serveros-import-copy.lock';
+    exec('rm -rf '.$lock);
+    mkdir($lock);
+    file_put_contents("{$lock}/since", (string) time());
+    try {
+        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+        expect($run['code'])->toBe(5)
+            ->and($run['calls'])->toBe('')
+            ->and(is_dir($lock))->toBeTrue();
+
+        file_put_contents("{$lock}/since", (string) (time() - 3600));
+        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+        expect($run['code'])->toBe(0, $run['out'])
+            ->and(is_dir($lock))->toBeFalse();
+    } finally {
+        exec('rm -rf '.$lock);
+    }
+});
+
+test('a copy stops itself at its deadline', function () {
+    // The clock jumps past the deadline after the script starts.
+    $stubs = postgresStubs('aaaaaaaaaaaa', 'public.users 2') + ['date' => 'if [ -f "$STUB/started" ]; then echo 99999; else touch "$STUB/started"; echo 1000; fi'];
+    $run = runCopyScript('postgres', postgresEnv(), $stubs);
+
+    expect($run['code'])->toBe(124)
+        ->and($run['out'])->toContain('The copy ran out of time and stopped.')
+        ->and($run['calls'])->not->toContain('psql');
+});
+
+/** @return array<string, string> stand-ins for the MySQL clients, with the dump given */
+function mysqlStubs(string $dump, string $target): array
+{
+    return [
+        'mysqldump' => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
+        'mysql' => <<<SH
+            case "\$*" in
+              *"select @@hostname"*) echo aaaaaaaaaaaa; exit ;;
+              *"serveros-copy other"*) exit ;;
+            esac
+            in=\$(cat)
+            case "\$in" in
+              "select concat('select concat"*) echo generated ;;
+              generated) printf '%s\\n' '{$target}' | tr '|' '\\n' ;;
+              *) printf '%s\\n' "\$in" > "\$STUB/loaded" ;;
+            esac
+            SH,
+    ];
+}
+
+test('the MySQL copy counts each table’s rows from the dump, one INSERT a table or one row a line', function (string $inserts) {
+    $dump = "CREATE TABLE `posts` (\n  `id` int\n);\n{$inserts}\nCREATE TABLE `odd``name` (\n  `x` int\n);\nINSERT INTO `odd``name` VALUES (1),(2);\nCREATE TABLE `empty_one` (\n  `x` int\n);";
+    $run = runCopyScript('mysql', ['SOURCE_PASSWORD' => 'pw', 'SOURCE_DB' => 'blog', 'TARGET_PASSWORD' => 'pw', 'TARGET_DB' => 'blog'],
+        mysqlStubs($dump, 'posts 3|odd`name 2|empty_one 0'));
+
+    expect($run['code'])->toBe(0, $run['out'])
+        ->and($run['out'])->toContain("serveros-copy rows 3\n")
+        // The load checks where it is before it drops anything.
+        ->and((string) $run['loaded'])->toStartWith("do (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> 'aaaaaaaaaaaa');\ndrop database if exists `blog`;");
+})->with([
+    'mysqldump' => ["INSERT INTO `posts` VALUES (1,'a''b),(c'),(2,'x\\\\y\\'('),(3,NULL);"],
+    'MariaDB 11' => ["INSERT INTO `posts` VALUES\n(1,'a''b),(c'),\n(2,'x\\\\y\\'('),\n(3,NULL);"],
+]);
+
+test('the MongoDB copy counts each collection’s documents from what mongorestore restored, failures included', function (string $restored, int $code) {
+    $stubs = [
+        'mongosh' => <<<'SH'
+            case "$*" in
+              *guard.js*) echo "guard EMPTY=$EMPTY" >> "$STUB/calls" ;;
+              *count.js*) printf 'shop.orders 1234\nshop.bigorders 0\n' ;;
+            esac
+            SH,
+        'mongodump' => 'echo archive',
+        'mongorestore' => "cat > \"\$STUB/loaded\"\nprintf '%s\\n' '2026-12-02T19:03:45.700+0000\tfinished restoring `shop.orders` ({$restored})' '2026-12-02T19:03:45.700+0000\tfinished restoring `shop.bigorders` (0 documents, 0 failures)' '2026-12-02T19:03:45.732+0000\t1234 document(s) restored successfully.' >&2",
+    ];
+    $run = runCopyScript('mongo', ['SOURCE_URI' => 'mongodb://m:p@127.0.0.1:27017/', 'TARGET_URI' => 'mongodb://m:p@172.17.0.1:5433/'], $stubs);
+
+    expect($run['code'])->toBe($code, $run['out'])
+        ->and($run['calls'])->toContain("guard EMPTY=0\n")->toContain("guard EMPTY=1\n")
+        ->and(trim((string) $run['loaded']))->toBe('archive');
+})->with([
+    'all restored' => ['1234 documents, 0 failures', 0],
+    'some failed' => ['1230 documents, 4 failures', 0],
+    'some missing' => ['1230 documents, 0 failures', 3],
+]);

@@ -26,6 +26,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $data_job_id the job copying its data (adopting Dokploy's container first)
  * @property string|null $data_note what the copy said: its row check, or why it failed
  * @property CarbonImmutable|null $data_at when its data last copied
+ * @property bool $data_adopted whether ServerOS adopted Dokploy's container to copy from it, and still has to let it go
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
@@ -45,7 +46,7 @@ class ImportItem extends Model
 
     protected function casts(): array
     {
-        return ['data_at' => 'datetime'];
+        return ['data_at' => 'datetime', 'data_adopted' => 'boolean'];
     }
 
     /** @return BelongsTo<Import, $this> */
