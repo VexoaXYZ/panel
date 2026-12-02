@@ -55,6 +55,9 @@ return [
     // Running an app as several copies behind its proxy (the scale job, and
     // replicas on deploys).
     'scaling_since' => env('DAEMON_SCALING_SINCE', '0.1.1-pre.54'),
+    // Running an app's copies for another machine's proxy, over a project
+    // network (elsewhere deploys, the upstreams and retire jobs).
+    'multi_server_since' => env('DAEMON_MULTI_SERVER_SINCE', '0.1.1-pre.55'),
     'install_url' => env('DAEMON_INSTALL_URL', rtrim((string) env('APP_URL', ''), '/').'/install.sh'),
     'install_script' => null,
     'releases_url' => env('DAEMON_RELEASES_URL', 'https://releases.serveros.com'),

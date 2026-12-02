@@ -2,6 +2,7 @@
 
 namespace App\Support\Projects;
 
+use App\Models\AppRemote;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\Project;
@@ -10,6 +11,7 @@ use App\Models\ProjectMachine;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
 use Illuminate\Support\Collection;
 use RuntimeException;
 
@@ -24,7 +26,10 @@ class ProjectNetwork
     {
         $machines = $project->nodes()
             ->whereHas('machine', fn ($query) => $query->where('workspace_id', $project->workspace_id))
-            ->pluck('machine_id')->unique()->values();
+            ->pluck('machine_id')
+            // Machines an app of the project runs copies on join too.
+            ->concat(self::copyMachines($project))
+            ->unique()->values();
 
         foreach ($project->members()->whereNotIn('machine_id', $machines)->with('machine')->get() as $gone) {
             $this->leave($gone, $user);
@@ -87,6 +92,36 @@ class ProjectNetwork
         }
 
         $this->links->retry($project, $user);
+        app(AppNodes::class)->networkUp($project, $job->machine_id, $user);
+    }
+
+    /**
+     * Machines the project's apps may run copies on, from each app's scaling.
+     *
+     * @return Collection<int, int>
+     */
+    public static function copyMachines(Project $project): Collection
+    {
+        $ids = collect();
+        foreach ($project->nodes()->with('machine')->get() as $node) {
+            $nodes = $node->machine?->app_settings[$node->name]['scaling']['nodes'] ?? [];
+            $ids = $ids->concat(array_filter(is_array($nodes) ? $nodes : [], 'is_int'));
+        }
+        $ids = $ids->concat(AppRemote::query()->whereIn('machine_id', $project->nodes()->select('machine_id'))->pluck('node_machine_id'));
+
+        return Machine::query()->whereIn('id', $ids->unique())->where('workspace_id', $project->workspace_id)->pluck('id');
+    }
+
+    /** Brings the network on one machine of the project up again, with what it offers now. */
+    public function refresh(Project $project, Machine $machine, User $user): void
+    {
+        $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
+        if ($member === null) {
+            $this->sync($project, $user);
+
+            return;
+        }
+        $this->send($member, $user);
     }
 
     /** @return array<string, mixed> */
@@ -132,9 +167,13 @@ class ProjectNetwork
         return $used->concat($copied)
             ->filter(fn (ProjectNode $resource) => $resource->machine_id === $member->machine_id)
             ->unique('id')
+            ->toBase()
             ->map(fn (ProjectNode $resource) => $this->links->port($resource))
+            // App copies here, for another machine's proxy.
+            ->concat(AppNodes::exposedOn($member->project_id, $member->machine_id))
             ->filter()
             ->unique()
+            ->values()
             ->map(fn (int $port) => ['port' => $port, 'target' => "127.0.0.1:{$port}"]);
     }
 
