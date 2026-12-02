@@ -14,6 +14,7 @@ use App\Models\Workspace;
 use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\DeployRequest;
 use App\Support\GitHub\GitHubApp;
@@ -230,6 +231,10 @@ class ProjectController extends Controller
         $this->owned($workspace, $project);
         Gate::authorize('manageMachines', $workspace);
 
+        // Its apps' copies on other machines go with the network they share.
+        foreach ($project->nodes()->with(['machine', 'project'])->get() as $node) {
+            app(AppNodes::class)->leftProject($node, $request->user());
+        }
         $this->network->teardown($project, $request->user());
         Activity::record($workspace, 'project.delete', $project->name);
         $project->delete();
@@ -298,6 +303,7 @@ class ProjectController extends Controller
             $link->delete();
         }
         Activity::record($workspace, 'project.remove', "{$node->name} from {$project->name}", $node->machine);
+        app(AppNodes::class)->leftProject($node, $request->user());
         $node->delete();
         $this->network->sync($project, $request->user());
 

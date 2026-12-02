@@ -37,9 +37,10 @@ class AppScalingController extends Controller
         abort_if(AppVersionController::lastDeployOf($machine, $service) === null, 404, 'This service wasn’t deployed from code.');
 
         $before = AppScaling::setting($machine, $service);
-        $changed = $scaling->change($machine, $service, $request->only(['mode', 'replicas', 'min', 'max', 'cpu_target']), $request->user());
+        $changed = $scaling->change($machine, $service, $request->only(['mode', 'replicas', 'min', 'max', 'cpu_target', 'nodes']), $request->user());
         $after = $changed['setting'];
-        $same = $before['mode'] === $after['mode'] && match ($after['mode']) {
+        $sorted = fn (array $ids) => collect($ids)->sort()->values()->all();
+        $same = $before['mode'] === $after['mode'] && $sorted($before['nodes']) === $sorted($after['nodes']) && match ($after['mode']) {
             'manual' => $before['replicas'] === $after['replicas'],
             'auto' => [$before['min'], $before['max'], $before['cpuTarget']] === [$after['min'], $after['max'], $after['cpuTarget']],
             default => true,
@@ -47,9 +48,11 @@ class AppScalingController extends Controller
         if ($same && $changed['job'] === null) {
             AuditContext::nothingChanged();
         } else {
+            // The other machines it may run on, by name.
+            $nodes = $after['nodes'] === [] ? [] : ['nodes' => Machine::query()->whereKey($after['nodes'])->orderBy('name')->pluck('name')->all()];
             Activity::record($workspace, 'app.scaling', $service, $machine, meta: match ($after['mode']) {
-                'manual' => ['mode' => 'manual', 'replicas' => $after['replicas']],
-                'auto' => ['mode' => 'auto', 'min' => $after['min'], 'max' => $after['max'], 'cpu_target' => $after['cpuTarget']],
+                'manual' => ['mode' => 'manual', 'replicas' => $after['replicas'], ...$nodes],
+                'auto' => ['mode' => 'auto', 'min' => $after['min'], 'max' => $after['max'], 'cpu_target' => $after['cpuTarget'], ...$nodes],
                 default => ['mode' => 'off'],
             });
         }

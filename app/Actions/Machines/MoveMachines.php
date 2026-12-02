@@ -17,6 +17,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceStatusPage;
 use App\Support\Backups\BackupReceivers;
+use App\Support\Deploys\AppNodes;
 use App\Support\Machines\MachinePolicies;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Support\Collection;
@@ -28,6 +29,7 @@ class MoveMachines
     public function __construct(
         private readonly ProjectNetwork $network,
         private readonly BackupReceivers $receivers,
+        private readonly AppNodes $nodes,
     ) {}
 
     /**
@@ -44,7 +46,7 @@ class MoveMachines
         /** @var array<int, true> $rotate destinations whose key a machine that's leaving them had */
         $rotate = [];
 
-        DB::transaction(function () use ($machines, $to, &$notes, &$networks, &$projects, &$rotate) {
+        DB::transaction(function () use ($machines, $to, $by, &$notes, &$networks, &$projects, &$rotate) {
             $movingIds = array_values($machines->map(fn (Machine $machine) => $machine->id)->all());
             /** @var array<int, int> $copies */
             $copies = [];
@@ -59,6 +61,9 @@ class MoveMachines
 
                 Monitor::query()->where('machine_id', $machine->id)->update(['workspace_id' => $to->id]);
 
+                // App copies never cross workspaces: its apps' copies on
+                // machines it leaves stop, and so do other apps' copies on it.
+                $this->nodes->machineLeaving($machine, $by ?? $from->owner);
                 $left = $this->leaveProjects($machine);
                 if ($left !== []) {
                     $notes[] = "{$machine->name} left its projects in {$from->name}, as projects stay with their workspace.";

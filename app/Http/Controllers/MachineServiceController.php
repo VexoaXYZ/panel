@@ -21,6 +21,7 @@ use App\Support\Databases\DatabaseConsole;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppDomainChange;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppVersions;
@@ -316,6 +317,8 @@ class MachineServiceController extends Controller
                     }
                 }
             }
+            // Removing or stopping an app stops its copies on other machines too.
+            app(AppNodes::class)->serviceAction($machine, $found, $data['action'], $request->user());
             $record = $data['action'] === 'remove' && ! $found['managed']
                 ? $queue->queue($machine, $request->user(), 'adopt', ['type' => 'adopt', 'service' => $service, 'dry_run' => false], $service,
                     then: ['kind' => $kind, 'job' => $job, 'service' => $service])

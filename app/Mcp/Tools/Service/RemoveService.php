@@ -8,6 +8,7 @@ use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
 
 final class RemoveService extends Tool
 {
@@ -87,6 +88,8 @@ final class RemoveService extends Tool
             ? $this->work->queue($context, $machine, 'service_remove', $remove, $key)
             : $this->work->queue($context, $machine, 'adopt', ['type' => 'adopt', 'service' => $key, 'dry_run' => false], $key,
                 then: ['kind' => 'service_remove', 'job' => $remove, 'service' => $key]);
+        // An app removed here stops its copies on other machines too.
+        app(AppNodes::class)->serviceAction($machine, $service, 'remove', $context->user);
 
         return [
             'service' => ['key' => $key, 'name' => $service['display'], 'machine' => ['id' => $machine->id, 'name' => $machine->name]],

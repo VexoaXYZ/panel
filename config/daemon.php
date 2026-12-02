@@ -56,6 +56,10 @@ return [
     // replicas on deploys). Unset until a daemon release carries it: no
     // machine is sent a scale job, and apps have no Scaling tab.
     'scaling_since' => env('DAEMON_SCALING_SINCE'),
+    // Running an app's copies for another machine's proxy, over a project
+    // network (elsewhere deploys, the upstreams and retire jobs). Unset
+    // until a daemon release carries it.
+    'multi_server_since' => env('DAEMON_MULTI_SERVER_SINCE'),
     'install_url' => env('DAEMON_INSTALL_URL', rtrim((string) env('APP_URL', ''), '/').'/install.sh'),
     'install_script' => null,
     'releases_url' => env('DAEMON_RELEASES_URL', 'https://releases.serveros.com'),

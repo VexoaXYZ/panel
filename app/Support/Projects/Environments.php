@@ -12,6 +12,7 @@ use App\Models\ProjectLink;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
 use App\Support\ServiceTemplates\ServiceTemplateCatalog;
 use App\Support\ServiceTemplates\TemplateDeployment;
 use Illuminate\Support\Collection;
@@ -90,6 +91,10 @@ class Environments
     public function remove(ProjectEnvironment $environment, bool $removeServices, User $user): void
     {
         $project = $environment->project;
+        // Its apps leave the project, and their copies on other machines go.
+        foreach ($environment->nodes()->with(['machine', 'project'])->get() as $node) {
+            app(AppNodes::class)->leftProject($node, $user);
+        }
         if (! $removeServices) {
             $environment->delete();
             $this->network->sync($project, $user);

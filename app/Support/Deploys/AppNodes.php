@@ -1,0 +1,935 @@
+<?php
+
+namespace App\Support\Deploys;
+
+use App\Models\AppRemote;
+use App\Models\DaemonJob;
+use App\Models\Machine;
+use App\Models\Project;
+use App\Models\ProjectMachine;
+use App\Models\ProjectNode;
+use App\Models\User;
+use App\Support\DaemonJobQueue;
+use App\Support\Projects\ProjectNetwork;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
+use RuntimeException;
+use Throwable;
+
+/**
+ * An app's copies on other machines of its project. The app's own machine
+ * (the "entry") keeps its domains and its proxy; copies elsewhere run as a
+ * release without domains (`elsewhere`), on 127.0.0.1 ports their machine
+ * offers on the project's WireGuard network (`expose`), and the entry's
+ * proxy is told those addresses (`upstreams`).
+ *
+ * Every change is a few daemon jobs in order, so nothing is ever sent
+ * requests before it answers, or stopped while it's still sent any:
+ *
+ * - more copies on a machine: start them there (deploy, or scale), offer
+ *   their ports on the network, then add them to the entry's proxy, and
+ *   count them once it says so;
+ * - fewer: take them out of the entry's proxy, then scale down there (to
+ *   0 stops them all);
+ * - a new version (after the entry deploys or rolls back): start it there
+ *   beside the old one (`keep_previous`), offer its ports, swap the entry's
+ *   proxy over to them, then retire the old one there;
+ * - copies moving to other machines: the new ones serve before the old
+ *   ones are taken away (`replacing`).
+ *
+ * One list goes to the entry's proxy at a time, so an older one never lands
+ * after a newer one; a change made meanwhile waits for it (`proxy_owed`).
+ *
+ * Each row's `state` is the step it's on and `job_id` the job it waits for;
+ * jobFinished() and networkFinished() move it on. A machine that stops reporting
+ * is taken out of the proxy (checkNodes()).
+ */
+final class AppNodes
+{
+    public const string TRIGGER = 'scale-node';
+
+    /** How long a machine may go quiet before its copies stop being sent requests. */
+    public const int LOST_AFTER = 120;
+
+    /** How long copies wait for the ones replacing them before they're kept after all. */
+    public const int REPLACE_WITHIN = 1800;
+
+    public function __construct(private readonly DaemonJobQueue $queue, private readonly ProjectNetwork $network) {}
+
+    /** The project the app belongs to on its machine, which its copies elsewhere share a network with. */
+    public static function project(Machine $entry, string $app): ?Project
+    {
+        return ProjectNode::query()->where('machine_id', $entry->id)->where('name', $app)->with('project')->first()?->project;
+    }
+
+    /**
+     * Machines the app's copies can run on besides its own: the project's
+     * other machines whose network is up, in its workspace.
+     *
+     * @return Collection<int, Machine>
+     */
+    public static function candidates(Machine $entry, string $app): Collection
+    {
+        $project = self::project($entry, $app);
+        if ($project === null) {
+            return collect();
+        }
+
+        return $project->members()->where('state', 'up')->where('machine_id', '!=', $entry->id)->with('machine')->get()
+            ->map(fn (ProjectMachine $member) => $member->machine)
+            ->filter(fn (?Machine $machine) => $machine !== null && $machine->workspace_id === $entry->workspace_id)
+            ->values();
+    }
+
+    /** @return Collection<int, AppRemote> */
+    public static function rows(Machine $entry, string $app): Collection
+    {
+        return AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->with('node')->orderBy('id')->get();
+    }
+
+    /** Copies running on other machines. */
+    public static function replicas(Machine $entry, string $app): int
+    {
+        return (int) self::rows($entry, $app)->filter(fn (AppRemote $row) => ! in_array($row->state, ['failed', 'lost'], true))->sum('replicas');
+    }
+
+    /** A step under way for the app on another machine. */
+    public static function busy(Machine $entry, string $app): bool
+    {
+        return self::rows($entry, $app)->contains(fn (AppRemote $row) => $row->busy());
+    }
+
+    /** The node's address on the app's project network. */
+    public static function address(Machine $entry, string $app, int $nodeId): ?string
+    {
+        $member = self::project($entry, $app)?->members()->where('machine_id', $nodeId)->with('project')->first();
+
+        return $member?->address();
+    }
+
+    /**
+     * Ports the project network offers on a machine for app copies there:
+     * what the entry sends to, what's starting, and the version a roll
+     * hasn't retired yet.
+     *
+     * @return list<int>
+     */
+    public static function exposedOn(int $projectId, int $nodeId): array
+    {
+        $apps = ProjectNode::query()->where('project_id', $projectId)->get(['machine_id', 'name']);
+        $ports = [];
+        foreach (AppRemote::query()->where('node_machine_id', $nodeId)->get() as $row) {
+            if (! $apps->contains(fn (ProjectNode $node) => $node->machine_id === $row->machine_id && $node->name === $row->service)) {
+                continue;
+            }
+            $ports = [...$ports, ...($row->ports ?? []), ...($row->pending_ports ?? []), ...($row->old_ports ?? [])];
+        }
+
+        return array_values(array_unique(array_map('intval', $ports)));
+    }
+
+    /**
+     * Moves the app's copies on `node` to `target`, starting from what runs
+     * there now.
+     *
+     * @throws RuntimeException when the first job can't be sent
+     */
+    public function setTarget(Machine $entry, string $app, Machine $node, int $target, User $user): ?DaemonJob
+    {
+        if ($node->workspace_id !== $entry->workspace_id) {
+            throw new RuntimeException("{$node->name} is in another workspace.");
+        }
+        $row = AppRemote::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app, 'node_machine_id' => $node->id]);
+        $have = $row->exists && ! in_array($row->state, ['failed', 'lost'], true) ? (int) $row->replicas : 0;
+        if ($row->exists && $row->busy()) {
+            throw new RuntimeException("{$app}’s copies on {$node->name} are still changing.");
+        }
+        if ($target === $have) {
+            return null;
+        }
+        if ($target > $have) {
+            $live = self::liveRelease($entry, $app) ?? throw new RuntimeException("{$app} has no deploy to copy.");
+            if ($have > 0 && $row->release_id === $live['id']) {
+                $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
+                $state = 'starting';
+            } else {
+                // A different version there: the new one starts beside it,
+                // and the old one goes once the entry has moved over.
+                $job = $this->deploy($live, $app, $node, $target, $have > 0, $user);
+                $state = $have > 0 ? 'rolling' : 'starting';
+            }
+            $row->forceFill(['state' => $state, 'target' => $target, 'job_id' => $job->id, 'release_id' => $live['id'], 'error' => null])->save();
+
+            return $job;
+        }
+
+        // Fewer: the entry stops sending to them first.
+        $before = ['state' => $row->state, 'target' => $row->target, 'ports' => $row->ports];
+        $row->forceFill([
+            'state' => $target === 0 ? 'removing' : 'draining',
+            'target' => $target,
+            'ports' => array_slice($row->serving(), 0, $target),
+            'error' => null,
+        ])->save();
+        try {
+            return $this->pushUpstreams($entry, $app, $user, waiting: [$row->id]);
+        } catch (RuntimeException $e) {
+            $row->forceFill($before)->save();
+            throw $e;
+        }
+    }
+
+    /**
+     * Tells the entry's proxy where every copy elsewhere is. Rows listed in
+     * `waiting` take their next step once it's done.
+     *
+     * One list is on its way at a time: the daemon may apply two at once in
+     * any order, and an older one landing last would send requests to
+     * copies already gone. While one is on its way the rows wait for it to
+     * finish (`proxy_owed`), then go with the next; it's returned.
+     *
+     * @param  list<int>  $waiting
+     *
+     * @throws RuntimeException when the list can't be sent
+     */
+    public function pushUpstreams(Machine $entry, string $app, User $user, array $waiting = []): DaemonJob
+    {
+        try {
+            return Cache::lock('app-upstreams:'.$entry->id.':'.$app, 30)->block(10, function () use ($entry, $app, $user, $waiting) {
+                if (($active = self::pushing($entry, $app)) !== null) {
+                    AppRemote::query()->whereIn('id', $waiting)->update(['job_id' => null, 'proxy_owed' => true]);
+
+                    return $active;
+                }
+                $remote = [];
+                foreach (self::rows($entry, $app) as $row) {
+                    $address = self::address($entry, $app, $row->node_machine_id);
+                    foreach ($address === null ? [] : $row->serving() as $port) {
+                        $remote[] = "{$address}:{$port}";
+                    }
+                }
+                $job = $this->send($entry, $user, 'upstreams', ['type' => 'upstreams', 'service' => $app, 'remote' => $remote], $app);
+                // Rows that were waiting for a list go with this one. A failed
+                // machine's copies stop once it's applied.
+                $owed = AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)
+                    ->where(fn ($query) => $query->whereIn('id', $waiting)->orWhere(fn ($query) => $query->where('proxy_owed', true)->whereNull('job_id')));
+                (clone $owed)->where('state', 'failed')->update(['state' => 'evicting']);
+                $owed->update(['job_id' => $job->id, 'proxy_owed' => false]);
+
+                return $job;
+            });
+        } catch (LockTimeoutException) {
+            throw new RuntimeException("{$app}’s proxy on {$entry->name} is being changed. Try again in a moment.");
+        }
+    }
+
+    /** The list of copies on its way to the entry's proxy, if one is. */
+    public static function pushing(Machine $entry, string $app): ?DaemonJob
+    {
+        return DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'upstreams')
+            ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->latest()->get()
+            ->first(fn (DaemonJob $job) => ! $job->isStale());
+    }
+
+    /**
+     * After the entry deploys or rolls back (a new version, or new
+     * settings): the copies elsewhere follow, each machine without a gap.
+     * Copies busy with a step follow once it's done.
+     */
+    public function roll(Machine $entry, string $app, User $user): void
+    {
+        foreach (self::rows($entry, $app) as $row) {
+            $this->follow($row, $user);
+        }
+    }
+
+    /**
+     * Starts moving a machine's copies to the entry's live release, when
+     * they're on another. Copies of an app that's no longer safe to copy
+     * (it keeps data in a volume, runs schedules, or has no domain) are
+     * taken away instead, as its own machine runs it as one; so are copies on a
+     * machine that's in another workspace now, which is never sent the app.
+     */
+    private function follow(AppRemote $row, User $user): void
+    {
+        $entry = $row->machine;
+        $node = $row->node;
+        if ($node->workspace_id !== $entry->workspace_id) {
+            $this->drop($row, $user);
+
+            return;
+        }
+        if ($row->state !== 'serving' || $row->replicas < 1) {
+            return;
+        }
+        $live = self::liveRelease($entry, $row->service);
+        if ($live === null || $row->release_id === $live['id']) {
+            return;
+        }
+        if (($unsafe = AppScaling::unsafe($entry, $row->service, $live['spec'])) !== null) {
+            $total = AppScaling::total($entry, $row->service);
+            try {
+                $this->setTarget($entry, $row->service, $node, 0, $user);
+                AppScaling::record($entry, $row->service, 'down', $total, $total - (int) $row->replicas, "Copies on {$node->name} are stopped rather than updated: {$unsafe}");
+            } catch (RuntimeException $e) {
+                $this->fail($row, $e->getMessage(), $user);
+            }
+
+            return;
+        }
+        try {
+            $job = $this->deploy($live, $row->service, $node, (int) $row->replicas, true, $user);
+            $row->forceFill(['state' => 'rolling', 'job_id' => $job->id, 'target' => $row->replicas, 'release_id' => $live['id'], 'error' => null])->save();
+        } catch (RuntimeException $e) {
+            $this->fail($row, $e->getMessage(), $user);
+        }
+    }
+
+    /** Forgets a machine's copies without sending it anything: the entry's proxy stops sending to them. */
+    private function drop(AppRemote $row, User $user): void
+    {
+        $entry = $row->machine;
+        $app = $row->service;
+        $row->delete();
+        try {
+            $this->pushUpstreams($entry, $app, $user);
+        } catch (RuntimeException $e) {
+            report($e);
+        }
+    }
+
+    /** A daemon job of a step finished: the row waiting on it moves on. */
+    public function jobFinished(DaemonJob $job): void
+    {
+        $user = $job->user ?? $job->machine->workspace?->owner;
+        if ($user === null) {
+            return;
+        }
+
+        if (in_array($job->kind, ['deploy', 'rollback'], true) && $job->state === 'succeeded' && is_string($job->service)
+            && ! ($job->command['job']['elsewhere'] ?? false) && self::rows($job->machine, $job->service)->isNotEmpty()) {
+            $this->roll($job->machine, $job->service, $user);
+        }
+
+        $touched = [];
+        foreach (AppRemote::query()->where('job_id', $job->id)->with(['machine', 'node'])->get() as $row) {
+            $touched[$row->machine_id.'|'.$row->service] = [$row->machine, $row->service];
+            if ($job->state !== 'succeeded') {
+                if ($job->kind === 'upstreams' && in_array($row->state, ['evicting', 'lost'], true)) {
+                    // The proxy may still send to them: they keep running, and
+                    // the list goes again (checkNodes).
+                    $row->forceFill(['state' => $row->state === 'lost' ? 'lost' : 'failed', 'job_id' => null, 'proxy_owed' => true])->save();
+
+                    continue;
+                }
+                $this->fail($row, (string) ($job->error['message'] ?? 'The machine couldn’t make the change.'), $user, routed: $job->kind === 'upstreams');
+
+                continue;
+            }
+            try {
+                $this->advance($row, $job, $user);
+            } catch (RuntimeException $e) {
+                $this->fail($row, $e->getMessage(), $user);
+            }
+        }
+
+        if ($job->kind === 'upstreams' && is_string($job->service)) {
+            $touched[$job->machine_id.'|'.$job->service] = [$job->machine, $job->service];
+            // Changes made while this list was on its way go now.
+            $owed = AppRemote::query()->where('machine_id', $job->machine_id)->where('service', $job->service)->where('proxy_owed', true)->whereNull('job_id')->exists();
+            if ($job->state === 'succeeded' && $owed) {
+                try {
+                    $this->pushUpstreams($job->machine, $job->service, $user);
+                } catch (RuntimeException $e) {
+                    report($e);
+                }
+            }
+        }
+        foreach ($touched as [$entry, $app]) {
+            $this->resume($entry, $app, $user);
+        }
+    }
+
+    private function advance(AppRemote $row, DaemonJob $job, User $user): void
+    {
+        $result = is_array($job->result) ? $job->result : [];
+        $ports = self::portsOf($result);
+        $project = self::project($row->machine, $row->service);
+
+        switch ($row->state) {
+            case 'starting':
+            case 'rolling':
+                $row->forceFill([
+                    'state' => $row->state === 'starting' ? 'exposing' : 'roll_exposing',
+                    'pending_ports' => $ports,
+                    'replicas' => count($ports),
+                    'commit' => is_string($result['commit'] ?? null) ? $result['commit'] : $row->commit,
+                    'job_id' => null,
+                ])->save();
+                // Sent requests only once the network job offering exactly these is done.
+                $offered = $this->offer($project, $row->node, $user);
+                if ($offered === null) {
+                    throw new RuntimeException("{$row->node->name}’s private network couldn’t be brought up to offer them.");
+                }
+                $row->forceFill(['job_id' => $offered->id])->save();
+                break;
+
+            case 'adding':
+                // The entry sends to them now: they count.
+                $row->forceFill(['state' => 'serving', 'job_id' => null])->save();
+                $this->follow($row, $user);
+                break;
+
+            case 'lost':
+                // Its proxy stopped sending to them.
+                $row->forceFill(['job_id' => null])->save();
+                break;
+
+            case 'swapping':
+                // The entry sends to the new version now: the old one goes.
+                $retire = $this->send($row->node, $user, 'retire', ['type' => 'retire', 'service' => $row->service], $row->service);
+                $row->forceFill(['state' => 'retiring', 'job_id' => $retire->id])->save();
+                break;
+
+            case 'retiring':
+                $row->forceFill(['state' => 'serving', 'old_ports' => null, 'job_id' => null])->save();
+                $this->offer($project, $row->node, $user);
+                $this->follow($row, $user);
+                break;
+
+            case 'draining':
+            case 'removing':
+                $scale = $this->send($row->node, $user, 'scale', [
+                    'type' => 'scale', 'service' => $row->service, 'replicas' => $row->target,
+                    'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true,
+                ], $row->service);
+                $row->forceFill(['state' => $row->state === 'draining' ? 'shrinking' : 'stopping', 'job_id' => $scale->id])->save();
+                break;
+
+            case 'shrinking':
+                $row->forceFill(['state' => 'serving', 'ports' => $ports, 'replicas' => count($ports), 'job_id' => null])->save();
+                $this->offer($project, $row->node, $user);
+                $this->follow($row, $user);
+                break;
+
+            case 'evicting':
+                // Out of the proxy now: safe to stop.
+                $row->forceFill(['state' => 'failed', 'job_id' => null])->save();
+                $this->stopThere($row, $user);
+                $this->offer($project, $row->node, $user);
+                break;
+
+            case 'stopping':
+                $node = $row->node;
+                $row->delete();
+                $this->offer($project, $node, $user);
+                break;
+        }
+    }
+
+    /**
+     * A network job finished on a machine: copies it was offering are sent
+     * requests now, or, if it failed, stop waiting for it.
+     */
+    public function networkFinished(DaemonJob $network, User $user): void
+    {
+        $entries = [];
+        foreach (AppRemote::query()->where('job_id', $network->id)->whereIn('state', ['exposing', 'roll_exposing'])->with(['machine', 'node'])->get() as $row) {
+            if ($network->state !== 'succeeded') {
+                $this->fail($row, (string) ($network->error['message'] ?? 'The machine couldn’t bring its private network up.'), $user);
+
+                continue;
+            }
+            $pending = array_map('intval', $row->pending_ports ?? []);
+            $key = $row->machine_id.'|'.$row->service;
+            $entries[$key] ??= [$row->machine, $row->service, []];
+            // Both count once the entry's proxy says it sends to them.
+            $row->forceFill($row->state === 'exposing'
+                ? ['state' => 'adding', 'ports' => $pending, 'pending_ports' => null]
+                : ['state' => 'swapping', 'old_ports' => $row->serving(), 'ports' => $pending, 'pending_ports' => null])->save();
+            $entries[$key][2][] = $row->id;
+        }
+        foreach ($entries as [$entry, $app, $waiting]) {
+            try {
+                $this->pushUpstreams($entry, $app, $user, $waiting);
+            } catch (RuntimeException $e) {
+                foreach (AppRemote::query()->whereIn('id', $waiting)->with(['machine', 'node'])->get() as $row) {
+                    $this->fail($row, $e->getMessage(), $user);
+                }
+            }
+        }
+    }
+
+    /**
+     * Copies on machines that stopped reporting stop being sent requests,
+     * and a step that never heard back from its job stops waiting. They
+     * come back through the autoscaler, or a change by hand. Lists the
+     * entry's proxy never took go again once it can be asked, and copies
+     * waiting to be replaced go once the new ones serve.
+     */
+    public function checkNodes(): int
+    {
+        $changed = 0;
+        foreach (AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace', 'node'])->get() as $row) {
+            $node = $row->node;
+            $user = $row->machine->workspace?->owner;
+            $quiet = $node->last_seen_at === null || $node->last_seen_at->lt(now()->subSeconds(self::LOST_AFTER));
+            if ($quiet) {
+                $why = "{$node->name} stopped reporting, so its copies were taken out of the proxy.";
+                if ($row->state === 'stopping') {
+                    // Out of the proxy already, and on its way out.
+                    $row->delete();
+                } else {
+                    // The proxy may send to them until it says otherwise.
+                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'error' => $why])->save();
+                    AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service), $why);
+                    if ($user !== null) {
+                        try {
+                            $this->pushUpstreams($row->machine, $row->service, $user, [$row->id]);
+                        } catch (RuntimeException $e) {
+                            report($e);
+                        }
+                    }
+                }
+                $changed++;
+
+                continue;
+            }
+            if ($row->state === 'replacing') {
+                continue;
+            }
+            // A step whose job is over without a word, or went quiet.
+            if ($row->busy() && $user !== null) {
+                $job = $row->job_id === null ? null : DaemonJob::query()->find($row->job_id);
+                $stuck = $job === null
+                    ? $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(10))
+                    : (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2))) || $job->isStale();
+                if ($stuck && $row->state === 'evicting') {
+                    // The proxy may still send to them: they keep running
+                    // until it says it doesn't.
+                    $row->forceFill(['state' => 'failed', 'job_id' => null, 'proxy_owed' => true])->save();
+                    $changed++;
+                } elseif ($stuck) {
+                    $this->fail($row, 'The machine never said how the change went.', $user);
+                    $changed++;
+                }
+            }
+        }
+
+        $changed += $this->retryOwed();
+
+        foreach (AppRemote::query()->where('state', 'replacing')->with('machine.workspace')->get()->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
+            $user = $row->machine->workspace?->owner;
+            if ($user !== null) {
+                $this->resume($row->machine, $row->service, $user);
+            }
+        }
+
+        return $changed;
+    }
+
+    /**
+     * Sends the entry's proxy its list again where the last one failed,
+     * couldn't be sent, or never answered, once the entry can be asked.
+     */
+    private function retryOwed(): int
+    {
+        // A list that went quiet is owed again.
+        foreach (AppRemote::query()->whereIn('state', ['failed', 'lost'])->whereNotNull('job_id')->get() as $row) {
+            $job = DaemonJob::query()->find($row->job_id);
+            if ($job === null || $job->isStale() || (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2)))) {
+                $row->forceFill(['job_id' => null, 'proxy_owed' => true])->save();
+            }
+        }
+
+        $sent = 0;
+        $owed = AppRemote::query()->where('proxy_owed', true)->whereNull('job_id')->with('machine.workspace')->get()
+            ->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service);
+        foreach ($owed as $row) {
+            $entry = $row->machine;
+            $user = $entry->workspace?->owner;
+            if ($user === null || $this->queue->unavailable($entry, 'upstreams') !== null || self::pushing($entry, $row->service) !== null) {
+                continue;
+            }
+            try {
+                $this->pushUpstreams($entry, $row->service, $user);
+                $sent++;
+            } catch (RuntimeException $e) {
+                report($e);
+            }
+        }
+
+        return $sent;
+    }
+
+    /**
+     * Copies on a machine wait to be taken away until the copies replacing
+     * them serve: moving copies to other machines never leaves fewer
+     * serving in between.
+     */
+    public function replaceLater(AppRemote $row, int $target): void
+    {
+        $row->forceFill(['state' => 'replacing', 'target' => $target, 'error' => null])->save();
+    }
+
+    /**
+     * Takes away copies that were waiting for their replacements, once
+     * nothing else of the app is changing. If a replacement failed they're
+     * kept, so the app never runs fewer than it did; also when it takes
+     * longer than REPLACE_WITHIN.
+     */
+    public function resume(Machine $entry, string $app, User $user): void
+    {
+        $rows = self::rows($entry, $app);
+        $waiting = $rows->where('state', 'replacing');
+        if ($waiting->isEmpty()) {
+            return;
+        }
+        $since = $waiting->min(fn (AppRemote $row) => $row->updated_at?->getTimestamp() ?? 0);
+        $busy = $rows->contains(fn (AppRemote $row) => $row->state !== 'replacing' && $row->busy()) || AppScaling::pending($entry, $app) !== null;
+        if ($busy && $since >= now()->subSeconds(self::REPLACE_WITHIN)->getTimestamp()) {
+            return;
+        }
+        $failed = $busy
+            || $rows->contains(fn (AppRemote $row) => in_array($row->state, ['failed', 'lost'], true) && ($row->updated_at?->getTimestamp() ?? 0) >= $since)
+            || DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'scale')
+                ->whereIn('state', ['failed', 'refused'])->where('created_at', '>=', date('Y-m-d H:i:s', $since))->exists();
+        foreach ($waiting as $row) {
+            $row->forceFill(['state' => 'serving'])->save();
+            if ($failed) {
+                $row->forceFill(['target' => $row->replicas])->save();
+                $total = AppScaling::total($entry, $app);
+                AppScaling::record($entry, $app, 'refused', $total, $total, "Copies on {$row->node->name} were kept: the copies meant to replace them didn’t start.");
+
+                continue;
+            }
+            try {
+                $this->setTarget($entry, $app, $row->node, (int) $row->target, $user);
+            } catch (RuntimeException $e) {
+                $total = AppScaling::total($entry, $app);
+                AppScaling::record($entry, $app, 'refused', $total, $total, "Copies on {$row->node->name} were kept: {$e->getMessage()}");
+            }
+        }
+    }
+
+    /**
+     * The app is gone or stopped on its own machine: its copies elsewhere
+     * stop too, and the machines stop offering them. `$unpick` also clears
+     * the machines it may use, for an app that leaves its project.
+     */
+    public function forget(Machine $entry, string $app, User $user, bool $tellEntry = true, bool $unpick = false): void
+    {
+        if ($unpick) {
+            $settings = $entry->app_settings ?? [];
+            if (isset($settings[$app]['scaling']['nodes'])) {
+                unset($settings[$app]['scaling']['nodes']);
+                $entry->forceFill(['app_settings' => $settings])->save();
+            }
+        }
+        $project = self::project($entry, $app);
+        $rows = self::rows($entry, $app);
+        if ($rows->isEmpty()) {
+            return;
+        }
+        foreach ($rows as $row) {
+            $this->stopThere($row, $user);
+            $node = $row->node;
+            $row->delete();
+            if ($node->workspace_id === $entry->workspace_id) {
+                $this->offer($project, $node, $user);
+            }
+        }
+        if (! $tellEntry) {
+            return;
+        }
+        // Started again, it sends to its own copies only.
+        try {
+            $this->pushUpstreams($entry, $app, $user);
+        } catch (RuntimeException $e) {
+            report($e);
+        }
+    }
+
+    /**
+     * A service on the machine was started, stopped or removed by hand.
+     * When it's an app's live release, stopping or removing it stops the
+     * app's copies elsewhere too, and nothing starts copies of it again
+     * (AppScaling::stoppedByHand) until it's started or deployed again.
+     *
+     * @param  array<string, mixed>  $service  the service as the inventory has it
+     */
+    public function serviceAction(Machine $machine, array $service, string $action, User $user): void
+    {
+        $app = AppReleases::parse(is_string($service['name'] ?? null) ? $service['name'] : null)['app'] ?? null;
+        if ($app === null || (AppReleases::find($machine, $app)['key'] ?? null) !== ($service['key'] ?? null)) {
+            return;
+        }
+        if (in_array($action, ['start', 'restart'], true)) {
+            AppScaling::markStopped($machine, $app, false);
+        } elseif (in_array($action, ['stop', 'remove'], true)) {
+            AppScaling::markStopped($machine, $app, true);
+            $this->forget($machine, $app, $user);
+        }
+    }
+
+    /**
+     * An app leaves its project (removed from it, with its environment, or
+     * with the project): copies elsewhere need the project's network, so
+     * they stop, and the machines it may use are cleared.
+     */
+    public function leftProject(ProjectNode $node, User $user): void
+    {
+        if ($node->isApp() && ! $node->machineMoved()) {
+            $this->forget($node->machine, $node->name, $user, unpick: true);
+        }
+    }
+
+    /**
+     * A machine leaves its workspace, or is deleted. Its apps' copies on
+     * other machines stop, and copies it runs for other machines' apps are
+     * taken out of their proxies, then stopped. No machine of the
+     * workspace picks it for copies any more.
+     */
+    public function machineLeaving(Machine $machine, ?User $user, bool $deleting = false): void
+    {
+        $workspace = $machine->workspace;
+        $user ??= (Auth::user() instanceof User ? Auth::user() : null) ?? $workspace?->owner;
+        try {
+            foreach (AppRemote::query()->where('machine_id', $machine->id)->distinct()->pluck('service') as $app) {
+                if ($user === null) {
+                    AppRemote::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
+
+                    continue;
+                }
+                $this->forget($machine, (string) $app, $user, tellEntry: ! $deleting);
+            }
+            foreach (AppRemote::query()->where('node_machine_id', $machine->id)->with(['machine', 'node'])->get() as $row) {
+                $entry = $row->machine;
+                $app = $row->service;
+                $row->delete();
+                if ($user === null) {
+                    continue;
+                }
+                try {
+                    $this->pushUpstreams($entry, $app, $user);
+                } catch (RuntimeException $e) {
+                    report($e);
+                }
+                // A machine being deleted is sent nothing.
+                if (! $deleting) {
+                    $this->stopThere($row, $user);
+                }
+            }
+        } catch (Throwable $e) {
+            // Leaving is never stopped by it.
+            report($e);
+        }
+
+        $unpick = function (Machine $owner, ?int $id) {
+            $settings = $owner->app_settings ?? [];
+            $changed = false;
+            foreach ($settings as $app => $setting) {
+                $nodes = $setting['scaling']['nodes'] ?? null;
+                if (! is_array($nodes)) {
+                    continue;
+                }
+                $left = $id === null ? [] : array_values(array_diff($nodes, [$id]));
+                if ($left !== $nodes) {
+                    $changed = true;
+                    if ($left === []) {
+                        unset($settings[$app]['scaling']['nodes']);
+                    } else {
+                        $settings[$app]['scaling']['nodes'] = $left;
+                    }
+                }
+            }
+            if ($changed) {
+                $owner->forceFill(['app_settings' => $settings])->save();
+            }
+        };
+        // The machines it picked are in the workspace it leaves.
+        if (! $deleting) {
+            $unpick($machine, null);
+        }
+        Machine::query()->where('workspace_id', $machine->workspace_id)->whereKeyNot($machine->id)->whereNotNull('app_settings')->get()
+            ->each(fn (Machine $other) => $unpick($other, $machine->id));
+    }
+
+    /**
+     * A step failed: its copies stop being sent requests, then stop, and
+     * the log says why. Copies the proxy may still send to (`routed`: the
+     * list that failed was to take them out) are stopped only once it has
+     * stopped (`evicting`); until it can be told, they keep running, and
+     * checkNodes() tells it again.
+     */
+    private function fail(AppRemote $row, string $why, User $user, bool $routed = false): void
+    {
+        $sentTo = $routed || $row->proxy_owed || $row->serving() !== [] || ($row->old_ports ?? []) !== []
+            || in_array($row->state, ['draining', 'removing', 'evicting'], true);
+        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => $sentTo, 'error' => mb_substr($why, 0, 500)])->save();
+        AppScaling::record($row->machine, $row->service, 'refused', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service),
+            "Copies on {$row->node->name}: {$why}");
+        if ($sentTo) {
+            try {
+                // Taken on with the list as `evicting`, stopped once it's applied.
+                $this->pushUpstreams($row->machine, $row->service, $user, [$row->id]);
+            } catch (RuntimeException $e) {
+                report($e);
+            }
+
+            return;
+        }
+        $this->stopThere($row, $user);
+        $this->offer(self::project($row->machine, $row->service), $row->node, $user);
+    }
+
+    /** Stops whatever of the app runs on the row's machine, if it can be asked. */
+    private function stopThere(AppRemote $row, User $user): void
+    {
+        try {
+            $this->send($row->node, $user, 'scale', ['type' => 'scale', 'service' => $row->service, 'replicas' => 0, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $row->service);
+        } catch (RuntimeException) {
+            // Offline: nothing sends it requests, and the next change there replaces it.
+        }
+    }
+
+    /** Brings the project network on `node` up again, with the ports it offers now. */
+    private function offer(?Project $project, Machine $node, User $user): ?DaemonJob
+    {
+        return $project === null ? null : $this->network->refresh($project, $node, $user);
+    }
+
+    /**
+     * The release that's live on the app's own machine: the deploy (or the
+     * deploy a rollback went back to) its copies elsewhere are made from,
+     * keyed by that job, so new settings at the same commit count too.
+     *
+     * @return array{id: string, commit: string, spec: array<string, mixed>}|null
+     */
+    public static function liveRelease(Machine $entry, string $app): ?array
+    {
+        $last = DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->whereIn('kind', ['deploy', 'rollback'])
+            ->where('state', 'succeeded')->orderByDesc('finished_at')->orderByDesc('created_at')->limit(20)->get()
+            ->first(fn (DaemonJob $job) => $job->kind === 'rollback' || AppDeploys::isApp($job->command['job'] ?? null));
+        if ($last === null) {
+            return null;
+        }
+        $deploy = $last;
+        if ($last->kind === 'rollback') {
+            $commit = strtolower((string) ($last->result['commit'] ?? ''));
+            $deploy = $commit === '' ? null : DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'deploy')
+                ->where('state', 'succeeded')->latest()->limit(50)->get()
+                ->first(fn (DaemonJob $job) => AppDeploys::isApp($job->command['job'] ?? null) && str_starts_with(strtolower((string) ($job->command['job']['commit'] ?? '')), substr($commit, 0, 12)));
+            if ($deploy === null) {
+                return null;
+            }
+        }
+        $spec = (array) $deploy->command['job'];
+        unset($spec['snapshot_before'], $spec['snapshot_also'], $spec['repo_token'], $spec['registries']);
+        foreach (['env', 'files'] as $map) {
+            if (is_object($spec[$map] ?? null)) {
+                $spec[$map] = (array) $spec[$map];
+            }
+        }
+
+        return ['id' => $last->id, 'commit' => (string) ($spec['commit'] ?? ''), 'spec' => $spec];
+    }
+
+    /**
+     * Whether copies of the app on `node` would replace something there:
+     * an app of its own by this name (`own`), or copies of another
+     * machine's app by this name (`other`), which run under the same name.
+     */
+    public static function clash(Machine $node, string $app, ?Machine $entry = null): ?string
+    {
+        // Its latest release there decides: copies' deploys go as TRIGGER.
+        $last = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
+            ->where('state', 'succeeded')->latest()->value('trigger');
+        $own = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
+            ->where('state', 'succeeded')->exists() && $last !== self::TRIGGER;
+        if ($own || ProjectNode::query()->where('machine_id', $node->id)->where('name', $app)->exists()) {
+            return 'own';
+        }
+        $other = AppRemote::query()->where('node_machine_id', $node->id)->where('service', $app)
+            ->when($entry !== null, fn ($query) => $query->where('machine_id', '!=', $entry?->id))->exists();
+
+        return $entry !== null && $other ? 'other' : null;
+    }
+
+    public static function clashes(Machine $node, string $app, ?Machine $entry = null): bool
+    {
+        return self::clash($node, $app, $entry) !== null;
+    }
+
+    /**
+     * Why the app's copies can't go on `node` now, in a few words for the
+     * Scaling tab, or null when they can.
+     */
+    public static function unusable(Machine $entry, string $app, Machine $node, bool $candidate): ?string
+    {
+        $words = fn (string $text, array $values = []): string => is_string($line = __($text, $values)) ? $line : $text;
+
+        return match (true) {
+            ! $candidate => $words('private network not up'),
+            ! DaemonJobQueue::canRunElsewhere($node) => $words('daemon too old'),
+            default => match (self::clash($node, $app, $entry)) {
+                'own' => $words('runs its own :app', ['app' => $app]),
+                'other' => $words('runs another machine’s :app', ['app' => $app]),
+                default => null,
+            },
+        };
+    }
+
+    /**
+     * The live release, as a release of copies for another machine's
+     * proxy: no domains, no release or post-deploy command (they ran on
+     * the app's own machine), its own machine's limits.
+     *
+     * @param  array{id: string, commit: string, spec: array<string, mixed>}  $live
+     */
+    private function deploy(array $live, string $app, Machine $node, int $replicas, bool $keepPrevious, User $user): DaemonJob
+    {
+        // The entry's deploy carries its limits already.
+        $spec = $live['spec'];
+        unset($spec['domains'], $spec['https'], $spec['proxy'], $spec['release_command'], $spec['post_deploy_command'], $spec['snapshot_also']);
+        $spec['elsewhere'] = true;
+        $spec['keep_previous'] = $keepPrevious;
+        $spec['replicas'] = $replicas;
+
+        return $this->queue->deploy($node, $user, $spec, trigger: self::TRIGGER, snapshot: false);
+    }
+
+    /** @param  array<string, mixed>  $job */
+    private function send(Machine $machine, User $user, string $kind, array $job, string $app): DaemonJob
+    {
+        if (($reason = $this->queue->unavailable($machine, $kind, $job)) !== null) {
+            throw new RuntimeException($reason);
+        }
+
+        return $this->queue->queue($machine, $user, $kind, $job, $app, 600, trigger: self::TRIGGER, audit: false);
+    }
+
+    /**
+     * The local ports a deploy or scale answered with: the release's own
+     * container's first, then its copies'.
+     *
+     * @param  array<string, mixed>  $result
+     * @return list<int>
+     */
+    public static function portsOf(array $result): array
+    {
+        if (($result['replicas'] ?? null) === 0) {
+            return [];
+        }
+        $ports = is_int($result['port'] ?? null) ? [$result['port']] : [];
+        foreach ((array) ($result['copies'] ?? []) as $copy) {
+            if (is_array($copy) && is_int($copy['port'] ?? null)) {
+                $ports[] = $copy['port'];
+            }
+        }
+
+        return $ports;
+    }
+}

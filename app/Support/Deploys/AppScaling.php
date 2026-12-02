@@ -3,12 +3,14 @@
 namespace App\Support\Deploys;
 
 use App\Enums\Limit;
+use App\Models\AppRemote;
 use App\Models\AppScalingEvent;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\ServiceSample;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Projects\ProjectNetwork;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
@@ -78,7 +80,7 @@ final class AppScaling
         return Cache::lock('app-scaling:'.$machine->id.':'.$app, 60);
     }
 
-    /** @return array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null} */
+    /** @return array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null, nodes: list<int>} */
     public static function setting(Machine $machine, string $app): array
     {
         $s = $machine->app_settings[$app]['scaling'] ?? [];
@@ -95,7 +97,60 @@ final class AppScaling
             'max' => max($min, min($most, $int('max', 4))),
             'cpuTarget' => max(self::MIN_TARGET, min(self::MAX_TARGET, $int('cpu_target', self::DEFAULT_TARGET))),
             'userId' => is_int($s['user_id'] ?? null) ? $s['user_id'] : null,
+            // Other machines of its project copies may run on.
+            'nodes' => array_values(array_unique(array_filter(is_array($s['nodes'] ?? null) ? $s['nodes'] : [], 'is_int'))),
         ];
+    }
+
+    /** Copies running everywhere: on its own machine and on others. */
+    public static function total(Machine $machine, string $app): int
+    {
+        return self::running($machine, $app) + AppNodes::replicas($machine, $app);
+    }
+
+    /**
+     * Whether the app was stopped or removed by hand since its live release
+     * started: nothing starts copies of it then, here or elsewhere, until
+     * it's started or deployed again.
+     */
+    public static function stoppedByHand(Machine $machine, string $app): bool
+    {
+        $stopped = $machine->app_settings[$app]['stopped'] ?? null;
+
+        return is_string($stopped) && $stopped === (AppNodes::liveRelease($machine, $app)['id'] ?? null);
+    }
+
+    /** Notes the app as stopped by hand (at its live release), or started again. */
+    public static function markStopped(Machine $machine, string $app, bool $stopped): void
+    {
+        $settings = $machine->app_settings ?? [];
+        $release = $stopped ? (AppNodes::liveRelease($machine, $app)['id'] ?? null) : null;
+        if (($settings[$app]['stopped'] ?? null) === $release) {
+            return;
+        }
+        if ($release === null) {
+            unset($settings[$app]['stopped']);
+        } else {
+            $settings[$app] = [...($settings[$app] ?? []), 'stopped' => $release];
+        }
+        $machine->forceFill(['app_settings' => $settings])->save();
+    }
+
+    /** A change being made, here or on another machine. */
+    public static function changing(Machine $machine, string $app): bool
+    {
+        return self::pending($machine, $app) !== null || AppNodes::busy($machine, $app);
+    }
+
+    /** Memory free for copies on a machine after the reserve, in MB. Null when it hasn't said. */
+    public static function spareMb(Machine $machine): ?int
+    {
+        $totalMb = intdiv((int) ($machine->facts['memory_bytes'] ?? 0), 1048576);
+        if ($totalMb <= 0 || $machine->memory_used_mb === null) {
+            return null;
+        }
+
+        return $totalMb - $machine->memory_used_mb - max(256, intdiv($totalMb, 10));
     }
 
     /**
@@ -238,13 +293,72 @@ final class AppScaling
      */
     public static function fits(Machine $machine, string $app, array $keys): ?int
     {
-        $totalMb = intdiv((int) ($machine->facts['memory_bytes'] ?? 0), 1048576);
-        if ($totalMb <= 0 || $machine->memory_used_mb === null) {
-            return null;
-        }
-        $spare = $totalMb - $machine->memory_used_mb - max(256, intdiv($totalMb, 10));
+        $spare = self::spareMb($machine);
 
-        return max(0, intdiv($spare, self::perCopyMb($machine, $app, $keys)));
+        return $spare === null ? null : max(0, intdiv($spare, self::perCopyMb($machine, $app, $keys)));
+    }
+
+    /**
+     * Where `$to` copies go: the app's own machine and each other machine
+     * it may use. Machines no longer chosen go to 0. More copies go where
+     * there's the most memory left (its own machine first on a tie); fewer
+     * come off other machines first, the one running most, then its own
+     * (never below 1). A machine that hasn't the memory gets none.
+     *
+     * @return array{here: int, nodes: array<int, int>, total: int}
+     */
+    public static function plan(Machine $machine, string $app, int $to): array
+    {
+        $setting = self::setting($machine, $app);
+        $keys = self::containers($machine, $app);
+        $per = self::perCopyMb($machine, $app, $keys);
+        $here = self::running($machine, $app);
+        $nodes = [];
+        // Memory not reported counts as none.
+        $room = ['here' => self::fits($machine, $app, $keys) ?? 0];
+        $usable = AppNodes::candidates($machine, $app)->keyBy('id');
+        foreach (AppNodes::rows($machine, $app) as $row) {
+            $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
+        }
+        foreach ($setting['nodes'] as $id) {
+            $node = $usable->get($id);
+            if ($node === null || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node) || AppNodes::clashes($node, $app, $machine)) {
+                continue;
+            }
+            $nodes[$id] ??= 0;
+            $spare = self::spareMb($node);
+            $room[$id] = $spare === null ? 0 : max(0, intdiv($spare, $per));
+        }
+        // Machines no longer chosen (or gone) give their copies up.
+        foreach (array_keys($nodes) as $id) {
+            if (! array_key_exists($id, $room)) {
+                $nodes[$id] = 0;
+            }
+        }
+        while ($here + array_sum($nodes) > $to) {
+            $busiest = collect($nodes)->filter(fn (int $n) => $n > 0)->sortDesc()->keys()->first();
+            if ($busiest !== null) {
+                $nodes[$busiest]--;
+            } elseif ($here > 1) {
+                $here--;
+            } else {
+                break;
+            }
+        }
+        while ($here + array_sum($nodes) < $to) {
+            $best = collect($room)->filter(fn (int $r) => $r > 0)->sortDesc()->keys()->first();
+            if ($best === null) {
+                break;
+            }
+            $room[$best]--;
+            if ($best === 'here') {
+                $here++;
+            } else {
+                $nodes[(int) $best]++;
+            }
+        }
+
+        return ['here' => $here, 'nodes' => $nodes, 'total' => $here + array_sum($nodes)];
     }
 
     /**
@@ -280,6 +394,10 @@ final class AppScaling
      */
     public static function forJob(Machine $machine, array $job): array
     {
+        // Copies for another machine's proxy say how many they are.
+        if ($job['elsewhere'] ?? false) {
+            return $job;
+        }
         unset($job['replicas']);
         $app = (string) ($job['service'] ?? '');
         $setting = self::setting($machine, $app);
@@ -291,8 +409,11 @@ final class AppScaling
             return self::running($machine, $app) > 1 ? [...$job, 'replicas' => 1] : $job;
         }
 
-        // Auto: the daemon keeps as many as run when the deploy starts.
-        return $setting['mode'] === 'manual' ? [...$job, 'replicas' => $setting['replicas']] : $job;
+        // Auto, or copies spread over machines: the daemon keeps as many as
+        // run here when the deploy starts.
+        $spread = $setting['nodes'] !== [] || AppNodes::rows($machine, $app)->isNotEmpty();
+
+        return $setting['mode'] === 'manual' && ! $spread ? [...$job, 'replicas' => $setting['replicas']] : $job;
     }
 
     /**
@@ -365,23 +486,119 @@ final class AppScaling
     }
 
     /**
-     * Asks the machine to run the app as `$to` copies, and logs why.
+     * Starts copies on the app's own machine that stopped again: a scale to
+     * the number it runs, so the daemon replaces the ones that died. Copies
+     * on other machines are left as they are. `$from` and `$to` count the
+     * app's copies everywhere, for the log.
+     *
+     * @param  array<string, mixed>|null  $metrics
+     */
+    public function restartHere(Machine $machine, string $app, int $from, int $to, User $user, ScalingReason|string $reason, ?array $metrics = null): DaemonJob
+    {
+        $job = $this->queue->queue($machine, $user, 'scale', [
+            'type' => 'scale',
+            'service' => $app,
+            'replicas' => min(self::running($machine, $app), self::most($machine)),
+            'drain_secs' => self::DRAIN_SECS,
+        ], $app, 600, trigger: self::TRIGGER, audit: false);
+        self::record($machine, $app, 'up', $from, $to, $reason, $metrics, $job);
+
+        return $job;
+    }
+
+    /**
+     * Asks the machine to run the app as `$to` copies, and logs why. Over
+     * several machines, what can't be changed on one is logged, and what
+     * started on others goes on; it throws only when nothing could be.
      *
      * @param  array<string, mixed>|null  $metrics
      *
      * @throws RuntimeException when the job can't be sent
      */
-    public function scale(Machine $machine, string $app, int $from, int $to, User $user, string $action, ScalingReason|string $reason, ?array $metrics = null, bool $auto = false): DaemonJob
+    public function scale(Machine $machine, string $app, int $from, int $to, User $user, string $action, ScalingReason|string $reason, ?array $metrics = null, bool $auto = false): ?DaemonJob
     {
-        $job = $this->queue->queue($machine, $user, 'scale', [
-            'type' => 'scale',
-            'service' => $app,
-            'replicas' => $to,
-            'drain_secs' => self::DRAIN_SECS,
-        ], $app, 600, trigger: $auto ? self::TRIGGER : null, audit: false);
-        self::record($machine, $app, $action, $from, $to, $reason, $metrics, $job, $auto ? null : $user);
+        $spread = self::setting($machine, $app)['nodes'] !== [] || AppNodes::rows($machine, $app)->isNotEmpty();
+        if (! $spread) {
+            $job = $this->queue->queue($machine, $user, 'scale', [
+                'type' => 'scale',
+                'service' => $app,
+                'replicas' => $to,
+                'drain_secs' => self::DRAIN_SECS,
+            ], $app, 600, trigger: $auto ? self::TRIGGER : null, audit: false);
+            self::record($machine, $app, $action, $from, $to, $reason, $metrics, $job, $auto ? null : $user);
 
-        return $job;
+            return $job;
+        }
+
+        // Over machines: each one that changes gets its own steps. Copies
+        // that start come first; where others go at the same time (they
+        // move to other machines), those go once the new ones serve.
+        $plan = self::plan($machine, $app, $to);
+        $nodes = app(AppNodes::class);
+        $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
+        $have = fn (int $id) => ($row = $rows->get($id)) === null || in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
+        $more = array_filter($plan['nodes'], fn (int $count, int $id) => $count > $have($id), ARRAY_FILTER_USE_BOTH);
+        $fewer = array_filter($plan['nodes'], fn (int $count, int $id) => $count < $have($id), ARRAY_FILTER_USE_BOTH);
+        $replacing = ($more !== [] || $plan['here'] > self::running($machine, $app)) && $fewer !== [];
+        $machines = Machine::query()->whereIn('id', array_keys($plan['nodes']))->get()->keyBy('id');
+        $first = null;
+        $where = [];
+        $failed = [];
+        $later = 0;
+        if ($plan['here'] !== self::running($machine, $app)) {
+            $first = $this->queue->queue($machine, $user, 'scale', [
+                'type' => 'scale',
+                'service' => $app,
+                'replicas' => $plan['here'],
+                'drain_secs' => self::DRAIN_SECS,
+            ], $app, 600, trigger: $auto ? self::TRIGGER : null, audit: false);
+            $where[] = "{$plan['here']} on {$machine->name}";
+        }
+        foreach ([...array_keys($more), ...array_keys($fewer)] as $id) {
+            $node = $machines->get($id);
+            $count = $plan['nodes'][$id];
+            if ($node === null) {
+                continue;
+            }
+            if ($replacing && isset($fewer[$id])) {
+                // Kept until what replaces them serves; if none of it could
+                // be started, kept for good.
+                if (count($failed) < count($more) || $plan['here'] > self::running($machine, $app)) {
+                    $nodes->replaceLater($rows->get($id) ?? throw new RuntimeException("{$app} has no copies on {$node->name}."), $count);
+                    $later++;
+                    $where[] = "{$count} on {$node->name} once the new copies serve";
+                }
+
+                continue;
+            }
+            try {
+                $job = $nodes->setTarget($machine, $app, $node, $count, $user);
+            } catch (RuntimeException $e) {
+                // What's started already goes on: the log says what didn't.
+                $failed[] = "{$node->name}: {$e->getMessage()}";
+
+                continue;
+            }
+            if ($job !== null) {
+                $first ??= $job;
+                $where[] = "{$count} on {$node->name}";
+            }
+        }
+        if ($first === null && $failed !== [] && $later === 0) {
+            throw new RuntimeException(implode(' ', $failed));
+        }
+        if ($where !== []) {
+            $reason .= ' '.ucfirst(implode(', ', $where)).'.';
+        }
+        if ($failed !== []) {
+            $reason .= ' Not changed on '.implode(' ', $failed);
+        }
+        if ($plan['total'] !== $to) {
+            $reason .= " Only {$plan['total']} fit in the machines’ memory.";
+        }
+        self::record($machine, $app, $action, $from, $plan['total'], $reason, $metrics, $first, $auto ? null : $user);
+
+        return $first;
     }
 
     /**
@@ -391,7 +608,7 @@ final class AppScaling
      * running.
      *
      * @param  array<string, mixed>  $input
-     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null}, job: DaemonJob|null}
+     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null, nodes: list<int>}, job: DaemonJob|null}
      *
      * @throws ValidationException
      */
@@ -413,7 +630,7 @@ final class AppScaling
 
     /**
      * @param  array<string, mixed>  $input
-     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null}, job: DaemonJob|null}
+     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null, nodes: list<int>}, job: DaemonJob|null}
      *
      * @throws ValidationException
      */
@@ -427,6 +644,8 @@ final class AppScaling
             'min' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most],
             'max' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most, 'gte:min'],
             'cpu_target' => ['required_if:mode,auto', 'nullable', 'integer', 'between:'.self::MIN_TARGET.','.self::MAX_TARGET],
+            'nodes' => ['sometimes', 'nullable', 'array', 'max:'.self::MAX],
+            'nodes.*' => ['integer'],
         ], [
             'max.gte' => __('The most copies can’t be fewer than the least.'),
             'replicas.between' => __('Run between 1 and :max copies.', ['max' => $most]),
@@ -443,7 +662,32 @@ final class AppScaling
             $fail($reason);
         }
 
-        $running = self::running($machine, $app);
+        $nodes = $data['mode'] === 'off' ? [] : array_values(array_unique(array_map('intval', (array) ($data['nodes'] ?? self::setting($machine, $app)['nodes']))));
+        if ($nodes !== []) {
+            $usable = AppNodes::candidates($machine, $app)->keyBy('id');
+            if (AppNodes::project($machine, $app) === null) {
+                $fail(__('Copies on other machines share a project’s private network. Add :app to a project first.', ['app' => $app]), 'nodes');
+            }
+            if (! DaemonJobQueue::canRunElsewhere($machine)) {
+                $fail(__(':machine’s daemon is too old to share :app’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name, 'app' => $app]), 'nodes');
+            }
+            foreach ($nodes as $id) {
+                $node = $usable->get($id);
+                if ($node === null) {
+                    $fail(__('Pick machines of the app’s project whose private network is up.'), 'nodes');
+                }
+                match (AppNodes::clash($node, $app, $machine)) {
+                    'own' => $fail(__(':machine runs an app of its own called :app, which copies would replace.', ['machine' => $node->name, 'app' => $app]), 'nodes'),
+                    'other' => $fail(__(':machine runs copies of another machine’s app called :app, which these would replace.', ['machine' => $node->name, 'app' => $app]), 'nodes'),
+                    default => null,
+                };
+                if (! DaemonJobQueue::canRunElsewhere($node)) {
+                    $fail(__(':machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $node->name]), 'nodes');
+                }
+            }
+        }
+
+        $running = self::total($machine, $app);
         $want = match ($data['mode']) {
             'off' => 1,
             'manual' => (int) $data['replicas'],
@@ -451,10 +695,12 @@ final class AppScaling
         };
         // While a change is being made, even one that matches what runs now
         // could be undone by it: wait for it.
-        if (self::pending($machine, $app) !== null) {
+        if (self::changing($machine, $app)) {
             $fail(__(':app is already being scaled. Try again once that’s finished.', ['app' => $app]));
         }
-        if ($want !== $running) {
+        $sorted = fn (array $ids) => collect($ids)->sort()->values()->all();
+        $moved = $sorted($nodes) !== $sorted(self::setting($machine, $app)['nodes']);
+        if ($want !== $running || $moved) {
             if (($busy = AppDeploys::busy($machine, $app)) !== null) {
                 $fail($busy->kind === 'rollback'
                     ? __(':app is rolling back. Change its copies once that’s finished.', ['app' => $app])
@@ -472,7 +718,7 @@ final class AppScaling
                 if ($other !== null) {
                     $fail(__(':app is being scaled on :machine. Add copies once that’s finished.', ['app' => $other->service, 'machine' => $machine->name]));
                 }
-                $fits = self::fits($machine, $app, self::containers($machine, $app));
+                $fits = $nodes === [] && AppNodes::rows($machine, $app)->isEmpty() ? self::fits($machine, $app, self::containers($machine, $app)) : null;
                 if ($fits !== null && $want - $running > $fits) {
                     $per = self::perCopyMb($machine, $app, self::containers($machine, $app));
                     $fail(match ($fits) {
@@ -497,20 +743,27 @@ final class AppScaling
             // The autoscaler sends its jobs as whoever set it: auto-scaling,
             // and starting again copies that stopped.
             'user_id' => $data['mode'] !== 'off' ? $user->id : null,
+            'nodes' => $nodes === [] ? null : $nodes,
         ], fn ($v) => $v !== null);
         if ($data['mode'] === 'off') {
             unset($settings[$app]['scaling']);
         }
         $machine->forceFill(['app_settings' => $settings])->save();
+        // New machines join the project's network.
+        if ($moved && ($project = AppNodes::project($machine, $app)) !== null) {
+            app(ProjectNetwork::class)->sync($project, $user);
+        }
 
         $job = null;
-        if ($want !== $running) {
+        if ($want !== $running || $moved) {
             $reason = match ($data['mode']) {
                 'off' => ScalingReason::of('Scaling was turned off, so the app runs as one copy again.'),
                 'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
-                default => $want < $running
+                default => $want === $running
+                    ? ScalingReason::of('The machines it runs on changed.')
+                    : ($want < $running
                     ? ScalingReason::of('Auto-scaling was set to :min to :max copies, fewer than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])
-                    : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']]),
+                    : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])),
             };
             try {
                 $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
@@ -540,16 +793,41 @@ final class AppScaling
         $keys = self::containers($machine, $app);
         $pending = self::pending($machine, $app);
         $setting = self::setting($machine, $app);
+        $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
+        $candidates = AppNodes::candidates($machine, $app);
 
         return [
             'setting' => [...$setting, 'userId' => null],
-            'running' => self::running($machine, $app),
+            'running' => self::total($machine, $app),
+            'here' => self::running($machine, $app),
+            'inProject' => AppNodes::project($machine, $app) !== null,
+            // Machines copies can run on, what runs on each, and why one
+            // can't be picked: also machines with copies, or picked before,
+            // that can't be any more, so they can be unpicked.
+            'nodes' => $candidates->concat(Machine::query()->where('workspace_id', $machine->workspace_id)
+                ->whereIn('id', collect($setting['nodes'])->concat($rows->keys())->diff($candidates->pluck('id')))->orderBy('name')->get())
+                ->map(function (Machine $node) use ($rows, $app, $machine, $candidates) {
+                    /** @var AppRemote|null $row */
+                    $row = $rows->get($node->id);
+                    $reason = AppNodes::unusable($machine, $app, $node, $candidates->contains('id', $node->id));
+
+                    return [
+                        'id' => $node->id,
+                        'name' => $node->name,
+                        'usable' => $reason === null,
+                        'reason' => $reason,
+                        'copies' => $row === null || in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas,
+                        'state' => $row?->state,
+                        'error' => $row?->error,
+                    ];
+                })->values()->all(),
+            'changing' => AppNodes::busy($machine, $app),
             'seen' => count($keys),
             'unavailable' => self::unavailable($machine, $app, $spec),
             'pending' => $pending === null ? null : ['id' => $pending->id, 'replicas' => $pending->command['job']['replicas'] ?? null, 'state' => $pending->state],
             'fits' => self::fits($machine, $app, $keys),
             'perCopyMb' => self::perCopyMb($machine, $app, $keys),
-            'cpu' => Autoscaler::utilization($machine, $app, $keys, now()->getTimestamp() - 120),
+            'cpu' => Autoscaler::utilization($machine, $app, Autoscaler::groups($machine, $app), now()->getTimestamp() - 120),
             'max' => self::most($machine),
             'events' => AppScalingEvent::query()->with(['job:id,state,error', 'user:id,name'])
                 ->where('machine_id', $machine->id)->where('service', $app)
