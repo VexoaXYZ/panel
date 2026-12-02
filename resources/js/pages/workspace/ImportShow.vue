@@ -168,19 +168,20 @@ const summaryLine = computed(() => {
     });
 });
 
-// Rows that need something open as they come to need it (a failed move
-// included), so what to do is in view; rows opened or closed by hand stay so.
+// Rows that need something open as they come to need it (a move that failed
+// or has something to say included), so what to do is in view; rows opened
+// or closed by hand stay so.
 const open = ref<Set<string>>(new Set());
 const attended = new Set<string>();
 const hasNotes = (row: ImportRow): boolean =>
-    row.notes.length > 0 || moves.value[row.key]?.state === 'failed';
+    row.notes.length > 0 || Boolean(moves.value[row.key]?.error);
 watch(
     () =>
         (props.preview?.rows ?? [])
             .filter(
                 (row) =>
                     (row.state !== 'ready' && row.notes.length) ||
-                    moves.value[row.key]?.state === 'failed',
+                    Boolean(moves.value[row.key]?.error),
             )
             .map((row) => row.key),
     (keys) => {
@@ -571,8 +572,14 @@ function discard(): void {
                                 class="sticky left-5 flex w-[min(65ch,calc(100vw-2.5rem))] flex-col gap-1"
                             >
                                 <li
-                                    v-if="moves[row.key]?.state === 'failed'"
-                                    class="text-[12.5px]/5 text-pretty text-status-down"
+                                    v-if="moves[row.key]?.error"
+                                    class="text-[12.5px]/5 text-pretty"
+                                    :class="
+                                        moves[row.key].state === 'failed'
+                                            ? 'text-status-down'
+                                            : 'text-status-pending'
+                                    "
+                                    data-test="move-error"
                                 >
                                     {{ moves[row.key].error }}
                                 </li>

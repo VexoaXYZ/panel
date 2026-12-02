@@ -63,6 +63,12 @@ final class DokployMove
     /** @var array<string, array{host: string, port: int, default: int}> a moved database's Dokploy appName => where apps reach it now */
     private array $moved = [];
 
+    /** @var list<int> ports Dokploy's services publish on the machine, which its running copies still hold */
+    private array $dokployPorts = [];
+
+    /** @var list<int> ports a database here doesn't take: Dokploy's, and whatever else the machine says listens */
+    private array $busyPorts = [];
+
     public function __construct(
         private readonly ProjectActions $projects,
         private readonly ProjectNetwork $network,
@@ -94,7 +100,8 @@ final class DokployMove
         }
 
         $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import), Imports::pinned($import)))->build()['rows'])->keyBy('key');
-        $items = $import->items()->get()->keyBy('key');
+        $items = $import->items()->with('job')->get()->keyBy('key');
+        $this->ports($snapshot, $machine);
         $started = 0;
         $more = false;
         $touched = [];
@@ -138,8 +145,10 @@ final class DokployMove
                     $more = true;
                     break 2;
                 }
-                // A database tried again keeps the port the apps moved with it were given.
-                $port = $item?->job?->command['job']['port'] ?? null;
+                // A database tried again keeps the port the apps moved with it were given, unless that port was the trouble.
+                $kept = $item?->job?->command['job']['port'] ?? null;
+                $kept = is_int($kept) && $item?->job !== null && ! self::portFailed($item->job) && ! in_array($kept, $this->dokployPorts, true) ? $kept : null;
+                $before = $item?->job?->command['job']['port'] ?? null;
                 $target = $this->environment($import, $project, $environment, $items);
                 $item = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
                     'project_id' => $project->id,
@@ -150,8 +159,12 @@ final class DokployMove
                     'daemon_job_id' => null,
                 ]);
                 try {
-                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, is_int($port) ? $port : null);
+                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, $kept);
                     $started++;
+                    $now = $this->moved[$service['appName']]['port'] ?? null;
+                    if (isset(self::DATABASES[$service['kind']]) && is_int($before) && is_int($now) && $now !== $before) {
+                        $this->repointed($snapshot, $items, $service, $before, $now);
+                    }
                 } catch (ValidationException $e) {
                     $item->forceFill(['state' => ImportItem::FAILED, 'error' => collect($e->errors())->flatten()->first() ?? $e->getMessage()])->save();
                 } catch (RuntimeException|ToolError $e) {
@@ -273,7 +286,7 @@ final class DokployMove
         try {
             if ($template !== null) {
                 // Its own port from a deploy that failed and was taken off is still its to use.
-                $port ??= Placement::freePort($machine, $template->port);
+                $port ??= Placement::freePort($machine, $template->port, $this->busyPorts);
                 $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
                 $job = $this->queue->deploy($machine, $user, $deployment->job());
                 $this->remember($machine, $service, $name, $port, (int) $template->port);
@@ -489,6 +502,75 @@ final class DokployMove
         $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.':'.$to['default'].'(?![0-9])'.$notUser.'/', $to['host'].':'.$to['port'], $value);
 
         return (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.'(?![A-Za-z0-9_.-])'.$notScheme.$notUser.'/', $to['host'], $value);
+    }
+
+    /**
+     * The ports a database here stays off: those Dokploy's services publish
+     * (a Postgres on 5432, say), which its running copies hold, and whatever
+     * the machine last said is listening.
+     *
+     * @param  Snapshot  $snapshot
+     */
+    private function ports(array $snapshot, Machine $machine): void
+    {
+        $dokploy = [];
+        foreach ($snapshot['projects'] as $project) {
+            foreach ($project['environments'] as $environment) {
+                foreach ($environment['services'] as $service) {
+                    array_push($dokploy, ...array_column($service['ports'], 'published'));
+                    if ($service['externalPort'] !== null) {
+                        $dokploy[] = $service['externalPort'];
+                    }
+                }
+            }
+        }
+        $listening = [];
+        foreach ($machine->inventory['listeners'] ?? [] as $listener) {
+            if (is_array($listener) && is_numeric($listener['port'] ?? null)) {
+                $listening[] = (int) $listener['port'];
+            }
+        }
+        $this->dokployPorts = array_values(array_unique($dokploy));
+        $this->busyPorts = array_values(array_unique([...$dokploy, ...$listening]));
+    }
+
+    /** Whether a deploy failed because its port was taken. */
+    private static function portFailed(DaemonJob $job): bool
+    {
+        if (! in_array($job->state, ['failed', 'timed_out', 'refused'], true)) {
+            return false;
+        }
+        $error = is_array($job->error) ? $job->error : [];
+        $text = implode("\n", array_filter([$error['message'] ?? null, ...(array) ($error['output_tail'] ?? []), ...(array) ($job->log ?? [])], 'is_string'));
+
+        return preg_match('/port is already allocated|address already in use|EADDRINUSE|failed to bind host port/i', $text) === 1;
+    }
+
+    /**
+     * A database tried again on another port: the apps that moved with it
+     * still have the old one in their env, so each says so.
+     *
+     * @param  Snapshot  $snapshot
+     * @param  Collection<string, ImportItem>  $items
+     * @param  Service  $database
+     */
+    private function repointed(array $snapshot, Collection $items, array $database, int $from, int $to): void
+    {
+        $name = '/(?<![A-Za-z0-9_.-])'.preg_quote($database['appName'], '/').'(?![A-Za-z0-9_.-])/';
+        foreach ($snapshot['projects'] as $project) {
+            foreach ($project['environments'] as $environment) {
+                foreach ($environment['services'] as $service) {
+                    $item = $items["{$service['kind']}:{$service['id']}"] ?? null;
+                    if (isset(self::DATABASES[$service['kind']]) || ! in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)
+                        || preg_match($name, $service['env']) !== 1) {
+                        continue;
+                    }
+                    $item->forceFill(['error' => __(':database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.', [
+                        'database' => (string) ($items["{$database['kind']}:{$database['id']}"]->service ?? $database['name']), 'port' => (string) $to, 'old' => (string) $from,
+                    ])])->save();
+                }
+            }
+        }
     }
 
     /**

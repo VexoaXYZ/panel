@@ -273,6 +273,50 @@ test('a database tried again keeps the port the apps moved with it were pointed 
     expect(collect(movedDeploys())->firstWhere('service', 'shop-db')['port'])->toBe(5433);
 });
 
+test('a database stays off the ports Dokploy publishes and what the machine says listens', function () {
+    [$workspace, $machine] = moveMachine();
+    $machine->forceFill(['inventory' => ['listeners' => [['proto' => 'tcp', 'address' => '0.0.0.0', 'port' => 5433, 'exe' => '/usr/bin/something']], 'services' => []]])->save();
+    $import = movableImport($workspace, $machine);
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['kind'] === 'postgres') {
+            // Dokploy's own copy of it is open on 5432.
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['externalPort'] = 5432;
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    expect(collect(movedDeploys())->firstWhere('service', 'shop-db')['port'])->toBe(5434)
+        ->and(collect(movedDeploys())->firstWhere('service', 'storefront')['env']['DATABASE_URL'])->toContain('@172.17.0.1:5434/');
+});
+
+test('a database whose port was taken is tried again on another, and the apps moved with it say so', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(collect(movedDeploys())->firstWhere('service', 'shop-db')['port'])->toBe(5432);
+
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('service');
+    $store = DaemonJob::query()->findOrFail($items['storefront']->daemon_job_id);
+    $store->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Imports::jobFinished($store);
+    $db = DaemonJob::query()->findOrFail($items['shop-db']->daemon_job_id);
+    $db->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['phase' => 'start', 'message' => 'compose up failed',
+        'output_tail' => ['Error response from daemon: driver failed programming external connectivity: Bind for 0.0.0.0:5432 failed: port is already allocated']]])->save();
+    Imports::jobFinished($db);
+
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+
+    expect(collect(movedDeploys())->firstWhere('service', 'shop-db')['port'])->toBe(5433)
+        ->and(Imports::moves($import)['application:app_store'])->toMatchArray(['state' => ImportItem::DONE,
+            'error' => 'shop-db is on port 5433 now, after this app moved with 5432 in its env. Change it there and deploy the app again.'])
+        // An app that wasn't moved with it says nothing.
+        ->and(Imports::moves($import)['application:app_www']['error'])->toBeNull();
+});
+
 test('a move stops between services when its time is up, and one move runs at a time', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);

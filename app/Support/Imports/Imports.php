@@ -175,7 +175,8 @@ final class Imports
             return;
         }
         if ($job->state === 'succeeded') {
-            $item->forceFill(['state' => ImportItem::DONE, 'error' => null])->save();
+            // Its error was cleared when it went out: one given since (its database moved port) stays.
+            $item->forceFill(['state' => ImportItem::DONE])->save();
 
             return;
         }
