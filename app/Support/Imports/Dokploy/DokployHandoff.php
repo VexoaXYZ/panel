@@ -404,7 +404,7 @@ final class DokployHandoff
     {
         $machine = $this->machine($import);
         try {
-            $job = $this->queue->deploy($machine, $user, $this->helper($import, implode(' && ', [
+            $job = $this->runHelper($machine, $user, $this->helper($import, implode(' && ', [
                 'docker update --restart=no '.self::TRAEFIK,
                 'docker stop -t 10 '.self::TRAEFIK,
             ])));
@@ -618,7 +618,7 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->queue->deploy($machine, $user, $this->helper($import, implode('; ', [
+            $job = $this->runHelper($machine, $user, $this->helper($import, implode('; ', [
                 // The proxy is a service of the machine's own, reached from here through its first process.
                 "nsenter -t 1 -m -u -i -n -p systemctl disable --now {$unit} 2>/dev/null || true",
                 'docker update --restart=always '.self::TRAEFIK.' && docker start '.self::TRAEFIK,
@@ -649,6 +649,25 @@ final class DokployHandoff
             return;
         }
         $this->exec($import, $user, $machine, 'checking', self::routersCommand(), 60);
+    }
+
+    /**
+     * Sends a step's one-off container. It holds no data, so there's
+     * nothing to snapshot before it runs again: the snapshot would only
+     * fail when the last run's container is gone.
+     *
+     * @param  array<string, mixed>  $spec
+     */
+    private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
+    {
+        $service = (string) $spec['service'];
+        if ($machine->snapshotsBeforeDeploy($service)) {
+            $settings = $machine->app_settings ?? [];
+            $settings[$service] = [...($settings[$service] ?? []), 'snapshot_before' => false];
+            $machine->forceFill(['app_settings' => $settings])->save();
+        }
+
+        return $this->queue->deploy($machine, $user, $spec);
     }
 
     /**

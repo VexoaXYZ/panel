@@ -143,6 +143,8 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock'])
         ->and($helper['command'][2])->toBe('docker update --restart=no dokploy-traefik && docker stop -t 10 dokploy-traefik')
         ->and($helper)->not->toHaveKey('privileged')
+        // It holds no data: nothing to snapshot before it runs, or again.
+        ->and($free['snapshot_before'])->toBeFalse()
         ->and($import->fresh()->handoff_state)->toBe('freeing');
 
     // Then one app is deployed again with its domains, which gets the proxy going.
