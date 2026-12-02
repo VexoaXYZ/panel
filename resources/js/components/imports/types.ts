@@ -37,9 +37,11 @@ export type ImportSummary = {
             | 'checking'
             | 'freeing'
             | 'routing'
+            | 'verifying'
             | 'handed'
             | 'failed'
             | 'restoring'
+            | 'awaiting'
             | 'restored';
         note: string | null;
         at: string | null;
