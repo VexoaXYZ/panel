@@ -443,19 +443,28 @@ test('a machine moved to another workspace takes no copies with it, and leaves n
     servingRow($web, $c, $live, [24001]);
     $other = Workspace::factory()->onPlan(Plan::Pro)->create();
 
-    // A machine with copies moves: they stop before it goes, and the app's proxy stops sending to it.
+    // A machine with copies moves: the app's proxy stops sending to them, then they stop.
     app(MoveMachines::class)->move(collect([$b->fresh()]), $other, $workspace->owner);
-    expect(remoteRow($b))->toBeNull()
-        ->and(remoteRow($c))->not->toBeNull()
-        ->and(stoppedOn($b))->toBeTrue()
+    expect(remoteRow($b)->state)->toBe('removing')
+        ->and(remoteRow($c)->state)->toBe('serving')
+        ->and(stoppedOn($b))->toBeFalse()
         ->and(lastUpstreams())->toBe(["{$project->prefix()}.4:24001"])
         ->and($web->fresh()->app_settings['shop']['scaling']['nodes'])->toBe([$c->id]);
+    finishNodeJob($web, 'upstreams');
+    expect(stoppedOn($b))->toBeTrue();
+    finishNodeJob($b, 'scale', ['replicas' => 0]);
+    expect(remoteRow($b))->toBeNull();
 
-    // The app's machine moves: its copies on machines it leaves stop, and what it picked is cleared.
+    // The app's machine moves, and keeps serving: its copies on machines it leaves stop once its proxy stops sending to them, and what it picked is cleared.
     app(MoveMachines::class)->move(collect([$web->fresh()]), $other, $workspace->owner);
-    expect(AppRemote::query()->count())->toBe(0)
-        ->and(stoppedOn($c))->toBeTrue()
+    expect(remoteRow($c)->state)->toBe('removing')
+        ->and(stoppedOn($c))->toBeFalse()
+        ->and(lastUpstreams())->toBe([])
         ->and($web->fresh()->app_settings['shop']['scaling'])->not->toHaveKey('nodes');
+    finishNodeJob($web, 'upstreams');
+    expect(stoppedOn($c))->toBeTrue();
+    finishNodeJob($c, 'scale', ['replicas' => 0]);
+    expect(AppRemote::query()->count())->toBe(0);
 });
 
 test('copies on a machine that’s in another workspace now are never sent the next version', function () {
@@ -521,15 +530,21 @@ test('every way of stopping or removing the app stops its copies elsewhere and c
         'deleting its machine' => $this->actingAs($owner)->delete("{$base}/machines/{$web->id}")->assertRedirect(),
     };
 
-    expect(AppRemote::query()->count())->toBe(0)
-        ->and(stoppedOn($b))->toBeTrue();
     if ($how !== 'deleting its machine') {
         expect(collect(nodeCommands('upstreams'))->last())->toBe(['machine' => $web->uid, 'job' => ['type' => 'upstreams', 'service' => 'shop', 'remote' => []]]);
     }
-    // An app that leaves its project can't use the project's machines any more.
+    // An app that leaves its project keeps serving: its copies stop once its proxy stops sending to them,
+    // and it can't use the project's machines any more.
     if (in_array($how, ['removing its environment', 'removing it from the project', 'removing the project'], true)) {
-        expect($web->fresh()->app_settings['shop']['scaling'])->not->toHaveKey('nodes');
+        expect(remoteRow($b)->state)->toBe('removing')
+            ->and(stoppedOn($b))->toBeFalse()
+            ->and($web->fresh()->app_settings['shop']['scaling'])->not->toHaveKey('nodes');
+        finishNodeJob($web, 'upstreams');
+        expect(stoppedOn($b))->toBeTrue();
+        finishNodeJob($b, 'scale', ['replicas' => 0]);
     }
+    expect(AppRemote::query()->count())->toBe(0)
+        ->and(stoppedOn($b))->toBeTrue();
 })->with(['stopping it', 'removing it', 'stop_service', 'remove_service', 'removing its environment', 'removing it from the project', 'removing the project', 'deleting its machine']);
 
 test('deleting a machine with copies takes them out of the app’s proxy, and no machine picks it any more', function () {

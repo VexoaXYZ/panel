@@ -647,19 +647,12 @@ final class AppNodes
     }
 
     /**
-     * The app is gone or stopped on its own machine: its copies elsewhere
-     * stop too, and the machines stop offering them. `$unpick` also clears
-     * the machines it may use, for an app that leaves its project.
+     * The app is gone or stopped on its own machine, so nothing sends its
+     * copies elsewhere requests: they stop straight away, and the machines
+     * stop offering them.
      */
-    public function forget(Machine $entry, string $app, User $user, bool $tellEntry = true, bool $unpick = false): void
+    public function forget(Machine $entry, string $app, User $user, bool $tellEntry = true): void
     {
-        if ($unpick) {
-            $settings = $entry->app_settings ?? [];
-            if (isset($settings[$app]['scaling']['nodes'])) {
-                unset($settings[$app]['scaling']['nodes']);
-                $entry->forceFill(['app_settings' => $settings])->save();
-            }
-        }
         $project = self::project($entry, $app);
         $rows = self::rows($entry, $app);
         if ($rows->isEmpty()) {
@@ -680,6 +673,56 @@ final class AppNodes
         try {
             $this->pushUpstreams($entry, $app, $user);
         } catch (RuntimeException $e) {
+            report($e);
+        }
+    }
+
+    /**
+     * The app keeps serving on its own machine, but its copies elsewhere go:
+     * its proxy stops sending to them first, then they stop (`removing`).
+     * `$unpick` also clears the machines it may use, for an app that leaves
+     * its project.
+     */
+    public function takeAway(Machine $entry, string $app, User $user, bool $unpick = false): void
+    {
+        if ($unpick) {
+            $settings = $entry->app_settings ?? [];
+            if (isset($settings[$app]['scaling']['nodes'])) {
+                unset($settings[$app]['scaling']['nodes']);
+                $entry->forceFill(['app_settings' => $settings])->save();
+            }
+        }
+        $this->remove(self::rows($entry, $app), $entry, $app, $user);
+    }
+
+    /**
+     * Takes rows of one app out of its proxy, and stops their copies once
+     * it says so. Until they stop, their machines keep offering them.
+     *
+     * @param  Collection<int, AppRemote>  $rows
+     */
+    private function remove(Collection $rows, Machine $entry, string $app, User $user): void
+    {
+        $ids = [];
+        foreach ($rows as $row) {
+            // Out of the proxy already, and on its way out.
+            if ($row->state === 'stopping') {
+                continue;
+            }
+            $row->forceFill([
+                'state' => 'removing', 'target' => 0, 'ports' => [], 'job_id' => null, 'error' => null,
+                'old_ports' => array_values(array_unique([...$row->serving(), ...array_map('intval', $row->old_ports ?? [])])),
+            ])->save();
+            $ids[] = $row->id;
+        }
+        if ($ids === []) {
+            return;
+        }
+        try {
+            $this->pushUpstreams($entry, $app, $user, waiting: $ids);
+        } catch (RuntimeException $e) {
+            // Sent once the entry can be asked (retryOwed()).
+            AppRemote::query()->whereIn('id', $ids)->update(['proxy_owed' => true]);
             report($e);
         }
     }
@@ -714,15 +757,18 @@ final class AppNodes
     public function leftProject(ProjectNode $node, User $user): void
     {
         if ($node->isApp() && ! $node->machineMoved()) {
-            $this->forget($node->machine, $node->name, $user, unpick: true);
+            $this->takeAway($node->machine, $node->name, $user, unpick: true);
         }
     }
 
     /**
      * A machine leaves its workspace, or is deleted. Its apps' copies on
      * other machines stop, and copies it runs for other machines' apps are
-     * taken out of their proxies, then stopped. No machine of the
-     * workspace picks it for copies any more.
+     * taken out of their proxies, then stopped. A machine that moves keeps
+     * serving its apps, so both are stopped only once the proxy that sends
+     * to them says it stopped; a deleted one's are stopped straight away,
+     * and it's sent nothing. No machine of the workspace picks it for copies
+     * any more.
      */
     public function machineLeaving(Machine $machine, ?User $user, bool $deleting = false): void
     {
@@ -735,12 +781,23 @@ final class AppNodes
 
                     continue;
                 }
-                $this->forget($machine, (string) $app, $user, tellEntry: ! $deleting);
+                if ($deleting) {
+                    $this->forget($machine, (string) $app, $user, tellEntry: false);
+                } else {
+                    $this->takeAway($machine, (string) $app, $user);
+                }
             }
-            foreach (AppRemote::query()->where('node_machine_id', $machine->id)->with(['machine', 'node'])->get() as $row) {
-                $entry = $row->machine;
-                $app = $row->service;
-                $row->delete();
+            $here = AppRemote::query()->where('node_machine_id', $machine->id)->with(['machine', 'node'])->get()
+                ->groupBy(fn (AppRemote $row) => $row->machine_id.'|'.$row->service);
+            foreach ($here as $rows) {
+                $entry = $rows->first()->machine;
+                $app = $rows->first()->service;
+                if ($user !== null && ! $deleting) {
+                    $this->remove($rows, $entry, $app, $user);
+
+                    continue;
+                }
+                AppRemote::query()->whereKey($rows->modelKeys())->delete();
                 if ($user === null) {
                     continue;
                 }
@@ -748,10 +805,6 @@ final class AppNodes
                     $this->pushUpstreams($entry, $app, $user);
                 } catch (RuntimeException $e) {
                     report($e);
-                }
-                // A machine being deleted is sent nothing.
-                if (! $deleting) {
-                    $this->stopThere($row, $user);
                 }
             }
         } catch (Throwable $e) {
