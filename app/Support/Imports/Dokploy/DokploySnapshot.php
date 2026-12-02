@@ -9,7 +9,7 @@ namespace App\Support\Imports\Dokploy;
  * needs; secrets (env, database passwords, registry passwords) stay in, which
  * is why the snapshot is only ever stored encrypted and never sent to a page.
  *
- * @phpstan-type Domain array{host: string, path: string, port: int|null, https: bool, service: string|null}
+ * @phpstan-type Domain array{host: string, path: string, port: int|null, https: bool, service: string|null, enabled?: bool, stripPath?: bool, internalPath?: string, certificate?: string|null, certResolver?: string|null, entrypoint?: string|null, middlewares?: list<string>, forwardAuth?: bool}
  * @phpstan-type Mount array{type: string, name: string|null, hostPath: string|null, filePath: string|null, content: string|null, mountPath: string}
  * @phpstan-type Port array{published: int, target: int, protocol: string}
  * @phpstan-type Service array{id: string, kind: string, name: string, appName: string, server: string|null, source: string|null, repo: string|null, branch: string|null, path: string|null, gitProvider: bool, image: string|null, build: string|null, dockerfile: string|null, composeType: string|null, composeFile: string|null, composePath: string|null, env: string, domains: list<Domain>, mounts: list<Mount>, ports: list<Port>, replicas: int, redirects: int, security: int, previews: bool, registry: bool, database: array<string, string>, externalPort: int|null}
@@ -172,6 +172,15 @@ final class DokploySnapshot
                 'port' => is_int($d['port'] ?? null) ? $d['port'] : null,
                 'https' => ($d['https'] ?? false) === true,
                 'service' => is_string($d['serviceName'] ?? null) && $d['serviceName'] !== '' ? $d['serviceName'] : null,
+                // How Dokploy routes it in Traefik, so switching it to ServerOS can tell what it would leave behind.
+                'enabled' => ($d['enabled'] ?? true) !== false,
+                'stripPath' => ($d['stripPath'] ?? false) === true,
+                'internalPath' => is_string($d['internalPath'] ?? null) && $d['internalPath'] !== '' ? $d['internalPath'] : '/',
+                'certificate' => is_string($d['certificateType'] ?? null) && $d['certificateType'] !== '' ? $d['certificateType'] : null,
+                'certResolver' => is_string($d['customCertResolver'] ?? null) && $d['customCertResolver'] !== '' ? $d['customCertResolver'] : null,
+                'entrypoint' => is_string($d['customEntrypoint'] ?? null) && $d['customEntrypoint'] !== '' ? $d['customEntrypoint'] : null,
+                'middlewares' => array_values(array_filter((array) ($d['middlewares'] ?? []), fn ($m) => is_string($m) && $m !== '')),
+                'forwardAuth' => ($d['forwardAuthEnabled'] ?? false) === true,
             ] : null, (array) ($row['domains'] ?? [])))),
             'mounts' => array_values(array_filter(array_map(fn ($m) => is_array($m) && is_string($m['mountPath'] ?? null) && in_array($m['type'] ?? null, ['bind', 'volume', 'file'], true) ? [
                 'type' => $m['type'],
