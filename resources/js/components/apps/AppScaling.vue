@@ -86,6 +86,10 @@ const cpuTarget = ref(70);
 const saving = ref(false);
 const errors = ref<Record<string, string>>({});
 let timer: ReturnType<typeof setTimeout> | undefined;
+// Gone once the tab closes, so nothing schedules another load.
+let active = true;
+// Counts saves, so a load that started before one is thrown away.
+let saves = 0;
 
 function fill(next: Scaling): void {
     state.value = next;
@@ -100,6 +104,7 @@ function fill(next: Scaling): void {
 }
 
 async function load(refill = false): Promise<void> {
+    const savesBefore = saves;
     try {
         const answer = await sendJson(
             onWorkspace(appsRoutes.scaling.show(args.value)).url,
@@ -110,9 +115,11 @@ async function load(refill = false): Promise<void> {
 
             return;
         }
+        if (saves !== savesBefore || !active) return;
         loadError.value = null;
         const next = answer.body as unknown as Scaling;
-        if (refill || !state.value) fill(next);
+        // A form nobody has touched follows what's saved.
+        if (refill || !state.value || !dirty.value) fill(next);
         else state.value = next;
     } catch (cause) {
         loadError.value = errorMessage(cause);
@@ -125,11 +132,15 @@ async function load(refill = false): Promise<void> {
 // otherwise, for the autoscaler's decisions.
 function schedule(): void {
     clearTimeout(timer);
+    if (!active) return;
     timer = setTimeout(() => load(), state.value?.pending ? 3000 : 30000);
 }
 
 onMounted(() => load(true));
-onBeforeUnmount(() => clearTimeout(timer));
+onBeforeUnmount(() => {
+    active = false;
+    clearTimeout(timer);
+});
 watch(args, () => load(true));
 
 const modes = computed(() => [
@@ -175,6 +186,7 @@ async function save(): Promise<void> {
             body,
         );
         if (answer.ok) {
+            saves++;
             fill(answer.body as unknown as Scaling);
             toast.success(
                 answer.body.jobId
@@ -292,6 +304,8 @@ function eventStatus(event: ScalingEvent): {
                         v-model="mode"
                         :options="modes"
                         :label="$t('Scaling')"
+                        :inert="saving || !canManage || undefined"
+                        :class="{ 'opacity-60': saving || !canManage }"
                     />
                 </SettingsRow>
 

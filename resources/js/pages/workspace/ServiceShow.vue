@@ -1770,6 +1770,7 @@ onBeforeUnmount(() => {
             class="flex flex-col gap-3 px-6 py-4"
         >
             <AppScaling
+                :key="deployState.service"
                 :service="deployState.service"
                 :workspace-slug="workspace.slug"
                 :machine-id="machine.id!"

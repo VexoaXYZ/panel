@@ -108,8 +108,15 @@ class DaemonJobQueue
             return;
         }
 
+        // How many copies is decided now, not when it was held.
+        $command = $record->command;
+        if ($record->kind === 'deploy' && is_array($command['job'] ?? null)) {
+            $command['job'] = AppScaling::forJob($record->machine, $command['job']);
+            $record->forceFill(['command' => $command])->save();
+        }
+
         try {
-            $this->send($record->machine, $record, $record->command);
+            $this->send($record->machine, $record, $command);
         } catch (RuntimeException) {
             // send() has marked it refused, with why.
         }
@@ -344,6 +351,10 @@ class DaemonJobQueue
         }
         $session = AuditContext::viewAsSession($user);
         $command['actor'] = self::actor($user, $session);
+        // An old deploy's copies are what the app should run now.
+        if ($job->kind === 'deploy' && is_array($command['job'] ?? null)) {
+            $command['job'] = AppScaling::forJob($job->machine, $command['job']);
+        }
 
         $record = DaemonJob::query()->create([
             'id' => (string) Str::uuid(),

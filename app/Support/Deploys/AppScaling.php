@@ -253,9 +253,11 @@ final class AppScaling
     public static function record(Machine $machine, string $app, string $action, int $from, int $to, string $reason, ?array $metrics = null, ?DaemonJob $job = null, ?User $user = null): AppScalingEvent
     {
         $last = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->latest('id')->first();
+        // Holds that differ only in their numbers (CPU now) are the same hold.
+        $shape = fn (string $text) => preg_replace('/\d+(\.\d+)?/', '#', $text);
         if ($last !== null && in_array($action, ['hold', 'refused'], true) && $last->action === $action
-            && $last->reason === $reason && $last->from_replicas === $from) {
-            $last->forceFill(['repeats' => $last->repeats + 1, 'metrics' => $metrics, 'updated_at' => now()])->save();
+            && $shape($last->reason) === $shape($reason) && $last->from_replicas === $from) {
+            $last->forceFill(['repeats' => $last->repeats + 1, 'reason' => mb_substr($reason, 0, 500), 'metrics' => $metrics, 'updated_at' => now()])->save();
 
             return $last;
         }
@@ -341,12 +343,14 @@ final class AppScaling
             'manual' => (int) $data['replicas'],
             default => max((int) $data['min'], min((int) $data['max'], $running)),
         };
+        // While a change is being made, even one that matches what runs now
+        // could be undone by it: wait for it.
+        if (self::pending($machine, $app) !== null) {
+            $fail("{$app} is already being scaled. Try again once that’s finished.");
+        }
         if ($want !== $running) {
             if (($busy = AppDeploys::busy($machine, $app)) !== null) {
                 $fail("{$app} is ".($busy->kind === 'rollback' ? 'rolling back' : 'deploying').'. Change its copies once that’s finished.');
-            }
-            if (self::pending($machine, $app) !== null) {
-                $fail("{$app} is already being scaled. Try again once that’s finished.");
             }
             if (($reason = $this->queue->unavailable($machine, 'scale')) !== null) {
                 $fail($reason);
