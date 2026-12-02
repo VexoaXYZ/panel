@@ -38,6 +38,8 @@ const props = defineProps<{
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
     switchable?: number;
+    // Moved apps that stay on Dokploy when the domains switch (and why), or whose domains are on ServerOS.
+    routes?: Record<string, { held: string | null; live: boolean }>;
     machines: { id: number; name: string }[];
     // Copy data is switched on here.
     canCopyData?: boolean;
@@ -65,7 +67,14 @@ const importArgs = computed(() => ({
 }));
 
 const moves = computed(() => props.moves ?? {});
-const SWITCHING = ['preparing', 'adopting', 'switching', 'reverting'];
+const SWITCHING = [
+    'preparing',
+    'adopting',
+    'checking',
+    'switching',
+    'settling',
+    'reverting',
+];
 // A switch stuck partway (its job ended without word) can be switched back or started again.
 const switchStuck = computed(() => !!props.summary.switch?.stale);
 const switching = computed(
@@ -93,13 +102,19 @@ const switchedOver = computed(
 );
 // Moved apps with a domain, which Switch domains sends to ServerOS.
 const switchable = computed(() => props.switchable ?? 0);
+const routes = computed(() => props.routes ?? {});
 const switchLook: Record<string, { label: string; tone: string }> = {
     preparing: {
         label: 'Getting the apps ready to switch',
         tone: 'text-fg-muted',
     },
     adopting: { label: 'Switching the domains', tone: 'text-fg-muted' },
+    checking: {
+        label: 'Checking the apps and Traefik’s routes',
+        tone: 'text-fg-muted',
+    },
     switching: { label: 'Switching the domains', tone: 'text-fg-muted' },
+    settling: { label: 'Checking what’s in Traefik', tone: 'text-fg-muted' },
     switched: {
         label: 'Domains switched to ServerOS',
         tone: 'text-status-live',
@@ -141,7 +156,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: ['summary', 'preview', 'moves', 'switchable'],
+                only: ['summary', 'preview', 'moves', 'switchable', 'routes'],
                 onFinish: poll,
             }),
         2500,
@@ -233,7 +248,8 @@ const attended = new Set<string>();
 const hasNotes = (row: ImportRow): boolean =>
     row.notes.length > 0 ||
     Boolean(moves.value[row.key]?.error) ||
-    !!moves.value[row.key]?.data?.note;
+    !!moves.value[row.key]?.data?.note ||
+    !!routes.value[row.key]?.held;
 watch(
     () =>
         (props.preview?.rows ?? [])
@@ -312,7 +328,7 @@ function switchDomains(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['summary', 'moves', 'switchable'],
+                            only: ['summary', 'moves', 'switchable', 'routes'],
                             onFinish: poll,
                         }),
                     1500,
@@ -343,7 +359,7 @@ function copyData(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves', 'switchable'],
+                            only: ['moves', 'switchable', 'routes'],
                             onFinish: poll,
                         }),
                     1500,
@@ -828,6 +844,18 @@ function discard(): void {
                                         )
                                     }}</span
                                 >
+                                <span
+                                    v-if="routes[row.key]?.live"
+                                    class="font-normal text-status-live"
+                                    data-test="route-state"
+                                    >· {{ $t('Domains on ServerOS') }}</span
+                                >
+                                <span
+                                    v-else-if="routes[row.key]?.held"
+                                    class="font-normal text-fg-muted"
+                                    data-test="route-state"
+                                    >· {{ $t('Stays on Dokploy') }}</span
+                                >
                             </span>
                         </DashTd>
                     </DashTr>
@@ -860,6 +888,13 @@ function discard(): void {
                                     "
                                 >
                                     {{ moves[row.key].data!.note }}
+                                </li>
+                                <li
+                                    v-if="routes[row.key]?.held"
+                                    class="text-[12.5px]/5 text-pretty text-fg-secondary"
+                                    data-test="route-held"
+                                >
+                                    {{ routes[row.key].held }}
                                 </li>
                                 <li
                                     v-for="(note, i) in row.notes"
@@ -927,7 +962,7 @@ function discard(): void {
                                       'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away.',
                                   )
                                 : $t(
-                                      'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each one answers, and if one doesn’t, all of them stay on Dokploy. Copy the data again first: Dokploy’s apps took writes until now. Apps with basic auth stay on Dokploy.',
+                                      'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each copy answers before and after, and if one doesn’t, the domains stay where they were. Copy the data again first: Dokploy’s apps took writes until now. Apps Traefik does more for, like basic auth or redirects, stay on Dokploy, and their rows say why.',
                                   )
                         }}
                     </DialogDescription>
