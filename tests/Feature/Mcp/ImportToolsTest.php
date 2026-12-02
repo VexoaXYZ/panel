@@ -255,3 +255,12 @@ test('an agent reads an import again only from its own address, and not while a 
     expect(mcpCall($workspace, $key, 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_2'])['text'])->toContain('An import is still being read')
         ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull();
 });
+
+test('an agent copies an import’s data only once something has moved', function () {
+    $workspace = Workspace::factory()->create();
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY,
+        'snapshot' => DokploySnapshot::make([])]);
+
+    $copy = mcpCall($workspace, mcpKey($workspace), 'copy_import_data', ['import' => $import->id]);
+    expect($copy['error'])->toBeTrue()->and($copy['text'])->toContain('Nothing has moved yet');
+});

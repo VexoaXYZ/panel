@@ -10,6 +10,7 @@ use App\Models\Workspace;
 use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
@@ -180,6 +181,31 @@ class ImportController extends Controller
         Activity::record($workspace, 'import.move', $import->label, $import->machine);
         // On the page it's the person's own Compose file going onto their own machine.
         MoveImport::dispatch($import->id, (int) $request->user()?->id, compose: true);
+
+        return back();
+    }
+
+    #[Audited]
+    public function copyData(Request $request, Workspace $workspace, Import $import, DokployData $data): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        // It runs in containers on the machine, which takes what managing machines does.
+        Gate::authorize('manageMachines', $workspace);
+        if (! $import->items()->where('state', 'done')->whereNotNull('service')->exists()) {
+            throw ValidationException::withMessages(['import' => __('Move the services first, then copy their data.')]);
+        }
+
+        try {
+            $started = $data->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        if ($started === 0) {
+            // Each database's row says why: skipped, already copying, or what's missing.
+            throw ValidationException::withMessages(['import' => __('No copy started. Each database’s row says why.')]);
+        }
+        Activity::record($workspace, 'import.copy', $import->label, $import->machine, meta: ['databases' => $started]);
 
         return back();
     }

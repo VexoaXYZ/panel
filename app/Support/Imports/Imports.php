@@ -194,7 +194,7 @@ final class Imports
     /**
      * Where each service of an import stands in moving, by its preview key.
      *
-     * @return array<string, array{state: string, service: string|null, error: string|null, project: string|null}>
+     * @return array<string, array{state: string, service: string|null, error: string|null, project: string|null, data: array{state: string, note: string|null, at: string|null}|null}>
      */
     public static function moves(Import $import): array
     {
@@ -205,6 +205,11 @@ final class Imports
                 'service' => $item->service,
                 'error' => $item->error,
                 'project' => $item->project?->uid,
+                'data' => $item->data_state === null ? null : [
+                    'state' => $item->data_state,
+                    'note' => $item->data_note,
+                    'at' => $item->data_at?->toIso8601String(),
+                ],
             ];
         }
 
