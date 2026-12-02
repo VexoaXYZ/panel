@@ -403,20 +403,36 @@ final class DokployHandoff
     private function free(Import $import, User $user): void
     {
         $machine = $this->machine($import);
+        // Still this request's: one stalled past the point a hand back may take it over sends nothing.
+        $seen = $import->updated_at;
+        $ours = fn () => Import::query()->whereKey($import->id)->where('handoff_state', 'freeing')->whereNull('handoff_job_id')->where('updated_at', $seen);
+        if ($seen === null || ! $ours()->exists()) {
+            return;
+        }
         try {
             $job = $this->runHelper($machine, $user, $this->helper($import, implode(' && ', [
                 'docker update --restart=no '.self::TRAEFIK,
                 'docker stop -t 10 '.self::TRAEFIK,
             ])));
         } catch (RuntimeException $e) {
-            // Never sent, so Traefik is as it was.
-            $this->record($import, null, 'freeing', ['handoff_state' => 'failed', 'handoff_note' => $e->getMessage(), 'handed_at' => null]);
+            // The gateway may have taken it before its answer was lost, so Traefik may stop yet: it stays counted as handed over,
+            // and Hand back (harmless if it didn't stop) puts it back.
+            $this->record($import, null, 'freeing', ['handoff_state' => 'failed', 'handoff_note' => $e->getMessage()]);
 
             return;
         }
-        Import::query()->whereKey($import->id)->where('handoff_state', 'freeing')->whereNull('handoff_job_id')->update(['handoff_job_id' => $job->id, 'updated_at' => now()]);
+        if ($ours()->update(['handoff_job_id' => $job->id, 'updated_at' => now()]) === 1) {
+            $import->refresh();
+            $this->settle($job);
+
+            return;
+        }
+        // Taken over while it was being sent: the stop goes out with nothing following it, so once the import is idle, it's undone.
         $import->refresh();
-        $this->settle($job);
+        if (in_array($import->handoff_state, ['restored', 'failed'], true)
+            && Import::query()->whereKey($import->id)->whereIn('handoff_state', ['restored', 'failed'])->update(['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now(), 'updated_at' => now()]) === 1) {
+            $this->restore($import->refresh(), $user, $machine, self::t('A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.'));
+        }
     }
 
     /**

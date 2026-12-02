@@ -7479,5 +7479,6 @@
     ":name changed while the ports were handed over.": ":name cambió mientras se traspasaban los puertos.",
     "the router :name, sending :domain to another app": "el router :name, que envía :domain a otra app",
     "Before the ports can be handed over": "Antes de poder traspasar los puertos",
-    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "El proxy de ServerOS se detiene, y el Traefik de Dokploy vuelve a arrancar y se reinicia con la máquina, como antes. Los dominios cambiados siguen en las apps de ServerOS, a través de Traefik. Las apps con autenticación básica vuelven a sus copias de Dokploy."
+    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "El proxy de ServerOS se detiene, y el Traefik de Dokploy vuelve a arrancar y se reinicia con la máquina, como antes. Los dominios cambiados siguen en las apps de ServerOS, a través de Traefik. Las apps con autenticación básica vuelven a sus copias de Dokploy.",
+    "A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.": "Una orden de detener el Traefik de Dokploy salió después de que se tomara el control del traspaso, así que se ha vuelto a arrancar."
 }

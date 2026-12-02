@@ -705,12 +705,51 @@ test('the stop counts as sent before it is, and not when it can’t be', functio
     expect($seen['handoff_state'])->toBe('freeing')
         ->and($seen['handed_at'])->not->toBeNull();
 
-    // The machine went offline before the stop could be sent: Traefik is as it was.
+    // The gateway's answer is an error: it may still have taken the stop, so it stays counted as handed over, and Hand back runs.
     $import->refresh()->forceFill(['handoff_state' => 'failed', 'handed_at' => null, 'handoff_job_id' => null])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
     Http::swap(new Factory);
     Http::fake(['127.0.0.1:8090/*' => Http::response([], 404)]);
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
-    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
         ->and($import->fresh()->handoff_note)->toBe('The daemon is offline. Reconnect it before deploying.');
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+});
+
+test('a stop sent after a hand back took the handoff over is undone', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    // While the stop is on its way, a hand back takes the handoff over and finishes.
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => function (GatewayRequest $request) use ($import) {
+        $job = json_decode($request->body(), true)['command']['job'] ?? [];
+        if (str_contains((string) ($job['files']['compose.yaml'] ?? ''), 'docker stop')) {
+            Import::query()->whereKey($import->id)->update(['handoff_state' => 'restored', 'handed_at' => null, 'updated_at' => now()->addMinute()]);
+        }
+
+        return Http::response(['queued' => true], 202);
+    }]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+
+    $helpers = collect(dokployHandoffJobsSent())->where('type', 'deploy')->map(fn ($job) => Yaml::parse($job['files']['compose.yaml'])['services']['handoff']['command'][2])->values();
+    expect($helpers->all())->toHaveCount(2)
+        ->and($helpers[0])->toContain('docker stop')
+        ->and($helpers[1])->toContain('docker start dokploy-traefik')
+        ->and($import->fresh())->handoff_state->toBe('restoring')
+        ->and($import->fresh()->handoff_note)->toBe('A stop of Dokploy’s Traefik went out after the handoff was taken over, so it’s been started again.');
+});
+
+test('a stop that’s no longer this request’s isn’t sent', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now()])->save();
+    $stale = Import::query()->findOrFail($import->id);
+    // A hand back took it over meanwhile.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'restoring', 'updated_at' => now()->addMinute()]);
+
+    (new ReflectionMethod(DokployHandoff::class, 'free'))->invoke(app(DokployHandoff::class), $stale, $workspace->owner);
+
+    expect(collect(dokployHandoffJobsSent())->all())->toBe([]);
 });
