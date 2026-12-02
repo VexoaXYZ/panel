@@ -28,7 +28,7 @@ final class SwitchImportDomains extends Tool
 
     public function description(): string
     {
-        return 'Sends the domains of every app move_import moved to ServerOS’s copy, as Switch domains on the import page does, through Dokploy’s own Traefik, which keeps ports 80 and 443 and the certificates: the apps join Dokploy’s network, ServerOS adds its own routes ahead of Dokploy’s, and checks each domain answers from ServerOS. If one doesn’t, every domain goes back to Dokploy. Apps with basic auth in Dokploy stay on Dokploy. Copy the data again (copy_import_data) right before, since Dokploy took writes until now. With back: true, takes ServerOS’s routes out so Dokploy serves every domain again. It runs in the background: follow import.switch in get_import.';
+        return 'Sends the domains of every app move_import moved to ServerOS’s copy, as Switch domains on the import page does, through Dokploy’s own Traefik, which keeps ports 80 and 443 and the certificates: the apps join Dokploy’s network, ServerOS reads Traefik’s routes and asks each copy straight from Traefik, then adds its own routes ahead of Dokploy’s and checks each domain answers through Traefik as its copy does. If one doesn’t, the domains go back to where they were. An app Traefik does more for than send it requests (basic auth, redirects, paths it strips or adds, middlewares, sign-in, its own entry point) stays on Dokploy with all its domains, as does any app sharing a host with something that stays; held lists them with why. While the domains are switched, those apps can’t roll back, leave Dokploy’s network or be removed. Copy the data again (copy_import_data) right before, since Dokploy took writes until now. With back: true, takes ServerOS’s routes out so Dokploy serves every domain again. It runs in the background: follow import.switch in get_import.';
     }
 
     public function inputSchema(): array
@@ -79,6 +79,8 @@ final class SwitchImportDomains extends Tool
         return [
             'import' => Imports::present($import->refresh()),
             'domains' => $domains,
+            // Apps that stay on Dokploy, and why, by Dokploy service.
+            'held' => array_filter(array_map(fn (array $row) => $row['held'], $this->switch->rows($import))),
             'url' => $context->url("/imports/{$import->id}"),
             'note' => 'It runs in the background. Follow import.switch with get_import.',
         ];

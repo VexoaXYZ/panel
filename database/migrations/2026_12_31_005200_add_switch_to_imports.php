@@ -13,10 +13,13 @@ return new class extends Migration
             $table->string('switch_job_id', 36)->nullable()->index()->after('switch_state');
             $table->text('switch_note')->nullable()->after('switch_job_id');
             $table->timestamp('switched_at')->nullable()->after('switch_note');
+            $table->boolean('switch_adopted')->default(false)->after('switched_at');
         });
         Schema::table('import_items', function (Blueprint $table) {
             $table->string('route_state', 16)->nullable()->after('data_at');
             $table->string('route_job_id', 36)->nullable()->index()->after('route_state');
+            $table->text('route_note')->nullable()->after('route_job_id');
+            $table->boolean('routed')->default(false)->after('route_note');
         });
     }
 
@@ -24,11 +27,11 @@ return new class extends Migration
     {
         Schema::table('import_items', function (Blueprint $table) {
             $table->dropIndex(['route_job_id']);
-            $table->dropColumn(['route_state', 'route_job_id']);
+            $table->dropColumn(['route_state', 'route_job_id', 'route_note', 'routed']);
         });
         Schema::table('imports', function (Blueprint $table) {
             $table->dropIndex(['switch_job_id']);
-            $table->dropColumn(['switch_state', 'switch_job_id', 'switch_note', 'switched_at']);
+            $table->dropColumn(['switch_state', 'switch_job_id', 'switch_note', 'switched_at', 'switch_adopted']);
         });
     }
 };

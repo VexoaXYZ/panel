@@ -24,6 +24,7 @@ use App\Support\Deploys\HostControl;
 use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Integrations\Sentry\SentryReleases;
@@ -833,8 +834,10 @@ class DaemonJobQueue
         }
 
         try {
-            // Asked of every deploy however it's sent (queued, retried, or released after waiting), so none gives a domain to an app whose database is copying.
-            if (($refused = DokployData::refusal($machine, $record->kind, is_array($command['job'] ?? null) ? $command['job'] : [])) !== null) {
+            // Asked of every job however it's sent (queued, retried, or released after waiting), so none can take a switched app
+            // away from its domains, nor give a domain to an app whose database is copying.
+            $job = is_array($command['job'] ?? null) ? $command['job'] : [];
+            if (($refused = DokploySwitch::refusal($machine, $record->kind, $job) ?? DokployData::refusal($machine, $record->kind, $job)) !== null) {
                 throw new RuntimeException($refused);
             }
             $command = $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command)));

@@ -258,7 +258,7 @@ final class ActivityLine
             'import.switch' => $set('started switching the domains of the import from'),
             'import.switch_back' => $set('started switching the domains back to Dokploy for the import from', null, 'warn'),
             'import.switched' => $set('switched the domains to ServerOS for the import from', is_string($meta['note'] ?? null) ? '('.$meta['note'].')' : null, 'good'),
-            'import.switch_failed' => $set('couldn’t switch the domains for the import from', $t('(Dokploy still serves them)'), 'bad'),
+            'import.switch_failed' => $set('couldn’t switch the domains for the import from', ($meta['kept'] ?? false) ? $t('(the domains switched before stay on ServerOS)') : $t('(Dokploy still serves them)'), 'bad'),
             'import.data' => $set('copied the data of', $t('from Dokploy').(is_string($meta['note'] ?? null) ? ' ('.$meta['note'].')' : '')),
             'tag.create' => $set('created the tag'),
             'tag.update' => isset($meta['from'])
