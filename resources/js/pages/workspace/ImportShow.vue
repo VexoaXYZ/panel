@@ -398,6 +398,26 @@ function discard(): void {
             />
         </div>
 
+        <div
+            v-else-if="summary.cleared"
+            class="flex flex-col items-start gap-3 px-5 py-8"
+            data-test="import-cleared"
+        >
+            <p class="max-w-prose text-[13px]/5 text-fg-secondary">
+                {{
+                    $t(
+                        'What it read was cleared after :days days, since it holds every app’s secrets. Read it again, then move the rest.',
+                        { days: '30' },
+                    )
+                }}
+            </p>
+            <DashButton
+                variant="primary"
+                :label="$t('Read again')"
+                @click="readingAgain = true"
+            />
+        </div>
+
         <template v-else-if="preview">
             <div
                 class="flex flex-col gap-3 border-b-[0.5px] border-edge-tabs px-5 py-4 sm:flex-row sm:items-center sm:justify-between"

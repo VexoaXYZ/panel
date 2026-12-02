@@ -165,6 +165,9 @@ class ImportController extends Controller
         if ($import->status !== Import::READY) {
             throw ValidationException::withMessages(['import' => __('Wait until it’s read, then move it.')]);
         }
+        if (Imports::cleared($import)) {
+            throw ValidationException::withMessages(['import' => Imports::clearedMessage()]);
+        }
         if ($import->machine === null) {
             throw ValidationException::withMessages(['machine' => __('Choose the machine to move it to first.')]);
         }

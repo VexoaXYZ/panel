@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use Inertia\Testing\AssertableInertia as Assert;
 use Symfony\Component\Yaml\Yaml;
 
 const MOVE_COMMIT = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -480,6 +481,22 @@ test('an import whose every service failed isn’t kept, and a moved one forgets
 
     expect(Import::query()->find($failed->id))->toBeNull()
         ->and($moved->fresh())->not->toBeNull()->snapshot->toBeNull();
+});
+
+test('once what it read is cleared, moving asks for it to be read again rather than starting', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => 'application:app_www', 'service' => 'web', 'state' => ImportItem::DONE]);
+    Import::query()->whereKey($import->id)->update(['created_at' => now()->subDays(40), 'read_at' => now()->subDays(40)]);
+    $this->artisan('imports:tidy')->assertSuccessful();
+    Queue::fake();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")
+        ->assertSessionHasErrors(['import' => 'What it read was cleared after 30 days, since it holds every app’s secrets. Read it again, then move the rest.']);
+    Queue::assertNothingPushed();
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->where('summary.cleared', true)->where('preview', null));
 });
 
 test('a moved database’s host and port are pointed at it, but not a URL’s scheme or user', function () {

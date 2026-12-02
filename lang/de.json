@@ -7463,5 +7463,6 @@
     "Its deploy didn’t start. Move it again.": "Sein Deployment hat nicht begonnen. Verschiebe es erneut.",
     "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "Eine Compose-App umzuziehen braucht eine Verbindung, die Befehle ausführen darf. Zieh sie auf der Seite des Imports um.",
     ":database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.": ":database ist jetzt auf Port :port, nachdem diese App mit :old in ihrem Env umgezogen ist. Ändere es dort und deploye die App erneut.",
+    "What it read was cleared after :days days, since it holds every app’s secrets. Read it again, then move the rest.": "Was gelesen wurde, ist nach :days Tagen gelöscht worden, da es die Secrets jeder App enthält. Lies es erneut und zieh dann den Rest um.",
     "Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.": "Seine Compose-Datei veröffentlicht Ports auf der Maschine oder benennt ihre Container, die die Kopie in Dokploy noch nutzt, daher startet sie vielleicht erst, wenn die Kopie in Dokploy stoppt."
 }

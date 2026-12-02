@@ -157,6 +157,19 @@ test('an agent moves a Compose app only with a key that may run commands', funct
         ->and($commands['data']['moves']['compose:c1']['state'])->toBe('deploying');
 });
 
+test('an agent is told to read an import again once what it read is cleared', function () {
+    Queue::fake();
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create(['name' => 'web-1']);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => null]);
+
+    $moved = mcpCall($workspace, mcpKey($workspace), 'move_import', ['import' => $import->id]);
+    expect($moved['error'])->toBeTrue()
+        ->and($moved['text'])->toContain('What it read was cleared after 30 days')->toContain('import_from_dokploy')
+        ->and(mcpCall($workspace, mcpKey($workspace), 'get_import', ['import' => $import->id])['data']['import']['cleared'])->toBeTrue();
+    Queue::assertNothingPushed();
+});
+
 test('a Compose app that turns ready after a write-only agent moved the import is left for the page', function () {
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');

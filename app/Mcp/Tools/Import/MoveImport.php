@@ -59,6 +59,9 @@ final class MoveImport extends Tool
         if ($import->status !== Import::READY) {
             throw new ToolError('That import isn’t read yet ('.$import->status.'). Follow it with get_import.');
         }
+        if (Imports::cleared($import)) {
+            throw new ToolError(Imports::clearedMessage().' Read it again with import_from_dokploy and this import’s id (one read through the API), or on the import page.');
+        }
         if ($import->machine === null) {
             throw new ToolError('Choose the machine to move it to first, on the import page.');
         }

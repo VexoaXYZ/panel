@@ -8,6 +8,7 @@ export type ImportSummary = {
     errorField: string | null;
     version: string | null;
     machine: number | null;
+    cleared: boolean;
     readAt: string | null;
     createdAt: string | null;
 };

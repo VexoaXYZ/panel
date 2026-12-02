@@ -87,7 +87,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, readAt: string|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -100,9 +100,28 @@ final class Imports
             'errorField' => $import->error_field,
             'version' => $import->version,
             'machine' => $import->machine_id,
+            'cleared' => self::cleared($import),
             'readAt' => $import->read_at?->toIso8601String(),
             'createdAt' => $import->created_at?->toIso8601String(),
         ];
+    }
+
+    /**
+     * Whether what a read import read has been cleared (a month after it
+     * moved: it holds every app's secrets), so it has to be read again
+     * before anything more moves. Asked of the stored column, so the
+     * snapshot isn't decrypted to find out.
+     */
+    public static function cleared(Import $import): bool
+    {
+        return $import->status === Import::READY && $import->getRawOriginal('snapshot') === null;
+    }
+
+    public static function clearedMessage(): string
+    {
+        $line = __('What it read was cleared after :days days, since it holds every app’s secrets. Read it again, then move the rest.', ['days' => (string) self::KEEP_MOVED_DAYS]);
+
+        return is_string($line) ? $line : 'What it read was cleared after '.self::KEEP_MOVED_DAYS.' days. Read it again, then move the rest.';
     }
 
     /**
