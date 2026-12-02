@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\MoveImport as MoveImportJob;
 use App\Mcp\Scopes;
 use App\Mcp\Tools\Import\ImportFromDokploy;
 use App\Mcp\Tools\ImportTools;
@@ -10,10 +11,13 @@ use App\Models\Machine;
 use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySnapshot;
+use App\Support\Imports\Imports;
 use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 
 beforeEach(function () {
@@ -151,6 +155,48 @@ test('an agent moves a Compose app only with a key that may run commands', funct
     $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'move_import', ['import' => $import->id]);
     expect($commands['error'])->toBeFalse()
         ->and($commands['data']['moves']['compose:c1']['state'])->toBe('deploying');
+});
+
+test('a Compose app that turns ready after a write-only agent moved the import is left for the page', function () {
+    config()->set('daemon.commands_enabled', true);
+    config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
+    config()->set('daemon.gateway_secret', 'test-gateway-secret');
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    Queue::fake();
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create(['name' => 'web-1']);
+    $machine->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.53', 'facts' => ['docker_version' => '28.5.0']])->save();
+    $compose = fn (string $file) => ['kind' => 'compose', 'composeId' => 'c1', 'environmentId' => 'e', 'name' => 'edge', 'appName' => 'edge-x1', 'sourceType' => 'raw', 'composeType' => 'docker-compose', 'composeFile' => $file];
+    $snapshot = fn (string $file) => DokploySnapshot::make([[
+        'project' => ['projectId' => 'p', 'name' => 'Edge'],
+        'environments' => [['environmentId' => 'e', 'name' => 'production']],
+        'services' => [$compose($file), ['kind' => 'redis', 'redisId' => 'r1', 'environmentId' => 'e', 'name' => 'cache', 'appName' => 'edge-cache-x1', 'databasePassword' => 'redis-secret']],
+    ]]);
+    // Its Compose app waits (it shares a folder with Dokploy's copy), so a write-only key may move the rest.
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api',
+        'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot("services:\n  web:\n    image: alpine\n    pid: host\n    volumes:\n      - /srv/edge:/data\n")]);
+
+    $moved = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE]), 'move_import', ['import' => $import->id]);
+    expect($moved['error'])->toBeFalse();
+    $job = null;
+    Queue::assertPushed(MoveImportJob::class, function (MoveImportJob $pushed) use (&$job) {
+        $job = $pushed;
+
+        return $pushed->compose === false;
+    });
+
+    // Fixed in Dokploy and read again before the run: it's ready now, and still isn't the key's to deploy.
+    $import->forceFill(['snapshot' => $snapshot("services:\n  web:\n    image: alpine\n    pid: host\n")])->save();
+    $job->handle(app(DokployMove::class));
+
+    $moves = Imports::moves($import);
+    expect($moves['redis:r1']['state'])->toBe(ImportItem::DEPLOYING)
+        ->and($moves['compose:c1'])->toMatchArray(['state' => ImportItem::FAILED, 'service' => 'edge',
+            'error' => 'Moving a Compose app takes a connection allowed to run commands. Move it from the import page.']);
+
+    // With a key that may run commands, it goes.
+    mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'move_import', ['import' => $import->id]);
+    Queue::assertPushed(MoveImportJob::class, fn (MoveImportJob $pushed) => $pushed->compose === true);
 });
 
 test('an agent reads an import again with a new key, from the address it was read from', function () {

@@ -175,7 +175,8 @@ class ImportController extends Controller
         }
 
         Activity::record($workspace, 'import.move', $import->label, $import->machine);
-        MoveImport::dispatch($import->id, (int) $request->user()?->id);
+        // On the page it's the person's own Compose file going onto their own machine.
+        MoveImport::dispatch($import->id, (int) $request->user()?->id, compose: true);
 
         return back();
     }

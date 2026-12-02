@@ -18,6 +18,10 @@ use Illuminate\Support\Facades\Log;
  * so one run moves what fits in about a minute and queues the next run for
  * the rest. One run at a time per import: a second Move while one runs adds
  * nothing it wouldn't do anyway.
+ *
+ * Whether it may deploy Compose apps is decided by who asked, and kept for
+ * every run after: a Compose file can control the machine, so an MCP key
+ * that can't run commands doesn't move one, even one that's only ready later.
  */
 class MoveImport implements ShouldQueue
 {
@@ -30,7 +34,7 @@ class MoveImport implements ShouldQueue
 
     public int $timeout = 80;
 
-    public function __construct(public int $importId, public int $userId) {}
+    public function __construct(public int $importId, public int $userId, public bool $compose = false) {}
 
     public function handle(DokployMove $move): void
     {
@@ -46,14 +50,14 @@ class MoveImport implements ShouldQueue
         }
         $more = false;
         try {
-            $more = $move->run($import, $user, microtime(true) + self::SECONDS)['more'];
+            $more = $move->run($import, $user, microtime(true) + self::SECONDS, $this->compose)['more'];
         } catch (\RuntimeException $e) {
             Log::warning('Moving an import failed', ['import' => $import->id, 'error' => $e->getMessage()]);
         } finally {
             $lock->release();
         }
         if ($more) {
-            self::dispatch($import->id, $user->id);
+            self::dispatch($import->id, $user->id, $this->compose);
         }
     }
 }

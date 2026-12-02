@@ -29,7 +29,7 @@ final class MoveImport extends Tool
 
     public function description(): string
     {
-        return 'Moves an import from Dokploy onto its machine, as Move on the import page does: makes its projects, environments and tags, and deploys every service get_import calls ready as a ServerOS app next to Dokploy, with its env but without its domains, so Dokploy keeps serving. Databases are made empty, with Dokploy’s credentials, and apps are pointed at them; their data moves in a later step. Services that need something or can’t be imported are left. It runs in the background: follow each service’s state (deploying, done, failed and why) in get_import’s moves. Running it again tries only what failed or wasn’t ready. The import must be read and have a machine.';
+        return 'Moves an import from Dokploy onto its machine, as Move on the import page does: makes its projects, environments and tags, and deploys every service get_import calls ready as a ServerOS app next to Dokploy, with its env but without its domains, so Dokploy keeps serving. Databases are made empty, with Dokploy’s credentials, and apps are pointed at them; their data moves in a later step. Services that need something or can’t be imported are left, and so are Compose apps unless this connection may run commands, on this run and every run it queues. It runs in the background: follow each service’s state (deploying, done, failed and why) in get_import’s moves. Running it again tries only what failed or wasn’t ready. The import must be read and have a machine.';
     }
 
     public function inputSchema(): array
@@ -81,7 +81,8 @@ final class MoveImport extends Tool
         }
 
         $context->record('import.move', $import->label, $import->machine);
-        MoveImportJob::dispatch($import->id, $context->user->id);
+        // Kept for every run after this one, so a Compose app that only turns ready later still needs the scope.
+        MoveImportJob::dispatch($import->id, $context->user->id, compose: $context->allows(Scopes::COMMANDS));
 
         return [
             'import' => Imports::present($import),

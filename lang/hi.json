@@ -7461,5 +7461,6 @@
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine अब इस वर्कस्पेस में नहीं है। इसे ले जाने के लिए कोई दूसरी मशीन चुनें।",
     "ServerOS couldn’t make the project :name: :why": "ServerOS प्रोजेक्ट :name नहीं बना सका: :why",
     "Its deploy didn’t start. Move it again.": "इसका डिप्लॉय शुरू नहीं हुआ। इसे फिर से मूव करें।",
+    "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "Compose ऐप ले जाने के लिए ऐसा कनेक्शन चाहिए जिसे कमांड चलाने की अनुमति हो। इसे इम्पोर्ट पेज से ले जाएँ।",
     "Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.": "इसकी Compose फ़ाइल मशीन पर पोर्ट खोलती है या अपने कंटेनरों को नाम देती है, जिन्हें Dokploy की कॉपी अभी भी इस्तेमाल कर रही है, इसलिए यह शायद Dokploy की कॉपी रुकने तक शुरू न हो।"
 }

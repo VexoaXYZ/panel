@@ -20,6 +20,7 @@ use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
 
@@ -283,11 +284,11 @@ test('a move stops between services when its time is up, and one move runs at a 
 
     $lock = Cache::lock("import-move:{$import->id}", 60);
     $lock->get();
-    (new MoveImport($import->id, $workspace->owner_id))->handle(app(DokployMove::class));
+    (new MoveImport($import->id, $workspace->owner_id, compose: true))->handle(app(DokployMove::class));
     expect(movedDeploys())->toBe([]);
     $lock->release();
 
-    (new MoveImport($import->id, $workspace->owner_id))->handle(app(DokployMove::class));
+    (new MoveImport($import->id, $workspace->owner_id, compose: true))->handle(app(DokployMove::class));
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
 });
 
@@ -516,4 +517,24 @@ test('an app’s bind mounts and files are said not to come along, and its volum
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
     expect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->toBe([['name' => 'nginx', 'path' => '/var/cache/nginx']]);
+});
+
+test('moving from the page may deploy Compose apps on every run, and a run that may not leaves them and says why', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    Queue::fake();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    Queue::assertPushed(MoveImport::class, fn (MoveImport $job) => $job->compose === true);
+
+    app(DokployMove::class)->run($import, $workspace->owner);
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web'])
+        ->and(Imports::moves($import)['compose:cmp_edge'])->toMatchArray(['state' => ImportItem::FAILED, 'service' => 'edge',
+            'error' => 'Moving a Compose app takes a connection allowed to run commands. Move it from the import page.'])
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('edge');
+
+    // A run that may tries it again.
+    app(DokployMove::class)->run($import->fresh(), $workspace->owner, compose: true);
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web', 'edge'])
+        ->and(Imports::moves($import)['compose:cmp_edge']['state'])->toBe(ImportItem::DEPLOYING);
 });

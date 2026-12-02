@@ -75,10 +75,12 @@ final class DokployMove
      * Moves every service the preview calls ready and that isn't moving or
      * moved already, until $until (a microtime) if it's given: then it stops
      * between services and says there's more, for the next run to go on.
+     * Compose apps move only when $compose says whoever asked may run what a
+     * Compose file can (the page, or an MCP key allowed to run commands).
      *
      * @return array{started: int, more: bool}
      */
-    public function run(Import $import, User $user, ?float $until = null): array
+    public function run(Import $import, User $user, ?float $until = null, bool $compose = false): array
     {
         $machine = $import->machine;
         $snapshot = $import->snapshot;
@@ -120,6 +122,16 @@ final class DokployMove
                     $this->remember($machine, $service, $item->service);
                 }
                 if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
+                    continue;
+                }
+                if ($service['kind'] === 'compose' && ! $compose) {
+                    $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
+                        'project_id' => $project->id,
+                        'service' => $row['target'],
+                        'state' => ImportItem::FAILED,
+                        'error' => __('Moving a Compose app takes a connection allowed to run commands. Move it from the import page.'),
+                    ]);
+
                     continue;
                 }
                 if ($until !== null && microtime(true) >= $until) {
