@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
-import { Ellipsis, Plus } from '@lucide/vue';
+import { Ellipsis, Plus, X } from '@lucide/vue';
 import { trans } from 'laravel-vue-i18n';
 import {
     computed,
@@ -938,6 +938,9 @@ const moveWildcard = ref(false);
 const moveBusy = ref(false);
 const moveError = ref<string | null>(null);
 const moveDns = ref<DomainCheck | null>(null);
+const moveOthers = ref<string[]>([]);
+const newOther = ref('');
+const otherError = ref<string | null>(null);
 let moveDnsTimer: ReturnType<typeof setTimeout> | undefined;
 
 function bareDomain(value: string): string {
@@ -961,8 +964,47 @@ const movingAway = computed(
         bareDomain(newDomain.value) !== props.app.domains[0],
 );
 
+// Every domain the app answers on, beside the main one and its wildcard.
+const otherDomains = computed(() =>
+    (props.app?.domains ?? []).slice(1).filter((d) => !d.startsWith('*.')),
+);
+
+const domainsChanged = computed(() => {
+    const others = moveOthers.value.join(' ');
+
+    return (
+        bareDomain(newDomain.value) !== (props.app?.domains[0] ?? '') ||
+        moveWildcard.value !== servesWildcard.value ||
+        others !== otherDomains.value.join(' ')
+    );
+});
+
+function addOther(): void {
+    const domain = bareDomain(newOther.value);
+    otherError.value = null;
+    if (!domain) return;
+    if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(domain)) {
+        otherError.value = trans('Enter a domain like www.example.com.');
+        return;
+    }
+    if (
+        domain !== bareDomain(newDomain.value) &&
+        !moveOthers.value.includes(domain)
+    ) {
+        moveOthers.value = [...moveOthers.value, domain];
+    }
+    newOther.value = '';
+}
+
+function removeOther(domain: string): void {
+    moveOthers.value = moveOthers.value.filter((d) => d !== domain);
+}
+
 function openMove(): void {
     newDomain.value = props.app?.domains[0] ?? '';
+    moveOthers.value = [...otherDomains.value];
+    newOther.value = '';
+    otherError.value = null;
     moveError.value = null;
     moveDns.value = null;
     moveSettings.value = true;
@@ -992,6 +1034,11 @@ watch([newDomain, moveWildcard], ([value]) => {
 
 async function moveDomain(): Promise<void> {
     if (!props.app || moveBusy.value) return;
+    // A domain typed but not added yet is meant to be in the list.
+    if (newOther.value.trim()) {
+        addOther();
+        if (otherError.value) return;
+    }
     moveBusy.value = true;
     moveError.value = null;
 
@@ -1001,15 +1048,18 @@ async function moveDomain(): Promise<void> {
             JSON.stringify({
                 domain: newDomain.value,
                 wildcard: moveWildcard.value,
+                others: moveOthers.value,
                 move_settings: moveSettings.value && movingAway.value,
             }),
             'application/json',
         );
         moving.value = false;
         toast.success(
-            trans('Moving to :bareDomain…', {
-                bareDomain: String(bareDomain(newDomain.value)),
-            }),
+            movingAway.value
+                ? trans('Moving to :bareDomain…', {
+                      bareDomain: String(bareDomain(newDomain.value)),
+                  })
+                : trans('Updating domains…'),
         );
         router.visit(jobUrl(json.jobId));
     } catch (cause) {
@@ -1919,14 +1969,17 @@ onBeforeUnmount(() => {
         >
             <DialogHeader>
                 <DialogTitle>{{
-                    app.domains.length
-                        ? $t('Change domain')
-                        : $t('Add a domain')
+                    app.domains.length ? $t('Domains') : $t('Add a domain')
                 }}</DialogTitle>
                 <DialogDescription>
                     {{
                         $t(
                             'The new version starts beside the current one, and traffic moves once it’s healthy.',
+                        )
+                    }}
+                    {{
+                        $t(
+                            'Its image or code, settings, files and data stay as they are.',
                         )
                     }}
                     <template v-if="movingAway">{{
@@ -2019,6 +2072,64 @@ onBeforeUnmount(() => {
                         >
                     </span>
                 </label>
+                <div class="grid gap-2">
+                    <label for="new-other-domain" class="text-[13px]/5">{{
+                        $t('Other domains')
+                    }}</label>
+                    <ul
+                        v-if="moveOthers.length"
+                        class="flex flex-col gap-1"
+                        :aria-label="$t('Other domains')"
+                    >
+                        <li
+                            v-for="other in moveOthers"
+                            :key="other"
+                            class="flex items-center gap-2 rounded-md bg-surface-field py-1 pr-1 pl-2.5"
+                        >
+                            <span
+                                class="min-w-0 flex-1 truncate font-ui-mono text-[13px]/5 text-fg-primary"
+                                >{{ other }}</span
+                            >
+                            <button
+                                type="button"
+                                class="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-fg-muted hover:bg-surface-hover hover:text-fg-primary"
+                                :aria-label="
+                                    $t('Remove :domain', { domain: other })
+                                "
+                                @click="removeOther(other)"
+                            >
+                                <X class="size-3.5" :stroke-width="2" />
+                            </button>
+                        </li>
+                    </ul>
+                    <div class="flex gap-2">
+                        <Input
+                            id="new-other-domain"
+                            v-model="newOther"
+                            :placeholder="$t('www.example.com')"
+                            autocomplete="off"
+                            spellcheck="false"
+                            class="font-ui-mono"
+                            @keydown.enter.prevent="addOther"
+                        />
+                        <AppButton
+                            size="sm"
+                            class="shrink-0"
+                            :disabled="!newOther.trim()"
+                            @click="addOther"
+                        >
+                            {{ $t('Add') }}
+                        </AppButton>
+                    </div>
+                    <InputError :message="otherError ?? undefined" />
+                    <p class="text-xs text-fg-faint">
+                        {{
+                            $t(
+                                'The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.',
+                            )
+                        }}
+                    </p>
+                </div>
                 <label
                     v-if="app.mentions.length && movingAway"
                     class="flex cursor-pointer items-start gap-2.5 text-[13px]/5 text-fg-secondary select-none"
@@ -2047,7 +2158,10 @@ onBeforeUnmount(() => {
                         "
                         busy-label="Starting…"
                         :processing="moveBusy"
-                        :disabled="!newDomain.trim()"
+                        :disabled="
+                            !newDomain.trim() ||
+                            (!domainsChanged && !newOther.trim())
+                        "
                     />
                 </div>
             </form>

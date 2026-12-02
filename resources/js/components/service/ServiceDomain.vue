@@ -44,6 +44,9 @@ const domain = computed(() => props.app?.domains[0] ?? null);
 const wildcard = computed(
     () => !!domain.value && !!props.app?.domains.includes(`*.${domain.value}`),
 );
+const others = computed(() =>
+    (props.app?.domains ?? []).slice(1).filter((d) => !d.startsWith('*.')),
+);
 const cloudflareDomains = computed(() =>
     (props.cloudflare?.domains ?? []).filter((entry) => entry.zone !== null),
 );
@@ -343,7 +346,7 @@ const lastPurgeLine = computed(() => {
             />
             <DashButton
                 size="sm"
-                :label="domain ? $t('Change domain') : $t('Add domain')"
+                :label="domain ? $t('Edit domains') : $t('Add domain')"
                 :disabled="!app.canMove || !online"
                 :title="
                     app.canMove
@@ -397,6 +400,16 @@ const lastPurgeLine = computed(() => {
                     >{{ port }}</span
                 >
             </div>
+
+            <a
+                v-for="other in app ? others : []"
+                :key="'other-' + other"
+                :href="`${app?.https ? 'https' : 'http'}://${other}`"
+                target="_blank"
+                rel="noopener"
+                class="-mt-1 truncate pl-[26px] text-[12px]/4 tracking-[-0.005em] text-fg-tertiary hover:underline hover:underline-offset-4"
+                >{{ other }}</a
+            >
 
             <div
                 v-for="entry in cloudflareDomains"

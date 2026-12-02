@@ -7419,5 +7419,13 @@
     "An import is still being read. Wait for it to finish, then start another.": "एक इम्पोर्ट अभी पढ़ा जा रहा है। इसके पूरा होने तक रुकें, फिर दूसरा शुरू करें।",
     "Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.": ":procedure के लिए Dokploy का जवाब ServerOS जितना पढ़ता है उससे बड़ा था। इसके बजाय Dokploy से प्रोजेक्ट एक्सपोर्ट करें और फ़ाइल इम्पोर्ट करें।",
     "That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.": "यह ServerOS एक इम्पोर्ट में जितना रखता है उससे ज़्यादा है। इसके बजाय Dokploy से एक प्रोजेक्ट एक्सपोर्ट करें और फ़ाइल इम्पोर्ट करें।",
-    "That export opens up to more than ServerOS reads. Export one project at a time.": "वह एक्सपोर्ट खुलने पर ServerOS जितना पढ़ता है उससे बड़ा हो जाता है। एक बार में एक प्रोजेक्ट एक्सपोर्ट करें।"
+    "That export opens up to more than ServerOS reads. Export one project at a time.": "वह एक्सपोर्ट खुलने पर ServerOS जितना पढ़ता है उससे बड़ा हो जाता है। एक बार में एक प्रोजेक्ट एक्सपोर्ट करें।",
+    "Enter a domain like www.example.com.": "www.example.com जैसा डोमेन डालें।",
+    "Updating domains…": "डोमेन अपडेट हो रहे हैं…",
+    "Its image or code, settings, files and data stay as they are.": "इसकी इमेज या कोड, सेटिंग्स, फ़ाइलें और डेटा जैसे हैं वैसे ही रहते हैं।",
+    "Other domains": "दूसरे डोमेन",
+    "Remove :domain": ":domain हटाएं",
+    "www.example.com": "www.example.com",
+    "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "ऐप इन पर भी जवाब देता है, हर एक का अपना सर्टिफिकेट होता है। हर एक का DNS इस मशीन पर पॉइंट करें।",
+    "Edit domains": "डोमेन एडिट करें"
 }

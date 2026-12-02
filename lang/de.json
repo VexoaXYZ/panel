@@ -7419,5 +7419,13 @@
     "An import is still being read. Wait for it to finish, then start another.": "Ein Import wird noch gelesen. Warte, bis er fertig ist, und starte dann einen weiteren.",
     "Dokploy’s answer for :procedure was larger than ServerOS reads. Export the project from Dokploy and import the file instead.": "Die Antwort von Dokploy für :procedure war größer, als ServerOS liest. Exportiere das Projekt aus Dokploy und importiere stattdessen die Datei.",
     "That’s more than ServerOS keeps in one import. Export one project from Dokploy and import the file instead.": "Das ist mehr, als ServerOS in einem Import behält. Exportiere ein einzelnes Projekt aus Dokploy und importiere stattdessen die Datei.",
-    "That export opens up to more than ServerOS reads. Export one project at a time.": "Dieser Export entpackt sich zu mehr, als ServerOS liest. Exportiere jeweils ein Projekt."
+    "That export opens up to more than ServerOS reads. Export one project at a time.": "Dieser Export entpackt sich zu mehr, als ServerOS liest. Exportiere jeweils ein Projekt.",
+    "Enter a domain like www.example.com.": "Geben Sie eine Domain wie www.example.com ein.",
+    "Updating domains…": "Domains werden aktualisiert…",
+    "Its image or code, settings, files and data stay as they are.": "Image oder Code, Einstellungen, Dateien und Daten bleiben, wie sie sind.",
+    "Other domains": "Weitere Domains",
+    "Remove :domain": ":domain entfernen",
+    "www.example.com": "www.example.com",
+    "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "Die App antwortet auch unter diesen, jede mit eigenem Zertifikat. Richten Sie das DNS jeder Domain auf diese Maschine.",
+    "Edit domains": "Domains bearbeiten"
 }
