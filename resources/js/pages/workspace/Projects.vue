@@ -20,6 +20,8 @@ import SearchWell from '@/components/dash/SearchWell.vue';
 import StatusBadge from '@/components/dash/StatusBadge.vue';
 import ToolbarButton from '@/components/dash/ToolbarButton.vue';
 import FilledIcon from '@/components/icons/FilledIcon.vue';
+import DokployImportDialog from '@/components/imports/DokployImportDialog.vue';
+import type { ImportSetup } from '@/components/imports/types';
 import { ago, logoName, stackLabel } from '@/components/projects/format';
 import type { DashStatus, Summary } from '@/components/projects/types';
 import SavedViewCreate from '@/components/saved-views/SavedViewCreate.vue';
@@ -93,6 +95,7 @@ const props = defineProps<{
     tags: Tag[];
     savedViews: SavedView<ProjectView>[];
     activeView: number | null;
+    importSetup?: ImportSetup | null;
 }>();
 
 const page = usePage<{ workspaceAccess: WorkspaceAccess | null }>();
@@ -101,6 +104,20 @@ const canManage = computed(
         page.props.workspaceAccess?.permissions.includes('manage-machines') ??
         false,
 );
+const canImport = computed(
+    () =>
+        page.props.workspaceAccess?.permissions.includes('manage-settings') ??
+        false,
+);
+const importing = ref(false);
+const importMachine = ref<number | null>(null);
+
+function openImport(machine: number | null = null): void {
+    importMachine.value = machine;
+    importing.value = true;
+    router.reload({ only: ['importSetup'] });
+}
+
 const connectUrl = computed(
     () =>
         onWorkspace(
@@ -357,11 +374,12 @@ const name = ref('');
 const saving = ref(false);
 
 onMounted(() => {
-    if (
-        new URLSearchParams(window.location.search).has('new') &&
-        canManage.value
-    ) {
+    const query = new URLSearchParams(window.location.search);
+    if (query.has('new') && canManage.value) {
         creating.value = true;
+    }
+    if (query.get('import') === 'dokploy' && canImport.value) {
+        openImport(Number(query.get('machine')) || null);
     }
 });
 
@@ -651,13 +669,21 @@ const countLabel = computed(() => {
     <Head :title="$t('Projects')" />
 
     <DashHeader :crumbs="[{ label: $t('Projects') }]">
-        <template v-if="canManage" #actions>
+        <template v-if="canManage || canImport" #actions>
             <DashButton
+                v-if="canImport"
+                icon="download"
+                :label="$t('Import from Dokploy')"
+                @click="openImport()"
+            />
+            <DashButton
+                v-if="canManage"
                 icon="plug"
                 :label="$t('Connect machine')"
                 :href="connectUrl"
             />
             <DashButton
+                v-if="canManage"
                 variant="primary"
                 :icon="Plus"
                 :label="$t('New project')"
@@ -1058,6 +1084,14 @@ const countLabel = computed(() => {
                 </tr>
             </DashTable>
         </div>
+
+        <DokployImportDialog
+            v-if="canImport"
+            v-model:open="importing"
+            :workspace-slug="workspace.slug"
+            :setup="importSetup ?? null"
+            :machine="importMachine"
+        />
 
         <Dialog v-model:open="creating">
             <DialogContent

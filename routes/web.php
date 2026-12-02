@@ -35,6 +35,7 @@ use App\Http\Controllers\GitLabRepositoryController;
 use App\Http\Controllers\GrafanaController;
 use App\Http\Controllers\HelpController;
 use App\Http\Controllers\ImpersonationController;
+use App\Http\Controllers\ImportController;
 use App\Http\Controllers\IntegrationAccountController;
 use App\Http\Controllers\IntegrationController;
 use App\Http\Controllers\IntegrationOAuthController;
@@ -302,6 +303,10 @@ Route::domain(Dashboard::host())
         Route::get('services', [ServiceController::class, 'index'])->name('workspace.services.index');
         Route::get('projects', [ProjectController::class, 'index'])->name('workspace.projects.index');
         Route::post('projects', [ProjectController::class, 'store'])->name('workspace.projects.store');
+        Route::post('imports', [ImportController::class, 'store'])->middleware('throttle:10,1')->name('workspace.imports.store');
+        Route::get('imports/{import}', [ImportController::class, 'show'])->withoutScopedBindings()->name('workspace.imports.show');
+        Route::patch('imports/{import}', [ImportController::class, 'update'])->withoutScopedBindings()->name('workspace.imports.update');
+        Route::delete('imports/{import}', [ImportController::class, 'destroy'])->withoutScopedBindings()->name('workspace.imports.destroy');
         Route::get('projects/{project}', [ProjectController::class, 'show'])->withoutScopedBindings()->name('workspace.projects.show');
         Route::patch('projects/{project}', [ProjectController::class, 'update'])->withoutScopedBindings()->name('workspace.projects.update');
         Route::delete('projects/{project}', [ProjectController::class, 'destroy'])->withoutScopedBindings()->name('workspace.projects.destroy');
