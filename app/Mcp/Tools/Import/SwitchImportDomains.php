@@ -1,0 +1,86 @@
+<?php
+
+namespace App\Mcp\Tools\Import;
+
+use App\Enums\WorkspacePermission;
+use App\Mcp\McpContext;
+use App\Mcp\Schema;
+use App\Mcp\Scopes;
+use App\Mcp\Tool;
+use App\Mcp\ToolError;
+use App\Models\Import;
+use App\Support\Imports\Dokploy\DokploySwitch;
+use App\Support\Imports\Imports;
+
+final class SwitchImportDomains extends Tool
+{
+    public function __construct(private readonly DokploySwitch $switch) {}
+
+    public function name(): string
+    {
+        return 'switch_import_domains';
+    }
+
+    public function title(): string
+    {
+        return 'Switch an import’s domains to ServerOS';
+    }
+
+    public function description(): string
+    {
+        return 'Sends the domains of every app move_import moved to ServerOS’s copy, as Switch domains on the import page does, through Dokploy’s own Traefik, which keeps ports 80 and 443 and the certificates: the apps join Dokploy’s network, ServerOS adds its own routes ahead of Dokploy’s, and checks each domain answers from ServerOS. If one doesn’t, every domain goes back to Dokploy. Apps with basic auth in Dokploy stay on Dokploy. Copy the data again (copy_import_data) right before, since Dokploy took writes until now. With back: true, takes ServerOS’s routes out so Dokploy serves every domain again. It runs in the background: follow import.switch in get_import.';
+    }
+
+    public function inputSchema(): array
+    {
+        return Schema::object([
+            'import' => Schema::integer('The import’s id, as import_from_dokploy returned it.', minimum: 1),
+            'back' => Schema::boolean('Switch the domains back to Dokploy instead.'),
+        ], ['import']);
+    }
+
+    public function scope(): string
+    {
+        // It writes routes into Dokploy's Traefik, from inside its container.
+        return Scopes::COMMANDS;
+    }
+
+    public function destructive(): bool
+    {
+        return true;
+    }
+
+    public function permission(): WorkspacePermission
+    {
+        return WorkspacePermission::ManageSettings;
+    }
+
+    public function handle(McpContext $context, array $arguments): array
+    {
+        $data = $this->validate($arguments, ['import' => ['required', 'integer', 'min:1'], 'back' => ['sometimes', 'boolean']]);
+        $import = Import::query()->where('workspace_id', $context->workspace->id)->whereKey($data['import'])->first();
+        if ($import === null) {
+            throw new ToolError('No import #'.$data['import'].' in this workspace. get_import lists recent ones.');
+        }
+        // It runs on the machine, which takes what managing machines does.
+        $context->require(WorkspacePermission::ManageMachines);
+        $back = (bool) ($data['back'] ?? false);
+
+        try {
+            $domains = $back ? [] : $this->switch->start($import, $context->user);
+            if ($back) {
+                $this->switch->back($import, $context->user);
+            }
+        } catch (\RuntimeException $e) {
+            throw new ToolError($e->getMessage());
+        }
+        $context->record($back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+
+        return [
+            'import' => Imports::present($import->refresh()),
+            'domains' => $domains,
+            'url' => $context->url("/imports/{$import->id}"),
+            'note' => 'It runs in the background. Follow import.switch with get_import.',
+        ];
+    }
+}
