@@ -66,13 +66,13 @@ final class AppScaling
         return max(1, min(self::MAX, $limit ?? self::MAX));
     }
 
+    /** Seconds a save waits for the autoscaler to let go of the app. */
+    public static int $lockWait = 5;
+
     /**
      * Held while a person saves an app's scaling and while the autoscaler
      * decides for it, so neither acts on what the other is changing.
      */
-    /** Seconds a save waits for the autoscaler to let go of the app. */
-    public static int $lockWait = 5;
-
     public static function lock(Machine $machine, string $app): Lock
     {
         return Cache::lock('app-scaling:'.$machine->id.':'.$app, 60);
