@@ -86,6 +86,8 @@ class ImportController extends Controller
             'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
             // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
             'handable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokployHandoff::class)->plan($import, $import->machine)['targets']),
+            // What has to be sorted out before Hand over ports can run: shown with it, or instead of it.
+            'handoffProblems' => fn () => $import->machine === null || $import->status !== Import::READY ? [] : app(DokployHandoff::class)->plan($import, $import->machine)['problems'],
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);

@@ -117,7 +117,6 @@ function dokployRouters(array $also = []): string
         ['name' => 'shop-storefront-1-router-websecure@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/`)'],
         ['name' => 'shop-admin-1-router@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`admin.example.com`)'],
         ['name' => 'shop-edge-1-web-router@docker', 'provider' => 'docker', 'using' => ['web'], 'rule' => 'Host(`edge.example.com`)'],
-        ['name' => 'serveros-import-1-1-web@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`)'],
     ];
     foreach ($also as $host) {
         $routers[] = ['name' => 'other-router@swarm', 'provider' => 'swarm', 'using' => ['websecure'], 'rule' => "Host(`{$host}`) || HostSNI(`tcp.{$host}`)"];
@@ -523,7 +522,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     // A matcher's text inside a header's value isn't one.
     $http[] = ['name' => 'header@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Header(`X-Filter`, "Host(`shop.example.com`)")'];
     // Hosts in either kind of quotes are read.
-    $http[] = ['name' => 'quoted@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host("admin.example.com")'];
+    $http[] = ['name' => 'shop-admin-1-quoted@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => 'Host("admin.example.com")'];
     // Part of a moved domain may be another app's: ServerOS takes the whole domain.
     $http[] = ['name' => 'api@docker', 'provider' => 'docker', 'entryPoints' => ['websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/api`)'];
     $http[] = ['name' => 'get@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) && Method(`GET`)'];
@@ -531,7 +530,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     $http[] = ['name' => 'every@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)'];
     $http[] = ['name' => 'admin@file', 'provider' => 'file', 'entryPoints' => ['web', 'admin'], 'using' => ['web', 'admin'], 'rule' => 'Host(`shop.example.com`)'];
     // All of it, as some Dokploy versions write it, is fine.
-    $http[] = ['name' => 'root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => '(Host(`shop.example.com`) || Host(`edge.example.com`)) && PathPrefix(`/`)'];
+    $http[] = ['name' => 'shop-storefront-1-root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => '(Host(`shop.example.com`)) && PathPrefix(`/`)'];
     $tcp = [
         ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
         // On a port of its own, it still stops with Traefik.
@@ -567,10 +566,13 @@ test('a switch back and a handoff starting at the same moment don’t both go ah
     expect(fn () => app(DokploySwitch::class)->back($seen, $workspace->owner))->toThrow(RuntimeException::class)
         ->and($import->fresh()->switch_state)->toBe('switched');
 
-    // The switch back claims first: the handoff, having read the import before, finds nothing to claim.
-    Import::query()->whereKey($import->id)->update(['handoff_state' => null, 'switch_state' => 'reverting']);
-    expect(fn () => app(DokployHandoff::class)->start($seen, $workspace->owner))->toThrow(RuntimeException::class)
-        ->and($import->fresh()->handoff_state)->toBeNull();
+    // The switch back claims first: the handoff, having read the import before (switched, nothing handed), finds nothing to claim.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => null, 'switch_state' => 'switched']);
+    $before = Import::query()->findOrFail($import->id);
+    Import::query()->whereKey($import->id)->update(['switch_state' => 'reverting']);
+    expect(fn () => app(DokployHandoff::class)->start($before, $workspace->owner))->toThrow(RuntimeException::class, 'It’s handing the ports over already, or the domains are switching. Wait for it to finish.')
+        ->and($import->fresh()->handoff_state)->toBeNull()
+        ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
 });
 
 test('Traefik’s answer, coming through the daemon’s gateway, moves the handoff on', function () {
@@ -602,4 +604,65 @@ test('a request to Traefik that fails fails the check, so Traefik isn’t stoppe
     expect($import->fresh()->handoff_state)->toBe('failed')
         ->and($import->fresh()->handoff_note)->toStartWith('Couldn’t ask Dokploy’s Traefik which domains it serves:')
         ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+});
+
+test('the page says what stops the handoff, such as a login that wasn’t read yet', function () {
+    [$workspace, , $import] = dokployHandoffImport(logins: false);
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('handoffProblems', ['admin is behind basic auth in Dokploy, and its login wasn’t read yet. Read the import again first.']));
+});
+
+test('a stuck check, taken over by a hand back, changes nothing on the machine', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:tr1', 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'service_exec']]]);
+    $this->travel(-10)->minutes();
+    $import->forceFill(['handoff_state' => 'checking', 'handoff_job_id' => $old->id])->save();
+    $this->travelBack();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+
+    expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe('Stopped before anything changed: Dokploy’s Traefik kept the ports.')
+        ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
+});
+
+test('an app that changes after taking its domains sends it all back', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $items = ImportItem::query()->get()->keyBy('service');
+    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
+    finishHandoffJob($items['edge']->fresh()->handoff_job_id, 'succeeded');
+    expect($items['edge']->fresh()->handoff_state)->toBe('routed');
+
+    // edge is deployed again outside the handoff, its web service now called frontend.
+    $this->travel(1)->seconds();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'edge',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'edge', 'repo' => '', 'files' => ['compose.yaml' => "services:\n  frontend:\n    image: nginx\n"], 'compose_file' => 'compose.yaml', 'domains' => []]]]);
+    foreach (range(1, 3) as $step) {
+        finishHandoffJob($items['admin']->fresh()->handoff_job_id, 'succeeded');
+    }
+
+    expect($items['edge']->fresh()->handoff_state)->toBe('failed')
+        ->and($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($import->fresh()->handoff_note)->toContain('edge’s Compose file has no web service to send its domains to.');
+});
+
+test('another import’s switch routes, and a moved domain sent to another app, stop the handoff', function () {
+    [, , $import] = dokployHandoffImport();
+    $handoff = app(DokployHandoff::class);
+    $http = json_decode(dokployRouters(), true);
+    // This import's own switch route is fine; another import's is checked like any.
+    $http[] = ['name' => "serveros-import-{$import->id}-1-web@file", 'provider' => 'file', 'using' => ['web'], 'rule' => 'Host(`shop.example.com`)', 'service' => "serveros-import-{$import->id}-1"];
+    $http[] = ['name' => 'serveros-import-999-1-web@file', 'provider' => 'file', 'using' => ['web'], 'rule' => 'Host(`blog.example.com`)', 'service' => 'serveros-import-999-1'];
+    // A router of another app, ahead of the moved one's, for a moved domain.
+    $http[] = ['name' => 'old-shop-9-router@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'old-shop-9-service', 'priority' => 999];
+
+    expect($handoff->unknownDomains($import, traefikAnswer(json_encode($http))))->toBe([
+        'blog.example.com',
+        'the router old-shop-9-router@file, sending shop.example.com to another app',
+    ]);
 });

@@ -38,6 +38,7 @@ const props = defineProps<{
     moves?: Record<string, ImportMove>;
     switchable?: number;
     handable?: number;
+    handoffProblems?: string[];
     machines: { id: number; name: string }[];
 }>();
 
@@ -105,6 +106,17 @@ const switchedOver = computed(
 const switchable = computed(() => props.switchable ?? 0);
 // Moved apps with a domain Hand over ports would serve. Apps behind basic auth don't switch, so with only those it comes straight after moving.
 const handable = computed(() => props.handable ?? 0);
+// What has to be sorted out first, said where Hand over ports would be.
+const handoffProblems = computed(() => props.handoffProblems ?? []);
+const showHandoffProblems = computed(
+    () =>
+        handoffProblems.value.length > 0 &&
+        !handedOver.value &&
+        !handingOff.value &&
+        (props.summary.switch?.state === 'switched' ||
+            switchable.value === 0) &&
+        props.summary.status === 'ready',
+);
 const switchLook: Record<string, { label: string; tone: string }> = {
     preparing: {
         label: 'Getting the apps ready to switch',
@@ -177,7 +189,14 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: ['summary', 'preview', 'moves', 'switchable', 'handable'],
+                only: [
+                    'summary',
+                    'preview',
+                    'moves',
+                    'switchable',
+                    'handable',
+                    'handoffProblems',
+                ],
                 onFinish: poll,
             }),
         2500,
@@ -420,7 +439,12 @@ function copyData(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves', 'switchable', 'handable'],
+                            only: [
+                                'moves',
+                                'switchable',
+                                'handable',
+                                'handoffProblems',
+                            ],
                             onFinish: poll,
                         }),
                     1500,
@@ -456,7 +480,12 @@ function move(): void {
                 setTimeout(
                     () =>
                         router.reload({
-                            only: ['moves', 'switchable', 'handable'],
+                            only: [
+                                'moves',
+                                'switchable',
+                                'handable',
+                                'handoffProblems',
+                            ],
                             onFinish: poll,
                         }),
                     1500,
@@ -546,6 +575,22 @@ function discard(): void {
                     class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
                 >
                     {{ summary.switch.note }}
+                </p>
+            </div>
+            <div
+                v-if="showHandoffProblems"
+                class="flex flex-col gap-0.5 pt-1"
+                data-test="handoff-problems"
+            >
+                <p class="text-[13px]/5 font-medium text-fg-muted">
+                    {{ $t('Before the ports can be handed over') }}
+                </p>
+                <p
+                    v-for="problem in handoffProblems"
+                    :key="problem"
+                    class="max-w-prose text-[12.5px]/5 text-fg-secondary"
+                >
+                    {{ problem }}
                 </p>
             </div>
             <div
@@ -1015,7 +1060,7 @@ function discard(): void {
                         {{
                             confirmingHandoff === 'back'
                                 ? $t(
-                                      'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. The domains stay on ServerOS’s apps, through Traefik.',
+                                      'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
                                   )
                                 : $t(
                                       'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',

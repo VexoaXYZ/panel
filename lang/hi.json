@@ -7450,7 +7450,6 @@
     "ServerOS’s proxy has ports 80 and 443, and serves every domain.": "ServerOS के प्रॉक्सी के पास पोर्ट 80 और 443 हैं, और वह हर डोमेन चलाता है।",
     "ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.": "ServerOS के प्रॉक्सी के पास पोर्ट 80 और 443 हैं। पहले उन्हें Dokploy के Traefik को वापस सौंपें।",
     "ServerOS’s proxy has the ports already.": "ServerOS के प्रॉक्सी के पास पोर्ट पहले से हैं।",
-    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. The domains stay on ServerOS’s apps, through Traefik.": "ServerOS का प्रॉक्सी रुक जाता है, और Dokploy का Traefik फिर से चलता है और पहले की तरह मशीन के साथ रीस्टार्ट होता है। डोमेन Traefik के ज़रिए ServerOS के ऐप पर ही रहते हैं।",
     "Switch the domains first, so each one has answered from ServerOS before Dokploy’s Traefik stops.": "पहले डोमेन स्विच करें, ताकि Dokploy का Traefik रुकने से पहले हर डोमेन ServerOS से जवाब दे चुका हो।",
     "These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps": "इन ऐप ने अपने डोमेन नहीं लिए, इसलिए Dokploy के Traefik के पास फिर से पोर्ट हैं:\n:apps",
     "couldn’t hand ports 80 and 443 over for the import from": "इस इम्पोर्ट के लिए पोर्ट 80 और 443 नहीं सौंप सके:",
@@ -7475,5 +7474,10 @@
     "the router :name (:rule)": "राउटर :name (:rule)",
     "the :protocol router :name (:rule)": ":protocol राउटर :name (:rule)",
     "the router :name on :entrypoints": ":entrypoints पर राउटर :name",
-    "the router :name (on every entry point)": "राउटर :name (हर एंट्री पॉइंट पर)"
+    "the router :name (on every entry point)": "राउटर :name (हर एंट्री पॉइंट पर)",
+    "Stopped before anything changed: Dokploy’s Traefik kept the ports.": "कुछ बदलने से पहले रुक गया: Dokploy के Traefik के पास पोर्ट बने रहे।",
+    ":name changed while the ports were handed over.": "पोर्ट सौंपे जाते समय :name बदल गया।",
+    "the router :name, sending :domain to another app": "राउटर :name, जो :domain को किसी दूसरे ऐप पर भेजता है",
+    "Before the ports can be handed over": "पोर्ट सौंपे जा सकें, उससे पहले",
+    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "ServerOS का प्रॉक्सी रुक जाता है, और Dokploy का Traefik फिर से चलता है और पहले की तरह मशीन के साथ रीस्टार्ट होता है। स्विच हुए डोमेन Traefik के ज़रिए ServerOS के ऐप पर ही रहते हैं। बेसिक ऑथ वाले ऐप अपनी Dokploy कॉपी पर लौट जाते हैं।"
 }

@@ -7450,7 +7450,6 @@
     "ServerOS’s proxy has ports 80 and 443, and serves every domain.": "Der Proxy von ServerOS hat die Ports 80 und 443 und bedient jede Domain.",
     "ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.": "Der Proxy von ServerOS hat die Ports 80 und 443. Gib sie zuerst an den Traefik von Dokploy zurück.",
     "ServerOS’s proxy has the ports already.": "Der Proxy von ServerOS hat die Ports bereits.",
-    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. The domains stay on ServerOS’s apps, through Traefik.": "Der Proxy von ServerOS stoppt, und der Traefik von Dokploy startet wieder und startet wie zuvor mit der Maschine neu. Die Domains bleiben über Traefik auf den Apps von ServerOS.",
     "Switch the domains first, so each one has answered from ServerOS before Dokploy’s Traefik stops.": "Stelle zuerst die Domains um, damit jede von ServerOS geantwortet hat, bevor der Traefik von Dokploy stoppt.",
     "These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps": "Diese Apps haben ihre Domains nicht angenommen, also hat der Traefik von Dokploy die Ports wieder:\n:apps",
     "couldn’t hand ports 80 and 443 over for the import from": "konnte die Ports 80 und 443 für den Import nicht übergeben von",
@@ -7475,5 +7474,10 @@
     "the router :name (:rule)": "der Router :name (:rule)",
     "the :protocol router :name (:rule)": "der :protocol-Router :name (:rule)",
     "the router :name on :entrypoints": "der Router :name auf :entrypoints",
-    "the router :name (on every entry point)": "der Router :name (auf jedem Entry Point)"
+    "the router :name (on every entry point)": "der Router :name (auf jedem Entry Point)",
+    "Stopped before anything changed: Dokploy’s Traefik kept the ports.": "Gestoppt, bevor sich etwas geändert hat: Der Traefik von Dokploy hat die Ports behalten.",
+    ":name changed while the ports were handed over.": ":name hat sich geändert, während die Ports übergeben wurden.",
+    "the router :name, sending :domain to another app": "der Router :name, der :domain an eine andere App leitet",
+    "Before the ports can be handed over": "Bevor die Ports übergeben werden können",
+    "ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.": "Der Proxy von ServerOS stoppt, und der Traefik von Dokploy startet wieder und startet wie zuvor mit der Maschine neu. Umgestellte Domains bleiben über Traefik auf den Apps von ServerOS. Apps mit Basic Auth gehen zurück zu ihren Kopien in Dokploy."
 }
