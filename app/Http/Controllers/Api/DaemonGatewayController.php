@@ -329,7 +329,7 @@ class DaemonGatewayController extends Controller
                             $changes['inventory'] = $this->withoutService($inventory, $job->service);
                             $changes['services_count'] = ServiceLabels::shownCount($machine, $changes['inventory']['services'] ?? []);
                             try {
-                                AppScaling::removed($machine, $job->service, $inventory);
+                                AppScaling::removed($machine, $job->service, $inventory, $job->user);
                             } catch (Throwable $e) {
                                 report($e);
                             }

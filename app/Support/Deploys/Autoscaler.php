@@ -387,12 +387,22 @@ final class Autoscaler
         $lastAt = null;
         $ups = AppScalingEvent::query()->with('job:id,state,finished_at')->where('machine_id', $machine->id)->where('service', $app)
             ->where('action', 'up')->where('created_at', '>=', now()->subMinutes(30))->latest('id')->limit(self::FAILED_UPS)->get();
+        // Copies started on other machines can fail after the job that
+        // started them succeeded: once their network or the proxy fails.
+        $elsewhere = AppNodes::rows($machine, $app)->where('state', 'failed')->pluck('failed_at')->filter();
+        $until = null;
         foreach ($ups as $event) {
-            if (! in_array($event->job?->state, ['failed', 'timed_out', 'refused', 'cancelled'], true)) {
+            $at = $event->created_at?->getTimestamp() ?? 0;
+            $since = $elsewhere->filter(fn (CarbonImmutable $when) => $when->getTimestamp() >= $at && ($until === null || $when->getTimestamp() < $until))->max();
+            $until = $at;
+            if (in_array($event->job?->state, ['failed', 'timed_out', 'refused', 'cancelled'], true)) {
+                $lastAt ??= ($event->job->finished_at ?? $event->created_at)?->getTimestamp();
+            } elseif ($since !== null) {
+                $lastAt ??= $since->getTimestamp();
+            } else {
                 break;
             }
             $failed++;
-            $lastAt ??= ($event->job->finished_at ?? $event->created_at)?->getTimestamp();
         }
         if ($failed >= self::FAILED_UPS) {
             return ScalingReason::of('Holding steady: the last :count scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.', ['count' => $failed]);

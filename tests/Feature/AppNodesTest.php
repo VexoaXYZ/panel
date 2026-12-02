@@ -320,6 +320,47 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
     expect(app(Autoscaler::class)->decide($web->fresh(), 'shop')['reason']->english())->toBe('Holding steady: the last change is still being made.');
 });
 
+test('copies started elsewhere that fail after their job succeeded count as a failed scale up', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    scaleShop($web, ['mode' => 'auto', 'min' => 1, 'max' => 8, 'cpu_target' => 60, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    liveContainer($web);
+    $web->forceFill(['service_stats' => ['docker:web000000001' => ['cpu' => 30.0, 'memUsed' => 200 * 1024 * 1024]]])->save();
+    $samples = [];
+    for ($ago = 0; $ago <= 600; $ago += 15) {
+        $samples[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp() - $ago, 'cpu' => 30.0];
+    }
+    ServiceSample::query()->insert($samples);
+
+    app(Autoscaler::class)->run();
+    expect(collect(nodeCommands('deploy'))->last()['machine'])->toBe($b->uid);
+    // b starts them, but can't offer them on the network.
+    finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23001, 'copies' => [], 'replicas' => 1]);
+    finishNodeJob($b, 'network', state: 'failed', error: ['message' => 'wg not found']);
+    expect(remoteRow($b)->state)->toBe('failed');
+
+    $this->travel(61)->seconds();
+    $web->forceFill(['last_seen_at' => now()])->save();
+    ServiceSample::query()->insert(['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp(), 'cpu' => 30.0]);
+    expect(app(Autoscaler::class)->decide($web->fresh(), 'shop')['reason']->english())
+        ->toEndWith('Holding steady: the last scale-up failed, so it waits 2 minutes before trying again.');
+});
+
+test('a copy that stopped on the app’s own machine is started again there, counting the copies elsewhere', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    scaleShop($web, ['mode' => 'auto', 'min' => 1, 'max' => 8, 'cpu_target' => 60, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002]);
+    // web ran two copies; it lists one now.
+    $scaled = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $web->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'succeeded', 'log' => [],
+        'result' => ['replicas' => 2], 'finished_at' => now()->subMinutes(10), 'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 2]]]);
+    $scaled->forceFill(['created_at' => now()->subMinutes(10)])->save();
+    liveContainer($web);
+    $web->forceFill(['inventory_scanned_at' => now()])->save();
+
+    expect(app(Autoscaler::class)->decide($web->fresh(), 'shop'))->toMatchArray(['action' => 'up', 'from' => 3, 'to' => 4, 'metrics' => ['restart' => true]]);
+    app(Autoscaler::class)->run();
+    expect(collect(nodeCommands('scale'))->map(fn ($c) => [$c['machine'], $c['job']['replicas']])->all())->toBe([[$web->uid, 2]]);
+});
+
 test('the Scaling tab lists the project’s other machines and what runs on each', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'url' => $url, 'live' => $live] = nodesSetup();
     AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
@@ -554,6 +595,26 @@ test('every way of stopping or removing the app stops its copies elsewhere and c
     expect(AppRemote::query()->count())->toBe(0)
         ->and(stoppedOn($b))->toBeTrue();
 })->with(['stopping it', 'removing it', 'stop_service', 'remove_service', 'removing its environment', 'removing it from the project', 'removing the project', 'deleting its machine']);
+
+test('removing the app however it was removed stops its copies elsewhere, with its scaling and log', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live);
+    AppScaling::record($web, 'shop', 'up', 1, 2, 'earlier');
+
+    // A removal the panel only hears of when it's done.
+    $job = app(DaemonJobQueue::class)->queue($web->fresh(), $workspace->owner, 'service_remove', ['type' => 'service_remove', 'service' => 'docker:web000000001', 'delete_data' => false, 'delete_adopted_volumes' => false], 'docker:web000000001');
+    expect(stoppedOn($b))->toBeFalse();
+    $this->postJson('/api/gateway/machines/'.$web->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => []]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    expect(AppRemote::query()->count())->toBe(0)
+        ->and(stoppedOn($b))->toBeTrue()
+        ->and($web->fresh()->app_settings['shop'] ?? [])->not->toHaveKey('scaling')
+        ->and(AppScalingEvent::query()->count())->toBe(0);
+});
 
 test('stopping the app leaves its copies elsewhere alone when the stop can’t be sent', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();

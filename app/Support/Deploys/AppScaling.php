@@ -421,12 +421,13 @@ final class AppScaling
      * The app was removed (a service_remove of its live release, from its
      * page, MCP, or its environment or project going): its scaling and
      * log go with it, so nothing scales an app that's gone, and a new app
-     * of the same name starts with none. Removing an older release, or a
-     * copy, keeps them.
+     * of the same name starts with none, and its copies on other machines
+     * stop, however it was removed. Removing an older release, or a copy,
+     * keeps them.
      *
      * @param  array<string, mixed>  $before  the machine's inventory with it
      */
-    public static function removed(Machine $machine, string $key, array $before): bool
+    public static function removed(Machine $machine, string $key, array $before, ?User $user = null): bool
     {
         $gone = collect((array) ($before['services'] ?? []))->first(fn ($service) => is_array($service) && ($service['key'] ?? null) === $key);
         $release = is_array($gone) ? AppReleases::parse(is_string($gone['name'] ?? null) ? $gone['name'] : null) : null;
@@ -434,6 +435,10 @@ final class AppScaling
             return false;
         }
         $app = $release['app'];
+        $user ??= $machine->workspace?->owner;
+        if ($user !== null && AppNodes::rows($machine, $app)->isNotEmpty()) {
+            app(AppNodes::class)->forget($machine, $app, $user);
+        }
         AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
         $settings = $machine->app_settings ?? [];
         if (! isset($settings[$app]['scaling'])) {
