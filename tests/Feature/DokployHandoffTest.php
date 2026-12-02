@@ -113,13 +113,13 @@ function dokployRouters(array $also = []): string
 {
     $routers = [
         ['name' => 'acme-http@internal', 'provider' => 'internal', 'rule' => 'PathPrefix(`/.well-known/acme-challenge/`)'],
-        ['name' => 'dokploy-router-app@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`dokploy.example.com`)'],
-        ['name' => 'shop-storefront-1-router-websecure@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/`)'],
-        ['name' => 'shop-admin-1-router@file', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`admin.example.com`)'],
-        ['name' => 'shop-edge-1-web-router@docker', 'provider' => 'docker', 'using' => ['web'], 'rule' => 'Host(`edge.example.com`)'],
+        ['name' => 'dokploy-router-app@file', 'service' => 'dokploy-service-app', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`dokploy.example.com`)'],
+        ['name' => 'shop-storefront-1-router-websecure@file', 'service' => 'shop-storefront-1-service-1', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/`)'],
+        ['name' => 'shop-admin-1-router@file', 'service' => 'shop-admin-1-service-1', 'provider' => 'file', 'using' => ['web', 'websecure'], 'rule' => 'Host(`admin.example.com`)'],
+        ['name' => 'shop-edge-1-web-router@docker', 'service' => 'shop-edge-1-web', 'provider' => 'docker', 'using' => ['web'], 'rule' => 'Host(`edge.example.com`)'],
     ];
     foreach ($also as $host) {
-        $routers[] = ['name' => 'other-router@swarm', 'provider' => 'swarm', 'using' => ['websecure'], 'rule' => "Host(`{$host}`) || HostSNI(`tcp.{$host}`)"];
+        $routers[] = ['name' => 'other-router@swarm', 'service' => 'other-service', 'provider' => 'swarm', 'using' => ['websecure'], 'rule' => "Host(`{$host}`) || HostSNI(`tcp.{$host}`)"];
     }
 
     return json_encode($routers);
@@ -522,7 +522,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     // A matcher's text inside a header's value isn't one.
     $http[] = ['name' => 'header@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Header(`X-Filter`, "Host(`shop.example.com`)")'];
     // Hosts in either kind of quotes are read.
-    $http[] = ['name' => 'shop-admin-1-quoted@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => 'Host("admin.example.com")'];
+    $http[] = ['name' => 'shop-admin-1-quoted@file', 'service' => 'shop-admin-1-service-2', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => 'Host("admin.example.com")'];
     // Part of a moved domain may be another app's: ServerOS takes the whole domain.
     $http[] = ['name' => 'api@docker', 'provider' => 'docker', 'entryPoints' => ['websecure'], 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/api`)'];
     $http[] = ['name' => 'get@file', 'provider' => 'file', 'entryPoints' => ['web'], 'rule' => 'Host(`shop.example.com`) && Method(`GET`)'];
@@ -530,7 +530,7 @@ test('routers whose hosts can’t be read, and TCP routers, stop the handoff', f
     $http[] = ['name' => 'every@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)'];
     $http[] = ['name' => 'admin@file', 'provider' => 'file', 'entryPoints' => ['web', 'admin'], 'using' => ['web', 'admin'], 'rule' => 'Host(`shop.example.com`)'];
     // All of it, as some Dokploy versions write it, is fine.
-    $http[] = ['name' => 'shop-storefront-1-root@file', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => '(Host(`shop.example.com`)) && PathPrefix(`/`)'];
+    $http[] = ['name' => 'shop-storefront-1-root@file', 'service' => 'shop-storefront-1-service-2', 'provider' => 'file', 'entryPoints' => ['web'], 'using' => ['web'], 'rule' => '(Host(`shop.example.com`)) && PathPrefix(`/`)'];
     $tcp = [
         ['name' => 'db@file', 'provider' => 'file', 'entryPoints' => ['websecure'], 'rule' => 'HostSNI(`db.example.com`)'],
         // On a port of its own, it still stops with Traefik.
@@ -660,12 +660,15 @@ test('another import’s switch routes, and a moved domain sent to another app, 
     $http[] = ['name' => 'serveros-import-999-1-web@file', 'provider' => 'file', 'using' => ['web'], 'rule' => 'Host(`blog.example.com`)', 'service' => 'serveros-import-999-1'];
     // A router of another app, ahead of the moved one's, for a moved domain.
     $http[] = ['name' => 'old-shop-9-router@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'old-shop-9-service', 'priority' => 999];
+    // One that doesn't say where it sends it.
+    $http[] = ['name' => 'shop-storefront-1-router-3@file', 'provider' => 'file', 'using' => ['web'], 'rule' => 'Host(`shop.example.com`)'];
     // Named after the moved app, but sending it to the other one.
     $http[] = ['name' => 'shop-storefront-1-router-2@file', 'provider' => 'file', 'using' => ['websecure'], 'rule' => 'Host(`shop.example.com`)', 'service' => 'old-shop-9-service', 'priority' => 999];
 
     expect($handoff->unknownDomains($import, traefikAnswer(json_encode($http))))->toBe([
         'blog.example.com',
         'the router old-shop-9-router@file, sending shop.example.com to another app',
+        'the router shop-storefront-1-router-3@file, sending shop.example.com to another app',
         'the router shop-storefront-1-router-2@file, sending shop.example.com to another app',
     ]);
 });
