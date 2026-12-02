@@ -7312,5 +7312,8 @@
     ":from to :to of :total": "第 :from 至 :to 条，共 :total 条",
     "Page :page of :pages": "第 :page 页，共 :pages 页",
     "Previous page": "上一页",
-    "Next page": "下一页"
+    "Next page": "下一页",
+    "Passwords, keys, tokens and cookies are removed. Look it over before you share it.": "密码、密钥、令牌和 Cookie 已被移除。分享前请先检查一遍。",
+    "Support bundle": "支持包",
+    "Versions, health checks and recent logs, to share when you ask for help.": "版本、健康检查和最近的日志，便于你在寻求帮助时分享。"
 }
