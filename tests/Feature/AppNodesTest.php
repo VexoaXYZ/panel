@@ -232,6 +232,7 @@ test('a new version on the app’s machine is followed on the others without a g
 
 test('a machine that fails a step, or stops reporting, is taken out of the proxy and the log says why', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'project' => $project, 'live' => $live] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id, $c->id]]);
     $prefix = $project->prefix();
     AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id, 'commit' => NODES_COMMIT, 'release_id' => $live->id,
         'replicas' => 1, 'target' => 1, 'ports' => [23001], 'state' => 'serving']);
@@ -330,6 +331,7 @@ test('the Scaling tab lists the project’s other machines and what runs on each
 
 test('a step that can’t go on stops waiting: a failed network job, or a job that never answers', function () {
     ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id, $c->id]]);
     $nodes = app(AppNodes::class);
 
     $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
@@ -753,6 +755,71 @@ test('copies waiting for their replacements are kept when those don’t start', 
     expect(remoteRow($b)->only(['state', 'target', 'replicas']))->toBe(['state' => 'serving', 'target' => 2, 'replicas' => 2])
         ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Copies on worker-b were kept: the copies meant to replace them didn’t start.')
         ->and(nodeCommands('upstreams'))->toBe([]);
+});
+
+test('copies kept after their replacements didn’t start follow a deploy made while they waited', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live, 'url' => $url] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002]);
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3, 'nodes' => [$c->id]])->assertOk();
+    // A new version while b waits: b isn't serving, so it isn't moved over yet.
+    deployNext($web);
+    expect(collect(nodeCommands('deploy'))->where('machine', $b->uid))->toBeEmpty();
+
+    finishNodeJob($c, 'deploy', state: 'failed', error: ['message' => 'build failed']);
+    expect(remoteRow($b)->state)->toBe('rolling')
+        ->and(collect(nodeCommands('deploy'))->where('machine', $b->uid)->last()['job'])->toMatchArray(['commit' => NODES_NEXT, 'keep_previous' => true, 'replicas' => 2]);
+});
+
+test('copies that failed or were lost are no longer started where the proxy may still list them', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    $nodes = app(AppNodes::class);
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    $web->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    $nodes->checkNodes();
+    expect(remoteRow($b)->only(['state', 'proxy_owed']))->toBe(['state' => 'lost', 'proxy_owed' => true]);
+
+    // b is back before web's proxy could be told it's gone.
+    $b->forceFill(['last_seen_at' => now()])->save();
+    expect(fn () => $nodes->setTarget($web, 'shop', $b->fresh(), 1, $workspace->owner))
+        ->toThrow(RuntimeException::class, 'shop’s copies on worker-b are still being taken out of its proxy. Try again in a moment.');
+    $web->forceFill(['last_seen_at' => now()])->save();
+    $nodes->checkNodes();
+    expect(remoteRow($b)->job_id)->not->toBeNull()
+        ->and(fn () => $nodes->setTarget($web->fresh(), 'shop', $b->fresh(), 1, $workspace->owner))->toThrow(RuntimeException::class, 'still being taken out of its proxy');
+
+    // Once it's out: new copies start.
+    finishNodeJob($web, 'upstreams');
+    expect($nodes->setTarget($web->fresh(), 'shop', $b->fresh(), 1, $workspace->owner)?->kind)->toBe('deploy')
+        ->and(remoteRow($b)->state)->toBe('starting');
+});
+
+test('copies that failed or were lost on a machine no longer picked are forgotten once the proxy is told', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$c->id]]);
+    servingRow($web, $b, $live)->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => []])->save();
+    servingRow($web, $c, $live, [24001])->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => []])->save();
+    $nodes = app(AppNodes::class);
+
+    // b isn't picked any more: it goes. c is, so it's tried again by the next change.
+    $nodes->checkNodes();
+    expect(remoteRow($b))->toBeNull()
+        ->and(remoteRow($c)->state)->toBe('failed')
+        ->and(ProjectNetwork::copyMachines(AppNodes::project($web, 'shop'))->all())->toBe([$c->id]);
+
+    // A lost one that isn't picked waits for its machine to report again, then is stopped and forgotten.
+    $lost = servingRow($web, $b, $live);
+    $lost->forceFill(['state' => 'lost', 'replicas' => 1, 'ports' => []])->save();
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    $nodes->checkNodes();
+    expect(remoteRow($b)->state)->toBe('lost')
+        ->and(stoppedOn($b))->toBeFalse();
+    $b->forceFill(['last_seen_at' => now()])->save();
+    $nodes->checkNodes();
+    expect(remoteRow($b))->toBeNull()
+        ->and(stoppedOn($b))->toBeTrue();
 });
 
 test('two apps of the same name from different machines never share a machine for copies', function () {

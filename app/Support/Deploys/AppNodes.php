@@ -172,6 +172,11 @@ final class AppNodes
         if ($row->exists && $row->busy()) {
             throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
         }
+        // Copies that failed or were lost may still be in the proxy's list:
+        // new ones there would be sent requests before they answer.
+        if ($row->exists && in_array($row->state, ['failed', 'lost'], true) && ($row->proxy_owed || $row->job_id !== null)) {
+            throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still being taken out of its proxy. Try again in a moment.', ['app' => $app, 'machine' => $node->name])->translated());
+        }
         if ($target === $have) {
             return null;
         }
@@ -543,6 +548,7 @@ final class AppNodes
         }
 
         $changed += $this->retryOwed();
+        $changed += $this->settle();
 
         foreach (AppRemote::query()->where('state', 'replacing')->with('machine.workspace')->get()->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
             $user = $row->machine->workspace?->owner;
@@ -597,6 +603,43 @@ final class AppNodes
     }
 
     /**
+     * Forgets copies that failed or were lost on machines the app no longer
+     * picks, once its proxy has stopped sending to them: otherwise they'd
+     * keep the machine on the project's network, and in the way of copies
+     * of another app of that name, for good. Failed copies were stopped
+     * already; lost ones run until their machine reports again, so they're
+     * forgotten then, and stopped.
+     */
+    private function settle(): int
+    {
+        $forgotten = 0;
+        $rows = AppRemote::query()->whereIn('state', ['failed', 'lost'])->where('proxy_owed', false)->whereNull('job_id')
+            ->with(['machine.workspace.owner', 'node'])->get();
+        foreach ($rows as $row) {
+            $entry = $row->machine;
+            $node = $row->node;
+            $user = $entry->workspace?->owner;
+            if (in_array($node->id, AppScaling::setting($entry, $row->service)['nodes'], true)) {
+                continue;
+            }
+            if ($row->state === 'lost') {
+                if ($user === null || ! $node->isReporting()) {
+                    continue;
+                }
+                $this->stopThere($row, $user);
+            }
+            $project = self::project($entry, $row->service);
+            $row->delete();
+            $forgotten++;
+            if ($user !== null && $node->workspace_id === $entry->workspace_id) {
+                $this->offer($project, $node, $user);
+            }
+        }
+
+        return $forgotten;
+    }
+
+    /**
      * Copies on a machine wait to be taken away until the copies replacing
      * them serve: moving copies to other machines never leaves fewer
      * serving in between.
@@ -634,14 +677,19 @@ final class AppNodes
                 $row->forceFill(['target' => $row->replicas])->save();
                 $total = AppScaling::total($entry, $app);
                 AppScaling::record($entry, $app, 'refused', $total, $total, ScalingReason::of('Copies on :machine were kept: the copies meant to replace them didn’t start.', ['machine' => $row->node->name]));
+                // A deploy made while they waited reaches them now.
+                $this->follow($row, $user);
 
                 continue;
             }
             try {
-                $this->setTarget($entry, $app, $row->node, (int) $row->target, $user);
+                if ($this->setTarget($entry, $app, $row->node, (int) $row->target, $user) === null) {
+                    $this->follow($row, $user);
+                }
             } catch (RuntimeException $e) {
                 $total = AppScaling::total($entry, $app);
                 AppScaling::record($entry, $app, 'refused', $total, $total, ScalingReason::of('Copies on :machine were kept: :error', ['machine' => $row->node->name, 'error' => $e->getMessage()]));
+                $this->follow($row, $user);
             }
         }
     }
