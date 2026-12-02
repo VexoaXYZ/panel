@@ -294,6 +294,7 @@ function discard(): void {
                     )
                 "
                 :label="$t('Read again')"
+                class="max-sm:hidden"
                 data-test="import-read-again"
                 @click="readingAgain = true"
             />
@@ -315,6 +316,26 @@ function discard(): void {
                 }}
                 <template v-if="summary.version">
                     · {{ $t('Dokploy :version', { version: summary.version }) }}
+                </template>
+                <!-- On a phone the header has room for Discard only. -->
+                <template
+                    v-if="
+                        summary.status !== 'reading' &&
+                        !(
+                            summary.status === 'failed' &&
+                            summary.errorField === 'url'
+                        )
+                    "
+                >
+                    <span class="sm:hidden"> · </span>
+                    <button
+                        type="button"
+                        class="font-medium text-fg-primary underline underline-offset-2 sm:hidden"
+                        data-test="import-read-again-phone"
+                        @click="readingAgain = true"
+                    >
+                        {{ $t('Read again') }}
+                    </button>
                 </template>
             </p>
             <p
@@ -469,16 +490,16 @@ function discard(): void {
                     <DashTh icon="layers-fill" :width="220" first>{{
                         $t('Service')
                     }}</DashTh>
-                    <DashTh icon="projects-fill" :width="180">{{
+                    <DashTh icon="projects-fill" :width="150">{{
                         $t('Project')
                     }}</DashTh>
-                    <DashTh icon="branch-fill" :width="220">{{
+                    <DashTh icon="branch-fill" :width="190">{{
                         $t('From')
                     }}</DashTh>
                     <DashTh icon="package-fill" :width="160">{{
                         $t('Becomes')
                     }}</DashTh>
-                    <DashTh icon="globe-fill" :width="180">{{
+                    <DashTh icon="globe-fill" :width="170">{{
                         $t('Domains')
                     }}</DashTh>
                     <DashTh icon="list-checks" fill class="border-r-0!">{{
@@ -519,7 +540,7 @@ function discard(): void {
                         <DashTd>
                             <span
                                 v-if="row.from"
-                                class="block max-w-[220px] truncate text-[12.5px]/5 text-fg-secondary"
+                                class="block max-w-[170px] truncate text-[12.5px]/5 text-fg-secondary"
                                 :title="row.from"
                                 >{{ row.from }}</span
                             >
