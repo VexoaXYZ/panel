@@ -144,6 +144,10 @@ class ImportController extends Controller
         if ($import->status === Import::READING || Imports::reading($workspace)) {
             throw ValidationException::withMessages(['import' => __('An import is still being read. Wait for it to finish, then start another.')]);
         }
+        // What it read says which apps the routes in Traefik are for: not swapped while they're being written or taken out.
+        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
+            throw ValidationException::withMessages(['import' => __('The domains are switching. Wait for it to finish, then read it again.')]);
+        }
 
         if ($import->source === 'api') {
             $url = DokployApi::normalise($import->label) ?? throw ValidationException::withMessages(['import' => __('ServerOS can’t read that address again. Import it again from the Projects page.')]);

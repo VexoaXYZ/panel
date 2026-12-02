@@ -5942,6 +5942,7 @@
     "The disk is big, so the scan stopped after 45 seconds. Some folders may be missing.": "El disco es grande, así que el análisis se detuvo a los 45 segundos. Puede que falten algunas carpetas.",
     "The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.": "Los dominios ya están en ServerOS, así que sus bases de datos reciben las escrituras. Devuelve los dominios antes de copiar otra vez.",
     "The domains are switching. Wait for it to finish, then copy.": "Los dominios se están cambiando. Espera a que termine y luego copia.",
+    "The domains are switching. Wait for it to finish, then read it again.": "Los dominios se están cambiando. Espera a que termine y luego vuelve a leerla.",
     "The domains didn’t switch": "Los dominios no se cambiaron",
     "The existing encrypted environment file is not in readable format. Use --force to overwrite it.": "El archivo de entorno cifrado existente no tiene un formato legible. Use --force para sobrescribirlo.",
     "The existing encryption key is required to update the encrypted environment file.": "Se requiere la clave de cifrado existente para actualizar el archivo de entorno cifrado.",

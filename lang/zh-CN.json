@@ -5942,6 +5942,7 @@
     "The disk is big, so the scan stopped after 45 seconds. Some folders may be missing.": "磁盘较大，扫描在 45 秒后停止。部分文件夹可能缺失。",
     "The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.": "域名现在指向 ServerOS，因此由其数据库接收写入。请先将域名切换回去，再重新复制。",
     "The domains are switching. Wait for it to finish, then copy.": "域名正在切换。请等待其完成，再进行复制。",
+    "The domains are switching. Wait for it to finish, then read it again.": "域名正在切换。请等待其完成，然后重新读取。",
     "The domains didn’t switch": "域名未能切换",
     "The existing encrypted environment file is not in readable format. Use --force to overwrite it.": "现有的加密环境文件格式无法读取。请使用 --force 覆盖它。",
     "The existing encryption key is required to update the encrypted environment file.": "更新加密环境文件需要现有的加密密钥。",

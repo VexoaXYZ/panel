@@ -5942,6 +5942,7 @@
     "The disk is big, so the scan stopped after 45 seconds. Some folders may be missing.": "डिस्क बड़ी है, इसलिए scan 45 सेकंड बाद रुक गया। कुछ folders छूट सकते हैं।",
     "The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.": "डोमेन अब ServerOS पर हैं, इसलिए उसके डेटाबेस writes ले रहे हैं। फिर से कॉपी करने से पहले डोमेन वापस करें।",
     "The domains are switching. Wait for it to finish, then copy.": "डोमेन स्विच हो रहे हैं। इसके पूरा होने तक रुकें, फिर कॉपी करें।",
+    "The domains are switching. Wait for it to finish, then read it again.": "डोमेन बदले जा रहे हैं। इसके पूरा होने तक रुकें, फिर इसे फिर से पढ़ें।",
     "The domains didn’t switch": "डोमेन नहीं बदले",
     "The existing encrypted environment file is not in readable format. Use --force to overwrite it.": "मौजूदा एन्क्रिप्टेड एनवायरनमेंट फ़ाइल पढ़ने लायक फ़ॉर्मैट में नहीं है। इसे ओवरराइट करने के लिए --force इस्तेमाल करें।",
     "The existing encryption key is required to update the encrypted environment file.": "एन्क्रिप्टेड एनवायरनमेंट फ़ाइल अपडेट करने के लिए मौजूदा एन्क्रिप्शन की ज़रूरी है।",
