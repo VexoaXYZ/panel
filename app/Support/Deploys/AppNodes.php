@@ -83,10 +83,38 @@ final class AppNodes
             ->values();
     }
 
+    /** @var array<string, Collection<int, AppRemote>>|null rows read while remembering() */
+    private static ?array $remembered = null;
+
     /** @return Collection<int, AppRemote> */
     public static function rows(Machine $entry, string $app): Collection
     {
-        return AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->with('node')->orderBy('id')->get();
+        $read = fn () => AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->with('node')->orderBy('id')->get();
+        if (self::$remembered === null) {
+            return $read();
+        }
+
+        return self::$remembered[$entry->id.'|'.$app] ??= $read();
+    }
+
+    /**
+     * Runs `$read` with each app's rows read once, for work that only reads
+     * them (the autoscaler deciding).
+     *
+     * @template T
+     *
+     * @param  callable(): T  $read
+     * @return T
+     */
+    public static function remembering(callable $read): mixed
+    {
+        $outer = self::$remembered;
+        self::$remembered ??= [];
+        try {
+            return $read();
+        } finally {
+            self::$remembered = $outer;
+        }
     }
 
     /** Copies running on other machines. */
@@ -501,7 +529,9 @@ final class AppNodes
     public function checkNodes(): int
     {
         $changed = 0;
-        foreach (AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace', 'node'])->get() as $row) {
+        $rows = AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace.owner', 'node'])->get();
+        $jobs = self::jobs($rows);
+        foreach ($rows as $row) {
             $node = $row->node;
             $user = $row->machine->workspace?->owner;
             $quiet = $node->last_seen_at === null || $node->last_seen_at->lt(now()->subSeconds(self::LOST_AFTER));
@@ -513,7 +543,8 @@ final class AppNodes
                 } else {
                     // The proxy may send to them until it says otherwise.
                     $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'failed_at' => now(), 'error' => $why->english()])->save();
-                    AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service), $why);
+                    $total = AppScaling::total($row->machine, $row->service);
+                    AppScaling::record($row->machine, $row->service, 'hold', $total, $total, $why);
                     if ($user !== null) {
                         try {
                             $this->pushUpstreams($row->machine, $row->service, $user, [$row->id]);
@@ -531,7 +562,7 @@ final class AppNodes
             }
             // A step whose job is over without a word, or went quiet.
             if ($row->busy() && $user !== null) {
-                $job = $row->job_id === null ? null : DaemonJob::query()->find($row->job_id);
+                $job = $row->job_id === null ? null : $jobs->get($row->job_id);
                 $stuck = $job === null
                     ? $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(10))
                     : (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2))) || $job->isStale();
@@ -550,7 +581,7 @@ final class AppNodes
         $changed += $this->retryOwed();
         $changed += $this->settle();
 
-        foreach (AppRemote::query()->where('state', 'replacing')->with('machine.workspace')->get()->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
+        foreach (AppRemote::query()->where('state', 'replacing')->with('machine.workspace.owner')->get()->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
             $user = $row->machine->workspace?->owner;
             if ($user !== null) {
                 $this->resume($row->machine, $row->service, $user);
@@ -561,14 +592,29 @@ final class AppNodes
     }
 
     /**
+     * The jobs rows wait on, read at once.
+     *
+     * @param  Collection<int, AppRemote>  $rows
+     * @return Collection<string, DaemonJob>
+     */
+    private static function jobs(Collection $rows): Collection
+    {
+        $ids = $rows->pluck('job_id')->filter()->unique()->values()->all();
+
+        return $ids === [] ? collect() : DaemonJob::query()->whereKey($ids)->get()->keyBy('id');
+    }
+
+    /**
      * Sends the entry's proxy its list again where the last one failed,
      * couldn't be sent, or never answered, once the entry can be asked.
      */
     private function retryOwed(): int
     {
         // A list that went quiet is owed again.
-        foreach (AppRemote::query()->whereIn('state', ['failed', 'lost'])->whereNotNull('job_id')->get() as $row) {
-            $job = DaemonJob::query()->find($row->job_id);
+        $listed = AppRemote::query()->whereIn('state', ['failed', 'lost'])->whereNotNull('job_id')->get();
+        $jobs = self::jobs($listed);
+        foreach ($listed as $row) {
+            $job = $jobs->get((string) $row->job_id);
             if ($job === null || $job->isStale() || (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2)))) {
                 $row->forceFill(['job_id' => null, 'proxy_owed' => true])->save();
             }
@@ -985,23 +1031,35 @@ final class AppNodes
      */
     public static function clash(Machine $node, string $app, ?Machine $entry = null): ?string
     {
-        // Its latest release there decides: copies' deploys go as TRIGGER.
-        $last = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
-            ->where('state', 'succeeded')->latest()->value('trigger');
-        $own = DaemonJob::query()->where('machine_id', $node->id)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
-            ->where('state', 'succeeded')->exists() && $last !== self::TRIGGER;
-        if ($own || ProjectNode::query()->where('machine_id', $node->id)->where('name', $app)->exists()) {
-            return 'own';
-        }
-        $other = AppRemote::query()->where('node_machine_id', $node->id)->where('service', $app)
-            ->when($entry !== null, fn ($query) => $query->where('machine_id', '!=', $entry?->id))->exists();
-
-        return $entry !== null && $other ? 'other' : null;
+        return self::clashing(collect([$node]), $app, $entry)[$node->id] ?? null;
     }
 
-    public static function clashes(Machine $node, string $app, ?Machine $entry = null): bool
+    /**
+     * clash() for several machines at once, by machine id.
+     *
+     * @param  Collection<int, Machine>  $nodes
+     * @return array<int, string|null>
+     */
+    public static function clashing(Collection $nodes, string $app, ?Machine $entry = null): array
     {
-        return self::clash($node, $app, $entry) !== null;
+        $ids = $nodes->pluck('id')->unique()->values()->all();
+        if ($ids === []) {
+            return [];
+        }
+        // Its latest release there decides: copies' deploys go as TRIGGER.
+        $last = DaemonJob::query()->whereIn('machine_id', $ids)->where('service', $app)->whereIn('kind', ['deploy', 'release'])
+            ->where('state', 'succeeded')->orderByDesc('created_at')->get(['machine_id', 'trigger', 'created_at'])
+            ->unique('machine_id')->mapWithKeys(fn (DaemonJob $job) => [$job->machine_id => $job->trigger]);
+        $named = ProjectNode::query()->whereIn('machine_id', $ids)->where('name', $app)->pluck('machine_id')->all();
+        $others = $entry === null ? [] : AppRemote::query()->whereIn('node_machine_id', $ids)->where('service', $app)
+            ->where('machine_id', '!=', $entry->id)->pluck('node_machine_id')->all();
+        $clashes = [];
+        foreach ($ids as $id) {
+            $own = ($last->has($id) && $last->get($id) !== self::TRIGGER) || in_array($id, $named, true);
+            $clashes[$id] = $own ? 'own' : (in_array($id, $others, true) ? 'other' : null);
+        }
+
+        return $clashes;
     }
 
     /**

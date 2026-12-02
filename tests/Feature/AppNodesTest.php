@@ -19,6 +19,7 @@ use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
@@ -300,8 +301,13 @@ test('the autoscaler counts every machine’s copies, their CPU together, and sp
     ])->forceFill(['created_at' => now()->subHour()])->save();
     $seed($b, 'docker:b00000000001', 'serveros-shop-aaaaaaaaaaaa', 30.0);
 
+    DB::enableQueryLog();
     $decision = app(Autoscaler::class)->decide($web->fresh(), 'shop');
-    expect($decision['reason']->english())->toStartWith('CPU averaged');
+    // The copies elsewhere are read once, not for every question about them.
+    $remotes = collect(DB::getQueryLog())->filter(fn (array $q) => str_contains($q['query'], 'from "app_remotes" where "machine_id" = ?'))->count();
+    DB::disableQueryLog();
+    expect($remotes)->toBe(1)
+        ->and($decision['reason']->english())->toStartWith('CPU averaged');
     expect($decision)->toMatchArray(['action' => 'up', 'from' => 2, 'to' => 4])
         ->and($decision['metrics']['cpu'])->toEqual(120);
 
@@ -932,12 +938,21 @@ test('the Scaling tab says why a machine can’t be picked, and lists one picked
 });
 
 test('a copy missing from some of the CPU readings counts at its last one, not as missing', function () {
-    ['web' => $web, 'b' => $b] = nodesSetup();
+    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    $name = 'serveros-shop-'.substr(NODES_COMMIT, 0, 12);
+    $b->forceFill(['inventory' => ['services' => collect(['docker:b1' => $name, 'docker:b2' => "{$name}-c2", 'docker:b3' => "{$name}-c3"])
+        ->map(fn (string $container, string $key) => ['key' => $key, 'name' => $container, 'kind' => 'app', 'status' => 'running', 'details' => []])->values()->all()]])->save();
+    servingRow($web, $b, $live, [23001, 23002, 23003]);
+    // c's copies failed: they're not counted.
+    $c->forceFill(['inventory' => ['services' => [['key' => 'docker:c1', 'name' => $name, 'kind' => 'app', 'status' => 'running', 'details' => []]]]])->save();
+    servingRow($web, $c, $live, [24001])->forceFill(['state' => 'failed'])->save();
     $now = now()->getTimestamp() - now()->getTimestamp() % 60;
     $rows = [];
     for ($ago = 0; $ago < 120; $ago += 15) {
-        // web's copy at its whole CPU every 15 seconds; b's three idle copies every 30.
-        $rows[] = ['machine_id' => $web->id, 'service' => 'docker:web1', 'ts' => $now - $ago, 'cpu' => 25.0];
+        // web's copy at its whole CPU every 15 seconds; b's three idle copies every 30; c's busy one.
+        $rows[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => $now - $ago, 'cpu' => 25.0];
+        $rows[] = ['machine_id' => $c->id, 'service' => 'docker:c1', 'ts' => $now - $ago, 'cpu' => 25.0];
         if ($ago % 30 === 0) {
             foreach (['docker:b1', 'docker:b2', 'docker:b3'] as $key) {
                 $rows[] = ['machine_id' => $b->id, 'service' => $key, 'ts' => $now - $ago, 'cpu' => 0.0];
@@ -946,7 +961,12 @@ test('a copy missing from some of the CPU readings counts at its last one, not a
     }
     ServiceSample::query()->insert($rows);
 
-    expect(Autoscaler::utilization($web, 'shop', [[$web, ['docker:web1']], [$b, ['docker:b1', 'docker:b2', 'docker:b3']]], $now - 200))->toEqual(25.0);
+    $groups = Autoscaler::groups($web->fresh(), 'shop');
+    expect(collect($groups)->map(fn (array $group) => [$group[0]->name, $group[1]])->all())->toBe([
+        ['web-1', ['docker:web000000001']],
+        ['worker-b', ['docker:b1', 'docker:b2', 'docker:b3']],
+    ])
+        ->and(Autoscaler::utilization($web, 'shop', $groups, $now - 200))->toEqual(25.0);
 });
 
 test('a project’s network takes only machines its own apps run copies on', function () {

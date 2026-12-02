@@ -169,7 +169,13 @@ final class Autoscaler
      */
     public function decide(Machine $machine, string $app, ?int $now = null): ?array
     {
-        $now ??= now()->getTimestamp();
+        // Deciding changes nothing: the copies elsewhere are read once.
+        return AppNodes::remembering(fn () => $this->decideNow($machine, $app, $now ?? now()->getTimestamp()));
+    }
+
+    /** @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}|null */
+    private function decideNow(Machine $machine, string $app, int $now): ?array
+    {
         $setting = AppScaling::setting($machine, $app);
         if ($setting['mode'] === 'manual') {
             return $this->repair($machine, $app);

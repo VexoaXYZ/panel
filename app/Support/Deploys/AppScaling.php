@@ -320,9 +320,10 @@ final class AppScaling
         foreach (AppNodes::rows($machine, $app) as $row) {
             $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
         }
+        $clashes = AppNodes::clashing($usable->only($setting['nodes'])->values(), $app, $machine);
         foreach ($setting['nodes'] as $id) {
             $node = $usable->get($id);
-            if ($node === null || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node) || AppNodes::clashes($node, $app, $machine)) {
+            if ($node === null || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node) || ($clashes[$id] ?? null) !== null) {
                 continue;
             }
             $nodes[$id] ??= 0;
