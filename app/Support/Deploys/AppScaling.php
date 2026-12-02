@@ -2,12 +2,16 @@
 
 namespace App\Support\Deploys;
 
+use App\Enums\Limit;
 use App\Models\AppScalingEvent;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\ServiceSample;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -51,19 +55,41 @@ final class AppScaling
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
+    /**
+     * The most copies an app on this machine may run as: the workspace's
+     * limit (Limit::AppCopies), and never over MAX.
+     */
+    public static function most(Machine $machine): int
+    {
+        $limit = $machine->workspace?->limitOf(Limit::AppCopies);
+
+        return max(1, min(self::MAX, $limit ?? self::MAX));
+    }
+
+    /**
+     * Held while a person saves an app's scaling and while the autoscaler
+     * decides for it, so neither acts on what the other is changing.
+     */
+    public static function lock(Machine $machine, string $app): Lock
+    {
+        return Cache::lock('app-scaling:'.$machine->id.':'.$app, 60);
+    }
+
     /** @return array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null} */
     public static function setting(Machine $machine, string $app): array
     {
         $s = $machine->app_settings[$app]['scaling'] ?? [];
         $s = is_array($s) ? $s : [];
         $int = fn (string $key, int $default) => is_numeric($s[$key] ?? null) ? (int) $s[$key] : $default;
-        $min = max(1, min(self::MAX, $int('min', 1)));
+        // A limit lowered after the app was scaled brings it down to it.
+        $most = $s === [] ? self::MAX : self::most($machine);
+        $min = max(1, min($most, $int('min', 1)));
 
         return [
             'mode' => in_array($s['mode'] ?? null, self::MODES, true) ? $s['mode'] : 'off',
-            'replicas' => max(1, min(self::MAX, $int('replicas', 1))),
+            'replicas' => max(1, min($most, $int('replicas', 1))),
             'min' => $min,
-            'max' => max($min, min(self::MAX, $int('max', 4))),
+            'max' => max($min, min($most, $int('max', 4))),
             'cpuTarget' => max(self::MIN_TARGET, min(self::MAX_TARGET, $int('cpu_target', self::DEFAULT_TARGET))),
             'userId' => is_int($s['user_id'] ?? null) ? $s['user_id'] : null,
         ];
@@ -77,26 +103,26 @@ final class AppScaling
     public static function unsafe(Machine $machine, string $app, ?array $spec): ?string
     {
         if ($spec === null || ! AppDeploys::isApp($spec)) {
-            return 'Only apps ServerOS builds or runs from an image can run as several copies.';
+            return __('Only apps ServerOS builds or runs from an image can run as several copies.');
         }
         if (filled($spec['compose_file'] ?? null)) {
-            return 'This app runs from a Compose file. Set replicas there instead.';
+            return __('This app runs from a Compose file. Set replicas there instead.');
         }
         if (self::isDatabase($machine, $app, $spec)) {
-            return 'This app is a database. Copies of it would each keep their own data, so it runs as one.';
+            return __('This app is a database. Copies of it would each keep their own data, so it runs as one.');
         }
         if (! empty($spec['volumes'])) {
-            return 'This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.';
+            return __('This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.');
         }
         if (AppSchedules::of($machine, $app) !== []) {
-            return 'This app runs scheduled commands, which have to run once. Move them to an app of their own first.';
+            return __('This app runs scheduled commands, which have to run once. Move them to an app of their own first.');
         }
         if (! is_array($spec['health'] ?? null) || blank($spec['health']['path'] ?? null)) {
-            return 'This app has no health check, so a new copy can’t be told to be up before it gets requests. Add one in its deploy settings.';
+            return __('This app has no health check, so a new copy can’t be told to be up before it gets requests. Add one in its deploy settings.');
         }
         $domains = array_filter((array) ($spec['domains'] ?? []), 'is_string');
         if ($domains === [] || $machine->proxy === 'none') {
-            return 'Copies share requests through ServerOS’s reverse proxy, so the app needs a domain it serves.';
+            return __('Copies share requests through ServerOS’s reverse proxy, so the app needs a domain it serves.');
         }
 
         return null;
@@ -110,7 +136,7 @@ final class AppScaling
     public static function unavailable(Machine $machine, string $app, ?array $spec): ?string
     {
         if (! DaemonJobQueue::canScale($machine)) {
-            return $machine->name.'’s daemon is too old to run an app as several copies. It updates itself, or run “sudo serverosd update” on the server.';
+            return __(':machine’s daemon is too old to run an app as several copies. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]);
         }
 
         return self::unsafe($machine, $app, $spec);
@@ -316,22 +342,47 @@ final class AppScaling
      */
     public function change(Machine $machine, string $app, array $input, User $user): array
     {
+        $lock = self::lock($machine, $app);
+        try {
+            // The autoscaler holds it for a moment each minute.
+            $lock->block(5);
+        } catch (LockTimeoutException) {
+            throw ValidationException::withMessages(['scaling' => __(':app is already being scaled. Try again once that’s finished.', ['app' => $app])]);
+        }
+        try {
+            return $this->save($machine->fresh() ?? $machine, $app, $input, $user);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null}, job: DaemonJob|null}
+     *
+     * @throws ValidationException
+     */
+    private function save(Machine $machine, string $app, array $input, User $user): array
+    {
         $fail = fn (string $message, string $field = 'scaling') => throw ValidationException::withMessages([$field => $message]);
+        $most = self::most($machine);
         $data = Validator::make($input, [
             'mode' => ['required', 'in:'.implode(',', self::MODES)],
-            'replicas' => ['required_if:mode,manual', 'nullable', 'integer', 'between:1,'.self::MAX],
-            'min' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.self::MAX],
-            'max' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.self::MAX, 'gte:min'],
+            'replicas' => ['required_if:mode,manual', 'nullable', 'integer', 'between:1,'.$most],
+            'min' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most],
+            'max' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most, 'gte:min'],
             'cpu_target' => ['required_if:mode,auto', 'nullable', 'integer', 'between:'.self::MIN_TARGET.','.self::MAX_TARGET],
         ], [
-            'max.gte' => 'The most copies can’t be fewer than the least.',
-            'replicas.between' => 'Run between 1 and '.self::MAX.' copies.',
-            'cpu_target.between' => 'Aim for between '.self::MIN_TARGET.'% and '.self::MAX_TARGET.'% CPU.',
+            'max.gte' => __('The most copies can’t be fewer than the least.'),
+            'replicas.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'min.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'max.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'cpu_target.between' => __('Aim for between :min% and :max% CPU.', ['min' => self::MIN_TARGET, 'max' => self::MAX_TARGET]),
         ])->validate();
 
         $spec = AppDeploys::spec($machine, $app);
         if ($spec === null) {
-            $fail("{$app} has no deploy to scale yet.");
+            $fail(__(':app has no deploy to scale yet.', ['app' => $app]));
         }
         if ($data['mode'] !== 'off' && ($reason = self::unavailable($machine, $app, $spec)) !== null) {
             $fail($reason);
@@ -346,11 +397,13 @@ final class AppScaling
         // While a change is being made, even one that matches what runs now
         // could be undone by it: wait for it.
         if (self::pending($machine, $app) !== null) {
-            $fail("{$app} is already being scaled. Try again once that’s finished.");
+            $fail(__(':app is already being scaled. Try again once that’s finished.', ['app' => $app]));
         }
         if ($want !== $running) {
             if (($busy = AppDeploys::busy($machine, $app)) !== null) {
-                $fail("{$app} is ".($busy->kind === 'rollback' ? 'rolling back' : 'deploying').'. Change its copies once that’s finished.');
+                $fail($busy->kind === 'rollback'
+                    ? __(':app is rolling back. Change its copies once that’s finished.', ['app' => $app])
+                    : __(':app is deploying. Change its copies once that’s finished.', ['app' => $app]));
             }
             if (($reason = $this->queue->unavailable($machine, 'scale')) !== null) {
                 $fail($reason);
@@ -362,12 +415,16 @@ final class AppScaling
                     ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
                     ->first(fn (DaemonJob $job) => ! $job->isStale());
                 if ($other !== null) {
-                    $fail("{$other->service} is being scaled on {$machine->name}. Add copies once that’s finished.");
+                    $fail(__(':app is being scaled on :machine. Add copies once that’s finished.', ['app' => $other->service, 'machine' => $machine->name]));
                 }
                 $fits = self::fits($machine, $app, self::containers($machine, $app));
                 if ($fits !== null && $want - $running > $fits) {
                     $per = self::perCopyMb($machine, $app, self::containers($machine, $app));
-                    $fail($machine->name.' has memory for '.($fits === 0 ? 'no more copies' : ($fits === 1 ? '1 more copy' : "{$fits} more copies")).", at about {$per} MB each.", $data['mode'] === 'manual' ? 'replicas' : 'min');
+                    $fail(match ($fits) {
+                        0 => __(':machine has memory for no more copies, at about :mb MB each.', ['machine' => $machine->name, 'mb' => $per]),
+                        1 => __(':machine has memory for 1 more copy, at about :mb MB each.', ['machine' => $machine->name, 'mb' => $per]),
+                        default => __(':machine has memory for :count more copies, at about :mb MB each.', ['machine' => $machine->name, 'count' => $fits, 'mb' => $per]),
+                    }, $data['mode'] === 'manual' ? 'replicas' : 'min');
                 }
             }
         }
@@ -382,8 +439,9 @@ final class AppScaling
             'min' => $data['mode'] === 'auto' ? (int) $data['min'] : ($before['mode'] === 'auto' ? $before['min'] : null),
             'max' => $data['mode'] === 'auto' ? (int) $data['max'] : ($before['mode'] === 'auto' ? $before['max'] : null),
             'cpu_target' => $data['mode'] === 'auto' ? (int) $data['cpu_target'] : ($before['mode'] === 'auto' ? $before['cpuTarget'] : null),
-            // The autoscaler sends its jobs as whoever turned it on.
-            'user_id' => $data['mode'] === 'auto' ? $user->id : null,
+            // The autoscaler sends its jobs as whoever set it: auto-scaling,
+            // and starting again copies that stopped.
+            'user_id' => $data['mode'] !== 'off' ? $user->id : null,
         ], fn ($v) => $v !== null);
         if ($data['mode'] === 'off') {
             unset($settings[$app]['scaling']);
@@ -437,7 +495,7 @@ final class AppScaling
             'fits' => self::fits($machine, $app, $keys),
             'perCopyMb' => self::perCopyMb($machine, $app, $keys),
             'cpu' => Autoscaler::utilization($machine, $app, $keys, now()->getTimestamp() - 120),
-            'max' => self::MAX,
+            'max' => self::most($machine),
             'events' => AppScalingEvent::query()->with(['job:id,state,error', 'user:id,name'])
                 ->where('machine_id', $machine->id)->where('service', $app)
                 ->latest('id')->limit(50)->get()

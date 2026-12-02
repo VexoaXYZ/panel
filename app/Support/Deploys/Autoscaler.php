@@ -49,6 +49,12 @@ final class Autoscaler
 
     public const float TOLERANCE = 0.1;
 
+    /**
+     * A copy missing from the machine's list of services this long after
+     * the last change was done has stopped, and is started again.
+     */
+    public const int SETTLE = 120;
+
     public function __construct(private readonly AppScaling $scaling, private readonly DaemonJobQueue $queue) {}
 
     /**
@@ -121,6 +127,9 @@ final class Autoscaler
     {
         $now ??= now()->getTimestamp();
         $setting = AppScaling::setting($machine, $app);
+        if ($setting['mode'] === 'manual') {
+            return $this->repair($machine, $app);
+        }
         if ($setting['mode'] !== 'auto') {
             return null;
         }
@@ -143,17 +152,7 @@ final class Autoscaler
             return $hold('Holding steady: the last change is still being made.');
         }
 
-        // Cooldowns and usage count from when the last change was done (a
-        // scale, or a deploy or rollback, which starts new copies), so usage
-        // from before it never decides anything.
-        $last = AppScalingEvent::query()->with('job')->where('machine_id', $machine->id)->where('service', $app)
-            ->whereIn('action', AppScalingEvent::CHANGES)->whereColumn('from_replicas', '!=', 'to_replicas')->latest('id')->first();
-        $changedAt = $last === null ? null : ($last->job !== null && $last->job->finished_at !== null ? $last->job->finished_at : $last->created_at)?->getTimestamp();
-        $deployedAt = DaemonJob::query()->where('machine_id', $machine->id)->where('service', $app)->whereIn('kind', DaemonJob::LONG_KINDS)
-            ->where('state', 'succeeded')->max('finished_at');
-        if ($deployedAt !== null) {
-            $changedAt = max($changedAt ?? 0, CarbonImmutable::parse($deployedAt)->getTimestamp());
-        }
+        [$last, $changedAt] = self::lastChange($machine, $app);
         $since = $changedAt === null ? PHP_INT_MAX : $now - $changedAt;
         // Over its maximum goes down whatever memory said: fewer copies need none.
         if ($from > $setting['max']) {
@@ -169,6 +168,9 @@ final class Autoscaler
             return $this->up($machine, $app, $from, $setting['min'], $keys, "Below the minimum of {$setting['min']}.", null);
         }
 
+        if (($stopped = self::stopped($machine, $from, $keys, $changedAt)) !== null) {
+            return ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'reason' => self::stoppedReason($stopped, $from), 'metrics' => null];
+        }
         if (count($keys) < $from) {
             return $hold('Holding steady: usage is missing for '.($from - count($keys)).' of '.$from.' '.($from === 1 ? 'copy' : 'copies').'.');
         }
@@ -223,6 +225,70 @@ final class Autoscaler
     }
 
     /**
+     * The last change to the app's copies (a scale, or a deploy or rollback,
+     * which starts new copies), and when it was done. Cooldowns and usage
+     * count from then, so usage from before it never decides anything.
+     *
+     * @return array{0: AppScalingEvent|null, 1: int|null}
+     */
+    private static function lastChange(Machine $machine, string $app): array
+    {
+        $last = AppScalingEvent::query()->with('job')->where('machine_id', $machine->id)->where('service', $app)
+            ->whereIn('action', AppScalingEvent::CHANGES)->whereColumn('from_replicas', '!=', 'to_replicas')->latest('id')->first();
+        $changedAt = $last === null ? null : ($last->job !== null && $last->job->finished_at !== null ? $last->job->finished_at : $last->created_at)?->getTimestamp();
+        $deployedAt = DaemonJob::query()->where('machine_id', $machine->id)->where('service', $app)->whereIn('kind', DaemonJob::LONG_KINDS)
+            ->where('state', 'succeeded')->max('finished_at');
+        if ($deployedAt !== null) {
+            $changedAt = max($changedAt ?? 0, CarbonImmutable::parse($deployedAt)->getTimestamp());
+        }
+
+        return [$last, $changedAt];
+    }
+
+    /**
+     * How many of the app's copies stopped (they crashed, or Docker or the
+     * machine restarted without them): missing from a list of services the
+     * machine sent well after the last change was done. Null when none did,
+     * or the list is too early to tell.
+     *
+     * @param  list<string>  $keys
+     */
+    private static function stopped(Machine $machine, int $from, array $keys, ?int $changedAt): ?int
+    {
+        $scanned = $machine->inventory_scanned_at?->getTimestamp();
+        if (count($keys) >= $from || $scanned === null || $scanned - ($changedAt ?? 0) < self::SETTLE
+            || ($machine->inventory['complete'] ?? false) !== true) {
+            return null;
+        }
+
+        return $from - count($keys);
+    }
+
+    private static function stoppedReason(int $stopped, int $from): string
+    {
+        return ($stopped === 1 ? '1 of the app’s copies stopped' : "{$stopped} of the app’s {$from} copies stopped").': starting '.($stopped === 1 ? 'one' : 'them').' again.';
+    }
+
+    /**
+     * For an app scaled by hand: copies that stopped are started again, the
+     * same way. Null when nothing needs doing; it logs no holds.
+     *
+     * @return array{action: string, from: int, to: int, reason: string, metrics: null}|null
+     */
+    private function repair(Machine $machine, string $app): ?array
+    {
+        $from = AppScaling::running($machine, $app);
+        if ($from < 2 || ! $machine->isReporting() || AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app)) !== null
+            || $this->queue->unavailable($machine, 'scale') !== null || AppDeploys::busy($machine, $app) !== null || AppScaling::pending($machine, $app) !== null) {
+            return null;
+        }
+        [, $changedAt] = self::lastChange($machine, $app);
+        $stopped = self::stopped($machine, $from, AppScaling::containers($machine, $app), $changedAt);
+
+        return $stopped === null ? null : ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'reason' => self::stoppedReason($stopped, $from), 'metrics' => null];
+    }
+
+    /**
      * A scale up to `$to`, as far as the machine's memory goes.
      *
      * @param  list<string>  $keys
@@ -259,16 +325,35 @@ final class Autoscaler
     public function run(): array
     {
         $counts = ['up' => 0, 'down' => 0, 'held' => 0];
-        Machine::query()->whereNotNull('app_settings')->with('workspace')->each(function (Machine $machine) use (&$counts) {
-            foreach (array_keys($machine->app_settings ?? []) as $app) {
-                try {
-                    $this->runOne($machine, (string) $app, $counts);
-                } catch (Throwable $e) {
-                    // One app's trouble never stops the others.
-                    report($e);
+        // Only the app settings of every machine, to find the few with a
+        // scaled app; only those are loaded whole.
+        $auto = [];
+        Machine::query()->whereNotNull('app_settings')->select(['id', 'app_settings'])
+            ->lazyById(500)->each(function (Machine $machine) use (&$auto) {
+                $apps = array_keys(array_filter($machine->app_settings ?? [], fn ($s) => is_array($s) && in_array($s['scaling']['mode'] ?? null, ['auto', 'manual'], true)));
+                if ($apps !== []) {
+                    $auto[$machine->id] = $apps;
+                }
+            });
+        foreach (array_chunk(array_keys($auto), 100) as $ids) {
+            foreach (Machine::query()->whereKey($ids)->with('workspace')->get() as $machine) {
+                foreach ($auto[$machine->id] as $app) {
+                    $lock = AppScaling::lock($machine, (string) $app);
+                    if (! $lock->get()) {
+                        // Someone is saving its scaling now: next minute.
+                        continue;
+                    }
+                    try {
+                        $this->runOne($machine, (string) $app, $counts);
+                    } catch (Throwable $e) {
+                        // One app's trouble never stops the others.
+                        report($e);
+                    } finally {
+                        $lock->release();
+                    }
                 }
             }
-        });
+        }
 
         return $counts;
     }
@@ -291,7 +376,9 @@ final class Autoscaler
         $workspace = $machine->workspace;
         if ($user === null || ! $workspace->members()->whereKey($user->id)->exists() || ! $user->can('manageMachines', $workspace)) {
             AppScaling::record($machine, $app, 'refused', $decision['from'], $decision['from'],
-                'Whoever turned on auto-scaling can no longer manage machines. Turn it on again as someone who can.', $decision['metrics']);
+                $setting['mode'] === 'auto'
+                    ? 'Whoever turned on auto-scaling can no longer manage machines. Turn it on again as someone who can.'
+                    : 'Whoever set this app’s copies can no longer manage machines, so stopped copies aren’t started again. Set them again as someone who can.', $decision['metrics']);
             $counts['held']++;
 
             return;

@@ -481,7 +481,9 @@ class DaemonJobQueue
     /** Whether the daemon runs an app as several copies (the scale job). */
     public static function canScale(Machine $machine): bool
     {
-        return self::atLeast($machine, (string) config('daemon.scaling_since'));
+        $since = config('daemon.scaling_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
     }
 
     public static function canLimitResources(Machine $machine): bool

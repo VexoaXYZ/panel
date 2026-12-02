@@ -48,6 +48,7 @@ final class AppPage
             // The port the daemon used when none was set (an image's or Dockerfile's EXPOSE).
             'detectedPort' => self::detectedPort($machine, $app),
             'canDeployBuild' => $new,
+            'canScale' => DaemonJobQueue::canScale($machine),
             'update' => $new ? null : 'Update the ServerOS daemon on '.$machine->name.' to v'.config('daemon.deploy_build_since').' or later for Railpack, images, volumes, release commands and the rest of the build settings.',
             'build' => $settings->toArray(AppSettings::managedNames($machine, $app)),
             'deploying' => $busy === null ? null : AppDeploys::row($busy),

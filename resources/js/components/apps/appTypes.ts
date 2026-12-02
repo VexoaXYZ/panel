@@ -157,6 +157,7 @@ export type AppDeploy = {
     domains: string[];
     detectedPort: number | null;
     canDeployBuild: boolean;
+    canScale: boolean;
     update: string | null;
     build: BuildSettings;
     deploying: DeployRow | null;

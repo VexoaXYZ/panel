@@ -353,11 +353,15 @@ const appTabs = computed<TabItem[]>(() =>
                   label: trans('Settings'),
                   icon: 'settings-fill',
               },
-              {
-                  key: 'scaling',
-                  label: trans('Scaling'),
-                  icon: 'layers-fill',
-              },
+              ...(deployState.value.canScale
+                  ? [
+                        {
+                            key: 'scaling' as const,
+                            label: trans('Scaling'),
+                            icon: 'layers-fill' as const,
+                        },
+                    ]
+                  : []),
           ]
         : [],
 );
@@ -1766,7 +1770,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-            v-else-if="tab === 'scaling' && deployState"
+            v-else-if="tab === 'scaling' && deployState?.canScale"
             class="flex flex-col gap-3 px-6 py-4"
         >
             <AppScaling

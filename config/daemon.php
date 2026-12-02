@@ -53,8 +53,9 @@ return [
     // installing Docker and reading a repository on any git host.
     'deploy_build_since' => env('DAEMON_DEPLOY_BUILD_SINCE', '0.1.1-pre.51'),
     // Running an app as several copies behind its proxy (the scale job, and
-    // replicas on deploys).
-    'scaling_since' => env('DAEMON_SCALING_SINCE', '0.1.1-pre.54'),
+    // replicas on deploys). Unset until a daemon release carries it: no
+    // machine is sent a scale job, and apps have no Scaling tab.
+    'scaling_since' => env('DAEMON_SCALING_SINCE'),
     'install_url' => env('DAEMON_INSTALL_URL', rtrim((string) env('APP_URL', ''), '/').'/install.sh'),
     'install_script' => null,
     'releases_url' => env('DAEMON_RELEASES_URL', 'https://releases.serveros.com'),

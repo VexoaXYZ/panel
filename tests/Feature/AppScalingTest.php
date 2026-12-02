@@ -1,5 +1,7 @@
 <?php
 
+use App\Enums\Feature;
+use App\Enums\Limit;
 use App\Enums\Plan;
 use App\Models\Activity;
 use App\Models\AppScalingEvent;
@@ -10,9 +12,11 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
+use App\Support\Entitlements\Entitlements;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
@@ -24,6 +28,7 @@ const SCALED_COMMIT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 function scaledApp(string $version = '0.1.1-pre.54', array $job = []): array
 {
     config()->set('daemon.commands_enabled', true);
+    config()->set('daemon.scaling_since', '0.1.1-pre.54');
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
     Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
@@ -580,4 +585,100 @@ test('copies aren’t added by hand while another app on the machine is being sc
 
     $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2])->assertUnprocessable()
         ->assertJsonValidationErrors(['scaling' => 'blog is being scaled on web-1. Add copies once that’s finished.']);
+});
+
+test('with no daemon release set for scaling, no machine scales and apps have no Scaling tab', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    expect(AppPage::props($machine, 'shop')['canScale'])->toBeTrue();
+
+    config()->set('daemon.scaling_since', null);
+    expect(DaemonJobQueue::canScale($machine))->toBeFalse()
+        ->and(AppPage::props($machine, 'shop')['canScale'])->toBeFalse();
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2])->assertUnprocessable();
+    expect(sentScaleJobs())->toBe([]);
+});
+
+test('the workspace’s copy limit caps what can be set, and brings down an app set higher', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    runningCopies($machine, 1);
+    app()->instance(Entitlements::class, new class(app(Entitlements::class)) implements Entitlements
+    {
+        public function __construct(private Entitlements $plans) {}
+
+        public function active(Workspace $workspace): bool
+        {
+            return $this->plans->active($workspace);
+        }
+
+        public function has(Workspace $workspace, Feature $feature): bool
+        {
+            return $this->plans->has($workspace, $feature);
+        }
+
+        public function limit(Workspace $workspace, Limit $limit): ?int
+        {
+            return $limit === Limit::AppCopies ? 3 : $this->plans->limit($workspace, $limit);
+        }
+    });
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 4])->assertUnprocessable()
+        ->assertJsonValidationErrors(['replicas' => 'Run between 1 and 3 copies.']);
+    $this->actingAs($workspace->owner)->getJson($url)->assertOk()->assertJsonPath('max', 3);
+
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 8);
+    expect(AppScaling::setting($machine->fresh(), 'shop'))->toMatchArray(['min' => 2, 'max' => 3]);
+    setReplicas($machine, 5);
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop'))->toMatchArray(['action' => 'down', 'from' => 5, 'to' => 3]);
+});
+
+test('a save waits for the autoscaler, and the autoscaler skips an app being saved', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
+    runningCopies($machine, 1);
+
+    $lock = AppScaling::lock($machine, 'shop');
+    expect($lock->get())->toBeTrue();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toBe([]);
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 2])->assertUnprocessable()
+        ->assertJsonValidationErrors(['scaling' => 'shop is already being scaled. Try again once that’s finished.']);
+
+    $lock->release();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs()[0]['replicas'])->toBe(2);
+});
+
+test('copies that stopped are started again, for an app on auto and one scaled by hand', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 6, target: 60);
+    setReplicas($machine, 3);
+    runningCopies($machine, 2, cpu: 30.0);
+
+    // Too soon after the last change to tell: it may still be starting.
+    $machine->forceFill(['inventory_scanned_at' => now()->subMinutes(59)])->save();
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: usage is missing for 1 of 3 copies.');
+
+    $machine->forceFill(['inventory_scanned_at' => now()])->save();
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop'))->toMatchArray([
+        'action' => 'up', 'from' => 2, 'to' => 3, 'reason' => '1 of the app’s copies stopped: starting one again.',
+    ]);
+
+    // By hand: the number set is sent again, and logged.
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3])->assertOk();
+    expect(sentScaleJobs())->toBe([])
+        ->and(AppScaling::setting($machine->fresh(), 'shop')['userId'])->toBe($workspace->owner_id);
+    $this->artisan('apps:autoscale')->expectsOutputToContain('Scaled 1 app(s) up')->assertSuccessful();
+    expect(sentScaleJobs()[0]['replicas'])->toBe(3)
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'from_replicas', 'to_replicas', 'reason']))->toBe([
+            'action' => 'up', 'from_replicas' => 2, 'to_replicas' => 3, 'reason' => '1 of the app’s copies stopped: starting one again.',
+        ]);
+
+    // While that runs, and once all run, nothing more is sent.
+    $this->artisan('apps:autoscale')->assertSuccessful();
+    DaemonJob::query()->where('kind', 'scale')->where('state', 'queued')->update(['state' => 'succeeded', 'result' => json_encode(['replicas' => 3]), 'finished_at' => now()]);
+    runningCopies($machine->fresh(), 3);
+    $this->travel(3)->minutes();
+    $machine->forceFill(['inventory_scanned_at' => now(), 'last_seen_at' => now()])->save();
+    $this->artisan('apps:autoscale')->assertSuccessful();
+    expect(sentScaleJobs())->toHaveCount(1);
 });
