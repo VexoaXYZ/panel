@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int $from_replicas
  * @property int $to_replicas
  * @property string $reason
+ * @property list<array{0: string, 1: array<string, string|int|float>}>|null $reason_parts
  * @property array<string, mixed>|null $metrics
  * @property string|null $daemon_job_id
  * @property int|null $user_id
@@ -39,7 +40,7 @@ class AppScalingEvent extends Model
 
     protected function casts(): array
     {
-        return ['metrics' => 'array'];
+        return ['metrics' => 'array', 'reason_parts' => 'array'];
     }
 
     /** @return BelongsTo<DaemonJob, $this> */

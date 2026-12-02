@@ -16,6 +16,7 @@ use App\Support\Backups\BackupRunner;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\Files\FileJobs;
@@ -326,6 +327,11 @@ class DaemonGatewayController extends Controller
                         if (is_array($inventory)) {
                             $changes['inventory'] = $this->withoutService($inventory, $job->service);
                             $changes['services_count'] = ServiceLabels::shownCount($machine, $changes['inventory']['services'] ?? []);
+                            try {
+                                AppScaling::removed($machine, $job->service, $inventory);
+                            } catch (Throwable $e) {
+                                report($e);
+                            }
                             try {
                                 if (app(GitLabHooks::class)->removed($machine, $job->service, $inventory, $changes['inventory'])) {
                                     SyncGitLabHooks::dispatch($machine->workspace_id);

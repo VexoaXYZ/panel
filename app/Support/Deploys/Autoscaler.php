@@ -58,6 +58,9 @@ final class Autoscaler
     /** Tries at starting stopped copies again in half an hour before it holds. */
     public const int RESTARTS = 3;
 
+    /** Failed scale ups in a row within half an hour before it holds. */
+    public const int FAILED_UPS = 3;
+
     public function __construct(private readonly AppScaling $scaling, private readonly DaemonJobQueue $queue) {}
 
     /**
@@ -124,7 +127,7 @@ final class Autoscaler
     /**
      * What to do with one app now.
      *
-     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}|null null when auto-scaling is off
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}|null null when auto-scaling is off
      */
     public function decide(Machine $machine, string $app, ?int $now = null): ?array
     {
@@ -137,75 +140,79 @@ final class Autoscaler
             return null;
         }
         $from = AppScaling::running($machine, $app);
-        $hold = fn (string $reason, ?array $metrics = null) => ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason, 'metrics' => $metrics];
+        $hold = fn (ScalingReason $reason, ?array $metrics = null) => ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason, 'metrics' => $metrics];
 
-        if (($reason = AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app))) !== null) {
+        if (($reason = AppScaling::unavailableReason($machine, $app, AppDeploys::spec($machine, $app))) !== null) {
             return ['action' => 'refused', 'from' => $from, 'to' => $from, 'reason' => $reason, 'metrics' => null];
         }
         if (! $machine->isReporting()) {
-            return $hold("Holding steady: {$machine->name} isn’t reporting.");
+            return $hold(ScalingReason::of('Holding steady: :machine isn’t reporting.', ['machine' => $machine->name]));
         }
         if (($reason = $this->queue->unavailable($machine, 'scale')) !== null) {
-            return $hold('Holding steady: '.rtrim($reason, '.').'.');
+            return $hold(ScalingReason::of('Holding steady: :reason', ['reason' => rtrim($reason, '.').'.']));
         }
         if (($busy = AppDeploys::busy($machine, $app)) !== null) {
-            return $hold('Holding steady: the app is '.($busy->kind === 'rollback' ? 'rolling back' : 'deploying').'.');
+            return $hold($busy->kind === 'rollback' ? ScalingReason::of('Holding steady: the app is rolling back.') : ScalingReason::of('Holding steady: the app is deploying.'));
         }
         if (AppScaling::pending($machine, $app) !== null) {
-            return $hold('Holding steady: the last change is still being made.');
+            return $hold(ScalingReason::of('Holding steady: the last change is still being made.'));
         }
 
         [$last, $changedAt] = self::lastChange($machine, $app);
         $since = $changedAt === null ? PHP_INT_MAX : $now - $changedAt;
         // Over its maximum goes down whatever memory said: fewer copies need none.
         if ($from > $setting['max']) {
-            return ['action' => 'down', 'from' => $from, 'to' => $setting['max'], 'reason' => "Above the maximum of {$setting['max']}.", 'metrics' => null];
+            return ['action' => 'down', 'from' => $from, 'to' => $setting['max'], 'reason' => ScalingReason::of('Above the maximum of :max.', ['max' => $setting['max']]), 'metrics' => null];
         }
         if ($last?->job !== null && $last->job->state !== 'succeeded' && ($last->job->error['phase'] ?? null) === 'memory'
             && $now - ($last->job->finished_at ?? $last->created_at)->getTimestamp() < 600) {
-            return $hold("Holding steady: {$machine->name} said it hasn’t the memory for another copy.");
+            return $hold(ScalingReason::of('Holding steady: :machine said it hasn’t the memory for another copy.', ['machine' => $machine->name]));
         }
 
         $keys = AppScaling::containers($machine, $app);
         if ($from < $setting['min']) {
-            return $this->up($machine, $app, $from, $setting['min'], $keys, "Below the minimum of {$setting['min']}.", null);
+            return $this->up($machine, $app, $from, $setting['min'], $keys, ScalingReason::of('Below the minimum of :min.', ['min' => $setting['min']]), null);
         }
 
         if (($stopped = self::stopped($machine, $from, $keys, $changedAt)) !== null) {
             return self::restart($machine, $app, $from, $stopped);
         }
         if (count($keys) < $from) {
-            return $hold('Holding steady: usage is missing for '.($from - count($keys)).' of '.$from.' '.($from === 1 ? 'copy' : 'copies').'.');
+            return $hold($from === 1
+                ? ScalingReason::of('Holding steady: usage is missing for 1 of 1 copy.')
+                : ScalingReason::of('Holding steady: usage is missing for :missing of :count copies.', ['missing' => $from - count($keys), 'count' => $from]));
         }
         $latest = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
             ->where('ts', '>=', $now - self::FRESH)->distinct()->pluck('service')->all();
         if (count($latest) < count($keys)) {
             $missing = count($keys) - count($latest);
 
-            return $hold('Holding steady: no recent usage from '.$missing.' of '.count($keys).' '.(count($keys) === 1 ? 'copy' : 'copies').'.');
+            return $hold(count($keys) === 1
+                ? ScalingReason::of('Holding steady: no recent usage from 1 of 1 copy.')
+                : ScalingReason::of('Holding steady: no recent usage from :missing of :count copies.', ['missing' => $missing, 'count' => count($keys)]));
         }
 
         $target = $setting['cpuTarget'];
         $cpu = self::utilization($machine, $app, $keys, max($now - self::UP_WINDOW, $changedAt ?? 0));
         $peak = self::peak($machine, $app, $keys, max($now - self::DOWN_WINDOW, $changedAt ?? 0));
         if ($cpu === null || $peak === null) {
-            return $hold('Holding steady: no usage reported yet.');
+            return $hold(ScalingReason::of('Holding steady: no usage reported yet.'));
         }
         $metrics = ['cpu' => $cpu, 'peak' => $peak, 'target' => $target, 'copies' => $from];
 
         if ($cpu > $target * (1 + self::TOLERANCE) && $from < $setting['max']) {
             if ($since < self::UP_COOLDOWN) {
-                return $hold("CPU is {$cpu}% a copy, over the {$target}% target, but the last change was under a minute ago.", $metrics);
+                return $hold(ScalingReason::of('CPU is :cpu% a copy, over the :target% target, but the last change was under a minute ago.', ['cpu' => $cpu, 'target' => $target]), $metrics);
             }
             $wanted = (int) ceil($from * $cpu / $target);
             $to = min($setting['max'], max($from + 1, min($wanted, $from * 2, $from + 4)));
 
-            return $this->up($machine, $app, $from, $to, $keys, "CPU averaged {$cpu}% a copy over 2 minutes, over the {$target}% target.", $metrics);
+            return $this->up($machine, $app, $from, $to, $keys, ScalingReason::of('CPU averaged :cpu% a copy over 2 minutes, over the :target% target.', ['cpu' => $cpu, 'target' => $target]), $metrics);
         }
 
         if ($from > $setting['min'] && $peak * $from / ($from - 1) < $target * (1 - self::TOLERANCE)) {
             if ($since < self::DOWN_COOLDOWN) {
-                return $hold("CPU peaked at {$peak}% a copy, so one fewer would do, but the last change was under ".intdiv(self::DOWN_COOLDOWN, 60).' minutes ago.', $metrics);
+                return $hold(ScalingReason::of('CPU peaked at :peak% a copy, so one fewer would do, but the last change was under :minutes minutes ago.', ['peak' => $peak, 'minutes' => intdiv(self::DOWN_COOLDOWN, 60)]), $metrics);
             }
             // Every copy has to have reported in nearly every one of the ten
             // minutes: a gap would hide a busy minute.
@@ -214,16 +221,16 @@ final class Autoscaler
                 ->groupBy('service')->map(fn ($rows) => $rows->map(fn (ServiceSample $s) => intdiv($now - $s->ts, 60))->unique()->count());
             $wanted = intdiv(self::DOWN_WINDOW, 60) - 1;
             if ($minutes->count() < count($keys) || $minutes->min() < $wanted) {
-                return $hold('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.', $metrics);
+                return $hold(ScalingReason::of('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.'), $metrics);
             }
 
-            return ['action' => 'down', 'from' => $from, 'to' => $from - 1, 'reason' => "CPU peaked at {$peak}% a copy over 10 minutes: one fewer stays under the {$target}% target.", 'metrics' => $metrics];
+            return ['action' => 'down', 'from' => $from, 'to' => $from - 1, 'reason' => ScalingReason::of('CPU peaked at :peak% a copy over 10 minutes: one fewer stays under the :target% target.', ['peak' => $peak, 'target' => $target]), 'metrics' => $metrics];
         }
 
         return $hold(match (true) {
-            $cpu > $target * (1 + self::TOLERANCE) => "CPU is {$cpu}% a copy, over the {$target}% target, but it’s at its maximum of {$setting['max']}.",
-            $from <= $setting['min'] && $peak < $target => "CPU is {$cpu}% a copy, and it’s at its minimum of {$setting['min']}.",
-            default => "CPU is {$cpu}% a copy, near the {$target}% target.",
+            $cpu > $target * (1 + self::TOLERANCE) => ScalingReason::of('CPU is :cpu% a copy, over the :target% target, but it’s at its maximum of :max.', ['cpu' => $cpu, 'target' => $target, 'max' => $setting['max']]),
+            $from <= $setting['min'] && $peak < $target => ScalingReason::of('CPU is :cpu% a copy, and it’s at its minimum of :min.', ['cpu' => $cpu, 'min' => $setting['min']]),
+            default => ScalingReason::of('CPU is :cpu% a copy, near the :target% target.', ['cpu' => $cpu, 'target' => $target]),
         }, $metrics);
     }
 
@@ -272,7 +279,7 @@ final class Autoscaler
      * RESTARTS tries in half an hour it holds, so a copy that crashes on
      * start isn't started over and over.
      *
-     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}
      */
     private static function restart(Machine $machine, string $app, int $from, int $stopped): array
     {
@@ -281,18 +288,20 @@ final class Autoscaler
             ->filter(fn (AppScalingEvent $e) => ($e->metrics['restart'] ?? false) === true)->count();
         if ($tries >= self::RESTARTS) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'metrics' => null,
-                'reason' => "Holding steady: copies stopped again after being started {$tries} times in 30 minutes. Check the app’s logs."];
+                'reason' => ScalingReason::of('Holding steady: copies stopped again after being started :count times in 30 minutes. Check the app’s logs.', ['count' => $tries])];
         }
 
         return ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'metrics' => ['restart' => true],
-            'reason' => ($stopped === 1 ? '1 of the app’s copies stopped' : "{$stopped} of the app’s {$from} copies stopped").': starting '.($stopped === 1 ? 'one' : 'them').' again.'];
+            'reason' => $stopped === 1
+                ? ScalingReason::of('1 of the app’s copies stopped: starting one again.')
+                : ScalingReason::of(':stopped of the app’s :count copies stopped: starting them again.', ['stopped' => $stopped, 'count' => $from])];
     }
 
     /**
      * For an app scaled by hand: copies that stopped are started again, the
      * same way. Null when nothing needs doing; it logs no holds.
      *
-     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}|null
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}|null
      */
     private function repair(Machine $machine, string $app): ?array
     {
@@ -309,28 +318,60 @@ final class Autoscaler
     }
 
     /**
+     * Why it shouldn't try another scale up yet: the last ones failed. It
+     * waits 2 minutes after one failure and 4 after two, and after
+     * FAILED_UPS in a row within half an hour it holds until they age out.
+     */
+    private static function failingUps(Machine $machine, string $app, int $now): ?ScalingReason
+    {
+        $failed = 0;
+        $lastAt = null;
+        $ups = AppScalingEvent::query()->with('job:id,state,finished_at')->where('machine_id', $machine->id)->where('service', $app)
+            ->where('action', 'up')->where('created_at', '>=', now()->subMinutes(30))->latest('id')->limit(self::FAILED_UPS)->get();
+        foreach ($ups as $event) {
+            if (! in_array($event->job?->state, ['failed', 'timed_out', 'refused', 'cancelled'], true)) {
+                break;
+            }
+            $failed++;
+            $lastAt ??= ($event->job->finished_at ?? $event->created_at)?->getTimestamp();
+        }
+        if ($failed >= self::FAILED_UPS) {
+            return ScalingReason::of('Holding steady: the last :count scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.', ['count' => $failed]);
+        }
+        $wait = $failed === 0 ? 0 : 120 * 2 ** ($failed - 1);
+        if ($lastAt !== null && $now - $lastAt < $wait) {
+            return ScalingReason::of('Holding steady: the last scale-up failed, so it waits :minutes minutes before trying again.', ['minutes' => intdiv($wait, 60)]);
+        }
+
+        return null;
+    }
+
+    /**
      * A scale up to `$to`, as far as the machine's memory goes.
      *
      * @param  list<string>  $keys
      * @param  array<string, mixed>|null  $metrics
-     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}
      */
-    private function up(Machine $machine, string $app, int $from, int $to, array $keys, string $reason, ?array $metrics): array
+    private function up(Machine $machine, string $app, int $from, int $to, array $keys, ScalingReason $reason, ?array $metrics): array
     {
+        if (($failing = self::failingUps($machine, $app, now()->getTimestamp())) !== null) {
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then($failing), 'metrics' => $metrics];
+        }
         // Free memory is counted once copies start: one app's copies at a
         // time on a machine, so two never size into the same memory.
         $other = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'scale')->where('service', '!=', $app)
             ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
             ->first(fn (DaemonJob $job) => ! $job->isStale());
         if ($other !== null) {
-            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason." Holding steady: {$other->service} is being scaled on {$machine->name}.", 'metrics' => $metrics];
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: :app is being scaled on :machine.', ['app' => $other->service, 'machine' => $machine->name]), 'metrics' => $metrics];
         }
         $fits = AppScaling::fits($machine, $app, $keys);
         if ($fits !== null && $to - $from > $fits) {
             if ($fits === 0) {
-                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason.' Holding steady: '.$machine->name.' hasn’t the memory for another copy (about '.AppScaling::perCopyMb($machine, $app, $keys).' MB).', 'metrics' => $metrics];
+                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: :machine hasn’t the memory for another copy (about :mb MB).', ['machine' => $machine->name, 'mb' => (int) AppScaling::perCopyMb($machine, $app, $keys)]), 'metrics' => $metrics];
             }
-            $reason .= " Only {$fits} more fit in {$machine->name}’s memory.";
+            $reason = $reason->then('Only :count more fit in :machine’s memory.', ['count' => $fits, 'machine' => $machine->name]);
             $to = $from + $fits;
         }
 
@@ -345,6 +386,10 @@ final class Autoscaler
     public function run(): array
     {
         $counts = ['up' => 0, 'down' => 0, 'held' => 0];
+        // No daemon release runs copies yet: nothing to read.
+        if (! filled(config('daemon.scaling_since'))) {
+            return $counts;
+        }
         // Only the app settings of every machine, to find the few with a
         // scaled app; only those are loaded whole.
         $auto = [];
@@ -400,8 +445,8 @@ final class Autoscaler
         if ($user === null || ! $workspace->members()->whereKey($user->id)->exists() || ! $user->can('manageMachines', $workspace)) {
             AppScaling::record($machine, $app, 'refused', $decision['from'], $decision['from'],
                 $setting['mode'] === 'auto'
-                    ? 'Whoever turned on auto-scaling can no longer manage machines. Turn it on again as someone who can.'
-                    : 'Whoever set this app’s copies can no longer manage machines, so stopped copies aren’t started again. Set them again as someone who can.', $decision['metrics']);
+                    ? ScalingReason::of('Whoever turned on auto-scaling can no longer manage machines. Turn it on again as someone who can.')
+                    : ScalingReason::of('Whoever set this app’s copies can no longer manage machines, so stopped copies aren’t started again. Set them again as someone who can.'), $decision['metrics']);
             $counts['held']++;
 
             return;

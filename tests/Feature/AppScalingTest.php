@@ -16,11 +16,16 @@ use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
+use App\Support\Deploys\ScalingReason;
+use App\Support\Deploys\ServiceLabels;
 use App\Support\Entitlements\Entitlements;
 use App\Support\Entitlements\SelfHostedEntitlements;
+use App\Support\Health\ServiceWatcher;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Str;
 
 const SCALED_COMMIT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -303,8 +308,8 @@ test('one busy minute in the last ten keeps every copy', function () {
 
     $decision = app(Autoscaler::class)->decide($machine->fresh(), 'shop');
     expect($decision['action'])->toBe('hold')
-        ->and($decision['reason'])->toStartWith('CPU is ')
-        ->and($decision['reason'])->toEndWith('near the 60% target.');
+        ->and($decision['reason']->english())->toStartWith('CPU is ')
+        ->and($decision['reason']->english())->toEndWith('near the 60% target.');
 });
 
 test('the autoscaler holds steady when usage is missing, while deploying, and when there’s no memory for another copy', function () {
@@ -314,7 +319,7 @@ test('the autoscaler holds steady when usage is missing, while deploying, and wh
     runningCopies($machine, 2, cpu: 30.0);
 
     $autoscaler = app(Autoscaler::class);
-    expect($autoscaler->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: usage is missing for 1 of 3 copies.');
+    expect($autoscaler->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: usage is missing for 1 of 3 copies.');
 
     // Every copy is there, one has said nothing for two minutes.
     runningCopies($machine, 3);
@@ -322,7 +327,7 @@ test('the autoscaler holds steady when usage is missing, while deploying, and wh
     ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => 'docker:000000000003', 'ts' => now()->getTimestamp() - 120, 'cpu' => 30.0]);
     ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => 'docker:000000000001', 'ts' => now()->getTimestamp(), 'cpu' => 30.0]);
     ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => 'docker:000000000002', 'ts' => now()->getTimestamp(), 'cpu' => 30.0]);
-    expect($autoscaler->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: no recent usage from 1 of 3 copies.');
+    expect($autoscaler->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: no recent usage from 1 of 3 copies.');
 
     // The same hold a minute later counts up the row instead of adding one.
     $autoscaler->run();
@@ -333,24 +338,24 @@ test('the autoscaler holds steady when usage is missing, while deploying, and wh
     ServiceSample::query()->delete();
     runningCopies($machine->fresh(), 3, cpu: 30.0);
     $live->replicate()->fill(['id' => (string) Str::uuid(), 'state' => 'running', 'finished_at' => null])->save();
-    expect($autoscaler->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: the app is deploying.');
+    expect($autoscaler->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: the app is deploying.');
     DaemonJob::query()->where('state', 'running')->update(['state' => 'succeeded']);
 
     // 8 GB, 7.5 GB used: no room for a copy of 125 MB beside the reserve.
     $machine->forceFill(['memory_used_mb' => 7600])->save();
     $decision = $autoscaler->decide($machine->fresh(), 'shop');
     expect($decision['action'])->toBe('hold')
-        ->and($decision['reason'])->toContain('hasn’t the memory for another copy (about 125 MB)');
+        ->and($decision['reason']->english())->toContain('hasn’t the memory for another copy (about 125 MB)');
 
     // Room for one: it goes up by one, not the three CPU asks for.
     $machine->forceFill(['memory_used_mb' => 7200])->save();
     $decision = $autoscaler->decide($machine->fresh(), 'shop');
     expect($decision)->toMatchArray(['action' => 'up', 'from' => 3, 'to' => 4])
-        ->and($decision['reason'])->toEndWith('Only 1 more fit in web-1’s memory.');
+        ->and($decision['reason']->english())->toEndWith('Only 1 more fit in web-1’s memory.');
 
     // A machine that isn't reporting is left alone.
     $machine->forceFill(['last_seen_at' => now()->subHour()])->save();
-    expect($autoscaler->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: web-1 isn’t reporting.');
+    expect($autoscaler->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: web-1 isn’t reporting.');
     expect(sentScaleJobs())->toBe([]);
 });
 
@@ -451,7 +456,7 @@ test('after the machine says it hasn’t the memory, the autoscaler waits before
     ]);
     AppScaling::record($machine, 'shop', 'up', 2, 4, 'spike', job: $job);
 
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
     $this->travel(9)->minutes();
     $machine->forceFill(['last_seen_at' => now()])->save();
     ServiceSample::query()->delete();
@@ -471,8 +476,8 @@ test('a change that matches what runs still waits for a scale being made', funct
 
 test('holds that differ only in their numbers count up one row', function () {
     [, $machine] = scaledApp();
-    AppScaling::record($machine, 'shop', 'hold', 3, 3, 'CPU is 54.2% a copy, near the 60% target.', ['cpu' => 54.2]);
-    AppScaling::record($machine, 'shop', 'hold', 3, 3, 'CPU is 51.9% a copy, near the 60% target.', ['cpu' => 51.9]);
+    AppScaling::record($machine, 'shop', 'hold', 3, 3, ScalingReason::of('CPU is :cpu% a copy, near the :target% target.', ['cpu' => 54.2, 'target' => 60]), ['cpu' => 54.2]);
+    AppScaling::record($machine, 'shop', 'hold', 3, 3, ScalingReason::of('CPU is :cpu% a copy, near the :target% target.', ['cpu' => 51.9, 'target' => 60]), ['cpu' => 51.9]);
 
     $event = AppScalingEvent::query()->sole();
     expect($event->repeats)->toBe(2)
@@ -490,7 +495,7 @@ test('the autoscaler waits on a memory refusal below the minimum too, and while 
         'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 3]],
     ]);
     AppScaling::record($machine, 'shop', 'up', 1, 3, 'Below the minimum of 3.', job: $job);
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: web-1 said it hasn’t the memory for another copy.');
 
     $this->travel(11)->minutes();
     $machine->forceFill(['last_seen_at' => now()])->save();
@@ -498,7 +503,7 @@ test('the autoscaler waits on a memory refusal below the minimum too, and while 
         'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'blog', 'state' => 'running',
         'log' => [], 'command' => ['job' => ['type' => 'scale', 'service' => 'blog', 'replicas' => 2]],
     ]);
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Below the minimum of 3. Holding steady: blog is being scaled on web-1.');
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Below the minimum of 3. Holding steady: blog is being scaled on web-1.');
 });
 
 test('a deploy counts as a change, so new copies’ first minutes never scale an app down', function () {
@@ -508,7 +513,7 @@ test('a deploy counts as a change, so new copies’ first minutes never scale an
     runningCopies($machine, 4, cpu: 2.5);
     $live->forceFill(['finished_at' => now()->subMinutes(2), 'result' => ['replicas' => 4]])->save();
 
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())
         ->toBe('CPU peaked at 10% a copy, so one fewer would do, but the last change was under 10 minutes ago.');
 });
 
@@ -553,7 +558,7 @@ test('a scale down needs usage over the whole ten minutes, and over its maximum 
     setReplicas($machine, 4);
     // Only the last two minutes reported, after a gap.
     runningCopies($machine, 4, cpu: 2.5, seconds: 120);
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())
         ->toBe('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.');
 
     // From both ends of the window, with the minutes between missing.
@@ -563,7 +568,7 @@ test('a scale down needs usage over the whole ten minutes, and over its maximum 
             ServiceSample::query()->insert(['machine_id' => $machine->id, 'service' => 'docker:'.str_pad((string) $n, 12, '0', STR_PAD_LEFT), 'ts' => $ts, 'cpu' => 2.5]);
         }
     }
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())
         ->toBe('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.');
 
     autoscaleOn($machine, $workspace->owner, min: 1, max: 3, target: 60);
@@ -659,11 +664,11 @@ test('copies that stopped are started again, for an app on auto and one scaled b
 
     // Too soon after the last change to tell: it may still be starting.
     $machine->forceFill(['inventory_scanned_at' => now()->subMinutes(59)])->save();
-    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason'])->toBe('Holding steady: usage is missing for 1 of 3 copies.');
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())->toBe('Holding steady: usage is missing for 1 of 3 copies.');
 
     $machine->forceFill(['inventory_scanned_at' => now()])->save();
     expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop'))->toMatchArray([
-        'action' => 'up', 'from' => 2, 'to' => 3, 'reason' => '1 of the app’s copies stopped: starting one again.',
+        'action' => 'up', 'from' => 2, 'to' => 3,
     ]);
 
     // By hand: the number set is sent again, and logged.
@@ -725,4 +730,125 @@ test('copies set by hand are never started again over a limit lowered since', fu
 
     app(Autoscaler::class)->run();
     expect(sentScaleJobs()[1]['replicas'])->toBe(3);
+});
+
+test('a scale up that keeps failing waits longer each time, then holds', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 3, max: 6);
+    runningCopies($machine, 1);
+    $fail = function () {
+        DaemonJob::query()->where('kind', 'scale')->where('state', 'queued')
+            ->update(['state' => 'failed', 'error' => json_encode(['phase' => 'health', 'message' => 'the copy never answered']), 'finished_at' => now()]);
+    };
+
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(1);
+    $fail();
+
+    // Failed once: it waits 2 minutes.
+    $this->travel(1)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(1)
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)
+        ->toBe('Below the minimum of 3. Holding steady: the last scale-up failed, so it waits 2 minutes before trying again.');
+    $this->travel(2)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(2);
+    $fail();
+
+    // Twice: 4 minutes.
+    $this->travel(3)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(2);
+    $this->travel(2)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(3);
+    $fail();
+
+    // Three in a row: it holds until they're half an hour old.
+    $this->travel(10)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(3)
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)
+        ->toBe('Below the minimum of 3. Holding steady: the last 3 scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.');
+});
+
+test('removing the app takes its scaling and log with it, and removing an older release doesn’t', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
+    runningCopies($machine, 2);
+    AppScaling::record($machine, 'shop', 'up', 1, 2, 'earlier');
+    $remove = function (string $key) use ($machine, $workspace) {
+        $job = app(DaemonJobQueue::class)->queue($machine->fresh(), $workspace->owner, 'service_remove', ['type' => 'service_remove', 'service' => $key, 'delete_data' => false, 'delete_adopted_volumes' => false], $key);
+        $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
+            'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => []]]],
+        ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+    };
+
+    // An older release of it.
+    $inventory = $machine->fresh()->inventory;
+    $inventory['services'][] = ['key' => 'docker:old', 'name' => 'serveros-shop-bbbbbbbbbbbb', 'kind' => 'app', 'manager' => 'docker', 'status' => 'exited', 'ports' => []];
+    $machine->forceFill(['inventory' => $inventory])->save();
+    $remove('docker:old');
+    expect(AppScaling::setting($machine->fresh(), 'shop')['mode'])->toBe('auto')
+        ->and(AppScalingEvent::query()->count())->toBe(1);
+
+    // The app itself.
+    $remove('docker:000000000001');
+    expect($machine->fresh()->app_settings['shop'] ?? [])->not->toHaveKey('scaling')
+        ->and(AppScalingEvent::query()->count())->toBe(0);
+});
+
+test('schedules can’t be added to a scaled app', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
+
+    $this->actingAs($workspace->owner)
+        ->putJson($workspace->url().'/machines/'.$machine->id.'/apps/shop/schedules', ['schedules' => [['command' => 'php artisan report', 'cron' => '@daily']]])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors(['schedules' => 'This app runs as several copies, and each would run its schedules. Turn off its scaling first, or move them to an app of their own.']);
+});
+
+test('with no daemon release set for scaling, the autoscaler reads nothing', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
+    config()->set('daemon.scaling_since', null);
+
+    DB::enableQueryLog();
+    expect(app(Autoscaler::class)->run())->toBe(['up' => 0, 'down' => 0, 'held' => 0])
+        ->and(DB::getQueryLog())->toBe([]);
+});
+
+test('a scaled app counts as one service, and a copy that stops raises no alert', function () {
+    Notification::fake();
+    [$workspace, $machine] = scaledApp();
+    runningCopies($machine, 3);
+    $machine = $machine->fresh();
+    expect(ServiceLabels::shownCount($machine, $machine->inventory['services']))->toBe(1);
+
+    $state = ['running' => ['docker:000000000001', 'docker:000000000002', 'docker:000000000003']];
+    $inventory = $machine->inventory;
+    $inventory['services'][2]['status'] = 'stopped';
+    $machine->forceFill(['inventory' => $inventory])->save();
+    app(ServiceWatcher::class)->check($machine, $state);
+
+    expect($state['down'])->toBe([]);
+    Notification::assertNothingSent();
+});
+
+test('the scaling log reads in the reader’s language', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    AppScaling::record($machine, 'shop', 'hold', 2, 2, ScalingReason::of('Holding steady: :machine isn’t reporting.', ['machine' => 'web-1']));
+    $workspace->owner->forceFill(['locale' => 'es'])->save();
+    app()->setLocale('es');
+
+    expect(AppScalingEvent::query()->sole()->reason)->toBe('Holding steady: web-1 isn’t reporting.');
+    $this->actingAs($workspace->owner)->getJson($url)->assertOk()
+        ->assertJsonPath('events.0.reason', __('Holding steady: :machine isn’t reporting.', ['machine' => 'web-1'], 'es'))
+        ->assertJsonPath('events.0.reason', fn (string $reason) => $reason !== 'Holding steady: web-1 isn’t reporting.');
 });

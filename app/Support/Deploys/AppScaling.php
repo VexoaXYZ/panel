@@ -103,32 +103,54 @@ final class AppScaling
      *
      * @param  array<string, mixed>|null  $spec
      */
-    public static function unsafe(Machine $machine, string $app, ?array $spec): ?string
+    public static function unsafeReason(Machine $machine, string $app, ?array $spec): ?ScalingReason
     {
         if ($spec === null || ! AppDeploys::isApp($spec)) {
-            return __('Only apps ServerOS builds or runs from an image can run as several copies.');
+            return ScalingReason::of('Only apps ServerOS builds or runs from an image can run as several copies.');
         }
         if (filled($spec['compose_file'] ?? null)) {
-            return __('This app runs from a Compose file. Set replicas there instead.');
+            return ScalingReason::of('This app runs from a Compose file. Set replicas there instead.');
         }
         if (self::isDatabase($machine, $app, $spec)) {
-            return __('This app is a database. Copies of it would each keep their own data, so it runs as one.');
+            return ScalingReason::of('This app is a database. Copies of it would each keep their own data, so it runs as one.');
         }
         if (! empty($spec['volumes'])) {
-            return __('This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.');
+            return ScalingReason::of('This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.');
         }
         if (AppSchedules::of($machine, $app) !== []) {
-            return __('This app runs scheduled commands, which have to run once. Move them to an app of their own first.');
+            return ScalingReason::of('This app runs scheduled commands, which have to run once. Move them to an app of their own first.');
         }
         if (! is_array($spec['health'] ?? null) || blank($spec['health']['path'] ?? null)) {
-            return __('This app has no health check, so a new copy can’t be told to be up before it gets requests. Add one in its deploy settings.');
+            return ScalingReason::of('This app has no health check, so a new copy can’t be told to be up before it gets requests. Add one in its deploy settings.');
         }
         $domains = array_filter((array) ($spec['domains'] ?? []), 'is_string');
         if ($domains === [] || $machine->proxy === 'none') {
-            return __('Copies share requests through ServerOS’s reverse proxy, so the app needs a domain it serves.');
+            return ScalingReason::of('Copies share requests through ServerOS’s reverse proxy, so the app needs a domain it serves.');
         }
 
         return null;
+    }
+
+    /**
+     * Why copies of this app wouldn't be safe, in the reader's language,
+     * or null when they would be.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unsafe(Machine $machine, string $app, ?array $spec): ?string
+    {
+        return self::unsafeReason($machine, $app, $spec)?->translated();
+    }
+
+    /**
+     * Why the app can't be scaled at all here, in the reader's language,
+     * or null when it can.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unavailable(Machine $machine, string $app, ?array $spec): ?string
+    {
+        return self::unavailableReason($machine, $app, $spec)?->translated();
     }
 
     /**
@@ -136,13 +158,13 @@ final class AppScaling
      *
      * @param  array<string, mixed>|null  $spec
      */
-    public static function unavailable(Machine $machine, string $app, ?array $spec): ?string
+    public static function unavailableReason(Machine $machine, string $app, ?array $spec): ?ScalingReason
     {
         if (! DaemonJobQueue::canScale($machine)) {
-            return __(':machine’s daemon is too old to run an app as several copies. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]);
+            return ScalingReason::of(':machine’s daemon is too old to run an app as several copies. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]);
         }
 
-        return self::unsafe($machine, $app, $spec);
+        return self::unsafeReason($machine, $app, $spec);
     }
 
     /** @param  array<string, mixed>  $spec */
@@ -274,19 +296,48 @@ final class AppScaling
     }
 
     /**
+     * The app was removed (a service_remove of its live release, from its
+     * page, MCP, or its environment or project going): its scaling and
+     * log go with it, so nothing scales an app that's gone, and a new app
+     * of the same name starts with none. Removing an older release, or a
+     * copy, keeps them.
+     *
+     * @param  array<string, mixed>  $before  the machine's inventory with it
+     */
+    public static function removed(Machine $machine, string $key, array $before): bool
+    {
+        $gone = collect((array) ($before['services'] ?? []))->first(fn ($service) => is_array($service) && ($service['key'] ?? null) === $key);
+        $release = is_array($gone) ? AppReleases::parse(is_string($gone['name'] ?? null) ? $gone['name'] : null) : null;
+        if ($release === null || $release['copy'] > 1 || (AppReleases::live($machine)[$release['app']] ?? null) !== $release['commit']) {
+            return false;
+        }
+        $app = $release['app'];
+        AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
+        $settings = $machine->app_settings ?? [];
+        if (! isset($settings[$app]['scaling'])) {
+            return false;
+        }
+        unset($settings[$app]['scaling']);
+        $machine->forceFill(['app_settings' => $settings])->save();
+
+        return true;
+    }
+
+    /**
      * Records a decision. A hold or refusal for the same reason as the
      * one before it counts up that row instead of adding one.
      *
      * @param  array<string, mixed>|null  $metrics
      */
-    public static function record(Machine $machine, string $app, string $action, int $from, int $to, string $reason, ?array $metrics = null, ?DaemonJob $job = null, ?User $user = null): AppScalingEvent
+    public static function record(Machine $machine, string $app, string $action, int $from, int $to, ScalingReason|string $reason, ?array $metrics = null, ?DaemonJob $job = null, ?User $user = null): AppScalingEvent
     {
+        $reason = is_string($reason) ? ScalingReason::of($reason) : $reason;
+        $text = mb_substr($reason->english(), 0, 500);
         $last = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->latest('id')->first();
         // Holds that differ only in their numbers (CPU now) are the same hold.
-        $shape = fn (string $text) => preg_replace('/\d+(\.\d+)?/', '#', $text);
         if ($last !== null && in_array($action, ['hold', 'refused'], true) && $last->action === $action
-            && $shape($last->reason) === $shape($reason) && $last->from_replicas === $from) {
-            $last->forceFill(['repeats' => $last->repeats + 1, 'reason' => mb_substr($reason, 0, 500), 'metrics' => $metrics, 'updated_at' => now()])->save();
+            && ScalingReason::stored($last->reason_parts, $last->reason)->shape() === $reason->shape() && $last->from_replicas === $from) {
+            $last->forceFill(['repeats' => $last->repeats + 1, 'reason' => $text, 'reason_parts' => $reason->toArray(), 'metrics' => $metrics, 'updated_at' => now()])->save();
 
             return $last;
         }
@@ -297,7 +348,8 @@ final class AppScaling
             'action' => $action,
             'from_replicas' => $from,
             'to_replicas' => $to,
-            'reason' => mb_substr($reason, 0, 500),
+            'reason' => $text,
+            'reason_parts' => $reason->toArray(),
             'metrics' => $metrics,
             'daemon_job_id' => $job?->id,
             'user_id' => $user?->id,
@@ -319,7 +371,7 @@ final class AppScaling
      *
      * @throws RuntimeException when the job can't be sent
      */
-    public function scale(Machine $machine, string $app, int $from, int $to, User $user, string $action, string $reason, ?array $metrics = null, bool $auto = false): DaemonJob
+    public function scale(Machine $machine, string $app, int $from, int $to, User $user, string $action, ScalingReason|string $reason, ?array $metrics = null, bool $auto = false): DaemonJob
     {
         $job = $this->queue->queue($machine, $user, 'scale', [
             'type' => 'scale',
@@ -454,11 +506,11 @@ final class AppScaling
         $job = null;
         if ($want !== $running) {
             $reason = match ($data['mode']) {
-                'off' => 'Scaling was turned off, so the app runs as one copy again.',
-                'manual' => "Set to {$want} ".($want === 1 ? 'copy' : 'copies').'.',
+                'off' => ScalingReason::of('Scaling was turned off, so the app runs as one copy again.'),
+                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
                 default => $want < $running
-                    ? "Auto-scaling was set to {$data['min']} to {$data['max']} copies, fewer than run now."
-                    : "Auto-scaling was set to {$data['min']} to {$data['max']} copies, more than run now.",
+                    ? ScalingReason::of('Auto-scaling was set to :min to :max copies, fewer than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])
+                    : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']]),
             };
             try {
                 $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
@@ -468,9 +520,9 @@ final class AppScaling
             }
         } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {
             self::record($machine, $app, 'manual', $running, $running, match ($data['mode']) {
-                'off' => 'Scaling was turned off.',
-                'manual' => "Set to {$want} ".($want === 1 ? 'copy' : 'copies').'.',
-                default => "Auto-scaling is on: {$data['min']} to {$data['max']} copies, aiming for {$data['cpu_target']}% CPU a copy.",
+                'off' => ScalingReason::of('Scaling was turned off.'),
+                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
+                default => ScalingReason::of('Auto-scaling is on: :min to :max copies, aiming for :target% CPU a copy.', ['min' => (int) $data['min'], 'max' => (int) $data['max'], 'target' => (int) $data['cpu_target']]),
             }, user: $user);
         }
 
@@ -507,7 +559,7 @@ final class AppScaling
                     'action' => $e->action,
                     'from' => $e->from_replicas,
                     'to' => $e->to_replicas,
-                    'reason' => $e->reason,
+                    'reason' => ScalingReason::stored($e->reason_parts, $e->reason)->translated(),
                     'cpu' => is_numeric($e->metrics['cpu'] ?? null) ? (float) $e->metrics['cpu'] : null,
                     'repeats' => $e->repeats,
                     'jobId' => $e->daemon_job_id,

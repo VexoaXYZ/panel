@@ -22,6 +22,9 @@ return new class extends Migration
             $table->unsignedSmallInteger('from_replicas');
             $table->unsignedSmallInteger('to_replicas');
             $table->string('reason', 500);
+            // The reason as translatable sentences and their values
+            // (ScalingReason), so the log reads in its reader's language.
+            $table->json('reason_parts')->nullable();
             $table->json('metrics')->nullable();
             $table->uuid('daemon_job_id')->nullable();
             $table->foreignId('user_id')->nullable()->constrained()->nullOnDelete();
