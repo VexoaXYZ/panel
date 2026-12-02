@@ -157,12 +157,18 @@ class FortifyServiceProvider extends ServiceProvider
         RateLimiter::for('login', function (Request $request) {
             $throttleKey = Str::transliterate(Str::lower($request->input(Fortify::username())).'|'.$request->ip());
 
-            return Limit::perMinute(5)->by($throttleKey)->response(function (Request $request, array $headers) {
+            $lockedOut = function (Request $request, array $headers) {
                 $email = Str::lower(trim((string) $request->input(Fortify::username())));
                 AccountEvent::lockout($email === '' ? null : User::query()->whereRaw('lower(email) = ?', [$email])->first());
 
                 throw new ThrottleRequestsException('Too Many Attempts.', null, $headers);
-            });
+            };
+
+            // Five a minute, and no more than ten in any five minutes, so waiting out the minute doesn't buy unlimited guesses.
+            return [
+                Limit::perMinute(5)->by($throttleKey)->response($lockedOut),
+                Limit::perMinutes(5, 10)->by('five-minutes|'.$throttleKey)->response($lockedOut),
+            ];
         });
 
         RateLimiter::for('passkeys', function (Request $request) {
