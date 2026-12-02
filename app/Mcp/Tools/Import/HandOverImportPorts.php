@@ -28,7 +28,7 @@ final class HandOverImportPorts extends Tool
 
     public function description(): string
     {
-        return 'Once switch_import_domains has switched the domains, hands ports 80 and 443 from Dokploy’s Traefik to the machine’s own ServerOS proxy, as Hand over ports on the import page does. Traefik is asked which domains it serves first, and if any belongs to no moved app, nothing changes. Then Traefik is set not to restart and stopped, and each moved app is deployed again with its domains on ServerOS’s proxy, which gets fresh certificates (an HTTPS domain can fail for a few seconds on its first visit). Apps behind basic auth in Dokploy get the same login. If an app doesn’t take its domains, Dokploy’s Traefik gets the ports back. With back: true, stops ServerOS’s proxy and starts Dokploy’s Traefik again. It runs in the background: follow import.handoff in get_import.';
+        return 'Once switch_import_domains has switched the domains, hands ports 80 and 443 from Dokploy’s Traefik to the machine’s own ServerOS proxy, as Hand over ports on the import page does. Before anything stops: every HTTPS domain has to point at the machine, not at Cloudflare’s proxy or anywhere else, since ServerOS’s proxy gets its certificates over ports 80 and 443 (HTTP-01 or TLS-ALPN); and Traefik is asked what it serves. A domain no moved app has, a certificate from a DNS challenge, a wildcard or one Traefik was given, or a middleware ServerOS’s proxy wouldn’t carry over (forward auth, an IP allow list, redirects) stops it with nothing changed. Then Traefik is set not to restart and stopped, and each moved app is deployed again with its domains on ServerOS’s proxy, which gets fresh certificates; the sites are down for about minutes (in the answer) meanwhile, and Dokploy’s own page goes offline with Traefik. Apps behind basic auth in Dokploy get the same login. Last, every domain is asked for from the machine, over HTTPS with a valid certificate where it had one: only then is it handed (import.handoff.state). If an app doesn’t take its domains, or a domain doesn’t answer, Dokploy’s Traefik gets the ports back, restarting as it did before; a handoff that stalls is handed back by itself. With back: true, stops ServerOS’s proxy and starts Dokploy’s Traefik again; refused while other apps on the machine have domains on ServerOS’s proxy. It runs in the background: follow import.handoff in get_import.';
     }
 
     public function inputSchema(): array
@@ -66,6 +66,9 @@ final class HandOverImportPorts extends Tool
         $back = (bool) ($data['back'] ?? false);
 
         try {
+            $machine = $import->machine;
+            $plan = $back || $machine === null ? null : $this->handoff->plan($import, $machine);
+            $minutes = $back || $machine === null || $plan === null ? null : $this->handoff->minutes($machine, $plan['targets']);
             $domains = $back ? [] : $this->handoff->start($import, $context->user);
             $done = $back ? $this->handoff->back($import, $context->user) : null;
         } catch (\RuntimeException $e) {
@@ -80,6 +83,9 @@ final class HandOverImportPorts extends Tool
         return [
             'import' => Imports::present($import->refresh()),
             'domains' => $domains,
+            // About how long the sites are down while the apps are deployed again, and what goes offline with Traefik.
+            'minutes' => $minutes,
+            'warnings' => $plan['warnings'] ?? [],
             'url' => $context->url("/imports/{$import->id}"),
             'note' => 'It runs in the background. Follow import.handoff with get_import.',
         ];

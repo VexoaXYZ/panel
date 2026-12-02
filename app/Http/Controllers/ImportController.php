@@ -85,6 +85,20 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // What Hand over ports would do, worked out once for the props that show it.
+        $handoff = null;
+        $plan = function () use ($import, &$handoff): array {
+            if ($handoff !== null) {
+                return $handoff;
+            }
+            $machine = $import->machine;
+            if ($machine === null || $import->status !== Import::READY) {
+                return $handoff = ['targets' => [], 'problems' => [], 'warnings' => [], 'minutes' => 0];
+            }
+            $plan = app(DokployHandoff::class)->plan($import, $machine);
+
+            return $handoff = [...$plan, 'minutes' => app(DokployHandoff::class)->minutes($machine, $plan['targets'])];
+        };
 
         return Inertia::render('workspace/ImportShow', [
             'workspace' => $workspace->toPageProps(),
@@ -106,9 +120,13 @@ class ImportController extends Controller
             // Each moved app that stays on Dokploy when the domains switch, and why, or whose domains are on ServerOS.
             'routes' => fn () => ! DokploySwitch::on() || $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
             // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
-            'handable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokployHandoff::class)->plan($import, $import->machine)['targets']),
+            'handable' => fn () => count($plan()['targets']),
             // What has to be sorted out before Hand over ports can run: shown with it, or instead of it.
-            'handoffProblems' => fn () => $import->machine === null || $import->status !== Import::READY ? [] : app(DokployHandoff::class)->plan($import, $import->machine)['problems'],
+            'handoffProblems' => fn () => $plan()['problems'],
+            // What to know before: Dokploy's own page going offline with Traefik, say.
+            'handoffWarnings' => fn () => $plan()['warnings'],
+            // About how long the sites are down while the apps are deployed again.
+            'handoffMinutes' => fn () => $plan()['minutes'],
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);

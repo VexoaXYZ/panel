@@ -138,6 +138,8 @@ class DaemonGatewayController extends Controller
             $reported['pinned_version'] = $data['hello']['pinned_version'] ?? null;
         }
         ApplyMachinePolicy::dispatch($machine->id, $reported)->delay(now()->addSeconds(5));
+        // A Dokploy handoff's restore that waited for the machine goes out now it's back.
+        rescue(fn () => app(DokployHandoff::class)->machineBack($machine));
 
         return response()->json([
             'machine_id' => $machine->uid,
