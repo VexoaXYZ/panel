@@ -1,5 +1,7 @@
 <?php
 
+use App\Enums\Plan;
+use App\Enums\WorkspacePermission;
 use App\Jobs\MoveImport;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -10,6 +12,7 @@ use App\Models\Machine;
 use App\Models\Project;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Models\WorkspaceCustomRole;
 use App\Support\Activity\ActivityLine;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySnapshot;
@@ -286,4 +289,158 @@ test('a move stops between services when its time is up, and one move runs at a 
 
     (new MoveImport($import->id, $workspace->owner_id))->handle(app(DokployMove::class));
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
+});
+
+test('a service tried again never takes the name another service of the import moved to', function () {
+    [$workspace, $machine] = moveMachine();
+    // Two databases that both become "db".
+    $snapshot = DokploySnapshot::make([[
+        'project' => ['projectId' => 'p', 'name' => 'Shop'],
+        'environments' => [['environmentId' => 'e1', 'name' => 'production'], ['environmentId' => 'e2', 'name' => 'staging']],
+        'services' => [
+            ['kind' => 'postgres', 'postgresId' => 'pg1', 'environmentId' => 'e1', 'name' => 'db', 'appName' => 'db-a1', 'databaseName' => 'a', 'databaseUser' => 'a', 'databasePassword' => 'pw-a'],
+            ['kind' => 'postgres', 'postgresId' => 'pg2', 'environmentId' => 'e2', 'name' => 'db', 'appName' => 'db-b2', 'databaseName' => 'b', 'databaseUser' => 'b', 'databasePassword' => 'pw-b'],
+        ],
+    ]]);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api',
+        'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('key');
+    expect($items['postgres:pg1']->service)->toBe('db')->and($items['postgres:pg2']->service)->toBe('db-2');
+
+    // The first fails, the second moves; the failed one is still on the machine while it's taken off.
+    $first = DaemonJob::query()->findOrFail($items['postgres:pg1']->daemon_job_id);
+    $first->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    Imports::jobFinished($first);
+    $second = DaemonJob::query()->findOrFail($items['postgres:pg2']->daemon_job_id);
+    $second->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Imports::jobFinished($second);
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:old', 'name' => 'db', 'details' => ['compose_project' => 'serveros-db']]]]])->save();
+
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['db-3'])
+        ->and($items['postgres:pg2']->fresh())->service->toBe('db-2')->state->toBe(ImportItem::DONE);
+});
+
+test('moving takes what deploying does, as well as settings', function () {
+    [, $machine] = moveMachine();
+    $workspace = $machine->workspace;
+    $workspace->forceFill(['plan' => Plan::Business, 'trial_ends_at' => null])->save();
+    $import = movableImport($workspace, $machine);
+    $role = WorkspaceCustomRole::query()->forceCreate(['workspace_id' => $workspace->id, 'name' => 'Settings only', 'permissions' => [WorkspacePermission::ManageSettings->value]]);
+    $sam = User::factory()->create();
+    $workspace->members()->attach($sam, ['role' => 'member', 'custom_role_id' => $role->id]);
+    expect($workspace->fresh()->allows($sam, WorkspacePermission::ManageSettings))->toBeTrue();
+
+    $this->actingAs($sam)->post($workspace->url()."/imports/{$import->id}/move")->assertForbidden();
+    expect(movedDeploys())->toBe([]);
+});
+
+test('a machine moved to another workspace isn’t deployed onto', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")
+        ->assertSessionHasErrors(['machine' => 'old-box isn’t in this workspace any more. Choose another machine to move it to.']);
+    // Nor by a move already queued.
+    expect(fn () => app(DokployMove::class)->run($import->fresh(), $workspace->owner))->toThrow(RuntimeException::class, 'isn’t in this workspace any more')
+        ->and(movedDeploys())->toBe([])->and(Project::query()->count())->toBe(0);
+});
+
+test('an offline machine gets no projects made', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    config()->set('daemon.commands_enabled', false);
+
+    expect(fn () => app(DokployMove::class)->run($import, $workspace->owner))->toThrow(RuntimeException::class)
+        ->and(Project::query()->count())->toBe(0);
+});
+
+test('a service stuck moving is settled from its deploy', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('service');
+
+    // shop-db's deploy finished without word reaching the item; web's was stopped long ago; edge never went out.
+    DaemonJob::query()->whereKey($items['shop-db']->daemon_job_id)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    DaemonJob::query()->whereKey($items['web']->daemon_job_id)->update(['state' => 'cancelled', 'finished_at' => now()->subHour(), 'updated_at' => now()->subHour()]);
+    $items['edge']->forceFill(['daemon_job_id' => null])->save();
+    // storefront's is still running: left alone.
+    ImportItem::query()->whereIn('id', $items->pluck('id'))->update(['updated_at' => now()->subMinutes(20)]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    $moves = Imports::moves($import);
+    expect($moves['postgres:pg_shop']['state'])->toBe(ImportItem::DONE)
+        ->and($moves['application:app_www']['state'])->toBe(ImportItem::FAILED)
+        ->and($moves['compose:cmp_edge'])->toMatchArray(['state' => ImportItem::FAILED, 'error' => 'Its deploy didn’t start. Move it again.'])
+        ->and($moves['application:app_store']['state'])->toBe(ImportItem::DEPLOYING)
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('edge');
+});
+
+test('an import whose every service failed isn’t kept, and a moved one forgets what it read after a month', function () {
+    [$workspace, $machine] = moveMachine();
+    $failed = movableImport($workspace, $machine);
+    ImportItem::query()->forceCreate(['import_id' => $failed->id, 'key' => 'application:app_www', 'service' => 'web', 'state' => ImportItem::FAILED]);
+    $moved = $failed->replicate();
+    $moved->save();
+    ImportItem::query()->forceCreate(['import_id' => $moved->id, 'key' => 'application:app_www', 'service' => 'web-2', 'state' => ImportItem::DONE]);
+    Import::query()->whereKey([$failed->id, $moved->id])->update(['created_at' => now()->subDays(40)]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect(Import::query()->find($failed->id))->toBeNull()
+        ->and($moved->fresh())->not->toBeNull()->snapshot->toBeNull();
+});
+
+test('a moved database’s host and port are pointed at it, but not a URL’s scheme or user', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['name'] === 'shop-db') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['appName'] = 'postgres';
+        }
+        if ($service['name'] === 'storefront') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['env'] = "DATABASE_URL=postgres://postgres:pg-secret@postgres:5432/shop\nPGHOST=postgres\nPGPORT=5432\nOTHER_PORT=5432";
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'other-pg',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'other-pg', 'port' => 5432]]]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $db = collect(movedDeploys())->firstWhere('service', 'shop-db');
+    $app = collect(movedDeploys())->firstWhere('service', 'storefront');
+    expect($db['port'])->toBe(5433)
+        ->and($app['env'])->toMatchArray([
+            'DATABASE_URL' => 'postgres://postgres:pg-secret@172.17.0.1:5433/shop',
+            'PGHOST' => '172.17.0.1',
+            'PGPORT' => '5433',
+            // Not beside its host, so not the database's.
+            'OTHER_PORT' => '5432',
+        ]);
+});
+
+test('a Compose file that publishes ports or names its containers says so, and one with nothing to take out is sent as it was', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $file = "services:\n  web:\n    image: nginx:1.27-alpine\n    container_name: shop-web\n    ports:\n      - \"8080:80\"\n    environment:\n      SINCE: 2024-01-01\n";
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['kind'] === 'compose') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['composeFile'] = $file;
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
+    expect(collect($row['notes'])->pluck('text')->all())->toContain('Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.');
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(collect(movedDeploys())->firstWhere('service', 'edge')['files']['compose.yaml'])->toBe($file);
 });

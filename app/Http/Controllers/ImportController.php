@@ -10,6 +10,7 @@ use App\Models\Workspace;
 use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
+use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -112,11 +113,18 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // It deploys onto a machine, which takes what deploying does.
+        Gate::authorize('manageMachines', $workspace);
         if ($import->status !== Import::READY) {
             throw ValidationException::withMessages(['import' => __('Wait until it’s read, then move it.')]);
         }
         if ($import->machine === null) {
             throw ValidationException::withMessages(['machine' => __('Choose the machine to move it to first.')]);
+        }
+        try {
+            DokployMove::assertOwnMachine($import, $import->machine);
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['machine' => $e->getMessage()]);
         }
 
         Activity::record($workspace, 'import.move', $import->label, $import->machine);

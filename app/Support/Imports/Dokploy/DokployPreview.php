@@ -6,6 +6,8 @@ use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Projects\Placement;
+use Symfony\Component\Yaml\Exception\ParseException;
+use Symfony\Component\Yaml\Yaml;
 
 /**
  * What an import would do with each Dokploy service: the ServerOS app it
@@ -54,10 +56,11 @@ final class DokployPreview
     /**
      * @param  Snapshot  $snapshot
      * @param  list<string>  $own  apps this import already put on the machine, which don't count as taken
+     * @param  array<string, string>  $pinned  the name each service this import is moving or has moved has, by key: it keeps it, and nothing else gets it
      */
-    public function __construct(private readonly array $snapshot, Workspace $workspace, private readonly ?Machine $machine, array $own = [])
+    public function __construct(private readonly array $snapshot, Workspace $workspace, private readonly ?Machine $machine, array $own = [], private readonly array $pinned = [])
     {
-        $this->names = $machine === null ? [] : array_values(array_diff(Placement::taken($machine)['services'], $own));
+        $this->names = $machine === null ? [] : array_values(array_unique([...array_diff(Placement::taken($machine)['services'], $own), ...array_values($pinned)]));
         $this->domains = $machine === null ? [] : array_filter(array_column(Placement::domains($machine), 'app', 'domain'), fn (string $app) => ! in_array($app, $own, true));
         foreach ($workspace->githubInstallations()->get() as $installation) {
             $login = strtolower($installation->account_login);
@@ -147,6 +150,9 @@ final class DokployPreview
         if ($kind === 'application' && $service['build'] !== null && isset(self::BUILDERS[$service['build']])) {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('Builds with Railpack instead of :builder.', ['builder' => self::BUILDERS[$service['build']]])];
         }
+        if ($kind === 'compose' && self::clashes($service['composeFile'])) {
+            $notes[] = ['tone' => 'warn', 'text' => $this->t('Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.')];
+        }
         if ($kind === 'compose' && $service['composeType'] === 'stack') {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('A Swarm stack: it runs as Compose, without its deploy: settings.')];
         }
@@ -186,7 +192,7 @@ final class DokployPreview
             }
         }
 
-        $target = $this->target($service['name'], $service['appName']);
+        $target = $this->pinned["{$kind}:{$service['id']}"] ?? $this->target($service['name'], $service['appName']);
         if ($blocked === []) {
             foreach ($hosts as $host) {
                 $this->claimed[$host] ??= $target;
@@ -273,6 +279,35 @@ final class DokployPreview
         $this->names[] = $target;
 
         return $target;
+    }
+
+    /**
+     * Whether a Compose file publishes a port on the machine, or names a
+     * container: both are the ones Dokploy's running copy has.
+     */
+    private static function clashes(?string $file): bool
+    {
+        try {
+            $compose = $file === null ? null : Yaml::parse($file);
+        } catch (ParseException) {
+            return false;
+        }
+        foreach (is_array($compose) ? (array) ($compose['services'] ?? []) : [] as $definition) {
+            if (! is_array($definition)) {
+                continue;
+            }
+            if (isset($definition['container_name'])) {
+                return true;
+            }
+            foreach ((array) ($definition['ports'] ?? []) as $port) {
+                // "8080:80", "127.0.0.1:8080:80" or { published: 8080 }; a bare "80" publishes nothing fixed.
+                if ((is_array($port) && isset($port['published'])) || (is_scalar($port) && str_contains((string) $port, ':'))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static function slug(string $name, string $fallback): string

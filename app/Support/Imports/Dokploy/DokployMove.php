@@ -85,8 +85,13 @@ final class DokployMove
         if ($machine === null || $snapshot === null || $import->status !== Import::READY) {
             throw new RuntimeException('That import isn’t ready to move.');
         }
+        self::assertOwnMachine($import, $machine);
+        // Before anything is made: a machine that can't take work would leave projects with every service failed.
+        if (($reason = $this->queue->unavailable($machine)) !== null) {
+            throw new RuntimeException($reason);
+        }
 
-        $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import)))->build()['rows'])->keyBy('key');
+        $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import), Imports::pinned($import)))->build()['rows'])->keyBy('key');
         $items = $import->items()->get()->keyBy('key');
         $started = 0;
         $more = false;
@@ -152,6 +157,19 @@ final class DokployMove
     }
 
     /**
+     * The machine is still the workspace's: one moved to another workspace
+     * since it was chosen isn't deployed onto.
+     *
+     * @throws RuntimeException
+     */
+    public static function assertOwnMachine(Import $import, Machine $machine): void
+    {
+        if ($machine->workspace_id !== $import->workspace_id) {
+            throw new RuntimeException(__(':machine isn’t in this workspace any more. Choose another machine to move it to.', ['machine' => $machine->name]));
+        }
+    }
+
+    /**
      * The ServerOS project for a Dokploy project: made the first time, with
      * its tags, and found again by its item after that.
      *
@@ -171,14 +189,23 @@ final class DokployMove
         for ($n = 2, $try = $name; in_array(mb_strtolower($try), $taken, true); $n++) {
             $try = "{$name} {$n}";
         }
-        $project = $this->projects->create($import->workspace, $user, $try);
-        if ($source['tags'] !== []) {
-            DB::transaction(function () use ($import, $project, $source) {
-                $tags = Tags::resolve($import->workspace, array_column($source['tags'], 'name'), create: true);
-                Tags::change($import->workspace, 'project', [$project->id], add: $tags);
-            });
+        try {
+            $project = $this->projects->create($import->workspace, $user, $try);
+        } catch (ValidationException $e) {
+            throw new RuntimeException(__('ServerOS couldn’t make the project :name: :why', ['name' => $try, 'why' => collect($e->errors())->flatten()->first() ?? $e->getMessage()]));
         }
+        // Kept straight away, so a run after one that stopped here finds it, rather than making "Name 2".
         $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], ['project_id' => $project->id, 'state' => ImportItem::DONE]);
+        if ($source['tags'] !== []) {
+            try {
+                DB::transaction(function () use ($import, $project, $source) {
+                    $tags = Tags::resolve($import->workspace, array_column($source['tags'], 'name'), create: true);
+                    Tags::change($import->workspace, 'project', [$project->id], add: $tags);
+                });
+            } catch (ValidationException) {
+                // A tag ServerOS won't take (a name too long, say) leaves the project untagged, not unmoved.
+            }
+        }
 
         return $project;
     }
@@ -225,28 +252,35 @@ final class DokployMove
         $env = $this->env($source, $environment, $service);
         DeployRequest::assertDocker($machine, $user);
 
-        if (isset(self::DATABASES[$service['kind']])) {
-            $kind = self::DATABASES[$service['kind']];
-            $template = $this->catalog->find($kind['template']) ?? throw new RuntimeException("ServerOS has no {$kind['template']} template.");
-            // Its own port from a deploy that failed and was taken off is still its to use.
-            $port ??= Placement::freePort($machine, $template->port);
-            $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
-            $job = $this->queue->deploy($machine, $user, $deployment->job());
-            $this->remember($machine, $service, $name, $port, (int) $template->port);
-            $node = ['kind' => $kind['kind'], 'template' => $template->slug];
-        } elseif ($service['kind'] === 'compose') {
-            $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env));
-            $node = ['kind' => 'app', 'template' => null];
-        } else {
-            [$job, $branch] = $this->appJob($import, $user, $machine, $name, $service, $env);
-            if ($branch !== null) {
-                AppDeploys::rememberBranch($machine, $name, $branch);
+        $database = self::DATABASES[$service['kind']] ?? null;
+        $template = $database === null ? null : ($this->catalog->find($database['template']) ?? throw new RuntimeException("ServerOS has no {$database['template']} template."));
+        // On its project before its deploy goes out: if that can't be saved, nothing is deploying without it.
+        $created = $target->nodes()->create(['machine_id' => $machine->id, 'environment_id' => $place->id, 'name' => $name,
+            'kind' => $database['kind'] ?? 'app', 'template' => $template?->slug]);
+        $item->forceFill(['project_node_id' => $created->id])->save();
+        try {
+            if ($template !== null) {
+                // Its own port from a deploy that failed and was taken off is still its to use.
+                $port ??= Placement::freePort($machine, $template->port);
+                $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
+                $job = $this->queue->deploy($machine, $user, $deployment->job());
+                $this->remember($machine, $service, $name, $port, (int) $template->port);
+            } elseif ($service['kind'] === 'compose') {
+                $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env));
+            } else {
+                [$job, $branch] = $this->appJob($import, $user, $machine, $name, $service, $env);
+                if ($branch !== null) {
+                    AppDeploys::rememberBranch($machine, $name, $branch);
+                }
             }
-            $node = ['kind' => 'app', 'template' => null];
-        }
+        } catch (\Throwable $e) {
+            // Nothing went out, so it comes off its project again.
+            $created->delete();
+            $item->forceFill(['project_node_id' => null])->save();
 
-        $created = $target->nodes()->create(['machine_id' => $machine->id, 'environment_id' => $place->id, 'name' => $name, ...$node]);
-        $item->forceFill(['daemon_job_id' => $job->id, 'project_node_id' => $created->id])->save();
+            throw $e;
+        }
+        $item->forceFill(['daemon_job_id' => $job->id])->save();
         Activity::record($import->workspace, 'import.service', $service['name'], $machine, $user, ['as' => $name, 'project' => $target->name]);
     }
 
@@ -332,6 +366,7 @@ final class DokployMove
         if (! is_array($compose) || ! is_array($compose['services'] ?? null)) {
             throw new RuntimeException(__('ServerOS couldn’t read its Compose file.'));
         }
+        $original = $compose;
         foreach ($compose['services'] as $key => $definition) {
             if (! is_array($definition)) {
                 continue;
@@ -361,7 +396,8 @@ final class DokployMove
                 unset($compose['networks']);
             }
         }
-        $file = Yaml::dump($compose, 8, 2);
+        // Written again only when something came out: a round trip can change dates and empty lists.
+        $file = $compose === $original ? $service['composeFile'] : Yaml::dump($compose, 8, 2);
         if (str_contains($file, 'docker.sock') || preg_match('/^\s*privileged:\s*true/mi', $file) === 1) {
             throw new RuntimeException(__('Its Compose file can control the machine (the Docker socket or privileged), so deploy it yourself after checking it.'));
         }
@@ -394,17 +430,49 @@ final class DokployMove
     private function env(array $project, array $environment, array $service): array
     {
         $shared = ['project' => EnvFile::parse((string) $project['env'])['variables'], 'environment' => EnvFile::parse((string) $environment['env'])['variables']];
-        $env = [];
+        $raw = [];
         foreach (EnvFile::parse($service['env'])['variables'] as $key => $value) {
-            $value = (string) preg_replace_callback('/\$\{\{\s*(project|environment)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/', fn (array $m) => (string) ($shared[$m[1]][$m[2]] ?? ''), (string) $value);
+            $raw[$key] = (string) preg_replace_callback('/\$\{\{\s*(project|environment)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/', fn (array $m) => (string) ($shared[$m[1]][$m[2]] ?? ''), (string) $value);
+        }
+        $env = [];
+        foreach ($raw as $key => $value) {
             foreach ($this->moved as $from => $to) {
-                $value = str_replace("{$from}:{$to['default']}", "{$to['host']}:{$to['port']}", $value);
-                $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.preg_quote($from, '/').'(?![A-Za-z0-9_.-])/', $to['host'], $value);
+                $value = self::pointAt($value, $from, $to);
             }
             $env[$key] = $value;
         }
+        // A host on its own (DB_HOST=shop-db) with its port beside it (DB_PORT=5432): the port goes with it.
+        foreach ($raw as $key => $value) {
+            $to = $this->moved[$value] ?? null;
+            if ($to === null || ! preg_match('/^(.*)HOST$/i', $key, $m)) {
+                continue;
+            }
+            foreach ([$m[1].'PORT', $m[1].'port'] as $portKey) {
+                if (($raw[$portKey] ?? null) === (string) $to['default']) {
+                    $env[$portKey] = (string) $to['port'];
+                }
+            }
+        }
 
         return $env;
+    }
+
+    /**
+     * A value with a moved database's Dokploy hostname pointed at where it is
+     * now: the host alone, or host and port, wherever it's a host. Not a URL's
+     * scheme (postgres://) or its user (postgres:secret@), which can share
+     * the name of an app called "postgres".
+     *
+     * @param  array{host: string, port: int, default: int}  $to
+     */
+    private static function pointAt(string $value, string $from, array $to): string
+    {
+        $name = preg_quote($from, '/');
+        $notScheme = '(?!:\/\/)';
+        $notUser = '(?![^@\s\/?#]*@)';
+        $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.':'.$to['default'].'(?![0-9])'.$notUser.'/', $to['host'].':'.$to['port'], $value);
+
+        return (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.'(?![A-Za-z0-9_.-])'.$notScheme.$notUser.'/', $to['host'], $value);
     }
 
     /**

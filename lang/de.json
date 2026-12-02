@@ -7444,5 +7444,9 @@
     "from Dokploy": "aus Dokploy",
     "from Dokploy, as :name in :project": "aus Dokploy, als :name in :project",
     "started moving": "hat begonnen zu verschieben:",
-    "started moving the services from": "hat begonnen, die Dienste zu verschieben von"
+    "started moving the services from": "hat begonnen, die Dienste zu verschieben von",
+    ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine ist nicht mehr in diesem Workspace. Wähle eine andere Maschine, auf die es verschoben werden soll.",
+    "ServerOS couldn’t make the project :name: :why": "ServerOS konnte das Projekt :name nicht anlegen: :why",
+    "Its deploy didn’t start. Move it again.": "Sein Deployment hat nicht begonnen. Verschiebe es erneut.",
+    "Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.": "Seine Compose-Datei veröffentlicht Ports auf der Maschine oder benennt ihre Container, die die Kopie in Dokploy noch nutzt, daher startet sie vielleicht erst, wenn die Kopie in Dokploy stoppt."
 }

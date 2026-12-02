@@ -10,6 +10,9 @@ use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Models\Import;
+use App\Models\ImportItem;
+use App\Support\Imports\Dokploy\DokployMove;
+use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Imports;
 
 final class MoveImport extends Tool
@@ -58,6 +61,23 @@ final class MoveImport extends Tool
         }
         if ($import->machine === null) {
             throw new ToolError('Choose the machine to move it to first, on the import page.');
+        }
+        // It deploys onto a machine, which takes what deploying does.
+        $context->require(WorkspacePermission::ManageMachines);
+        try {
+            DokployMove::assertOwnMachine($import, $import->machine);
+        } catch (\RuntimeException $e) {
+            throw new ToolError($e->getMessage());
+        }
+        // A Compose file can control the machine in ways a check of its text can't rule out, so moving one takes what
+        // running commands does. On the import page it's the person's own file going onto their own machine.
+        $moves = Imports::moves($import);
+        $compose = collect(Imports::preview($import)['rows'] ?? [])->contains(fn (array $row) => $row['kind'] === 'compose'
+            && $row['state'] === DokployPreview::READY && ! in_array($moves[$row['key']]['state'] ?? null, [ImportItem::DEPLOYING, ImportItem::DONE], true));
+        if ($compose && ! $context->allows(Scopes::COMMANDS)) {
+            throw new ToolError($context->via === 'assistant'
+                ? 'This import has a Compose app, and its Compose file can control Docker on the machine (root access), so Ask AI doesn’t move it. Tell the person to move it from the import page.'
+                : 'This import has a Compose app, and its Compose file can control Docker on the machine (root access), so moving it needs a connection allowed to run commands. Reconnect and allow “Run commands” (it needs two-factor authentication), or move it from the import page.');
         }
 
         $context->record('import.move', $import->label, $import->machine);

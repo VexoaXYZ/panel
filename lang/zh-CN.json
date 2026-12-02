@@ -7444,5 +7444,9 @@
     "from Dokploy": "（来自 Dokploy）",
     "from Dokploy, as :name in :project": "（来自 Dokploy，作为 :project 中的 :name）",
     "started moving": "开始移动",
-    "started moving the services from": "开始移动服务，来源为"
+    "started moving the services from": "开始移动服务，来源为",
+    ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine 已不在此工作区中。请选择另一台要移动到的机器。",
+    "ServerOS couldn’t make the project :name: :why": "ServerOS 无法创建项目 :name：:why",
+    "Its deploy didn’t start. Move it again.": "它的部署没有开始。请重新移动。",
+    "Its Compose file publishes ports on the machine or names its containers, which Dokploy’s copy is still using, so it may not start until Dokploy’s copy stops.": "它的 Compose 文件在机器上发布了端口或为容器指定了名称，而 Dokploy 中的副本仍在使用这些端口和名称，因此在 Dokploy 的副本停止前它可能无法启动。"
 }

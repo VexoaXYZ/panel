@@ -25,6 +25,9 @@ final class Imports
     /** How long an import is kept: what it read includes every app's secrets, and it's a step on the way to moving, not a record. */
     public const KEEP_DAYS = 7;
 
+    /** How long a moved import keeps what it read (every app's env and passwords) for the steps after moving. */
+    public const KEEP_MOVED_DAYS = 30;
+
     /** How long a read may say it's reading before it counts as stopped. */
     public const READ_MINUTES = 10;
 
@@ -98,7 +101,21 @@ final class Imports
             return null;
         }
 
-        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine, self::own($import)))->build();
+        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine, self::own($import), self::pinned($import)))->build();
+    }
+
+    /**
+     * The name each service this import is moving, or has moved, has on the
+     * machine, by its preview key: it keeps that name on every run, and
+     * nothing else in the import gets it.
+     *
+     * @return array<string, string>
+     */
+    public static function pinned(Import $import): array
+    {
+        return $import->items()->whereNotNull('service')->whereIn('state', [ImportItem::DEPLOYING, ImportItem::DONE])
+            ->where('key', 'not like', 'project:%')->where('key', 'not like', 'environment:%')
+            ->pluck('service', 'key')->filter(fn ($name) => is_string($name))->all();
     }
 
     /**
