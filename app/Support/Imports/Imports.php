@@ -3,11 +3,18 @@
 namespace App\Support\Imports;
 
 use App\Jobs\ReadImport;
+use App\Models\Activity;
+use App\Models\DaemonJob;
 use App\Models\Import;
+use App\Models\ImportItem;
 use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokployPreview;
+use App\Support\Projects\Placement;
+use App\Support\Projects\ProjectNetwork;
+use RuntimeException;
 
 /**
  * Starting an import and showing one, for the import page and the MCP tools
@@ -91,6 +98,74 @@ final class Imports
             return null;
         }
 
-        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine))->build();
+        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine, self::own($import)))->build();
+    }
+
+    /**
+     * The apps an import has put on its machine, or is putting there.
+     *
+     * @return list<string>
+     */
+    public static function own(Import $import): array
+    {
+        return array_values(array_filter($import->items()->whereNotNull('service')->where('state', '!=', ImportItem::FAILED)->pluck('service')->all(), 'is_string'));
+    }
+
+    /**
+     * Where each service of an import stands in moving, by its preview key.
+     *
+     * @return array<string, array{state: string, service: string|null, error: string|null, project: string|null}>
+     */
+    public static function moves(Import $import): array
+    {
+        $moves = [];
+        foreach ($import->items()->whereNotNull('service')->with('project:id,uid')->get() as $item) {
+            $moves[$item->key] = [
+                'state' => $item->state,
+                'service' => $item->service,
+                'error' => $item->error,
+                'project' => $item->project?->uid,
+            ];
+        }
+
+        return $moves;
+    }
+
+    /**
+     * A deploy an import started has finished: the service has moved, or it
+     * failed and is taken back off its project and the machine, so Dokploy's
+     * copy stays the only one and running the import again retries it.
+     */
+    public static function jobFinished(DaemonJob $job): void
+    {
+        $item = ImportItem::query()->where('daemon_job_id', $job->id)->with('import.workspace', 'node.machine', 'project')->first();
+        if ($item === null || $item->state !== ImportItem::DEPLOYING) {
+            return;
+        }
+        if ($job->state === 'succeeded') {
+            $item->forceFill(['state' => ImportItem::DONE, 'error' => null])->save();
+
+            return;
+        }
+
+        $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : __('The deploy didn’t finish.');
+        $item->forceFill(['state' => ImportItem::FAILED, 'error' => is_string($message) ? mb_substr($message, 0, 1000) : null])->save();
+        $user = $job->user ?? $item->import->user ?? $item->import->workspace->owner;
+        $node = $item->node;
+        if ($node !== null && $user !== null) {
+            foreach (Placement::containers($node->machine, $node->name) as $container) {
+                $key = (string) $container['key'];
+                try {
+                    app(DaemonJobQueue::class)->queue($node->machine, $user, 'service_remove', ['type' => 'service_remove', 'service' => $key, 'delete_data' => true, 'delete_adopted_volumes' => false], $key);
+                } catch (RuntimeException) {
+                    // The machine went away; the failed release has nothing serving anyway.
+                }
+            }
+            $node->delete();
+            if ($item->project !== null) {
+                app(ProjectNetwork::class)->sync($item->project, $user);
+            }
+        }
+        Activity::system($item->import->workspace_id, 'import.failed', $item->service, $node?->machine, ['error' => $item->error]);
     }
 }

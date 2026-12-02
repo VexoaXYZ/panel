@@ -1,0 +1,473 @@
+<?php
+
+namespace App\Support\Imports\Dokploy;
+
+use App\Mcp\ToolError;
+use App\Mcp\Tools\Deploy\RefResolver;
+use App\Models\Activity;
+use App\Models\DaemonJob;
+use App\Models\Import;
+use App\Models\ImportItem;
+use App\Models\Machine;
+use App\Models\Project;
+use App\Models\ProjectEnvironment;
+use App\Models\User;
+use App\Support\DaemonFacts;
+use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppDeploys;
+use App\Support\Deploys\DeployRequest;
+use App\Support\Deploys\EnvFile;
+use App\Support\Imports\Imports;
+use App\Support\Projects\Placement;
+use App\Support\Projects\ProjectActions;
+use App\Support\Projects\ProjectNetwork;
+use App\Support\ServiceTemplates\ServiceTemplateCatalog;
+use App\Support\ServiceTemplates\TemplateDeployment;
+use App\Support\Tags\Tags;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use RuntimeException;
+use Symfony\Component\Yaml\Exception\ParseException;
+use Symfony\Component\Yaml\Yaml;
+
+/**
+ * Moves an import's ready services onto its machine, next to Dokploy: it
+ * makes the projects, environments and tags, then deploys each service as a
+ * ServerOS app with its env, but no domain, so Dokploy keeps serving until
+ * the domains switch. Databases are made empty with Dokploy's credentials,
+ * and apps are pointed at them; their data moves in a later step.
+ *
+ * Each step is an ImportItem, so a second run skips what's done and tries
+ * again what failed. A service that can't move fails on its own, and the
+ * rest go on.
+ *
+ * @phpstan-import-type Snapshot from DokploySnapshot
+ * @phpstan-import-type Service from DokploySnapshot
+ */
+final class DokployMove
+{
+    /** Dokploy's databases, as ServerOS's templates, and the node kind they make. */
+    public const DATABASES = [
+        'postgres' => ['template' => 'postgres', 'kind' => 'database'],
+        'mysql' => ['template' => 'mysql', 'kind' => 'database'],
+        'mariadb' => ['template' => 'mariadb', 'kind' => 'database'],
+        'mongo' => ['template' => 'mongodb', 'kind' => 'database'],
+        'redis' => ['template' => 'redis', 'kind' => 'cache'],
+    ];
+
+    /** Builders that become Railpack here; Dockerfile stays itself. */
+    private const RAILPACK = ['nixpacks', 'heroku_buildpacks', 'paketo_buildpacks', 'static', 'railpack'];
+
+    /** @var array<string, array{host: string, port: int, default: int}> a moved database's Dokploy appName => where apps reach it now */
+    private array $moved = [];
+
+    public function __construct(
+        private readonly ProjectActions $projects,
+        private readonly ProjectNetwork $network,
+        private readonly DaemonJobQueue $queue,
+        private readonly ServiceTemplateCatalog $catalog,
+        private readonly RefResolver $refs,
+    ) {}
+
+    /**
+     * Moves every service the preview calls ready and that isn't moving or
+     * moved already, until $until (a microtime) if it's given: then it stops
+     * between services and says there's more, for the next run to go on.
+     *
+     * @return array{started: int, more: bool}
+     */
+    public function run(Import $import, User $user, ?float $until = null): array
+    {
+        $machine = $import->machine;
+        $snapshot = $import->snapshot;
+        if ($machine === null || $snapshot === null || $import->status !== Import::READY) {
+            throw new RuntimeException('That import isn’t ready to move.');
+        }
+
+        $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import)))->build()['rows'])->keyBy('key');
+        $items = $import->items()->get()->keyBy('key');
+        $started = 0;
+        $more = false;
+        $touched = [];
+
+        foreach ($snapshot['projects'] as $source) {
+            $project = $this->project($import, $user, $source, $items);
+            $touched[$project->id] = $project;
+            foreach ($source['environments'] as $environment) {
+                $this->environment($import, $project, $environment, $items);
+            }
+            // Databases first, so the apps after them can be pointed at where they are now.
+            $services = [];
+            foreach ($source['environments'] as $environment) {
+                foreach ($environment['services'] as $service) {
+                    $services[] = [$environment, $service];
+                }
+            }
+            usort($services, fn (array $a, array $b) => (int) ! isset(self::DATABASES[$a[1]['kind']]) <=> (int) ! isset(self::DATABASES[$b[1]['kind']]));
+
+            foreach ($services as [$environment, $service]) {
+                $key = "{$service['kind']}:{$service['id']}";
+                $row = $rows[$key] ?? null;
+                $item = $items[$key] ?? null;
+                if ($row !== null && isset(self::DATABASES[$service['kind']]) && $item?->state !== ImportItem::FAILED && $item?->service !== null) {
+                    $this->remember($machine, $service, $item->service);
+                }
+                if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
+                    continue;
+                }
+                if ($until !== null && microtime(true) >= $until) {
+                    $more = true;
+                    break 2;
+                }
+                // A database tried again keeps the port the apps moved with it were given.
+                $port = $item?->job?->command['job']['port'] ?? null;
+                $target = $this->environment($import, $project, $environment, $items);
+                $item = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
+                    'project_id' => $project->id,
+                    'environment_id' => $target->id,
+                    'service' => $row['target'],
+                    'state' => ImportItem::DEPLOYING,
+                    'error' => null,
+                    'daemon_job_id' => null,
+                ]);
+                try {
+                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, is_int($port) ? $port : null);
+                    $started++;
+                } catch (ValidationException $e) {
+                    $item->forceFill(['state' => ImportItem::FAILED, 'error' => collect($e->errors())->flatten()->first() ?? $e->getMessage()])->save();
+                } catch (RuntimeException|ToolError $e) {
+                    $item->forceFill(['state' => ImportItem::FAILED, 'error' => $e->getMessage()])->save();
+                }
+            }
+        }
+
+        foreach ($touched as $project) {
+            $this->network->sync($project, $user);
+        }
+        $import->forceFill(['moved_at' => now()])->save();
+
+        return ['started' => $started, 'more' => $more];
+    }
+
+    /**
+     * The ServerOS project for a Dokploy project: made the first time, with
+     * its tags, and found again by its item after that.
+     *
+     * @param  array<string, mixed>  $source
+     * @param  Collection<string, ImportItem>  $items
+     */
+    private function project(Import $import, User $user, array $source, Collection $items): Project
+    {
+        $key = 'project:'.$source['id'];
+        $existing = $items->get($key)?->project;
+        if ($existing instanceof Project) {
+            return $existing;
+        }
+
+        $name = mb_substr((string) $source['name'], 0, 80);
+        $taken = $import->workspace->projects()->pluck('name')->map(fn (string $n) => mb_strtolower($n))->all();
+        for ($n = 2, $try = $name; in_array(mb_strtolower($try), $taken, true); $n++) {
+            $try = "{$name} {$n}";
+        }
+        $project = $this->projects->create($import->workspace, $user, $try);
+        if ($source['tags'] !== []) {
+            DB::transaction(function () use ($import, $project, $source) {
+                $tags = Tags::resolve($import->workspace, array_column($source['tags'], 'name'), create: true);
+                Tags::change($import->workspace, 'project', [$project->id], add: $tags);
+            });
+        }
+        $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], ['project_id' => $project->id, 'state' => ImportItem::DONE]);
+
+        return $project;
+    }
+
+    /**
+     * The project's environment for a Dokploy one: production is the one the
+     * project starts with, and the others are made next to it.
+     *
+     * @param  array<string, mixed>  $source
+     * @param  Collection<string, ImportItem>  $items
+     */
+    private function environment(Import $import, Project $project, array $source, Collection $items): ProjectEnvironment
+    {
+        $key = 'environment:'.$source['id'];
+        $id = $items->get($key)?->environment_id;
+        if ($id !== null && ($found = $project->environments()->find($id)) instanceof ProjectEnvironment) {
+            return $found;
+        }
+
+        $production = $project->production();
+        // As long as an environment's name can be (project_environments.name).
+        $name = mb_substr((string) $source['name'], 0, 40);
+        $environment = match (true) {
+            strcasecmp($name, 'production') === 0 => $production,
+            default => $project->environments()->whereRaw('lower(name) = ?', [mb_strtolower($name)])->first()
+                ?? $project->environments()->create(['name' => $name, 'position' => $project->environments()->max('position') + 1, 'source_id' => $production->id]),
+        };
+        $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], ['project_id' => $project->id, 'environment_id' => $environment->id, 'state' => ImportItem::DONE]);
+
+        return $environment;
+    }
+
+    /**
+     * Queues one service's deploy and puts it on its project.
+     *
+     * @param  array<string, mixed>  $source  the Dokploy project
+     * @param  array<string, mixed>  $environment  the Dokploy environment
+     * @param  Service  $service
+     * @param  int|null  $port  the port a database had before, when it's tried again
+     */
+    private function deploy(Import $import, User $user, Machine $machine, Project $target, ProjectEnvironment $place, array $source, array $environment, array $service, ImportItem $item, ?int $port = null): void
+    {
+        $name = (string) $item->service;
+        $env = $this->env($source, $environment, $service);
+        DeployRequest::assertDocker($machine, $user);
+
+        if (isset(self::DATABASES[$service['kind']])) {
+            $kind = self::DATABASES[$service['kind']];
+            $template = $this->catalog->find($kind['template']) ?? throw new RuntimeException("ServerOS has no {$kind['template']} template.");
+            // Its own port from a deploy that failed and was taken off is still its to use.
+            $port ??= Placement::freePort($machine, $template->port);
+            $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
+            $job = $this->queue->deploy($machine, $user, $deployment->job());
+            $this->remember($machine, $service, $name, $port, (int) $template->port);
+            $node = ['kind' => $kind['kind'], 'template' => $template->slug];
+        } elseif ($service['kind'] === 'compose') {
+            $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env));
+            $node = ['kind' => 'app', 'template' => null];
+        } else {
+            [$job, $branch] = $this->appJob($import, $user, $machine, $name, $service, $env);
+            if ($branch !== null) {
+                AppDeploys::rememberBranch($machine, $name, $branch);
+            }
+            $node = ['kind' => 'app', 'template' => null];
+        }
+
+        $created = $target->nodes()->create(['machine_id' => $machine->id, 'environment_id' => $place->id, 'name' => $name, ...$node]);
+        $item->forceFill(['daemon_job_id' => $job->id, 'project_node_id' => $created->id])->save();
+        Activity::record($import->workspace, 'import.service', $service['name'], $machine, $user, ['as' => $name, 'project' => $target->name]);
+    }
+
+    /**
+     * An app from an image or a repository, through the templates the deploy
+     * dialog uses, with the build Dokploy had (Railpack for what it built
+     * with Nixpacks or buildpacks).
+     *
+     * @param  Service  $service
+     * @param  array<string, string>  $env
+     * @return array{0: DaemonJob, 1: string|null}
+     */
+    private function appJob(Import $import, User $user, Machine $machine, string $name, array $service, array $env): array
+    {
+        $port = $service['domains'][0]['port'] ?? ($service['ports'][0]['target'] ?? null);
+        $repo = match ($service['source']) {
+            'github' => $service['repo'] === null ? null : "https://github.com/{$service['repo']}.git",
+            'git' => $service['repo'],
+            default => null,
+        };
+        $image = in_array($service['source'], ['docker', null], true) || $service['kind'] === 'libsql' ? $service['image'] : null;
+
+        if ($image !== null) {
+            $template = $this->catalog->find('docker-image') ?? throw new RuntimeException('ServerOS has no docker-image template.');
+            $build = ['image' => $image, 'volumes' => self::volumes($service)];
+        } elseif ($repo !== null && str_starts_with($repo, 'https://')) {
+            $dockerfile = $service['build'] === 'dockerfile' || ($service['build'] !== null && ! in_array($service['build'], self::RAILPACK, true));
+            $template = $this->catalog->find($dockerfile ? 'custom-dockerfile' : 'auto-build') ?? throw new RuntimeException('ServerOS has no template to build it.');
+            $build = array_filter([
+                'dockerfile' => $dockerfile && $service['dockerfile'] !== null && $service['dockerfile'] !== 'Dockerfile' ? $service['dockerfile'] : null,
+                'volumes' => self::volumes($service),
+            ], fn ($v) => $v !== null && $v !== []);
+        } else {
+            throw new RuntimeException(match ($service['source']) {
+                'gitlab' => __('Apps from GitLab move in a later step.'),
+                'drop' => __('Upload its code again to move it.'),
+                default => __('Only https git addresses can be moved for now.'),
+            });
+        }
+        DeployRequest::assertTemplateSupported($machine, $template);
+
+        $data = array_filter([
+            'service' => $name,
+            'port' => is_int($port) ? $port : null,
+            'repo' => $template->isApp() ? $repo : null,
+            'base_dir' => $template->isApp() && $service['path'] !== null && trim($service['path'], '/') !== '' ? trim($service['path'], '/') : null,
+            'extra_env' => self::dotenv($env),
+            'build' => $build,
+        ], fn ($v) => $v !== null && $v !== '' && $v !== []);
+
+        $branch = null;
+        if ($template->isApp()) {
+            DeployRequest::assertPublicRepo((string) $repo);
+            $resolved = $this->refs->resolve((string) $repo, $service['branch'], $import->workspace);
+            $data['commit'] = $resolved['commit'];
+            $branch = $resolved['ref'];
+        }
+        $data = Validator::make($data, DeployRequest::templateRules($template), DeployRequest::templateMessages())->validate();
+        $deployment = new TemplateDeployment($template, $machine, $data);
+        $deployment->check();
+
+        return [$this->queue->deploy($machine, $user, $deployment->job()), $branch];
+    }
+
+    /**
+     * A Compose app from the file Dokploy kept, without what Dokploy added
+     * to it: its Traefik labels, its network, and a stack's deploy settings.
+     *
+     * @param  Service  $service
+     * @param  array<string, string>  $env
+     * @return array<string, mixed>
+     */
+    private function composeJob(string $name, array $service, array $env): array
+    {
+        if ($service['composeFile'] === null) {
+            throw new RuntimeException(__('Its Compose file is in a repository. Deploy that repository’s Compose file from ServerOS for now.'));
+        }
+        try {
+            $compose = Yaml::parse($service['composeFile']);
+        } catch (ParseException) {
+            throw new RuntimeException(__('ServerOS couldn’t read its Compose file.'));
+        }
+        if (! is_array($compose) || ! is_array($compose['services'] ?? null)) {
+            throw new RuntimeException(__('ServerOS couldn’t read its Compose file.'));
+        }
+        foreach ($compose['services'] as $key => $definition) {
+            if (! is_array($definition)) {
+                continue;
+            }
+            unset($definition['deploy']);
+            if (is_array($definition['labels'] ?? null)) {
+                $labels = array_filter($definition['labels'], fn ($value, $label) => ! str_starts_with(is_int($label) ? (string) $value : (string) $label, 'traefik.'), ARRAY_FILTER_USE_BOTH);
+                $definition['labels'] = array_is_list($definition['labels']) ? array_values($labels) : $labels;
+                if ($definition['labels'] === []) {
+                    unset($definition['labels']);
+                }
+            }
+            if (is_array($definition['networks'] ?? null)) {
+                $networks = array_is_list($definition['networks'])
+                    ? array_values(array_filter($definition['networks'], fn ($n) => $n !== 'dokploy-network'))
+                    : array_diff_key($definition['networks'], ['dokploy-network' => true]);
+                $definition['networks'] = $networks;
+                if ($networks === []) {
+                    unset($definition['networks']);
+                }
+            }
+            $compose['services'][$key] = $definition;
+        }
+        if (is_array($compose['networks'] ?? null)) {
+            unset($compose['networks']['dokploy-network']);
+            if ($compose['networks'] === []) {
+                unset($compose['networks']);
+            }
+        }
+        $file = Yaml::dump($compose, 8, 2);
+        if (str_contains($file, 'docker.sock') || preg_match('/^\s*privileged:\s*true/mi', $file) === 1) {
+            throw new RuntimeException(__('Its Compose file can control the machine (the Docker socket or privileged), so deploy it yourself after checking it.'));
+        }
+
+        return [
+            'type' => 'deploy',
+            'service' => $name,
+            'repo' => '',
+            'commit' => sha1("dokploy-compose\n".$file),
+            'files' => ['compose.yaml' => $file],
+            'compose_file' => 'compose.yaml',
+            'dockerfile' => null,
+            'env' => $env,
+            'health' => null,
+            'domains' => [],
+            'port' => null,
+        ];
+    }
+
+    /**
+     * A service's env as Dokploy gives it to the service: its own, with
+     * `${{project.X}}` and `${{environment.X}}` filled in, and the databases
+     * already moved pointed at where they are now.
+     *
+     * @param  array<string, mixed>  $project
+     * @param  array<string, mixed>  $environment
+     * @param  Service  $service
+     * @return array<string, string>
+     */
+    private function env(array $project, array $environment, array $service): array
+    {
+        $shared = ['project' => EnvFile::parse((string) $project['env'])['variables'], 'environment' => EnvFile::parse((string) $environment['env'])['variables']];
+        $env = [];
+        foreach (EnvFile::parse($service['env'])['variables'] as $key => $value) {
+            $value = (string) preg_replace_callback('/\$\{\{\s*(project|environment)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/', fn (array $m) => (string) ($shared[$m[1]][$m[2]] ?? ''), (string) $value);
+            foreach ($this->moved as $from => $to) {
+                $value = str_replace("{$from}:{$to['default']}", "{$to['host']}:{$to['port']}", $value);
+                $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.preg_quote($from, '/').'(?![A-Za-z0-9_.-])/', $to['host'], $value);
+            }
+            $env[$key] = $value;
+        }
+
+        return $env;
+    }
+
+    /**
+     * Notes where a database is now, for the apps moved after it.
+     *
+     * @param  Service  $service
+     */
+    private function remember(Machine $machine, array $service, string $name, ?int $port = null, ?int $default = null): void
+    {
+        $template = $this->catalog->find(self::DATABASES[$service['kind']]['template']);
+        $default ??= (int) ($template->port ?? 0);
+        $port ??= (int) (Placement::latestDeploy($machine, $name)?->command['job']['port'] ?? $default);
+        $this->moved[$service['appName']] = ['host' => DaemonFacts::dockerBridge($machine->facts ?? []), 'port' => $port, 'default' => $default];
+    }
+
+    /**
+     * Dokploy's database credentials as the template's fields, so apps and
+     * the data that moves later still match them.
+     *
+     * @param  Service  $service
+     * @return array<string, string>
+     */
+    private static function credentials(array $service): array
+    {
+        $d = $service['database'];
+
+        return array_filter(match ($service['kind']) {
+            'postgres' => ['POSTGRES_USER' => $d['user'] ?? null, 'POSTGRES_PASSWORD' => $d['password'] ?? null, 'POSTGRES_DB' => $d['name'] ?? null],
+            'mysql' => ['MYSQL_DATABASE' => $d['name'] ?? null, 'MYSQL_USER' => $d['user'] ?? null, 'MYSQL_PASSWORD' => $d['password'] ?? null, 'MYSQL_ROOT_PASSWORD' => $d['rootPassword'] ?? null],
+            'mariadb' => ['MARIADB_DATABASE' => $d['name'] ?? null, 'MARIADB_USER' => $d['user'] ?? null, 'MARIADB_PASSWORD' => $d['password'] ?? null, 'MARIADB_ROOT_PASSWORD' => $d['rootPassword'] ?? null],
+            'mongo' => ['MONGO_USER' => $d['user'] ?? null, 'MONGO_PASSWORD' => $d['password'] ?? null],
+            'redis' => ['REDIS_PASSWORD' => $d['password'] ?? null],
+            default => [],
+        }, fn ($v) => is_string($v) && $v !== '');
+    }
+
+    /**
+     * Dokploy's named volumes, as the app's own. Bind and file mounts wait
+     * for the daemon to support them.
+     *
+     * @param  Service  $service
+     * @return list<array{name: string, path: string}>
+     */
+    private static function volumes(array $service): array
+    {
+        $volumes = [];
+        foreach ($service['mounts'] as $mount) {
+            if ($mount['type'] === 'volume') {
+                $name = trim((string) preg_replace('/[^a-z0-9_.-]+/', '-', strtolower(basename($mount['mountPath']) ?: 'data')), '-.');
+                $volumes[] = ['name' => substr($name === '' ? 'data' : $name, 0, 63), 'path' => $mount['mountPath']];
+            }
+        }
+
+        return $volumes;
+    }
+
+    /** @param  array<string, string>  $env */
+    private static function dotenv(array $env): ?string
+    {
+        if ($env === []) {
+            return null;
+        }
+
+        return implode("\n", array_map(fn (string $key, string $value) => EnvFile::line($key, $value), array_keys($env), $env));
+    }
+}

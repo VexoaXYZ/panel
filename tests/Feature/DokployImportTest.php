@@ -5,6 +5,7 @@ use App\Models\Activity;
 use App\Models\DaemonJob;
 use App\Models\GitHubInstallation;
 use App\Models\Import;
+use App\Models\ImportItem;
 use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
@@ -49,6 +50,7 @@ function fakeDokployApi(string $base = 'https://dokploy.example.com', array $env
     $one = [
         'application' => [
             'app_store' => ['applicationId' => 'app_store', 'name' => 'Storefront', 'appName' => 'shop-storefront-k2j8x1', 'sourceType' => 'github', 'owner' => 'acme', 'repository' => 'storefront', 'branch' => 'main', 'buildType' => 'nixpacks', 'env' => 'DATABASE_URL=postgres://shop:s3cret-db-pass@shop-db-p9q2w0:5432/shop', 'replicas' => 1, 'serverId' => null, 'githubId' => 'gh_1',
+                'environment' => ['environmentId' => 'env_prod', 'name' => 'production', 'env' => 'ENV_LEVEL=prod'],
                 'domains' => [['host' => 'shop.example.com', 'path' => '/', 'port' => 3000, 'https' => true, 'domainType' => 'application', 'serviceName' => null]],
                 'mounts' => [], 'redirects' => [], 'security' => [], 'ports' => [], 'github' => ['githubId' => 'gh_1']],
             'app_far' => ['applicationId' => 'app_far', 'name' => 'Worker', 'appName' => 'shop-worker-t5y6u7', 'sourceType' => 'docker', 'dockerImage' => 'ghcr.io/acme/worker:1', 'env' => '', 'replicas' => 1, 'serverId' => 'srv_eu',
@@ -246,7 +248,9 @@ test('Dokploy is read through its API, service by service, and the key isn’t k
         ->label->toBe('https://dokploy.example.com')
         ->version->toBe('v0.31.6')
         ->credentials->toBeNull()
-        ->and($import->snapshot['projects'][0]['tags'])->toBe([['name' => 'team:web', 'color' => '#3b82f6']]);
+        ->and($import->snapshot['projects'][0]['tags'])->toBe([['name' => 'team:web', 'color' => '#3b82f6']])
+        // project.all leaves environments' env out; a service's row carries it.
+        ->and($import->snapshot['projects'][0]['environments'][0]['env'])->toBe('ENV_LEVEL=prod');
 
     Http::assertSent(fn ($request) => $request->url() === 'https://dokploy.example.com/api/application.one?applicationId=app_store'
         && $request->method() === 'GET' && $request->header('x-api-key') === ['dk_good']);
@@ -474,13 +478,19 @@ test('reads that stopped without saying so fail and drop what they were read wit
     $this->travelBack();
     $reading = $make(Import::READING, ['bundle' => 'export', 'passphrase' => 'a long passphrase']);
     $recent = $make(Import::READY);
+    // One whose services moved stays, however old.
+    $this->travel(-30)->days();
+    $moved = $make(Import::READY);
+    ImportItem::query()->forceCreate(['import_id' => $moved->id, 'key' => 'redis:r1', 'service' => 'cache', 'state' => ImportItem::DONE]);
+    $this->travelBack();
 
     $this->artisan('imports:tidy')->assertSuccessful();
 
     expect(Import::query()->find($old->id))->toBeNull()
         ->and($stopped->fresh())->status->toBe(Import::FAILED)->credentials->toBeNull()->error->toBe('Reading it took too long. Try again.')
         ->and($reading->fresh())->status->toBe(Import::READING)->credentials->not->toBeNull()
-        ->and($recent->fresh())->not->toBeNull();
+        ->and($recent->fresh())->not->toBeNull()
+        ->and($moved->fresh())->not->toBeNull();
 });
 
 test('a read that’s too large is turned down: an export that opens up too far, an answer, or what it would keep', function () {

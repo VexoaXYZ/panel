@@ -10,7 +10,7 @@ class TidyImports extends Command
 {
     protected $signature = 'imports:tidy';
 
-    protected $description = 'Fail imports whose read stopped without saying so (dropping what they were read with), and delete imports older than a week';
+    protected $description = 'Fail imports whose read stopped without saying so (dropping what they were read with), and delete imports older than a week that nothing has moved from';
 
     public function handle(): int
     {
@@ -23,8 +23,11 @@ class TidyImports extends Command
                 'credentials' => null,
                 'updated_at' => now(),
             ]);
-        // What an import read includes every app's secrets: it isn't kept longer than it takes to move.
-        $deleted = Import::query()->where('created_at', '<', now()->subDays(Imports::KEEP_DAYS))->delete();
+        // What an import read includes every app's secrets: it isn't kept longer than it takes to move. One whose services
+        // have moved stays: it's what ties the moved apps to where they came from, for the steps after the move.
+        $deleted = Import::query()->where('created_at', '<', now()->subDays(Imports::KEEP_DAYS))
+            ->whereDoesntHave('items', fn ($q) => $q->whereNotNull('service'))
+            ->delete();
 
         $this->info("Failed {$stopped} stopped ".($stopped === 1 ? 'read' : 'reads').", deleted {$deleted} old ".($deleted === 1 ? 'import' : 'imports').'.');
 

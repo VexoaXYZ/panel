@@ -5,8 +5,10 @@ namespace App\Models;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 /**
  * Another platform's setup, read in to move into ServerOS: for now Dokploy,
@@ -27,14 +29,16 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $error
  * @property string|null $error_field the form field to fix (url, api_key, file, passphrase)
  * @property string|null $version the platform's version, when it said
- * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs: kept for an API, dropped once a file is read
+ * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs, dropped once it's read
  * @property Snapshot|null $snapshot
  * @property CarbonImmutable|null $read_at
+ * @property CarbonImmutable|null $moved_at when moving its services last started
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
  * @property-read User|null $user
  * @property-read Machine|null $machine
+ * @property-read Collection<int, ImportItem> $items
  */
 #[Hidden(['credentials', 'snapshot'])]
 class Import extends Model
@@ -53,6 +57,7 @@ class Import extends Model
             'credentials' => 'encrypted:array',
             'snapshot' => 'encrypted:array',
             'read_at' => 'datetime',
+            'moved_at' => 'datetime',
         ];
     }
 
@@ -66,6 +71,12 @@ class Import extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /** @return HasMany<ImportItem, $this> */
+    public function items(): HasMany
+    {
+        return $this->hasMany(ImportItem::class);
     }
 
     /** @return BelongsTo<Machine, $this> */
