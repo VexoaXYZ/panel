@@ -37,7 +37,7 @@ class AppScalingController extends Controller
         abort_if(AppVersionController::lastDeployOf($machine, $service) === null, 404, 'This service wasn’t deployed from code.');
 
         $before = AppScaling::setting($machine, $service);
-        $changed = $scaling->change($machine, $service, $request->only(['mode', 'replicas', 'min', 'max', 'cpu_target']), $request->user());
+        $changed = $scaling->change($machine, $service, $request->only(['mode', 'replicas', 'min', 'max', 'cpu_target', 'nodes']), $request->user());
         $after = $changed['setting'];
         $same = $before['mode'] === $after['mode'] && match ($after['mode']) {
             'manual' => $before['replicas'] === $after['replicas'],
