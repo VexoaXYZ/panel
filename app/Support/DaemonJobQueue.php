@@ -16,6 +16,7 @@ use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppLimits;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
 use Illuminate\Support\Str;
@@ -645,6 +646,10 @@ class DaemonJobQueue
         }
 
         try {
+            // Asked of every job however it's sent (queued, retried, or released after waiting), so none can take a switched app away from its domains.
+            if (($refused = DokploySwitch::refusal($machine, $record->kind, is_array($command['job'] ?? null) ? $command['job'] : [])) !== null) {
+                throw new RuntimeException($refused);
+            }
             $this->gateway->dispatch($machine, $record->id, $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command))));
         } catch (RuntimeException $e) {
             $record->forceFill([

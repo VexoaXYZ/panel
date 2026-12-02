@@ -33,10 +33,11 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property Snapshot|null $snapshot
  * @property CarbonImmutable|null $read_at
  * @property CarbonImmutable|null $moved_at when moving its services last started
- * @property string|null $switch_state its domains: preparing, adopting, switching, switched, failed, reverting or reverted
+ * @property string|null $switch_state its domains: preparing, adopting, checking, switching, settling, switched, failed, reverting or reverted
  * @property string|null $switch_job_id the job switching them (or adopting Dokploy's Traefik first)
  * @property string|null $switch_note what the switch said: each domain, or why it stopped
  * @property CarbonImmutable|null $switched_at
+ * @property bool $switch_adopted whether a switch adopted Dokploy's Traefik, to let it go again once nothing is switched
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
@@ -63,6 +64,7 @@ class Import extends Model
             'read_at' => 'datetime',
             'moved_at' => 'datetime',
             'switched_at' => 'datetime',
+            'switch_adopted' => 'boolean',
         ];
     }
 

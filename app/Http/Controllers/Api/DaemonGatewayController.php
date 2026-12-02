@@ -371,10 +371,10 @@ class DaemonGatewayController extends Controller
                         }
                     }
 
-                    if ($state === 'succeeded' && $job->kind === 'adopt' && is_string($job->service)) {
+                    if ($state === 'succeeded' && in_array($job->kind, ['adopt', 'unadopt'], true) && is_string($job->service)) {
                         $inventory = $changes['inventory'] ?? $machine->inventory;
                         if (is_array($inventory)) {
-                            $changes['inventory'] = $this->withAdopted($inventory, $job->service);
+                            $changes['inventory'] = $this->withAdopted($inventory, $job->service, $job->kind === 'adopt');
                         }
                     }
                     break;
@@ -464,11 +464,11 @@ class DaemonGatewayController extends Controller
      * @param  array<string, mixed>  $inventory
      * @return array<string, mixed>
      */
-    private function withAdopted(array $inventory, string $key): array
+    private function withAdopted(array $inventory, string $key, bool $managed = true): array
     {
-        $inventory['services'] = array_map(function ($service) use ($key) {
+        $inventory['services'] = array_map(function ($service) use ($key, $managed) {
             if (is_array($service) && ($service['key'] ?? null) === $key) {
-                $service['details'] = [...(is_array($service['details'] ?? null) ? $service['details'] : []), 'managed' => 'true'];
+                $service['details'] = [...(is_array($service['details'] ?? null) ? $service['details'] : []), 'managed' => $managed ? 'true' : 'false'];
             }
 
             return $service;
