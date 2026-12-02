@@ -55,12 +55,12 @@ final class RetryJob extends Tool
         if ($job->kind !== 'deploy') {
             throw new ToolError("Only deploys can be retried. This is a {$job->kind} job: do the action again instead.");
         }
-        if (! $job->isRetryable()) {
-            throw new ToolError('This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.');
-        }
         // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
         if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
             throw new ToolError('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
+        }
+        if (! $job->isRetryable()) {
+            throw new ToolError('This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.');
         }
         if ($job->isActive() && ! $job->isStale()) {
             throw new ToolError('This deploy is still running.');
