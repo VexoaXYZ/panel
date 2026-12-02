@@ -636,6 +636,7 @@ test('a save waits for the autoscaler, and the autoscaler skips an app being sav
     autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
     runningCopies($machine, 1);
 
+    AppScaling::$lockWait = 0;
     $lock = AppScaling::lock($machine, 'shop');
     expect($lock->get())->toBeTrue();
     app(Autoscaler::class)->run();
@@ -644,6 +645,7 @@ test('a save waits for the autoscaler, and the autoscaler skips an app being sav
         ->assertJsonValidationErrors(['scaling' => 'shop is already being scaled. Try again once that’s finished.']);
 
     $lock->release();
+    AppScaling::$lockWait = 5;
     app(Autoscaler::class)->run();
     expect(sentScaleJobs()[0]['replicas'])->toBe(2);
 });
@@ -681,4 +683,45 @@ test('copies that stopped are started again, for an app on auto and one scaled b
     $machine->forceFill(['inventory_scanned_at' => now(), 'last_seen_at' => now()])->save();
     $this->artisan('apps:autoscale')->assertSuccessful();
     expect(sentScaleJobs())->toHaveCount(1);
+});
+
+test('copies that keep stopping are started again three times in half an hour, then it holds', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 1, max: 6);
+    setReplicas($machine, 3);
+    runningCopies($machine, 2, cpu: 30.0);
+
+    foreach (range(1, 3) as $try) {
+        $machine->forceFill(['inventory_scanned_at' => now(), 'last_seen_at' => now()])->save();
+        app(Autoscaler::class)->run();
+        expect(sentScaleJobs())->toHaveCount($try);
+        // It started, and the copy stopped again.
+        DaemonJob::query()->where('kind', 'scale')->where('state', 'queued')->update(['state' => 'succeeded', 'result' => json_encode(['replicas' => 3]), 'finished_at' => now()]);
+        $this->travel(3)->minutes();
+    }
+    $machine->forceFill(['inventory_scanned_at' => now(), 'last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toHaveCount(3)
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Holding steady: copies stopped again after being started 3 times in 30 minutes. Check the app’s logs.');
+});
+
+test('a copy limit left empty in a self-hosted panel’s .env is no limit', function () {
+    config()->set('serveros.self_hosted.app_copies', '');
+    expect((new App\Support\Entitlements\SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBeNull();
+    config()->set('serveros.self_hosted.app_copies', '4');
+    expect((new App\Support\Entitlements\SelfHostedEntitlements)->limit(Workspace::factory()->create(), Limit::AppCopies))->toBe(4);
+});
+
+test('copies set by hand are never started again over a limit lowered since', function () {
+    [$workspace, $machine, $url] = scaledApp();
+    runningCopies($machine, 1);
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 5])->assertOk();
+    DaemonJob::query()->where('kind', 'scale')->update(['state' => 'succeeded', 'result' => json_encode(['replicas' => 5]), 'finished_at' => now()->subMinutes(10)]);
+    config()->set('serveros.self_hosted.app_copies', 3);
+    app()->instance(Entitlements::class, new App\Support\Entitlements\SelfHostedEntitlements);
+    runningCopies($machine->fresh(), 2);
+    $machine->forceFill(['inventory_scanned_at' => now()])->save();
+
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs()[1]['replicas'])->toBe(3);
 });

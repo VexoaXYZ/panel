@@ -70,6 +70,9 @@ final class AppScaling
      * Held while a person saves an app's scaling and while the autoscaler
      * decides for it, so neither acts on what the other is changing.
      */
+    /** Seconds a save waits for the autoscaler to let go of the app. */
+    public static int $lockWait = 5;
+
     public static function lock(Machine $machine, string $app): Lock
     {
         return Cache::lock('app-scaling:'.$machine->id.':'.$app, 60);
@@ -345,7 +348,7 @@ final class AppScaling
         $lock = self::lock($machine, $app);
         try {
             // The autoscaler holds it for a moment each minute.
-            $lock->block(5);
+            $lock->block(self::$lockWait);
         } catch (LockTimeoutException) {
             throw ValidationException::withMessages(['scaling' => __(':app is already being scaled. Try again once that’s finished.', ['app' => $app])]);
         }

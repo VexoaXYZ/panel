@@ -55,6 +55,9 @@ final class Autoscaler
      */
     public const int SETTLE = 120;
 
+    /** Tries at starting stopped copies again in half an hour before it holds. */
+    public const int RESTARTS = 3;
+
     public function __construct(private readonly AppScaling $scaling, private readonly DaemonJobQueue $queue) {}
 
     /**
@@ -169,7 +172,7 @@ final class Autoscaler
         }
 
         if (($stopped = self::stopped($machine, $from, $keys, $changedAt)) !== null) {
-            return ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'reason' => self::stoppedReason($stopped, $from), 'metrics' => null];
+            return self::restart($machine, $app, $from, $stopped);
         }
         if (count($keys) < $from) {
             return $hold('Holding steady: usage is missing for '.($from - count($keys)).' of '.$from.' '.($from === 1 ? 'copy' : 'copies').'.');
@@ -264,20 +267,37 @@ final class Autoscaler
         return $from - count($keys);
     }
 
-    private static function stoppedReason(int $stopped, int $from): string
+    /**
+     * Starts copies that stopped again, unless they keep stopping: after
+     * RESTARTS tries in half an hour it holds, so a copy that crashes on
+     * start isn't started over and over.
+     *
+     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}
+     */
+    private static function restart(Machine $machine, string $app, int $from, int $stopped): array
     {
-        return ($stopped === 1 ? '1 of the app’s copies stopped' : "{$stopped} of the app’s {$from} copies stopped").': starting '.($stopped === 1 ? 'one' : 'them').' again.';
+        $tries = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('action', 'up')
+            ->where('created_at', '>=', now()->subMinutes(30))->get(['metrics'])
+            ->filter(fn (AppScalingEvent $e) => ($e->metrics['restart'] ?? false) === true)->count();
+        if ($tries >= self::RESTARTS) {
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'metrics' => null,
+                'reason' => "Holding steady: copies stopped again after being started {$tries} times in 30 minutes. Check the app’s logs."];
+        }
+
+        return ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'metrics' => ['restart' => true],
+            'reason' => ($stopped === 1 ? '1 of the app’s copies stopped' : "{$stopped} of the app’s {$from} copies stopped").': starting '.($stopped === 1 ? 'one' : 'them').' again.'];
     }
 
     /**
      * For an app scaled by hand: copies that stopped are started again, the
      * same way. Null when nothing needs doing; it logs no holds.
      *
-     * @return array{action: string, from: int, to: int, reason: string, metrics: null}|null
+     * @return array{action: string, from: int, to: int, reason: string, metrics: array<string, mixed>|null}|null
      */
     private function repair(Machine $machine, string $app): ?array
     {
-        $from = AppScaling::running($machine, $app);
+        // Never back over a limit lowered since.
+        $from = min(AppScaling::running($machine, $app), AppScaling::most($machine));
         if ($from < 2 || ! $machine->isReporting() || AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app)) !== null
             || $this->queue->unavailable($machine, 'scale') !== null || AppDeploys::busy($machine, $app) !== null || AppScaling::pending($machine, $app) !== null) {
             return null;
@@ -285,7 +305,7 @@ final class Autoscaler
         [, $changedAt] = self::lastChange($machine, $app);
         $stopped = self::stopped($machine, $from, AppScaling::containers($machine, $app), $changedAt);
 
-        return $stopped === null ? null : ['action' => 'up', 'from' => $from - $stopped, 'to' => $from, 'reason' => self::stoppedReason($stopped, $from), 'metrics' => null];
+        return $stopped === null ? null : self::restart($machine, $app, $from, $stopped);
     }
 
     /**
@@ -344,6 +364,9 @@ final class Autoscaler
                         continue;
                     }
                     try {
+                        // As saved now: a save may have changed it since
+                        // the machine was read.
+                        $machine->refresh();
                         $this->runOne($machine, (string) $app, $counts);
                     } catch (Throwable $e) {
                         // One app's trouble never stops the others.
