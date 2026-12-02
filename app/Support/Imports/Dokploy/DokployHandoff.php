@@ -2,6 +2,7 @@
 
 namespace App\Support\Imports\Dokploy;
 
+use App\Http\Middleware\TrustCloudflare;
 use App\Mcp\Tools\Service\ServiceView;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -12,10 +13,13 @@ use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\SiteSwitches;
+use App\Support\Domains\DomainResolver;
+use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Projects\Placement;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
+use Symfony\Component\HttpFoundation\IpUtils;
 use Symfony\Component\Yaml\Exception\ParseException;
 use Symfony\Component\Yaml\Yaml;
 
@@ -24,32 +28,51 @@ use Symfony\Component\Yaml\Yaml;
  * the domains are switched (DokploySwitch) and every domain Traefik serves
  * belongs to a moved app.
  *
- * First Traefik is asked, through its API, for every domain it routes: one
- * that no moved app has stops the handoff before anything changes. Then a
- * one-off container sets Traefik not to restart and stops it, and each moved
- * app is deployed again with its domains, which puts them on the machine's
- * proxy (Caddy by default). That proxy gets its own certificates. An app
- * behind basic auth in Dokploy gets the same login, set while it's on a
- * placeholder domain, so it's never served without it.
+ * Before anything stops: each HTTPS domain has to point at the machine and
+ * not at a proxy such as Cloudflare's (ServerOS's proxy gets its certificates
+ * over ports 80 and 443), and every login has to be one ServerOS's proxy
+ * takes. Then Traefik is asked, through its API, for every domain it routes,
+ * how each gets its certificate and what each router does on the way: a
+ * domain no moved app has, a certificate from a DNS challenge, a wildcard or
+ * one Traefik was given, or a check (forward auth, an IP allow list) the
+ * proxy wouldn't carry over, stops the handoff before anything changes.
  *
- * If an app doesn't take its domains, everything goes back: another one-off
- * container stops ServerOS's proxy and starts Traefik, restarting with the
- * machine again. Handing back does the same.
+ * Then a one-off container sets Traefik not to restart and stops it, and each
+ * moved app is deployed again with its domains, which puts them on the
+ * machine's proxy (Caddy by default). An app behind basic auth in Dokploy
+ * gets the same login, set while it's on a placeholder domain, so it's never
+ * served without it. Last, every domain is asked for from the machine itself:
+ * the ports count as handed over only once each answers, over HTTPS with a
+ * valid certificate where it had one.
+ *
+ * If an app doesn't take its domains, or a domain doesn't answer, everything
+ * goes back: another one-off container stops ServerOS's proxy and starts
+ * Traefik, restarting as it did before, and checks Traefik has the ports.
+ * Handing back does the same. A handoff that stalls once Traefik may be
+ * stopped is handed back by the watchdog (imports:watch-handoffs), or as
+ * soon as the machine is back when it went offline.
+ *
+ * Each one-off container says it's done on the machine's loopback, where its
+ * deploy's health check asks: a step that fails, or runs out of time, fails
+ * its deploy, however long it took.
  *
  * @phpstan-import-type Service from DokploySnapshot
  *
- * @phpstan-type Target array{item: ImportItem, name: string, appName: string, domains: list<string>, https: bool, auth: array{user: string, password: string}|null, deploy: array<string, mixed>}
+ * @phpstan-type Target array{item: ImportItem, name: string, appName: string, domains: list<string>, https: bool, auth: array{user: string, password: string}|null, deploy: array<string, mixed>, took: int|null}
  */
 final class DokployHandoff
 {
     /** Partway through handing the ports over, or back. */
-    public const BUSY = ['checking', 'freeing', 'routing', 'restoring'];
+    public const BUSY = ['checking', 'freeing', 'routing', 'verifying', 'restoring', 'awaiting'];
 
     /** The one-off containers' service names start with it. */
     public const HELPER_PREFIX = 'dokploy-handoff-';
 
     /** Dokploy's Traefik container. */
     public const TRAEFIK = 'dokploy-traefik';
+
+    /** Partway, with Traefik stopped or about to be: the watchdog hands these back once they stall. */
+    private const STOPPED = ['freeing', 'routing', 'verifying'];
 
     /** What runs the one-off steps: the Docker CLI, with the machine's Docker socket. */
     private const HELPER_IMAGE = 'docker:27-cli';
@@ -60,16 +83,32 @@ final class DokployHandoff
     /** Where an app behind basic auth waits while its login is set, served over plain HTTP. */
     private const PLACEHOLDER = 'serveros-handoff.invalid';
 
-    /** The longest the panel waits on a step before it counts as stuck. */
+    /** The longest the panel waits on a step before it counts as stuck, and on a handoff with Traefik stopped before it's handed back. */
     private const TIMEOUT = 1800;
+
+    /** How long a machine is quiet, with Traefik stopped, before the restore waits for it to come back. */
+    private const OFFLINE = 120;
+
+    /** Seconds each one-off step may take before its deploy fails. */
+    private const STEP_SECONDS = ['stop' => 120, 'verify' => 240, 'restore' => 150];
+
+    /** Where the one-off steps say they're done, on the machine's loopback. */
+    private const SIGNAL_PORT = 47100;
+
+    /** How Traefik's restart policies read, as docker update takes them. */
+    private const RESTART = '/^(no|always|unless-stopped|on-failure(:\d{1,3})?)$/';
+
+    /** The logins ServerOS's proxy takes: the daemon refuses any other username. */
+    private const LOGIN_USER = '/^[A-Za-z0-9._@-]{1,64}$/';
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
     /**
-     * What handing over would do: each moved app with its domains, and
-     * anything that has to be sorted out first.
+     * What handing over would do: each moved app with its domains, anything
+     * that has to be sorted out first, and what to know before (warnings).
+     * Only what the panel knows: it's asked on every look at the page.
      *
-     * @return array{targets: list<Target>, problems: list<string>}
+     * @return array{targets: list<Target>, problems: list<string>, warnings: list<string>}
      */
     public function plan(Import $import, Machine $machine): array
     {
@@ -100,8 +139,12 @@ final class DokployHandoff
         if ($targets === [] && $problems === []) {
             $problems[] = self::t('No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.');
         }
+        $warnings = [];
+        if (($dashboard = self::dashboardDomain($import)) !== null) {
+            $warnings[] = self::dashboardWarning($machine, $dashboard);
+        }
 
-        return ['targets' => $targets, 'problems' => $problems];
+        return ['targets' => $targets, 'problems' => $problems, 'warnings' => $warnings];
     }
 
     /**
@@ -117,6 +160,12 @@ final class DokployHandoff
         $spec = is_array($deploy?->command['job'] ?? null) ? $deploy->command['job'] : null;
         if ($spec === null) {
             $problems[] = self::t(':name has no deploy on :machine to give its domains to. Move it again.', ['name' => $name, 'machine' => $machine->name]);
+
+            return null;
+        }
+        // Dokploy's redirects are middlewares on its routers, which ServerOS's proxy doesn't carry over.
+        if ($service['redirects'] > 0) {
+            $problems[] = self::t(':name has redirects in Dokploy, which ServerOS’s proxy wouldn’t carry over. Remove them in Dokploy and read the import again.', ['name' => $name]);
 
             return null;
         }
@@ -172,6 +221,18 @@ final class DokployHandoff
                 return null;
             }
             $auth = $logins[0];
+            // Checked here, before anything stops: once Traefik is down, a login the daemon refuses sends everything back.
+            if (preg_match(self::LOGIN_USER, $auth['user']) !== 1) {
+                $problems[] = self::t(':name’s basic auth username in Dokploy has characters ServerOS’s proxy doesn’t take: letters, digits and . _ - @, up to 64. Change it in Dokploy and read it again.', ['name' => $name]);
+
+                return null;
+            }
+            // bcrypt reads no more than 72 bytes, and PHP refuses a longer password outright.
+            if (strlen($auth['password']) > 72 || str_contains($auth['password'], "\0")) {
+                $problems[] = self::t(':name’s basic auth password in Dokploy is longer than ServerOS’s proxy takes (72 bytes). Use a shorter one in Dokploy and read it again.', ['name' => $name]);
+
+                return null;
+            }
         }
 
         $hosts = array_values(array_unique($hosts));
@@ -184,8 +245,11 @@ final class DokployHandoff
         } elseif (($spec['port'] ?? null) !== $ports[0]) {
             $job['port'] = $ports[0];
         }
+        // How long its last deploy took, for how long the sites are down.
+        $took = $deploy?->state === 'succeeded' && $deploy->finished_at !== null && $deploy->created_at !== null
+            ? (int) $deploy->created_at->diffInSeconds($deploy->finished_at, true) : null;
 
-        return ['item' => $item, 'name' => $name, 'appName' => $service['appName'], 'domains' => $hosts, 'https' => $https, 'auth' => $auth, 'deploy' => $job];
+        return ['item' => $item, 'name' => $name, 'appName' => $service['appName'], 'domains' => $hosts, 'https' => $https, 'auth' => $auth, 'deploy' => $job, 'took' => $took];
     }
 
     /**
@@ -226,6 +290,63 @@ final class DokployHandoff
     }
 
     /**
+     * Where each HTTPS domain points, asked before anything stops: ServerOS's
+     * proxy gets its certificates over ports 80 and 443 (HTTP-01 or
+     * TLS-ALPN), so each has to reach this machine, and not a proxy in front
+     * of it.
+     *
+     * @param  list<Target>  $targets
+     * @return list<string>
+     */
+    public function dnsProblems(Machine $machine, array $targets): array
+    {
+        $resolver = app(DomainResolver::class);
+        $ours = CloudServers::addresses($machine);
+        $where = $machine->ip_address ?: $machine->name;
+        $problems = [];
+        foreach ($targets as $target) {
+            if (! $target['https']) {
+                continue;
+            }
+            foreach ($target['domains'] as $domain) {
+                $found = $resolver->addresses($domain);
+                $proxied = array_filter($found, fn (string $address) => IpUtils::checkIp($address, TrustCloudflare::RANGES));
+                $elsewhere = array_values(array_diff($found, $ours));
+                $problems[] = match (true) {
+                    $found === [] => self::t(':domain has no DNS record, so ServerOS’s proxy can’t get its certificate. Point it at :address first.', ['domain' => $domain, 'address' => $where]),
+                    $proxied !== [] => self::t(':domain goes through Cloudflare’s proxy, so ServerOS’s proxy can’t get its certificate over ports 80 and 443. Set it to DNS only in Cloudflare, pointing at :address, first.', ['domain' => $domain, 'address' => $where]),
+                    $elsewhere !== [] => self::t(':domain points at :found, not at :machine (:address), so ServerOS’s proxy can’t get its certificate. Point it at :address first.', ['domain' => $domain, 'found' => implode(', ', $elsewhere), 'machine' => $machine->name, 'address' => $where]),
+                    default => '',
+                };
+            }
+        }
+
+        return array_values(array_filter($problems));
+    }
+
+    /**
+     * About how long the sites are down, in minutes: from Traefik stopping
+     * until the last app has its domains on the proxy and they answer. Each
+     * app's last deploy says how long one takes; one behind basic auth is
+     * deployed twice. With the proxy not installed yet, the first app
+     * installs it and the rest wait for it.
+     *
+     * @param  list<Target>  $targets
+     */
+    public function minutes(Machine $machine, array $targets): int
+    {
+        if ($targets === []) {
+            return 0;
+        }
+        $times = collect($targets)->sortBy(fn (array $t) => $t['auth'] === null ? 0 : 1)->values()
+            ->map(fn (array $t) => max(20, min(self::TIMEOUT, $t['took'] ?? 90)) * ($t['auth'] === null ? 1 : 2));
+        $deploys = self::proxyInstalled($machine) ? (int) $times->max() : (int) $times->first() + 60 + (int) ($times->slice(1)->max() ?? 0);
+
+        // The stop before, and asking every domain after.
+        return (int) ceil(($deploys + 30 + 30) / 60);
+    }
+
+    /**
      * Starts handing the ports over: Traefik is asked what it serves first.
      *
      * @return list<string> the domains ServerOS's proxy will serve
@@ -248,7 +369,8 @@ final class DokployHandoff
         if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
             throw new RuntimeException(__('It’s switching the domains. Wait for it to finish.'));
         }
-        if (DokploySwitch::traefik($machine) === null) {
+        $traefik = DokploySwitch::traefik($machine);
+        if ($traefik === null) {
             throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine, so there’s nothing to hand over.', ['machine' => $machine->name]));
         }
         $plan = $this->plan($import, $machine);
@@ -261,12 +383,20 @@ final class DokployHandoff
                 $plan['problems'][] = self::t(':name is deploying. Wait for it to finish, then hand the ports over.', ['name' => $target['name']]);
             }
         }
+        // What it restarts as now, so a hand back puts that back: the machine reports it with its services.
+        $restart = (string) ($traefik['details']['restart_policy'] ?? '');
+        if (preg_match(self::RESTART, $restart) !== 1) {
+            $plan['problems'][] = self::t(':machine hasn’t said yet how Dokploy’s Traefik restarts, which a hand back puts back. Wait a minute for it to report its services, then try again.', ['machine' => $machine->name]);
+        }
+        if ($plan['problems'] === []) {
+            $plan['problems'] = $this->dnsProblems($machine, $plan['targets']);
+        }
         if ($plan['problems'] !== []) {
             throw new RuntimeException(implode("\n", $plan['problems']));
         }
         // Only while the domains stay as they were checked: a switch back starting at the same moment wins or loses as a whole.
         $switched = fn ($q) => $switchable ? $q->where('switch_state', 'switched') : $q->where(fn ($q) => $q->whereNull('switch_state')->orWhereNotIn('switch_state', DokploySwitch::BUSY));
-        if (! $this->claim($import, ['failed', 'restored'], 'checking', $stale, none: true, also: $switched)) {
+        if (! $this->claim($import, ['failed', 'restored'], 'checking', $stale, none: true, also: $switched, set: ['handoff_facts' => json_encode(['restart' => $restart, 'dashboard' => []])])) {
             throw new RuntimeException(__('It’s handing the ports over already, or the domains are switching. Wait for it to finish.'));
         }
         $import->items()->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
@@ -286,7 +416,7 @@ final class DokployHandoff
     public function back(Import $import, User $user): string
     {
         $stale = $this->stale($import);
-        $from = ['handed', 'failed'];
+        $from = ['handed', 'failed', 'awaiting'];
         if ((! in_array($import->handoff_state, $from, true) && ! $stale) || ($import->handoff_state === 'failed' && $import->handed_at === null && ! $stale)) {
             throw new RuntimeException(__('ServerOS’s proxy doesn’t have the ports, so there’s nothing to hand back.'));
         }
@@ -299,7 +429,11 @@ final class DokployHandoff
             return 'cancelled';
         }
         // Everything after this runs on the machine: refused before the claim, so it stays as it was to try again.
-        $this->machine($import);
+        $machine = $this->machine($import);
+        // The ports go to one of them: Traefik doesn't know another app's domains, which would go offline with the proxy.
+        if (($others = $this->otherDomains($import, $machine)) !== []) {
+            throw new RuntimeException(__('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]));
+        }
         if (! $this->claim($import, $from, 'restoring', $stale)) {
             throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
         }
@@ -310,6 +444,30 @@ final class DokployHandoff
         }
 
         return 'restoring';
+    }
+
+    /**
+     * Domains apps on the machine serve that aren't this import's: given
+     * since the handoff, on ServerOS's proxy.
+     *
+     * @return list<string>
+     */
+    private function otherDomains(Import $import, Machine $machine): array
+    {
+        $ours = $import->items()->whereNotNull('service')->pluck('service')->all();
+        $domains = [];
+        foreach (Placement::taken($machine)['services'] as $app) {
+            if (in_array($app, $ours, true) || str_starts_with($app, self::HELPER_PREFIX)) {
+                continue;
+            }
+            foreach ((array) (Placement::latestDeploy($machine, $app)?->command['job']['domains'] ?? []) as $domain) {
+                if (is_string($domain) && ! str_ends_with($domain, '.'.self::PLACEHOLDER)) {
+                    $domains[] = strtolower($domain);
+                }
+            }
+        }
+
+        return array_values(array_unique($domains));
     }
 
     /** One of the handoff's jobs finished. */
@@ -350,11 +508,14 @@ final class DokployHandoff
         }
 
         if ($import->handoff_state === 'checking' && $job->kind === 'service_exec') {
-            $others = $ok ? $this->unknownDomains($import, implode("\n", ServiceView::output($job))) : null;
-            if ($others === null || $others !== [] || $user === null) {
+            $answer = implode("\n", ServiceView::output($job));
+            $others = $ok ? $this->unknownDomains($import, $answer) : null;
+            $served = $ok ? $this->traefikProblems($import, $answer) : null;
+            if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $user === null) {
                 $note = match (true) {
-                    $others === null => __('Couldn’t ask Dokploy’s Traefik which domains it serves: :why', ['why' => $why]),
+                    $others === null || $served === null => __('Couldn’t ask Dokploy’s Traefik which domains it serves: :why', ['why' => $why]),
                     $others !== [] => __('Dokploy’s Traefik also serves :domains, which no moved app has, so nothing changed. Move them first.', ['domains' => implode(', ', $others)]),
+                    $served['problems'] !== [] => __("Nothing changed: ServerOS’s proxy wouldn’t serve these as Dokploy’s Traefik does.\n:problems", ['problems' => implode("\n", $served['problems'])]),
                     default => __('Nobody to run it as.'),
                 };
                 $this->record($import, $job, 'checking', ['handoff_state' => 'failed', 'handoff_note' => $note]);
@@ -363,8 +524,9 @@ final class DokployHandoff
             }
             // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
             $attempt = self::attempt();
-            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt])) {
-                $this->free($import, $user, self::fingerprint(implode("\n", ServiceView::output($job))), $attempt);
+            $facts = [...self::facts($import), 'dashboard' => $served['dashboard']];
+            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt, 'handoff_facts' => json_encode($facts)])) {
+                $this->free($import, $user, self::fingerprint($answer), $attempt);
             }
 
             return;
@@ -382,6 +544,28 @@ final class DokployHandoff
             // From here Traefik is stopped, so the ports count as handed over until it has them back, however this ends.
             if ($this->record($import, $job, 'freeing', ['handoff_state' => 'routing', 'handoff_job_id' => null, 'handed_at' => now()])) {
                 $this->route($import, $user);
+            }
+
+            return;
+        }
+
+        if ($import->handoff_state === 'verifying' && $job->kind === 'deploy') {
+            if ($ok) {
+                $machine = $import->machine;
+                $note = implode("\n", [
+                    __('ServerOS’s proxy has ports 80 and 443, and every domain answered from the machine, over HTTPS with a valid certificate where it had one.'),
+                    ...($machine === null ? [] : array_map(fn (string $domain) => self::dashboardWarning($machine, $domain), self::facts($import)['dashboard'])),
+                ]);
+                if ($this->record($import, $job, 'verifying', ['handoff_state' => 'handed', 'handoff_job_id' => null, 'handoff_note' => $note])) {
+                    Activity::system($import->workspace_id, 'import.handed', $import->label, $import->machine);
+                }
+
+                return;
+            }
+            $unserved = self::unserved($job);
+            $why = $unserved === [] ? $why : implode("\n", array_map(fn (string $domain, string $reason) => "{$domain}: {$reason}", array_keys($unserved), $unserved));
+            if ($this->record($import, $job, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
+                $this->restore($import, $user ?? $import->user, __("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\n:domains", ['domains' => $why]));
             }
 
             return;
@@ -407,6 +591,74 @@ final class DokployHandoff
     }
 
     /**
+     * The watchdog, every minute: a handoff that stalls once Traefik may be
+     * stopped (its jobs over without word, or taking longer than they may)
+     * is handed back by itself. A machine that went quiet can't be sent the
+     * restore, so it waits for it, and goes out as soon as it's back.
+     *
+     * @return int how many it acted on
+     */
+    public function watch(): int
+    {
+        $acted = 0;
+        foreach (Import::query()->whereIn('handoff_state', [...self::STOPPED, 'restoring', 'awaiting'])->with('machine', 'user')->get() as $import) {
+            $acted += $this->watchOne($import) ? 1 : 0;
+        }
+
+        return $acted;
+    }
+
+    private function watchOne(Import $import): bool
+    {
+        $machine = $import->machine;
+        $user = $import->user;
+        // Nothing to send it to, or as: Hand back stays open on the page.
+        if ($machine === null || $user === null || $machine->workspace_id !== $import->workspace_id) {
+            return false;
+        }
+        if ($import->handoff_state === 'awaiting') {
+            return $machine->isOnline() && $this->resume($import, $user);
+        }
+        if (! $machine->isOnline() && ($machine->last_seen_at === null || $machine->last_seen_at->lt(now()->subSeconds(self::OFFLINE)))) {
+            return $this->claim($import, [], 'awaiting', true, set: ['handoff_note' => self::t(':machine went offline while the ports were handed over. Dokploy’s Traefik gets them back as soon as it’s back.', ['machine' => $machine->name])]);
+        }
+        $overdue = in_array($import->handoff_state, self::STOPPED, true) && $import->handed_at !== null && $import->handed_at->lt(now()->subSeconds(self::TIMEOUT));
+        if (! $overdue && ! $this->stale($import)) {
+            return false;
+        }
+        $note = self::t('It stalled partway, so Dokploy’s Traefik got the ports back by itself.');
+        if (! $this->claim($import, [], 'restoring', true, set: ['handoff_note' => $note])) {
+            return false;
+        }
+        Activity::system($import->workspace_id, 'import.handoff_stalled', $import->label, $machine);
+        $this->restore($import, $user, $note);
+
+        return true;
+    }
+
+    /** The machine said hello again: a restore waiting for it goes out now. */
+    public function machineBack(Machine $machine): void
+    {
+        foreach (Import::query()->where('machine_id', $machine->id)->where('handoff_state', 'awaiting')->with('user')->get() as $import) {
+            if ($import->user !== null && $import->workspace_id === $machine->workspace_id) {
+                $import->setRelation('machine', $machine);
+                $this->resume($import, $import->user);
+            }
+        }
+    }
+
+    private function resume(Import $import, User $user): bool
+    {
+        $note = $import->handoff_note;
+        if (! $this->claim($import, ['awaiting'], 'restoring', false)) {
+            return false;
+        }
+        $this->restore($import, $user, $note);
+
+        return true;
+    }
+
+    /**
      * Sets Traefik not to restart, and stops it.
      *
      * @param  string  $attempt  what the move to freeing wrote, so this request knows the handoff is still its own
@@ -422,12 +674,7 @@ final class DokployHandoff
         try {
             // Run when Traefik's answer comes, so the machine may have gone, or left the workspace, since the handoff began.
             $machine = $this->machine($import);
-            $job = $this->runHelper($machine, $user, $this->helper($import, implode(' && ', [
-                // Only on the routes that were checked: one Traefik loaded since (a new app's) would go down with it unchecked.
-                '[ "$(docker exec '.self::TRAEFIK.' sh -c \''.self::routesCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
-                'docker update --restart=no '.self::TRAEFIK,
-                'docker stop -t 10 '.self::TRAEFIK,
-            ])));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::stopCommand($checked, self::facts($import)['restart']), self::STEP_SECONDS['stop']));
         } catch (RuntimeException $e) {
             // The gateway may have taken it before its answer was lost, so Traefik may stop yet: it stays counted as handed over,
             // and Hand back (harmless if it didn't stop) puts it back.
@@ -451,9 +698,30 @@ final class DokployHandoff
     }
 
     /**
-     * Gives every moved app its domains on ServerOS's proxy: one first, which
-     * installs and starts the proxy, then the rest together (two deploys
-     * installing it at once trip over each other).
+     * Checks Traefik routes what was checked and restarts as recorded, then
+     * sets it not to restart, and stops it.
+     */
+    public static function stopCommand(string $checked, string $restart): string
+    {
+        $traefik = self::TRAEFIK;
+        $policy = explode(':', $restart)[0];
+
+        return implode(' && ', [
+            // Only on the routes that were checked: one Traefik loaded since (a new app's) would go down with it unchecked.
+            '[ "$(docker exec '.$traefik.' sh -c \''.self::routesCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
+            // As a hand back puts it back: changed since, a hand back would put back what it was then.
+            '[ "$(docker inspect -f \'{{.HostConfig.RestartPolicy.Name}}\' '.$traefik.')" = "'.$policy.'" ] || { echo '.escapeshellarg(self::t('Dokploy’s Traefik restarts differently than when it was checked, so it wasn’t stopped. Hand over the ports again to check it again.')).'; exit 3; }',
+            "docker update --restart=no {$traefik}",
+            "docker stop -t 10 {$traefik}",
+            '[ "$(docker inspect -f \'{{.State.Running}}\' '.$traefik.')" = false ]',
+        ]);
+    }
+
+    /**
+     * Gives every moved app its domains on ServerOS's proxy. With the proxy
+     * installed already they all go at once; otherwise one first, which
+     * installs and starts it, then the rest together (two deploys installing
+     * it at once trip over each other).
      */
     private function route(Import $import, User $user): void
     {
@@ -477,24 +745,49 @@ final class DokployHandoff
         }
         // One without a login first: the simplest way to get the proxy going.
         $targets = collect($plan['targets'])->sortBy(fn (array $t) => $t['auth'] === null ? 0 : 1)->values();
-        $first = $targets->shift();
-        if ($first === null) {
+        if ($targets->isEmpty()) {
             $this->settleRouting($import, $user);
 
             return;
         }
-        ImportItem::query()->whereKey($targets->map(fn (array $t) => $t['item']->id)->push($first['item']->id)->all())->update(['handoff_state' => 'waiting', 'handoff_job_id' => null, 'handoff_note' => null]);
-        $job = $this->send($machine, $user, $first);
-        if ($job !== null) {
+        ImportItem::query()->whereKey($targets->map(fn (array $t) => $t['item']->id)->all())->update(['handoff_state' => 'waiting', 'handoff_job_id' => null, 'handoff_note' => null]);
+        $now = self::proxyInstalled($machine) ? $targets : $targets->take(1);
+        $jobs = [];
+        foreach ($now as $target) {
+            if (($job = $this->send($machine, $user, $target)) !== null) {
+                $jobs[] = $job;
+            }
+        }
+        foreach ($jobs as $job) {
             $this->settle($job);
         }
         $this->settleRouting($import->fresh() ?? $import, $user);
+    }
+
+    /** Whether the machine's proxy is installed already, as its services say: then no deploy has to install it. */
+    private static function proxyInstalled(Machine $machine): bool
+    {
+        $unit = self::UNITS[$machine->proxy ?? 'caddy'] ?? null;
+        if ($unit === null) {
+            return false;
+        }
+        foreach ((array) ($machine->inventory['services'] ?? []) as $found) {
+            if (is_array($found) && in_array($found['key'] ?? null, ["systemd:{$unit}.service", "systemd:{$unit}"], true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Once the proxy is up (an app took a domain on it), the apps waiting for it go together. */
     private function release(Import $import, User $user): void
     {
         if ($import->handoff_state !== 'routing' || ! $import->items()->whereIn('handoff_state', ['locking', 'routed'])->exists()) {
+            return;
+        }
+        // One didn't take its domains: everything goes back, so nothing more is sent.
+        if ($import->items()->where('handoff_state', 'failed')->exists()) {
             return;
         }
         try {
@@ -553,6 +846,10 @@ final class DokployHandoff
     private function itemFinished(ImportItem $item, DaemonJob $job): void
     {
         $import = $item->import;
+        // Handed back, or stopped, meanwhile: nothing more goes to the machine for it.
+        if ($import->handoff_state !== 'routing') {
+            return;
+        }
         $user = $job->user ?? $import->user;
         $ok = $job->state === 'succeeded';
         $state = (string) $item->handoff_state;
@@ -560,6 +857,8 @@ final class DokployHandoff
         $target = $machine === null ? null : collect($this->plan($import, $machine)['targets'])->first(fn (array $t) => $t['item']->id === $item->id);
         $fail = fn (string $why) => ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', $state)
             ->update(['handoff_state' => 'failed', 'handoff_note' => mb_substr($why, 0, 1000)]);
+        // Another app didn't take its domains, so it all goes back: this one isn't taken further, so that's sooner.
+        $failed = $import->items()->where('handoff_state', 'failed')->whereKeyNot($item->id)->value('service');
 
         // A deploy counts only once the proxy took it: otherwise it says why it left the proxy alone.
         $note = is_string($job->result['proxy_note'] ?? null) && $job->result['proxy_note'] !== '' ? $job->result['proxy_note'] : null;
@@ -567,6 +866,8 @@ final class DokployHandoff
             $fail(self::why($job));
         } elseif ($note !== null && $state !== 'locking') {
             $fail($note);
+        } elseif ($failed !== null && $state !== 'routing') {
+            $fail(self::t('Not finished: :name didn’t take its domains, so they all go back to Dokploy’s Traefik.', ['name' => (string) $failed]));
         } elseif ($state === 'guarding') {
             // The login goes in while only the placeholder reaches the app.
             $stored = [...SiteSwitches::stored($machine, (string) $item->service), 'user' => $target['auth']['user'] ?? 'admin', 'hash' => password_hash((string) ($target['auth']['password'] ?? ''), PASSWORD_BCRYPT)];
@@ -613,8 +914,9 @@ final class DokployHandoff
     }
 
     /**
-     * Once no app is on its way: handed over when they all took their
-     * domains, or everything goes back to Dokploy's Traefik.
+     * Once no app is on its way: when they all took their domains, each
+     * domain is asked for from the machine; otherwise everything goes back
+     * to Dokploy's Traefik.
      */
     private function settleRouting(Import $import, User $user): void
     {
@@ -653,8 +955,9 @@ final class DokployHandoff
             return;
         }
         if ($failed->isEmpty()) {
-            if ($this->record($import, null, 'routing', ['handoff_state' => 'handed', 'handed_at' => now(), 'handoff_note' => __('ServerOS’s proxy has ports 80 and 443, and serves every domain.')])) {
-                Activity::system($import->workspace_id, 'import.handed', $import->label, $import->machine);
+            // Every app took its domains: each has to answer, from the machine, before the ports count as handed over.
+            if ($this->record($import, null, 'routing', ['handoff_state' => 'verifying', 'handoff_job_id' => null])) {
+                $this->verify($import, $user, $plan['targets']);
             }
 
             return;
@@ -666,8 +969,112 @@ final class DokployHandoff
     }
 
     /**
-     * Stops ServerOS's proxy and starts Traefik again, restarting with the
-     * machine as before. Returns why it couldn't be sent, if it couldn't.
+     * Asks for every domain from the machine itself, as a visitor would
+     * (each name sent to 127.0.0.1): over HTTPS, with a valid certificate,
+     * where it had one, and over plain HTTP otherwise.
+     *
+     * @param  list<Target>  $targets
+     */
+    private function verify(Import $import, User $user, array $targets): void
+    {
+        $checks = [];
+        foreach ($targets as $target) {
+            foreach ($target['domains'] as $domain) {
+                $checks[] = [$target['https'] ? 'https' : 'http', $domain];
+            }
+        }
+        try {
+            $machine = $this->machine($import);
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::verifyCommand($checks, self::STEP_SECONDS['verify'] - 30), self::STEP_SECONDS['verify']));
+        } catch (RuntimeException $e) {
+            if ($this->record($import, null, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
+                $this->restore($import, $user, $e->getMessage());
+            }
+
+            return;
+        }
+        if (Import::query()->whereKey($import->id)->where('handoff_state', 'verifying')->whereNull('handoff_job_id')->update(['handoff_job_id' => $job->id, 'updated_at' => now()]) === 1) {
+            $import->refresh();
+            $this->settle($job);
+        }
+    }
+
+    /**
+     * Asks for each domain until it answers, or its time is up, all at once.
+     * Any answer counts (a login asked for, a page not found): what's checked
+     * is that the machine's proxy serves the name, over HTTPS with a
+     * certificate a browser takes. Each one that doesn't is a line:
+     * "unserved <domain> <why>".
+     *
+     * @param  list<array{0: string, 1: string}>  $checks  scheme and domain
+     */
+    public static function verifyCommand(array $checks, int $seconds): string
+    {
+        $lines = ['dir=$(mktemp -d)'];
+        foreach ($checks as [, $domain]) {
+            $lines[] = 'printf \'127.0.0.1 %s\n\' '.escapeshellarg($domain).' >> /etc/hosts';
+        }
+        $lines = [...$lines,
+            'check() {',
+            '  end=$(( $(date +%s) + '.$seconds.' ))',
+            '  while :; do',
+            '    if out=$(wget -q -T 15 -O /dev/null "$1://$2/" 2>&1); then echo ok > "$dir/$2"; return; fi',
+            '    case "$out" in *"server returned error"*) echo ok > "$dir/$2"; return;; esac',
+            '    if [ "$(date +%s)" -ge "$end" ]; then',
+            '      case "$out" in',
+            '        *"certificate verify failed"*|*SSL_connect*|*ssl_client*|*TLS*) echo certificate;;',
+            '        *"Connection refused"*) echo refused;;',
+            '        *"timed out"*|*imeout*) echo timeout;;',
+            '        *) echo other;;',
+            '      esac > "$dir/$2"',
+            '      return',
+            '    fi',
+            '    sleep 5',
+            '  done',
+            '}',
+        ];
+        foreach ($checks as [$scheme, $domain]) {
+            $lines[] = 'check '.$scheme.' '.escapeshellarg($domain).' &';
+        }
+
+        return implode("\n", [...$lines,
+            'wait',
+            'failed=0',
+            'for d in '.implode(' ', array_map(fn (array $check) => escapeshellarg($check[1]), $checks)).'; do',
+            '  r=$(cat "$dir/$d" 2>/dev/null || echo other)',
+            '  [ "$r" = ok ] || { echo "unserved $d $r"; failed=1; }',
+            'done',
+            'exit $failed',
+        ]);
+    }
+
+    /**
+     * The domains the check said didn't answer, each with why, in words.
+     *
+     * @return array<string, string>
+     */
+    private static function unserved(DaemonJob $job): array
+    {
+        $why = [
+            'certificate' => self::t('no valid certificate over HTTPS'),
+            'refused' => self::t('nothing answered'),
+            'timeout' => self::t('no answer in time'),
+            'other' => self::t('no answer'),
+        ];
+        $found = [];
+        foreach ([...(array) ($job->error['output_tail'] ?? []), ...ServiceView::output($job)] as $line) {
+            if (is_string($line) && preg_match('/unserved ([a-z0-9.-]+) (certificate|refused|timeout|other)\s*$/', $line, $m) === 1) {
+                $found[$m[1]] = $why[$m[2]];
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Stops ServerOS's proxy and starts Traefik again, restarting as it did
+     * before. Returns why it couldn't be sent, if it couldn't. A machine
+     * that's offline gets it once it's back.
      */
     private function restore(Import $import, ?User $user, ?string $why): ?string
     {
@@ -678,9 +1085,13 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, self::restoreCommand($unit), host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart']), self::STEP_SECONDS['restore'], host: true));
         } catch (RuntimeException $e) {
-            $this->waiting($import)->update(['handoff_state' => 'failed', 'handoff_note' => trim(($why ?? '')."\n".$e->getMessage()), 'updated_at' => now()]);
+            $machine = $import->machine;
+            // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
+            $offline = $machine !== null && $user !== null && $machine->workspace_id === $import->workspace_id && ! $machine->isOnline();
+            $said = $offline ? self::t(':machine is offline. Dokploy’s Traefik gets the ports back as soon as it’s back.', ['machine' => $machine->name]) : $e->getMessage();
+            $this->waiting($import)->update(['handoff_state' => $offline ? 'awaiting' : 'failed', 'handoff_note' => trim(($why ?? '')."\n".$said), 'updated_at' => now()]);
             $import->refresh();
 
             return $e->getMessage();
@@ -701,20 +1112,36 @@ final class DokployHandoff
      * when Traefik can't take them: it's gone, or doesn't stay up. Either way
      * something serves the domains. The proxy is a service of the machine's
      * own, reached from the container through the machine's first process.
+     * Done only once Traefik has the ports: it runs, the proxy doesn't,
+     * nothing of the proxy's listens on 80 or 443, and both answer.
      */
-    public static function restoreCommand(string $unit): string
+    public static function restoreCommand(string $unit, string $restart): string
     {
         $host = 'nsenter -t 1 -m -u -i -n -p systemctl';
         $traefik = self::TRAEFIK;
+        // The proxy's own process, as the machine's sockets name it.
+        $process = $unit === 'apache2' ? 'apache2|httpd' : $unit;
+        $holds = implode(' && ', [
+            "[ \"\$(docker inspect -f '{{.State.Running}}' {$traefik})\" = true ]",
+            "! {$host} is-active --quiet {$unit}",
+            "! netstat -ltnp 2>/dev/null | awk '\$4 ~ /:(80|443)\$/ {print \$7}' | grep -Eq '/({$process})\$'",
+            "{ out=\$(wget -q -T 5 -O /dev/null http://127.0.0.1/ 2>&1) || case \"\$out\" in *'server returned error'*) true;; *) false;; esac; }",
+            'nc -z -w 3 127.0.0.1 443',
+        ]);
 
         return implode("\n", [
             "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.')).'; exit 1; }',
             "{$host} disable --now {$unit} 2>/dev/null || true",
-            "if docker update --restart=always {$traefik} && docker start {$traefik} && sleep 5 && [ \"$(docker inspect -f '{{.State.Running}}' {$traefik})\" = true ]; then exit 0; fi",
-            // Down, or starting and stopping: kept from coming back on its own while the proxy serves.
+            "if docker update --restart={$restart} {$traefik} && docker start {$traefik}; then",
+            '  for i in $(seq 1 15); do',
+            "    if {$holds}; then exit 0; fi",
+            '    sleep 2',
+            '  done',
+            'fi',
+            // Down, starting and stopping, or the ports not its: kept from coming back on its own while the proxy serves.
             "docker update --restart=no {$traefik}; docker stop -t 10 {$traefik}",
             "{$host} enable --now {$unit}",
-            'echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, so ServerOS’s proxy has the ports again.')),
+            'echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.')),
             'exit 1',
         ]);
     }
@@ -754,13 +1181,17 @@ final class DokployHandoff
 
     /**
      * The one-off container that runs a step: Compose, so the daemon runs it
-     * and says when it's done.
+     * and says when it's done. The daemon watches a Compose app with no web
+     * port for a few seconds only, so each step says it's done on a port of
+     * the machine's loopback, which the deploy's health check asks for as
+     * long as the step may take.
      *
      * @return array<string, mixed>
      */
-    private function helper(Import $import, string $command, bool $host = false): array
+    private function helper(Import $import, Machine $machine, string $command, int $seconds, bool $host = false): array
     {
-        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock'], 'command' => ['sh', '-c', $command]];
+        $port = self::signalPort($machine);
+        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'network_mode' => 'host', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock'], 'command' => ['sh', '-c', self::step($command, $port, $seconds)]];
         if ($host) {
             $service += ['pid' => 'host', 'privileged' => true];
         }
@@ -774,8 +1205,34 @@ final class DokployHandoff
             'files' => ['compose.yaml' => $file],
             'compose_file' => 'compose.yaml',
             'domains' => [],
-            'port' => null,
+            'port' => $port,
+            // Failed tries don't count while it may still be working; after that, one more.
+            'health' => ['path' => '/', 'expected_status' => 200, 'timeout_secs' => 5, 'retries' => 1, 'start_period_secs' => $seconds, 'interval_secs' => 2],
         ];
+    }
+
+    /** A step's command, followed, once it succeeds, by its word on the port. One that fails exits, and never says it. */
+    public static function step(string $command, int $port, int $seconds): string
+    {
+        return implode("\n", [
+            '(',
+            $command,
+            ') || exit $?',
+            'end=$(( $(date +%s) + '.($seconds + 60).' ))',
+            'while [ "$(date +%s)" -lt "$end" ]; do printf \'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n\' | timeout 30 nc -l -s 127.0.0.1 -p '.$port.' >/dev/null 2>&1; done',
+        ]);
+    }
+
+    /** A port on the machine's loopback that nothing uses, for a step to say it's done on. */
+    private static function signalPort(Machine $machine): int
+    {
+        $taken = Placement::taken($machine)['ports'];
+        $port = Placement::freePort($machine, self::SIGNAL_PORT);
+        while (in_array($port, $taken, true)) {
+            $port = Placement::freePort($machine, $port + 1);
+        }
+
+        return $port;
     }
 
     /**
@@ -790,14 +1247,7 @@ final class DokployHandoff
      */
     public function unknownDomains(Import $import, string $output): ?array
     {
-        // Its answer: "http:", "tcp:" and "udp:", each with its routers, and "services:", where its HTTP routers send them.
-        $parts = preg_split('/^(http|tcp|udp|services):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
-        $sections = [];
-        for ($i = 0; $i + 1 < count($parts); $i++) {
-            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services'], true)) {
-                $sections[$parts[$i]] = $parts[++$i];
-            }
-        }
+        $sections = self::sections($output);
         // All of it, or it isn't sure what stops with Traefik.
         if (! isset($sections['http'], $sections['tcp'], $sections['udp'], $sections['services'])) {
             return null;
@@ -826,23 +1276,201 @@ final class DokployHandoff
         if ($routers === null || $others === null) {
             return null;
         }
+        $owners = $this->owners($import);
+        $appOf = $this->appOf($import, $backends);
+        foreach ($routers as $router) {
+            if (! self::active($router)) {
+                continue;
+            }
+            $name = (string) ($router['name'] ?? '');
+            // On an entry point of its own (another port), it stops with Traefik and nothing takes it over. What it's on is what
+            // Traefik says it uses: a router naming none is on every one there is, which this can't see.
+            $using = (array) ($router['using'] ?? $router['entryPoints'] ?? []);
+            $entryPoints = array_values(array_diff($using, ['web', 'websecure']));
+            if ($using === [] || $entryPoints !== []) {
+                $others[] = $using === []
+                    ? self::t('the router :name (on every entry point)', ['name' => $name])
+                    : self::t('the router :name on :entrypoints', ['name' => $name, 'entrypoints' => implode(', ', $entryPoints)]);
+
+                continue;
+            }
+            if (self::ownRouter($import, $name)) {
+                continue;
+            }
+            $rule = (string) ($router['rule'] ?? '');
+            $hosts = self::hosts($rule);
+            if ($hosts === null) {
+                $others[] = self::t('the router :name (:rule)', ['name' => $name, 'rule' => $rule]);
+
+                continue;
+            }
+            // A moved domain counts only where Traefik sends it to the app that moved with it: its service, which
+            // Dokploy names after the app. Another app's (on a higher priority router, say) isn't what ServerOS's proxy serves.
+            // One that doesn't say where it sends them can't be shown to send them there.
+            $app = $appOf($router);
+            foreach ($hosts as $host) {
+                if (! isset($owners[$host])) {
+                    $others[] = $host;
+                } elseif ($app === null || ! in_array($app, $owners[$host], true)) {
+                    $others[] = self::t('the router :name, sending :domain to another app', ['name' => $name, 'domain' => $host]);
+                }
+            }
+        }
+
+        return array_values(array_unique($others));
+    }
+
+    /**
+     * What Traefik does for the moved apps' domains that ServerOS's proxy
+     * wouldn't: certificates it doesn't get over ports 80 and 443 (a DNS
+     * challenge, a wildcard, or one Traefik was given), and middlewares on
+     * their routers other than the HTTPS redirect and the basic auth login
+     * that's carried over (forward auth or an IP allow list would leave the
+     * app open). And Dokploy's own page, if it has a domain: it goes offline
+     * with Traefik.
+     *
+     * @return array{problems: list<string>, dashboard: list<string>}|null null when the answer isn't all there
+     */
+    public function traefikProblems(Import $import, string $output): ?array
+    {
+        $sections = self::sections($output);
+        $routers = isset($sections['http']) ? self::json($sections['http']) : null;
+        if ($routers === null || ! isset($sections['resolvers'])) {
+            return null;
+        }
+        $resolvers = self::resolvers($sections['resolvers']);
+        $owners = $this->owners($import);
         $machine = $import->machine;
-        // Each moved domain, with the Dokploy apps (by appName) it may be sent to.
+        // Each moved app's basic auth middleware is carried over as its login.
+        $logins = [];
+        foreach ($machine === null ? [] : $this->plan($import, $machine)['targets'] as $target) {
+            $logins[$target['appName']] = $target['auth'] !== null;
+        }
+        $problems = [];
+        $dashboard = [];
+        foreach ($routers as $router) {
+            if (! self::active($router)) {
+                continue;
+            }
+            $name = (string) ($router['name'] ?? '');
+            $hosts = self::hosts((string) ($router['rule'] ?? '')) ?? [];
+            if (in_array($name, ['dokploy-router-app@file', 'dokploy-router-app-secure@file'], true)) {
+                $dashboard = [...$dashboard, ...$hosts];
+
+                continue;
+            }
+            // Only the moved apps' routers: anything else stops the handoff already, as a domain no moved app has.
+            $moved = array_values(array_filter($hosts, fn (string $host) => isset($owners[$host])));
+            if ($moved === [] || self::ownRouter($import, $name)) {
+                continue;
+            }
+            $domains = implode(', ', $moved);
+            foreach ((array) ($router['middlewares'] ?? []) as $middleware) {
+                $short = explode('@', (string) $middleware)[0];
+                $login = preg_match('/^auth-(.+)$/', $short, $m) === 1 && ($logins[$m[1]] ?? false);
+                if ($short !== 'redirect-to-https' && ! $login) {
+                    $problems[] = self::t(':domains: the router :name uses :middleware, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => (string) $middleware]);
+                }
+            }
+            $tls = $router['tls'] ?? null;
+            if (! is_array($tls)) {
+                continue;
+            }
+            $wildcard = collect((array) ($tls['domains'] ?? []))->flatMap(fn ($d) => is_array($d) ? [$d['main'] ?? '', ...(array) ($d['sans'] ?? [])] : [])
+                ->contains(fn ($d) => is_string($d) && str_starts_with($d, '*.'));
+            $resolver = is_string($tls['certResolver'] ?? null) && $tls['certResolver'] !== '' ? $tls['certResolver'] : null;
+            $problem = match (true) {
+                $wildcard => self::t(':domains: Traefik serves a wildcard certificate for it, which needs a DNS challenge. ServerOS’s proxy gets one certificate per domain over ports 80 and 443 instead. Give it a certificate of its own in Dokploy (Let’s Encrypt), then hand over again.', ['domains' => $domains]),
+                $resolver === null => self::t(':domains: Traefik serves a certificate it was given, not one it gets itself. ServerOS’s proxy gets its own from Let’s Encrypt over ports 80 and 443. Switch it to Let’s Encrypt in Dokploy, then hand over again.', ['domains' => $domains]),
+                ($resolvers[$resolver] ?? null) === 'dns' => self::t(':domains: Traefik gets its certificate with a DNS challenge (:resolver). ServerOS’s proxy gets its own over ports 80 and 443 instead. Switch it to Let’s Encrypt over HTTP in Dokploy, then hand over again.', ['domains' => $domains, 'resolver' => $resolver]),
+                ! isset($resolvers[$resolver]) => self::t(':domains: couldn’t tell how Traefik gets its certificate (:resolver), so it can’t be shown ServerOS’s proxy would get one the same way.', ['domains' => $domains, 'resolver' => $resolver]),
+                default => null,
+            };
+            if ($problem !== null) {
+                $problems[] = $problem;
+            }
+        }
+
+        return ['problems' => array_values(array_unique($problems)), 'dashboard' => array_values(array_unique($dashboard))];
+    }
+
+    /**
+     * Each certificate resolver in Traefik's settings, and how it gets
+     * certificates: http, tls or dns.
+     *
+     * @return array<string, string>
+     */
+    private static function resolvers(string $text): array
+    {
+        $resolvers = [];
+        $inside = false;
+        $indent = null;
+        $current = null;
+        foreach (preg_split('/\R/', $text) ?: [] as $line) {
+            if (trim($line) === '') {
+                continue;
+            }
+            $depth = strlen($line) - strlen(ltrim($line));
+            if ($depth === 0) {
+                $inside = str_starts_with($line, 'certificatesResolvers:');
+                $indent = null;
+                $current = null;
+
+                continue;
+            }
+            if (! $inside) {
+                continue;
+            }
+            $indent ??= $depth;
+            if ($depth === $indent && preg_match('/^\s*([A-Za-z0-9_.-]+):\s*$/', $line, $m) === 1) {
+                $current = $m[1];
+                $resolvers[$current] ??= 'unknown';
+            } elseif ($current !== null && preg_match('/\b(http|tls|dns)Challenge\b/', $line, $m) === 1 && $resolvers[$current] !== 'dns') {
+                $resolvers[$current] = $m[1];
+            }
+        }
+
+        return array_filter($resolvers, fn (string $how) => $how !== 'unknown');
+    }
+
+    /**
+     * Each moved domain, with the Dokploy apps (by appName) it may be sent to.
+     *
+     * @return array<string, list<string>>
+     */
+    private function owners(Import $import): array
+    {
+        $machine = $import->machine;
         $owners = [];
         foreach ($machine === null ? [] : $this->plan($import, $machine)['targets'] as $target) {
             foreach ($target['domains'] as $domain) {
                 $owners[$domain][] = $target['appName'];
             }
         }
+
+        return $owners;
+    }
+
+    /**
+     * The app a router sends its domains to, as Dokploy sets them up: an
+     * app's routes (file) go to "<app>-service-<n>", whose servers are all
+     * http://<app>:<port>; a Compose app's (Docker labels) to
+     * "<app>-<n>-<service>", on its containers' addresses, which name
+     * nothing, so the label Dokploy writes is what ties them. Anything else
+     * (another app's, one an export left out, or a service of its own) isn't
+     * shown to be the moved app's.
+     *
+     * @param  array<string, array<string>>  $backends
+     * @return \Closure(array<string, mixed>): ?string
+     */
+    private function appOf(Import $import, array $backends): \Closure
+    {
         // Every app Dokploy has here, longest name first: a service is the app whose whole name starts it ("shop-storefront-…" is
         // shop-storefront's, not shop's).
         $apps = array_values(array_unique(array_filter(array_map(fn (array $service) => $service['appName'], self::services($import->snapshot ?? [])))));
         usort($apps, fn (string $a, string $b) => strlen($b) <=> strlen($a));
-        // The app a router sends its domains to, as Dokploy sets them up: an app's routes (file) go to "<app>-service-<n>", whose
-        // servers are all http://<app>:<port>; a Compose app's (Docker labels) to "<app>-<n>-<service>", on its containers' addresses,
-        // which name nothing, so the label Dokploy writes is what ties them. Anything else (another app's, one an export left out,
-        // or a service of its own) isn't shown to be the moved app's.
-        $appOf = function (array $router) use ($apps, $backends): ?string {
+
+        return function (array $router) use ($apps, $backends): ?string {
             $provider = strtolower((string) ($router['provider'] ?? ''));
             $service = is_string($router['service'] ?? null) ? $router['service'] : '';
             $qualified = str_contains($service, '@') ? $service : $service.'@'.$provider;
@@ -860,67 +1488,78 @@ final class DokployHandoff
 
             return null;
         };
-        foreach ($routers as $router) {
-            if (! self::active($router)) {
-                continue;
-            }
-            $name = (string) ($router['name'] ?? '');
-            // On an entry point of its own (another port), it stops with Traefik and nothing takes it over. What it's on is what
-            // Traefik says it uses: a router naming none is on every one there is, which this can't see.
-            $using = (array) ($router['using'] ?? $router['entryPoints'] ?? []);
-            $entryPoints = array_values(array_diff($using, ['web', 'websecure']));
-            if ($using === [] || $entryPoints !== []) {
-                $others[] = $using === []
-                    ? self::t('the router :name (on every entry point)', ['name' => $name])
-                    : self::t('the router :name on :entrypoints', ['name' => $name, 'entrypoints' => implode(', ', $entryPoints)]);
+    }
 
-                continue;
-            }
-            // ServerOS's own switch routes for this import go to the apps that take the domains anyway; another import's are checked like any.
-            // Only the ones in the file provider are ServerOS's or Dokploy's own: anyone can give a container's router a name like them.
-            if ((str_starts_with($name, "serveros-import-{$import->id}-") && str_ends_with($name, '@file')) || in_array($name, ['dokploy-router-app@file', 'dokploy-router-app-secure@file'], true)) {
-                continue;
-            }
-            $rule = (string) ($router['rule'] ?? '');
-            // Strings set aside first, so a matcher's text inside one (a header's value, say) isn't read as a matcher.
-            $strings = [];
-            $masked = (string) preg_replace_callback('/`[^`]*`|"(?:[^"\\\\]|\\\\.)*"/', function (array $m) use (&$strings) {
-                $strings[] = substr($m[0], 1, -1);
+    /**
+     * ServerOS's own switch routes for this import go to the apps that take
+     * the domains anyway; another import's are checked like any. Dokploy's
+     * own page is on its port too. Only the ones in the file provider are
+     * ServerOS's or Dokploy's own: anyone can give a container's router a
+     * name like them.
+     */
+    private static function ownRouter(Import $import, string $name): bool
+    {
+        return (str_starts_with($name, "serveros-import-{$import->id}-") && str_ends_with($name, '@file'))
+            || in_array($name, ['dokploy-router-app@file', 'dokploy-router-app-secure@file'], true);
+    }
 
-                return "\x00".(count($strings) - 1)."\x00";
-            }, $rule);
-            preg_match_all('/\bHost(?:SNI)?\(([^)]*)\)/', $masked, $matches);
-            $hosts = [];
-            foreach ($matches[1] as $list) {
-                preg_match_all('/\x00(\d+)\x00/', $list, $found);
-                $hosts = [...$hosts, ...array_map(fn (string $n) => $strings[(int) $n], $found[1])];
-            }
-            // Every branch has to be held to its hosts: one that isn't (a path alone, a pattern, a negation) reaches other domains too.
-            $loose = array_filter(explode('||', $masked), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
-            // And nothing but its hosts: a path, a header or a method makes it part of a domain, whose rest may be another app's.
-            // PathPrefix(`/`) is all of it.
-            $rest = (string) preg_replace_callback('/\bPathPrefix\(\s*\x00(\d+)\x00\s*\)/', fn (array $m) => $strings[(int) $m[1]] === '/' ? '' : $m[0], $masked);
-            $rest = trim((string) preg_replace(['/\bHost(?:SNI)?\([^)]*\)/', '/\|\||&&|[()\s]/'], '', $rest));
-            if ($hosts === [] || $loose !== [] || $rest !== '' || str_contains($masked, 'HostRegexp') || str_contains($masked, '!')) {
-                $others[] = self::t('the router :name (:rule)', ['name' => $name, 'rule' => $rule]);
+    /**
+     * A router's literal hosts, lowercased, or null when its rule reaches
+     * more than them: a branch with no host, a pattern, a negation, or a
+     * path, header or method that makes it part of a domain.
+     *
+     * @return list<string>|null
+     */
+    private static function hosts(string $rule): ?array
+    {
+        // Strings set aside first, so a matcher's text inside one (a header's value, say) isn't read as a matcher.
+        $strings = [];
+        $masked = (string) preg_replace_callback('/`[^`]*`|"(?:[^"\\\\]|\\\\.)*"/', function (array $m) use (&$strings) {
+            $strings[] = substr($m[0], 1, -1);
 
-                continue;
-            }
-            // A moved domain counts only where Traefik sends it to the app that moved with it: its service, which
-            // Dokploy names after the app. Another app's (on a higher priority router, say) isn't what ServerOS's proxy serves.
-            // One that doesn't say where it sends them can't be shown to send them there.
-            $app = $appOf($router);
-            foreach ($hosts as $host) {
-                $host = strtolower($host);
-                if (! isset($owners[$host])) {
-                    $others[] = $host;
-                } elseif ($app === null || ! in_array($app, $owners[$host], true)) {
-                    $others[] = self::t('the router :name, sending :domain to another app', ['name' => $name, 'domain' => $host]);
-                }
-            }
+            return "\x00".(count($strings) - 1)."\x00";
+        }, $rule);
+        preg_match_all('/\bHost(?:SNI)?\(([^)]*)\)/', $masked, $matches);
+        $hosts = [];
+        foreach ($matches[1] as $list) {
+            preg_match_all('/\x00(\d+)\x00/', $list, $found);
+            $hosts = [...$hosts, ...array_map(fn (string $n) => strtolower($strings[(int) $n]), $found[1])];
+        }
+        // Every branch has to be held to its hosts: one that isn't (a path alone, a pattern, a negation) reaches other domains too.
+        $loose = array_filter(explode('||', $masked), fn (string $branch) => preg_match('/\bHost(?:SNI)?\(/', $branch) !== 1);
+        // And nothing but its hosts: a path, a header or a method makes it part of a domain, whose rest may be another app's.
+        // PathPrefix(`/`) is all of it.
+        $rest = (string) preg_replace_callback('/\bPathPrefix\(\s*\x00(\d+)\x00\s*\)/', fn (array $m) => $strings[(int) $m[1]] === '/' ? '' : $m[0], $masked);
+        $rest = trim((string) preg_replace(['/\bHost(?:SNI)?\([^)]*\)/', '/\|\||&&|[()\s]/'], '', $rest));
+        if ($hosts === [] || $loose !== [] || $rest !== '' || str_contains($masked, 'HostRegexp') || str_contains($masked, '!')) {
+            return null;
         }
 
-        return array_values(array_unique($others));
+        return $hosts;
+    }
+
+    /**
+     * Traefik's answer, by part: "http:", "tcp:" and "udp:", each with its
+     * routers, "services:", where its HTTP routers send them, and
+     * "resolvers:", how it gets certificates.
+     *
+     * @return array<string, string>
+     */
+    private static function sections(string $output): array
+    {
+        $parts = preg_split('/^(http|tcp|udp|services|resolvers):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
+        $sections = [];
+        for ($i = 0; $i + 1 < count($parts); $i++) {
+            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services', 'resolvers'], true)) {
+                $sections[$parts[$i]] = $parts[++$i];
+            }
+        }
+        // Said last, and empty when Traefik's settings have no resolvers: there all the same.
+        if (preg_match('/^resolvers:\s*\z/m', $output) === 1) {
+            $sections['resolvers'] ??= '';
+        }
+
+        return $sections;
     }
 
     /**
@@ -958,10 +1597,17 @@ final class DokployHandoff
         return hash('sha256', (string) preg_replace('/[ \t\r\n]+/', '', $routes));
     }
 
-    /** Asks Traefik's API, in its container, for every router it has (HTTP, TCP and UDP), and where its HTTP routers send them. */
+    /**
+     * Asks Traefik's API, in its container, for every router it has (HTTP,
+     * TCP and UDP), and where its HTTP routers send them; then its settings
+     * for how it gets certificates. Only the resolvers' names and challenge
+     * types: their settings (an email, a DNS provider's keys) aren't printed,
+     * and nor is acme.json, which holds the certificates' keys.
+     */
     public static function routersCommand(): string
     {
-        return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services']);
+        return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services'])
+            .' && echo "resolvers:" && { sed -n \'/^certificatesResolvers:/,/^[^[:space:]#]/p\' /etc/traefik/traefik.yml 2>/dev/null | grep -E \'^[[:space:]]*[A-Za-z0-9_.-]+:[[:space:]]*$|Challenge\'; true; }';
     }
 
     /**
@@ -1015,9 +1661,6 @@ final class DokployHandoff
      * False when another request got there first.
      *
      * @param  list<string>  $from
-     */
-    /**
-     * @param  list<string>  $from
      * @param  array<string, mixed>  $set  more to write in the same statement
      */
     private function claim(Import $import, array $from, string $to, bool $stale, bool $none = false, ?\Closure $also = null, array $set = []): bool
@@ -1041,7 +1684,7 @@ final class DokployHandoff
                 ...$set,
                 'handoff_state' => $to, 'handoff_job_id' => null, 'handoff_attempt' => self::attempt(), 'updated_at' => now(),
                 // Stuck once Traefik may have stopped: it counts as handed over until it has the ports back.
-                ...($stale && in_array($state, ['freeing', 'routing', 'restoring'], true) && $import->handed_at === null ? ['handed_at' => now()] : []),
+                ...($stale && in_array($state, ['freeing', 'routing', 'verifying', 'restoring'], true) && $import->handed_at === null ? ['handed_at' => now()] : []),
             ]);
         $import->refresh();
 
@@ -1064,10 +1707,10 @@ final class DokployHandoff
         return $recorded === 1;
     }
 
-    /** Whether a handoff said to be underway is stuck: its jobs are over without word, or gone. */
+    /** Whether a handoff said to be underway is stuck: its jobs are over without word, or gone. One waiting for its machine isn't. */
     public function stale(Import $import): bool
     {
-        if (! in_array($import->handoff_state, self::BUSY, true)) {
+        if (! in_array($import->handoff_state, self::BUSY, true) || $import->handoff_state === 'awaiting') {
             return false;
         }
         $longAgo = $import->updated_at === null || $import->updated_at->lt(now()->subMinutes(5));
@@ -1095,13 +1738,54 @@ final class DokployHandoff
     private static function why(DaemonJob $job): string
     {
         $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : null;
-        // A step of the handoff's own says why it stopped in its last lines, plainer than how its container exited.
-        $said = array_values(array_filter((array) ($job->error['output_tail'] ?? []), 'is_string'));
+        // A step of the handoff's own says why it stopped in its last lines, plainer than how its container exited. The daemon
+        // gives each line its container's name.
+        $said = array_values(array_filter(array_map(
+            fn ($line) => is_string($line) ? trim((string) preg_replace('/^\S*dokploy-handoff-\d+\S*:\s/', '', $line)) : '',
+            (array) ($job->error['output_tail'] ?? []),
+        )));
         if ($said !== [] && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
             return implode("\n", array_slice($said, -3));
         }
 
         return $message ?? (implode("\n", array_slice(ServiceView::output($job), -6)) ?: __('it stopped (:state).', ['state' => $job->state]));
+    }
+
+    /**
+     * What the handoff noted when it began: how Traefik restarts, and
+     * Dokploy's own page's domains.
+     *
+     * @return array{restart: string, dashboard: list<string>}
+     */
+    private static function facts(Import $import): array
+    {
+        $facts = is_array($import->handoff_facts) ? $import->handoff_facts : [];
+        $restart = is_string($facts['restart'] ?? null) && preg_match(self::RESTART, $facts['restart']) === 1 ? $facts['restart'] : 'always';
+
+        return ['restart' => $restart, 'dashboard' => array_values(array_filter((array) ($facts['dashboard'] ?? []), 'is_string'))];
+    }
+
+    /**
+     * Dokploy's own page's domain, when the import was read from it there:
+     * it's served by Traefik too.
+     */
+    private static function dashboardDomain(Import $import): ?string
+    {
+        if ($import->source !== 'api') {
+            return null;
+        }
+        $url = parse_url($import->label);
+        $host = is_array($url) && is_string($url['host'] ?? null) ? strtolower($url['host']) : null;
+        if ($host === null || filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false || ! in_array($url['port'] ?? null, [null, 80, 443], true)) {
+            return null;
+        }
+
+        return $host;
+    }
+
+    private static function dashboardWarning(Machine $machine, string $domain): string
+    {
+        return self::t('Dokploy’s own page at :domain goes offline with its Traefik. Reach it at http://:address:3000 while ServerOS’s proxy has the ports.', ['domain' => $domain, 'address' => $machine->ip_address ?: $machine->name]);
     }
 
     /**

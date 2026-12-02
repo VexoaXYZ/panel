@@ -38,10 +38,11 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $switch_note what the switch said: each domain, or why it stopped
  * @property CarbonImmutable|null $switched_at
  * @property bool $switch_adopted whether a switch adopted Dokploy's Traefik, to let it go again once nothing is switched
- * @property string|null $handoff_state ports 80 and 443: checking, freeing, routing, handed, failed, restoring or restored
+ * @property string|null $handoff_state ports 80 and 443: checking, freeing, routing, verifying, handed, failed, restoring, awaiting (its machine, to restore) or restored
  * @property string|null $handoff_job_id the job handing them over (or back)
  * @property string|null $handoff_attempt changes each time a request takes the handoff on, so a stalled one knows it's no longer its own
  * @property string|null $handoff_note what the handoff said, or why it stopped
+ * @property array{restart?: string, dashboard?: list<string>}|null $handoff_facts what the handoff noted when it began: how Dokploy's Traefik restarts, and Dokploy's own page's domains
  * @property CarbonImmutable|null $handed_at when Dokploy's Traefik stopped for ServerOS's proxy, until it has the ports back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
@@ -71,6 +72,7 @@ class Import extends Model
             'switched_at' => 'datetime',
             'switch_adopted' => 'boolean',
             'handed_at' => 'datetime',
+            'handoff_facts' => 'array',
         ];
     }
 
