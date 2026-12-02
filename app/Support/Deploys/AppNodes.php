@@ -512,7 +512,7 @@ final class AppNodes
                     $row->delete();
                 } else {
                     // The proxy may send to them until it says otherwise.
-                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'error' => $why->english()])->save();
+                    $row->forceFill(['state' => 'lost', 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => true, 'failed_at' => now(), 'error' => $why->english()])->save();
                     AppScaling::record($row->machine, $row->service, 'hold', AppScaling::total($row->machine, $row->service), AppScaling::total($row->machine, $row->service), $why);
                     if ($user !== null) {
                         try {
@@ -667,8 +667,9 @@ final class AppNodes
         if ($busy && $since >= now()->subSeconds(self::REPLACE_WITHIN)->getTimestamp()) {
             return;
         }
+        // Copies that failed or were lost since they began waiting.
         $failed = $busy
-            || $rows->contains(fn (AppRemote $row) => in_array($row->state, ['failed', 'lost'], true) && ($row->updated_at?->getTimestamp() ?? 0) >= $since)
+            || $rows->contains(fn (AppRemote $row) => in_array($row->state, ['failed', 'lost'], true) && ($row->failed_at?->getTimestamp() ?? 0) >= $since)
             || DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'scale')
                 ->whereIn('state', ['failed', 'refused'])->where('created_at', '>=', date('Y-m-d H:i:s', $since))->exists();
         foreach ($waiting as $row) {
@@ -676,7 +677,9 @@ final class AppNodes
             if ($failed) {
                 $row->forceFill(['target' => $row->replicas])->save();
                 $total = AppScaling::total($entry, $app);
-                AppScaling::record($entry, $app, 'refused', $total, $total, ScalingReason::of('Copies on :machine were kept: the copies meant to replace them didn’t start.', ['machine' => $row->node->name]));
+                AppScaling::record($entry, $app, 'refused', $total, $total, $busy
+                    ? ScalingReason::of('Copies on :machine were kept: the copies meant to replace them took longer than :minutes minutes.', ['machine' => $row->node->name, 'minutes' => intdiv(self::REPLACE_WITHIN, 60)])
+                    : ScalingReason::of('Copies on :machine were kept: the copies meant to replace them didn’t start.', ['machine' => $row->node->name]));
                 // A deploy made while they waited reaches them now.
                 $this->follow($row, $user);
 
@@ -905,7 +908,7 @@ final class AppNodes
         $reason = is_string($why)
             ? ScalingReason::of('Copies on :machine: :error', ['machine' => $row->node->name, 'error' => mb_substr($why, 0, 400)])
             : ScalingReason::of('Copies on :machine:', ['machine' => $row->node->name])->then($why);
-        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => $sentTo,
+        $row->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'pending_ports' => null, 'old_ports' => null, 'job_id' => null, 'proxy_owed' => $sentTo, 'failed_at' => now(),
             'error' => mb_substr(is_string($why) ? $why : $why->english(), 0, 500)])->save();
         $total = AppScaling::total($row->machine, $row->service);
         AppScaling::record($row->machine, $row->service, 'refused', $total, $total, $reason);

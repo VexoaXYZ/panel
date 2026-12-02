@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Events\DeployQueued;
 use App\Models\Activity;
+use App\Models\AppRemote;
 use App\Models\ContainerRegistry;
 use App\Models\DaemonJob;
 use App\Models\DaemonRelease;
@@ -57,8 +58,11 @@ class DaemonJobQueue
         if (! in_array($kind, self::NEEDS_PLAN, true) || $machine->hosted_by !== null || $machine->workspace->isActive()) {
             return null;
         }
-        // Stopping an app's copies for another machine is clean-up, never new work.
-        if ($kind === 'scale' && ($job['elsewhere'] ?? false) === true && ($job['replicas'] ?? null) === 0) {
+        // Fewer of an app's copies for another machine (stopping them, or
+        // draining some) is clean-up, never new work.
+        if ($kind === 'scale' && ($job['elsewhere'] ?? false) === true && is_int($job['replicas'] ?? null)
+            && ($job['replicas'] === 0 || $job['replicas'] < (int) AppRemote::query()->where('node_machine_id', $machine->id)
+                ->where('service', is_string($job['service'] ?? null) ? $job['service'] : '')->max('replicas'))) {
             return null;
         }
 

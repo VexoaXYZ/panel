@@ -616,6 +616,23 @@ test('copies are stopped without a plan, but none are started', function () {
         ->and(fn () => app(AppNodes::class)->setTarget($web->fresh(), 'shop', $c->fresh(), 1, $workspace->owner))->toThrow(RuntimeException::class, 'Deploys need a plan');
 });
 
+test('copies elsewhere are drained to fewer without a plan, but not added to', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live, [23001, 23002]);
+    $workspace->forceFill(['plan' => null, 'billing_interval' => null, 'trial_ends_at' => now()->subDay()])->save();
+    $nodes = app(AppNodes::class);
+
+    $nodes->setTarget($web->fresh(), 'shop', $b->fresh(), 1, $workspace->owner);
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($b)->state)->toBe('shrinking')
+        ->and(collect(nodeCommands('scale'))->last())->toMatchArray(['machine' => $b->uid])
+        ->and(collect(nodeCommands('scale'))->last()['job']['replicas'])->toBe(1);
+    finishNodeJob($b, 'scale', ['port' => 23001, 'copies' => [], 'replicas' => 1]);
+    expect(remoteRow($b)->only(['state', 'replicas']))->toBe(['state' => 'serving', 'replicas' => 1])
+        ->and(DaemonJobQueue::needsPlan($b->fresh(), 'scale', ['type' => 'scale', 'service' => 'shop', 'replicas' => 2, 'elsewhere' => true]))->toContain('Deploys need a plan')
+        ->and(DaemonJobQueue::needsPlan($b->fresh(), 'scale', ['type' => 'scale', 'service' => 'other', 'replicas' => 0, 'elsewhere' => true]))->toBeNull();
+});
+
 test('a lost machine leaves the proxy once the app’s machine can be told, and stays tracked until it says so', function () {
     ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
     servingRow($web, $b, $live);
@@ -769,6 +786,54 @@ test('copies waiting for their replacements are kept when those don’t start', 
     expect(remoteRow($b)->only(['state', 'target', 'replicas']))->toBe(['state' => 'serving', 'target' => 2, 'replicas' => 2])
         ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Copies on worker-b were kept: the copies meant to replace them didn’t start.')
         ->and(nodeCommands('upstreams'))->toBe([]);
+});
+
+test('copies waiting for their replacements are kept when those take longer than the wait allows', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live, 'url' => $url] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002]);
+    $nodes = app(AppNodes::class);
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3, 'nodes' => [$c->id]])->assertOk();
+    $this->travel(AppNodes::REPLACE_WITHIN - 60)->seconds();
+    DaemonJob::query()->where('machine_id', $c->id)->where('kind', 'deploy')->update(['updated_at' => now()]);
+    $nodes->resume($web->fresh(), 'shop', $workspace->owner);
+    expect(remoteRow($b)->state)->toBe('replacing');
+
+    // c's deploy is still building half an hour on.
+    $this->travel(120)->seconds();
+    DaemonJob::query()->where('machine_id', $c->id)->where('kind', 'deploy')->update(['updated_at' => now()]);
+    $nodes->resume($web->fresh(), 'shop', $workspace->owner);
+    expect(remoteRow($b)->only(['state', 'target', 'replicas']))->toBe(['state' => 'serving', 'target' => 2, 'replicas' => 2])
+        ->and(remoteRow($c)->state)->toBe('starting')
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('Copies on worker-b were kept: the copies meant to replace them took longer than 30 minutes.')
+        ->and(nodeCommands('upstreams'))->toBe([]);
+});
+
+test('a machine lost before copies began waiting for their replacements doesn’t keep them', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live, 'url' => $url, 'project' => $project] = nodesSetup();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002]);
+    // d was lost an hour ago, and the list that took it out went quiet.
+    $d = Machine::factory()->for($workspace)->create(['name' => 'worker-d']);
+    $quiet = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $web->id, 'kind' => 'upstreams', 'service' => 'shop', 'state' => 'running', 'log' => [],
+        'command' => ['job' => ['type' => 'upstreams', 'service' => 'shop', 'remote' => ["{$project->prefix()}.3:23001", "{$project->prefix()}.3:23002"]]]]);
+    $quiet->forceFill(['created_at' => now()->subHour(), 'updated_at' => now()->subHour()])->save();
+    AppRemote::query()->forceCreate(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $d->id, 'replicas' => 1, 'target' => 1, 'ports' => [],
+        'state' => 'lost', 'job_id' => $quiet->id, 'failed_at' => now()->subHour()]);
+    $nodes = app(AppNodes::class);
+
+    $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 3, 'nodes' => [$c->id]])->assertOk();
+    // d's list is sent again meanwhile.
+    $nodes->checkNodes();
+    expect(AppRemote::query()->where('node_machine_id', $d->id)->value('job_id'))->not->toBe($quiet->id);
+
+    finishNodeJob($c, 'deploy', ['commit' => NODES_COMMIT, 'port' => 24001, 'copies' => [['port' => 24002]], 'replicas' => 2]);
+    finishNodeJob($c, 'network', ['public_key' => base64_encode(str_repeat(chr(4), 32))]);
+    finishNodeJob($web, 'upstreams');
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($c)->state)->toBe('serving')
+        ->and(remoteRow($b)->state)->toBe('removing');
 });
 
 test('copies kept after their replacements didn’t start follow a deploy made while they waited', function () {

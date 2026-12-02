@@ -24,6 +24,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $job_id the job the step waits on
  * @property bool $proxy_owed the app's proxy hasn't yet said it stopped sending to ports taken off this row
  * @property string|null $error
+ * @property CarbonImmutable|null $failed_at when its copies last failed or were lost
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Machine $machine
@@ -38,7 +39,7 @@ class AppRemote extends Model
 
     protected function casts(): array
     {
-        return ['ports' => 'array', 'pending_ports' => 'array', 'old_ports' => 'array', 'proxy_owed' => 'boolean'];
+        return ['ports' => 'array', 'pending_ports' => 'array', 'old_ports' => 'array', 'proxy_owed' => 'boolean', 'failed_at' => 'datetime'];
     }
 
     /** @return BelongsTo<Machine, $this> */

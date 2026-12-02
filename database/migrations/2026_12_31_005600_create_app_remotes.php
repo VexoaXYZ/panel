@@ -35,6 +35,9 @@ return new class extends Migration
             // list without them is owed until its daemon says it's applied.
             $table->boolean('proxy_owed')->default(false);
             $table->string('error', 500)->nullable();
+            // When its copies last failed or were lost (`updated_at` moves on
+            // as their proxy is told again).
+            $table->timestamp('failed_at')->nullable();
             $table->timestamps();
             $table->unique(['machine_id', 'service', 'node_machine_id']);
             $table->index('node_machine_id');
