@@ -1599,3 +1599,7 @@ test('a copy’s own page has no Scaling tab: it names the app and machine it’
     $this->actingAs($workspace->owner)->get($workspace->url()."/machines/{$web->id}/services/app:shop")->assertOk()
         ->assertInertia(fn ($page) => $page->where('deploy.copyOf', null));
 });
+
+test('finished jobs find the copies waiting on them through an index', function () {
+    expect(collect(Schema::getIndexes('app_remotes'))->contains(fn (array $index) => $index['columns'] === ['job_id']))->toBeTrue();
+});
