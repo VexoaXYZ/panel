@@ -50,7 +50,9 @@ use Symfony\Component\Yaml\Yaml;
  * Traefik, restarting as it did before, and checks Traefik has the ports.
  * Handing back does the same. A handoff that stalls once Traefik may be
  * stopped is handed back by the watchdog (imports:watch-handoffs), or as
- * soon as the machine is back when it went offline.
+ * soon as the machine is back when it went offline, and a hand back that
+ * didn't finish is tried again. The watchdog runs in the panel: while the
+ * panel is down, nothing hands back.
  *
  * Each one-off container says it's done on the machine's loopback, where its
  * deploy's health check asks: a step that fails, or runs out of time, fails
@@ -95,8 +97,14 @@ final class DokployHandoff
      */
     private const LOST_AFTER = 180;
 
+    /** How long after each hand back that didn't finish the watchdog tries again, by itself, once Traefik may have stopped. */
+    private const RETRY_AFTER = [60, 120, 300, 600, 1200, 1800];
+
     /** Where each step leaves its mark on the machine, so a step run once never runs again. */
     private const MARKS = '/var/lib/serveros-dokploy-handoff';
+
+    /** The line a hand back ends with when it didn't finish but left something serving the ports, so trying again won't help. */
+    private const SETTLED = 'serveros-handoff: settled';
 
     /** Seconds each one-off step may take before its deploy fails. */
     private const STEP_SECONDS = ['stop' => 120, 'verify' => 240, 'restore' => 150];
@@ -453,7 +461,9 @@ final class DokployHandoff
         if (($others = $this->otherDomains($import, $machine)) !== []) {
             throw new RuntimeException(__('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]));
         }
-        if (! $this->claim($import, $from, 'restoring', $takeover)) {
+        // A person trying again: the watchdog's tries start over too, should this one not finish.
+        $facts = self::facts($import);
+        if (! $this->claim($import, $from, 'restoring', $takeover, set: ['handoff_facts' => json_encode(['restart' => $facts['restart'], 'dashboard' => $facts['dashboard']])])) {
             throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
         }
         // Kept as failed, to try again; said here too, since nothing was sent.
@@ -543,7 +553,7 @@ final class DokployHandoff
             }
             // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
             $attempt = self::attempt();
-            $facts = [...self::facts($import), 'dashboard' => $served['dashboard']];
+            $facts = ['restart' => self::facts($import)['restart'], 'dashboard' => $served['dashboard']];
             if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt, 'handoff_facts' => json_encode($facts)])) {
                 $this->free($import, $user, self::fingerprint($answer), $attempt);
             }
@@ -592,11 +602,14 @@ final class DokployHandoff
 
         if ($import->handoff_state === 'restoring' && $job->kind === 'deploy') {
             $note = $import->handoff_note;
+            // It didn't finish, but said something serves the ports: the watchdog doesn't try again by itself.
+            $settled = ! $ok && self::said($job, self::SETTLED);
+            $failed = trim(($note === null ? '' : $note."\n").self::t('Couldn’t give the ports back to Dokploy’s Traefik: :why', ['why' => $why]));
             // Once, with its cleanup: a second word of the same job finds it done and changes nothing.
-            $recorded = DB::transaction(function () use ($import, $job, $ok, $note, $why) {
+            $recorded = DB::transaction(function () use ($import, $job, $ok, $note, $failed, $settled) {
                 $recorded = $this->record($import, $job, 'restoring', $ok
                     ? ['handoff_state' => 'restored', 'handed_at' => null, 'handoff_note' => $note ?? __('Dokploy’s Traefik has ports 80 and 443 again.')]
-                    : ['handoff_state' => 'failed', 'handoff_note' => trim(($note === null ? '' : $note."\n").__('Couldn’t give the ports back to Dokploy’s Traefik: :why', ['why' => $why]))]);
+                    : ['handoff_state' => 'failed', 'handoff_note' => self::failedNote($import, $failed, $settled), 'handoff_facts' => json_encode([...self::facts($import), 'settled' => $settled])]);
                 if ($recorded && $ok) {
                     $import->items()->update(['handoff_state' => null, 'handoff_job_id' => null]);
                 }
@@ -613,14 +626,22 @@ final class DokployHandoff
      * The watchdog, every minute: a handoff that stalls once Traefik may be
      * stopped (its jobs over without word, or taking longer than they may)
      * is handed back by itself. A machine that went quiet can't be sent the
-     * restore, so it waits for it, and goes out as soon as it's back.
+     * restore, so it waits for it, and goes out as soon as it's back. A hand
+     * back that didn't finish (its job failed, or never reached the machine)
+     * is tried again, less often each time.
      *
-     * @return int how many it acted on
+     * Only while the panel runs: with the panel down, nothing hands back.
+     *
+     * @return int how many handoffs it acted on
      */
     public function watch(): int
     {
         $acted = 0;
-        foreach (Import::query()->whereIn('handoff_state', [...self::STOPPED, 'restoring', 'awaiting'])->with('machine', 'user')->get() as $import) {
+        $imports = Import::query()
+            ->where(fn ($q) => $q->whereIn('handoff_state', [...self::STOPPED, 'restoring', 'awaiting'])
+                ->orWhere(fn ($q) => $q->where('handoff_state', 'failed')->whereNotNull('handed_at')))
+            ->with('machine', 'user')->get();
+        foreach ($imports as $import) {
             $acted += $this->watchOne($import) ? 1 : 0;
         }
 
@@ -638,6 +659,9 @@ final class DokployHandoff
         if ($import->handoff_state === 'awaiting') {
             return $machine->isOnline() && $this->resume($import, $user);
         }
+        if ($import->handoff_state === 'failed') {
+            return $this->retry($import, $machine, $user);
+        }
         if (! $machine->isOnline() && ($machine->last_seen_at === null || $machine->last_seen_at->lt(now()->subSeconds(self::OFFLINE)))) {
             return $this->claim($import, [], 'awaiting', true, set: ['handoff_note' => self::t(':machine went offline while the ports were handed over. Dokploy’s Traefik gets them back as soon as it’s back.', ['machine' => $machine->name])]);
         }
@@ -650,6 +674,42 @@ final class DokployHandoff
             return false;
         }
         Activity::system($import->workspace_id, 'import.handoff_stalled', $import->label, $machine);
+        $this->restore($import, $user, $note);
+
+        return true;
+    }
+
+    /**
+     * Tries again, by itself, a hand back that didn't finish once Traefik may
+     * have stopped: a minute after the first, then less often, up to six
+     * times. Only while the handoff is still this import's as it was when it
+     * failed, the machine can take it, and no other app has a domain on
+     * ServerOS's proxy that handing back would take offline. Not when the
+     * last try said something serves the ports all the same.
+     */
+    private function retry(Import $import, Machine $machine, User $user): bool
+    {
+        $facts = self::facts($import);
+        $tries = $facts['restores'];
+        if ($import->handed_at === null || $facts['settled'] || $tries >= count(self::RETRY_AFTER)
+            || $import->updated_at === null || $import->updated_at->gt(now()->subSeconds(self::RETRY_AFTER[$tries]))) {
+            return false;
+        }
+        try {
+            $this->machine($import);
+        } catch (RuntimeException) {
+            // Offline, or unable to take it: tried once it can.
+            return false;
+        }
+        if ($this->otherDomains($import, $machine) !== []) {
+            return false;
+        }
+        $note = self::t('The hand back didn’t finish, so ServerOS is trying again by itself (:try of :tries).', ['try' => (string) ($tries + 1), 'tries' => (string) count(self::RETRY_AFTER)]);
+        if (! $this->claim($import, [], 'restoring', true, also: fn ($q) => $q->whereNotNull('handed_at'),
+            set: ['handoff_note' => $note, 'handoff_facts' => json_encode([...$facts, 'restores' => $tries + 1, 'settled' => false])])) {
+            return false;
+        }
+        Activity::system($import->workspace_id, 'import.handoff_retry', $import->label, $machine);
         $this->restore($import, $user, $note);
 
         return true;
@@ -1110,7 +1170,8 @@ final class DokployHandoff
             // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
             $offline = $machine !== null && $user !== null && $machine->workspace_id === $import->workspace_id && ! $machine->isOnline();
             $said = $offline ? self::t(':machine is offline. Dokploy’s Traefik gets the ports back as soon as it’s back.', ['machine' => $machine->name]) : $e->getMessage();
-            $this->waiting($import)->update(['handoff_state' => $offline ? 'awaiting' : 'failed', 'handoff_note' => trim(($why ?? '')."\n".$said), 'updated_at' => now()]);
+            $note = trim(($why ?? '')."\n".$said);
+            $this->waiting($import)->update(['handoff_state' => $offline ? 'awaiting' : 'failed', 'handoff_note' => $offline ? $note : self::failedNote($import, $note, false), 'updated_at' => now()]);
             $import->refresh();
 
             return $e->getMessage();
@@ -1148,8 +1209,11 @@ final class DokployHandoff
             'nc -z -w 3 127.0.0.1 443',
         ]);
 
+        // Said last when it didn't finish but something serves the ports all the same, so trying again by itself won't help.
+        $settled = 'echo '.escapeshellarg(self::SETTLED);
+
         return implode("\n", [
-            "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.')).'; exit 1; }',
+            "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.'))."; ! {$host} is-active --quiet {$unit} || {$settled}; exit 1; }",
             "{$host} disable --now {$unit} 2>/dev/null || true",
             "if docker update --restart={$restart} {$traefik} && docker start {$traefik}; then",
             '  for i in $(seq 1 15); do',
@@ -1161,11 +1225,13 @@ final class DokployHandoff
             // Only when there's a proxy to serve: with none installed, Traefik stopping would leave nothing on the ports.
             "if {$host} cat {$unit} >/dev/null 2>&1; then",
             "  docker update --restart=no {$traefik}; docker stop -t 10 {$traefik}",
-            "  {$host} enable --now {$unit}",
+            "  {$host} enable --now {$unit} && ok=1",
             '  echo '.escapeshellarg(self::t('Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.')),
             'else',
+            "  [ \"\$(docker inspect -f '{{.State.Running}}' {$traefik})\" != true ] || ok=1",
             '  echo '.escapeshellarg(self::t('ServerOS’s proxy isn’t on this machine, so Dokploy’s Traefik was left running. Check its domains answer.')),
             'fi',
+            '[ -z "$ok" ] || '.$settled,
             'exit 1',
         ]);
     }
@@ -1815,10 +1881,7 @@ final class DokployHandoff
         $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : null;
         // A step of the handoff's own says why it stopped in its last lines, plainer than how its container exited. The daemon
         // gives each line its container's name.
-        $said = array_values(array_filter(array_map(
-            fn ($line) => is_string($line) ? trim((string) preg_replace('/^\S*dokploy-handoff-\d+\S*:\s/', '', $line)) : '',
-            (array) ($job->error['output_tail'] ?? []),
-        )));
+        $said = array_values(array_filter(self::lines($job), fn (string $line) => $line !== self::SETTLED));
         if ($said !== [] && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
             return implode("\n", array_slice($said, -3));
         }
@@ -1827,17 +1890,58 @@ final class DokployHandoff
     }
 
     /**
-     * What the handoff noted when it began: how Traefik restarts, and
-     * Dokploy's own page's domains.
+     * The lines a step's container printed last, without the container's
+     * name the daemon puts before each.
      *
-     * @return array{restart: string, dashboard: list<string>}
+     * @return list<string>
+     */
+    private static function lines(DaemonJob $job): array
+    {
+        return array_values(array_filter(array_map(
+            fn ($line) => is_string($line) ? trim((string) preg_replace('/^\S*dokploy-handoff-\d+\S*:\s/', '', $line)) : '',
+            (array) ($job->error['output_tail'] ?? []),
+        )));
+    }
+
+    /** Whether a step's container printed this line. */
+    private static function said(DaemonJob $job, string $line): bool
+    {
+        return in_array($line, self::lines($job), true);
+    }
+
+    /**
+     * Why a hand back didn't finish, and, when trying again won't help or
+     * the watchdog has tried as often as it does, that it stops trying by
+     * itself.
+     */
+    private static function failedNote(Import $import, string $note, bool $settled): string
+    {
+        return match (true) {
+            $settled => $note."\n".self::t('Something still serves the ports, so ServerOS doesn’t try again by itself. Hand back to try again.'),
+            self::facts($import)['restores'] >= count(self::RETRY_AFTER) => $note."\n".self::t('ServerOS tried :tries times by itself, and has stopped. Hand back to try again.', ['tries' => (string) count(self::RETRY_AFTER)]),
+            default => $note,
+        };
+    }
+
+    /**
+     * What the handoff noted when it began: how Traefik restarts, and
+     * Dokploy's own page's domains. Then, once a hand back didn't finish,
+     * how often the watchdog has tried again, and whether the last try said
+     * something serves the ports all the same.
+     *
+     * @return array{restart: string, dashboard: list<string>, restores: int, settled: bool}
      */
     private static function facts(Import $import): array
     {
         $facts = is_array($import->handoff_facts) ? $import->handoff_facts : [];
         $restart = is_string($facts['restart'] ?? null) && preg_match(self::RESTART, $facts['restart']) === 1 ? $facts['restart'] : 'always';
 
-        return ['restart' => $restart, 'dashboard' => array_values(array_filter((array) ($facts['dashboard'] ?? []), 'is_string'))];
+        return [
+            'restart' => $restart,
+            'dashboard' => array_values(array_filter((array) ($facts['dashboard'] ?? []), 'is_string')),
+            'restores' => is_int($facts['restores'] ?? null) ? $facts['restores'] : 0,
+            'settled' => ($facts['settled'] ?? false) === true,
+        ];
     }
 
     /**

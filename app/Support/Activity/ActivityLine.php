@@ -266,6 +266,7 @@ final class ActivityLine
             'import.handed_back' => $set('handed ports 80 and 443 back to Dokploy for the import from', null, 'warn'),
             'import.handoff_failed' => $set('couldn’t hand ports 80 and 443 over for the import from', null, 'bad'),
             'import.handoff_stalled' => $set('handed ports 80 and 443 back to Dokploy by itself, after the handoff stalled, for the import from', null, 'warn'),
+            'import.handoff_retry' => $set('tried again by itself to hand ports 80 and 443 back to Dokploy, after the last try didn’t finish, for the import from', null, 'warn'),
             'import.data' => $set('copied the data of', $t('from Dokploy').(is_string($meta['note'] ?? null) ? ' ('.$meta['note'].')' : '')),
             'tag.create' => $set('created the tag'),
             'tag.update' => isset($meta['from'])

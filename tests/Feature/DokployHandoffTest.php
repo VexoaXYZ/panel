@@ -1028,7 +1028,7 @@ function stepMark(array $helper): string
     return $m[1] ?? '';
 }
 
-function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true): array
+function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true, bool $active = false, bool $enables = true): array
 {
     $dir = sys_get_temp_dir().'/restore-'.Str::random(8);
     mkdir("{$dir}/bin", 0777, true);
@@ -1045,7 +1045,7 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
         'nsenter' => <<<'SH'
             #!/bin/sh
             echo "nsenter $*" >> "$CALLS"
-            case "$*" in *is-active*) [ "$MODE" = serving ] && exit 0; exit 3;; *" cat "*) [ "$UNIT" = 1 ] || exit 1;; esac
+            case "$*" in *is-active*) { [ "$MODE" = serving ] || [ "$ACTIVE" = 1 ]; } && exit 0; exit 3;; *" cat "*) [ "$UNIT" = 1 ] || exit 1;; *enable*) [ "$ENABLES" = 1 ] || exit 1;; esac
             exit 0
             SH,
         'netstat' => <<<'SH'
@@ -1064,7 +1064,7 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
     }
     touch("{$dir}/calls");
     // As the machine's shell gets it: through the Compose file the step is deployed with.
-    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode).' UNIT='.($unit ? '1' : '0')
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode).' UNIT='.($unit ? '1' : '0').' ACTIVE='.($active ? '1' : '0').' ENABLES='.($enables ? '1' : '0')
         .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart)))).' 2>&1', $out, $code);
     $calls = array_values(array_filter(explode("\n", (string) file_get_contents("{$dir}/calls"))));
     exec('rm -rf '.escapeshellarg($dir));
@@ -1080,14 +1080,14 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
     $gone = runRestoreScript('gone');
     expect($gone['code'])->toBe(1)
         ->and($gone['output'])->toBe('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.')
-        ->and($gone['calls'])->toBe(['docker inspect dokploy-traefik']);
+        ->and($gone['calls'])->toBe(['docker inspect dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy']);
 
     // It doesn't start, starts and stops again, or runs while the proxy still has a port or still runs: the proxy is started
     // again, and Traefik kept from coming back on its own.
     foreach (['down', 'startfail', 'held', 'serving'] as $mode) {
         $down = runRestoreScript($mode);
         expect($down['code'])->toBe(1)
-            ->and($down['output'])->toBe('Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.')
+            ->and($down['output'])->toBe("Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.\nserveros-handoff: settled")
             ->and($down['calls'][1])->toBe($disable)
             ->and($down['calls'])->toContain('docker update --restart=no dokploy-traefik')
             ->and(array_slice($down['calls'], -1))->toBe([$enable]);
@@ -1109,6 +1109,20 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
         ->and($ok['output'])->toBe('')
         ->and($ok['calls'])->toBe(['docker inspect dokploy-traefik', $disable, 'docker update --restart=unless-stopped dokploy-traefik', 'docker start dokploy-traefik',
             'docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy']);
+});
+
+test('a hand back that didn’t finish says last whether something serves the ports all the same', function () {
+    $settled = "\nserveros-handoff: settled";
+
+    // Traefik is gone: only while the proxy still runs.
+    expect(runRestoreScript('gone')['output'])->not->toContain('settled')
+        ->and(runRestoreScript('gone', active: true)['output'])->toEndWith($settled);
+    // Traefik didn't take them: once the proxy has started again, not when it doesn't.
+    expect(runRestoreScript('down')['output'])->toEndWith($settled)
+        ->and(runRestoreScript('down', enables: false)['output'])->not->toContain('settled');
+    // No proxy to take them: while Traefik runs.
+    expect(runRestoreScript('down', unit: false)['output'])->not->toContain('settled')
+        ->and(runRestoreScript('held', unit: false)['output'])->toEndWith($settled);
 });
 
 test('another write to the import while the stop is sent doesn’t leave the stop unfollowed', function () {
@@ -1883,6 +1897,107 @@ test('a step runs only once: brought up again, as the daemon does with the relea
     expect($marks)->toHaveCount(2)
         ->and($marks[0])->toStartWith('restore-')
         ->and($marks[0])->not->toBe($marks[1]);
+});
+
+test('a hand back that didn’t finish is tried again by itself, less often each time', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    // Time passes, with the machine reporting in.
+    $later = function (int $seconds) use ($machine) {
+        test()->travel($seconds)->seconds();
+        $machine->forceFill(['last_seen_at' => now()])->save();
+    };
+    // The first app doesn't take its domains, and the hand back never reaches the machine.
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response([], 404)]);
+    finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'failed');
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+
+    // Not at once.
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('failed')
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // A minute later, it's sent again.
+    $later(61);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    $restore = collect(dokployHandoffJobsSent())->sole();
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($import->fresh()->handoff_note)->toBe('The hand back didn’t finish, so ServerOS is trying again by itself (1 of 6).')
+        ->and(composeInterpolated(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik')
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.handoff_retry')->sole()))
+        ->toContain('tried again by itself to hand ports 80 and 443 back to Dokploy, after the last try didn’t finish, for the import from https://dokploy.example.com');
+
+    // That one runs out of time on the machine: the next waits two minutes.
+    finishHandoffJob($import->fresh()->handoff_job_id, 'timed_out');
+    expect($import->fresh()->handoff_state)->toBe('failed');
+    $later(61);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('failed');
+    $later(60);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh())->handoff_state->toBe('restoring')
+        ->handoff_note->toBe('The hand back didn’t finish, so ServerOS is trying again by itself (2 of 6).');
+
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull();
+});
+
+test('a hand back isn’t tried again by itself when something serves the ports, after six tries, or for apps it would take offline', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $failed = function (array $facts) use ($import) {
+        Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handed_at' => now()->subHour(),
+            'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => [], ...$facts]), 'updated_at' => now()->subHour()]);
+    };
+
+    // The last try said something serves the ports all the same (the proxy took them again): trying again would only take
+    // them off it for a while.
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true]);
+    DaemonJob::query()->whereKey($import->fresh()->handoff_job_id)->update(['error' => json_encode(['message' => 'health check failed', 'output_tail' => [
+        "serveros-dokploy-handoff-{$import->id}-handoff-1: Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.",
+        "serveros-dokploy-handoff-{$import->id}-handoff-1: serveros-handoff: settled",
+    ]])]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    expect($import->fresh()->handoff_facts['settled'] ?? null)->toBeTrue()
+        ->and($import->fresh()->handoff_note)->toBe("Couldn’t give the ports back to Dokploy’s Traefik: Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.\nSomething still serves the ports, so ServerOS doesn’t try again by itself. Hand back to try again.");
+    $sent = count(dokployHandoffJobsSent());
+    Import::query()->whereKey($import->id)->update(['updated_at' => now()->subHour()]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(count(dokployHandoffJobsSent()))->toBe($sent);
+
+    // Six tries, the last of which says it has stopped.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'restoring', 'handoff_note' => null, 'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => [], 'restores' => 6])]);
+    DaemonJob::query()->whereKey($import->fresh()->handoff_job_id)->update(['error' => json_encode(['message' => 'gave up after 150s'])]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    expect($import->fresh()->handoff_note)->toEndWith('ServerOS tried 6 times by itself, and has stopped. Hand back to try again.');
+    $failed(['restores' => 6]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(count(dokployHandoffJobsSent()))->toBe($sent);
+
+    // Another app has a domain on ServerOS's proxy now, which handing back would take offline.
+    $failed(['restores' => 1]);
+    $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'],
+        ['key' => 'docker:b1', 'name' => 'serveros-blog-1', 'status' => 'running', 'details' => ['compose_project' => 'serveros-blog']]]]])->save();
+    $blog = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'blog',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'blog', 'domains' => ['blog.example.com'], 'port' => 8080]]]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(count(dokployHandoffJobsSent()))->toBe($sent)
+        ->and($import->fresh()->handoff_state)->toBe('failed');
+    $blog->delete();
+
+    // A check that failed before Traefik was touched has nothing to give back.
+    $failed(['restores' => 0]);
+    Import::query()->whereKey($import->id)->update(['handed_at' => null]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(count(dokployHandoffJobsSent()))->toBe($sent);
+
+    // A person handing back starts the tries over.
+    $failed(['restores' => 6, 'settled' => true]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_facts)->toBe(['restart' => 'always', 'dashboard' => []]);
 });
 
 test('Hand back takes over a step on its way, as it does a stuck one, and the restore goes after it on the machine', function () {

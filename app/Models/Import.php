@@ -42,7 +42,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $handoff_job_id the job handing them over (or back)
  * @property string|null $handoff_attempt changes each time a request takes the handoff on, so a stalled one knows it's no longer its own
  * @property string|null $handoff_note what the handoff said, or why it stopped
- * @property array{restart?: string, dashboard?: list<string>}|null $handoff_facts what the handoff noted when it began: how Dokploy's Traefik restarts, and Dokploy's own page's domains
+ * @property array{restart?: string, dashboard?: list<string>, restores?: int, settled?: bool}|null $handoff_facts what the handoff noted when it began: how Dokploy's Traefik restarts, and Dokploy's own page's domains; then how often the watchdog tried a hand back again, and whether the last try said something serves the ports
  * @property CarbonImmutable|null $handed_at when Dokploy's Traefik stopped for ServerOS's proxy, until it has the ports back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
