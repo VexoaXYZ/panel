@@ -1587,3 +1587,15 @@ test('on auto, a machine back from being lost gets only the copies CPU needs', f
     expect(collect(nodeCommands('deploy'))->last())->toMatchArray(['machine' => $b->uid])
         ->and(collect(nodeCommands('deploy'))->last()['job']['replicas'])->toBe(1);
 });
+
+test('a copy’s own page has no Scaling tab: it names the app and machine it’s a copy of', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    servingRow($web, $b, $live, [23001, 23002]);
+    copiesOn($b);
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/machines/{$b->id}/services/app:shop")->assertOk()
+        ->assertInertia(fn ($page) => $page->where('deploy.copyOf', ['app' => 'shop', 'machineId' => $web->id, 'machine' => 'web-1']));
+    $this->actingAs($workspace->owner)->get($workspace->url()."/machines/{$web->id}/services/app:shop")->assertOk()
+        ->assertInertia(fn ($page) => $page->where('deploy.copyOf', null));
+});

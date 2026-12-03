@@ -145,6 +145,22 @@ final class AppNodes
         return is_string($line) ? $line : $app;
     }
 
+    /**
+     * The app whose copies `$app` on `$machine` are, for its page: which
+     * machine runs it. Null when it's an app of its own there.
+     *
+     * @return array{app: string, machineId: int, machine: string}|null
+     */
+    public static function copyOf(Machine $machine, string $app): ?array
+    {
+        if (! filled(config('daemon.multi_server_since'))) {
+            return null;
+        }
+        $entry = AppRemote::query()->where('node_machine_id', $machine->id)->where('service', $app)->with('machine')->first()?->machine;
+
+        return $entry === null ? null : ['app' => $app, 'machineId' => $entry->id, 'machine' => $entry->name];
+    }
+
     /** The project the app belongs to on its machine, which its copies elsewhere share a network with. */
     public static function project(Machine $entry, string $app): ?Project
     {
