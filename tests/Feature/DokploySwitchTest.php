@@ -1065,9 +1065,10 @@ test('the machine reporting Traefik let go marks it unmanaged at once', function
  * @param  array<string, string>  $env
  * @param  array<string, string>  $answers  by "address port host", or "tls host": a status line, or "hang"
  * @param  array<string, string>  $files  in Traefik's folder to begin with
+ * @param  array<string, string>  $stubs  more stand-ins, or other ones, by command
  * @return array{code: int, out: string, dir: string, took: int}
  */
-function runSwitchScript(string $script, array $env, array $answers = [], array $files = [], bool $api = true, bool $loads = true): array
+function runSwitchScript(string $script, array $env, array $answers = [], array $files = [], bool $api = true, bool $loads = true, array $stubs = []): array
 {
     $dir = sys_get_temp_dir().'/switch-'.Str::random(8);
     foreach (['bin', 'dyn', 'answers'] as $sub) {
@@ -1125,7 +1126,7 @@ function runSwitchScript(string $script, array $env, array $answers = [], array 
             esac
             SH,
     ];
-    foreach ($tools as $name => $body) {
+    foreach ([...$tools, ...$stubs] as $name => $body) {
         file_put_contents("{$dir}/bin/{$name}", "#!/bin/sh\n{$body}\n");
         chmod("{$dir}/bin/{$name}", 0755);
     }
@@ -1248,6 +1249,51 @@ test('a switch ends by itself before its time is up, however many domains hang',
         ->and($run['took'])->toBeLessThanOrEqual(60 + 9)
         ->and($run['out'])->toContain('wasn’t checked in time.')->toContain('@live none')
         ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+/** The files a script left in Traefik's folder, by name. */
+function switchFilesLeft(array $run): array
+{
+    $left = [];
+    foreach (glob("{$run['dir']}/dyn/*") as $file) {
+        $left[basename($file)] = (string) file_get_contents($file);
+    }
+
+    return $left;
+}
+
+test('a switch stopped as it keeps the routes from before leaves the ones that work, and so does the check after it', function () {
+    // The container stops (a restart, say) while the routes from before are being kept.
+    $stopped = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(), ['serveros-import-7.yml' => "before\n"], stubs: ['cp' => 'kill -9 $PPID']);
+    $left = switchFilesLeft($stopped);
+    exec('rm -rf '.escapeshellarg($stopped['dir']));
+    expect($stopped['code'])->not->toBe(0)
+        ->and($left['serveros-import-7.yml'])->toBe("before\n")
+        // Nothing marks it partway, so nothing is put back.
+        ->and($left)->not->toHaveKey('serveros-import-7.pending');
+
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['MODE' => 'settle'], switchAnswers(), $left);
+    expect($run['out'])->toContain('@live prev')
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("before\n");
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a mark that a switch is partway, with no routes from before beside it, was put back already: the routes stay', function () {
+    // Stopped as it put the routes from before back, after the move and before taking the mark away.
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['MODE' => 'settle'], switchAnswers(routed: 'HTTP/1.1 502 Bad Gateway'), ['serveros-import-7.yml' => "before\n", 'serveros-import-7.pending' => '']);
+
+    expect($run['out'])->toContain('@live prev')
+        ->and(switchFilesLeft($run))->toBe(['serveros-import-7.yml' => "before\n"]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a switch that never finished, with no routes before it, takes its own out when they don’t answer', function () {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['MODE' => 'settle'], switchAnswers(routed: 'HTTP/1.1 502 Bad Gateway'), [
+        'serveros-import-7.yml' => "routes\n", 'serveros-import-7.prev' => '', 'serveros-import-7.pending' => '',
+    ]);
+
+    expect($run['out'])->toContain('@live none')->and(switchFilesLeft($run))->toBe([]);
     exec('rm -rf '.escapeshellarg($run['dir']));
 });
 
