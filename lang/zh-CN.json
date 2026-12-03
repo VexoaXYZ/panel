@@ -434,6 +434,8 @@
     ":folder isn’t a folder ServerOS can build from.": ":folder 不是 ServerOS 可用于构建的文件夹。",
     ":from to :to": ":from 至 :to",
     ":from to :to of :total": "第 :from 至 :to 条，共 :total 条",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host 从 ServerOS 的副本返回了 :code，因此没有切换任何内容。",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host 现在返回 :before，而 ServerOS 的副本返回了 :code，因此没有切换任何内容。",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts 没有从 ServerOS 的副本响应，因此没有切换任何内容。",
     ":hours hours": ":hours 小时",

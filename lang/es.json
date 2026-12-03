@@ -434,6 +434,8 @@
     ":folder isn’t a folder ServerOS can build from.": ":folder no es una carpeta desde la que ServerOS pueda compilar.",
     ":from to :to": "de :from a :to",
     ":from to :to of :total": ":from a :to de :total",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host respondió :code desde la copia de ServerOS, así que no se cambió nada.",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host responde :before ahora, y respondió :code desde la copia de ServerOS, así que no se cambió nada.",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts no respondió desde la copia de ServerOS, así que no se cambió nada.",
     ":hours hours": ":hours horas",

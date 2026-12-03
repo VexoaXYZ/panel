@@ -434,6 +434,8 @@
     ":folder isn’t a folder ServerOS can build from.": ":folder ist kein Ordner, aus dem ServerOS bauen kann.",
     ":from to :to": "von :from auf :to",
     ":from to :to of :total": ":from bis :to von :total",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host hat von der Kopie auf ServerOS mit :code geantwortet, daher wurde nichts umgestellt.",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host antwortet jetzt mit :before und hat von der Kopie auf ServerOS mit :code geantwortet, daher wurde nichts umgestellt.",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts hat von der Kopie auf ServerOS nicht geantwortet, daher wurde nichts umgestellt.",
     ":hours hours": ":hours Stunden",

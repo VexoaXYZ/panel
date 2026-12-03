@@ -434,6 +434,8 @@
     ":folder isn’t a folder ServerOS can build from.": ":folder ऐसा फ़ोल्डर नहीं है जिससे ServerOS बिल्ड कर सके।",
     ":from to :to": ":from से :to",
     ":from to :to of :total": ":total में से :from से :to",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host ने ServerOS की कॉपी से :code जवाब दिया, इसलिए कुछ नहीं बदला।",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host अभी :before जवाब देता है, और ServerOS की कॉपी से :code जवाब दिया, इसलिए कुछ नहीं बदला।",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts ने ServerOS की कॉपी से जवाब नहीं दिया, इसलिए कुछ नहीं बदला।",
     ":hours hours": ":hours घंटे",
