@@ -251,24 +251,31 @@ const summary = computed(() => {
     const s = state.value;
     if (!s) return null;
     const elsewhere = (s.nodes ?? []).filter((n) => n.copies > 0);
-    const parts = [
-        elsewhere.length
-            ? trans(':app runs as :copies: :where.', {
+    // Whole sentences, so each language can order its words.
+    const where = (count: number, machine: string): string =>
+        count === 1
+            ? trans('1 copy runs on :machine.', { machine })
+            : trans(':count copies run on :machine.', {
+                  count: String(count),
+                  machine,
+              });
+    const parts = elsewhere.length
+        ? [
+              trans(':app runs as :copies on :count machines.', {
                   app: props.service,
                   copies: copies(s.running),
-                  where: [
-                      `${s.here} ${trans('on')} ${props.machineName}`,
-                      ...elsewhere.map(
-                          (n) => `${n.copies} ${trans('on')} ${n.name}`,
-                      ),
-                  ].join(', '),
-              })
-            : trans(':app runs as :copies on :machine.', {
+                  count: String(elsewhere.length + 1),
+              }),
+              where(s.here, props.machineName),
+              ...elsewhere.map((n) => where(n.copies, n.name)),
+          ]
+        : [
+              trans(':app runs as :copies on :machine.', {
                   app: props.service,
                   copies: copies(s.running),
                   machine: props.machineName,
               }),
-    ];
+          ];
     if (s.cpu !== null)
         parts.push(
             trans('Each uses :cpu% of its CPU.', { cpu: String(s.cpu) }),
