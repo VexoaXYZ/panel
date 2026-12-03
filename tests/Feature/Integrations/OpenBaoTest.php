@@ -358,3 +358,12 @@ test('the token’s end says it ran out once it’s past', function (string $exp
     'still to come' => ['2027-01-18T10:00:00Z', 'Token runs out', '3 days from now'],
     'past' => ['2027-01-12T10:00:00Z', 'Token ran out', '3 days ago'],
 ]);
+
+test('OpenBao’s errors are said in the person’s language', function () {
+    FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+    $workspace->owner->forceFill(['locale' => 'de'])->save();
+
+    openBaoConnect($workspace, ['namespace' => 'team-b'])
+        ->assertSessionHasErrors(['credentials.namespace' => 'OpenBao hat keinen Namespace team-b. Prüfen Sie den Pfad, oder lassen Sie ihn für den Root-Namespace leer.']);
+});
