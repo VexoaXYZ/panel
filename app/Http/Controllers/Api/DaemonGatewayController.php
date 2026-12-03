@@ -588,11 +588,16 @@ class DaemonGatewayController extends Controller
             if ($job->kind === 'network') {
                 app(ProjectNetwork::class)->jobFinished($job);
             }
-            if (in_array($job->kind, ['deploy', 'rollback', 'scale', 'upstreams', 'retire'], true)) {
-                app(AppNodes::class)->jobFinished($job);
-            }
             if (in_array($job->kind, ['deploy', 'rollback'], true) && is_string($job->service)) {
                 app(DeployOnPush::class)->release($job->machine, $job->service);
+            }
+            // Copies on other machines move on; their trouble never stops what follows.
+            if (in_array($job->kind, ['deploy', 'rollback', 'scale', 'upstreams', 'retire'], true)) {
+                try {
+                    app(AppNodes::class)->jobFinished($job);
+                } catch (Throwable $e) {
+                    report($e);
+                }
             }
             if ($job->kind === 'deploy') {
                 app(ProjectLinks::class)->deployFinished($job);

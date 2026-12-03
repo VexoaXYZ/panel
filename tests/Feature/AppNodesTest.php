@@ -2,6 +2,7 @@
 
 use App\Actions\Machines\MoveMachines;
 use App\Enums\Plan;
+use App\Jobs\FinishAppCopiesStep;
 use App\Mcp\Tools\ServiceTools;
 use App\Models\Activity;
 use App\Models\AppRemote;
@@ -17,11 +18,15 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
+use App\Support\Deploys\DeployOnPush;
+use App\Support\Projects\ProjectLinks;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 const NODES_COMMIT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -1416,4 +1421,67 @@ test('removing the app clears the note that it was stopped by hand', function ()
 
     expect($web->fresh()->app_settings['shop'])->not->toHaveKeys(['stopped', 'scaling'])
         ->and($web->fresh()->app_settings['shop']['limits'])->toEqual(['cpus' => 1.0, 'memory_mb' => 512]);
+});
+
+test('a copies step that throws never stops what follows a finished deploy', function () {
+    ['workspace' => $workspace, 'web' => $web] = nodesSetup();
+    $calls = (object) ['copies' => 0, 'release' => 0];
+    app()->instance(AppNodes::class, new class($calls)
+    {
+        public function __construct(private object $calls) {}
+
+        public function jobFinished(): void
+        {
+            $this->calls->copies++;
+            throw new RuntimeException('copies broke');
+        }
+    });
+    app()->instance(DeployOnPush::class, new class($calls)
+    {
+        public function __construct(private object $calls) {}
+
+        public function release(): null
+        {
+            $this->calls->release++;
+
+            return null;
+        }
+    });
+    $this->mock(ProjectLinks::class, fn ($mock) => $mock->shouldReceive('deployFinished')->once());
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'shop', 'state' => 'running', 'log' => [],
+        'command' => ['job' => DaemonJob::query()->where('machine_id', $web->id)->oldest()->first()->command['job']],
+    ]);
+
+    $this->withoutDefer()->postJson('/api/gateway/machines/'.$web->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => ['commit' => NODES_NEXT]]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+    expect($job->fresh()->state)->toBe('succeeded')
+        ->and($calls->copies)->toBe(1)
+        ->and($calls->release)->toBe(1);
+});
+
+test('a finished job never waits long on an app’s lock: the step goes to the queue', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b] = nodesSetup();
+    $nodes = app(AppNodes::class);
+    $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
+    Queue::fake();
+    $held = Cache::lock('app-nodes:'.$web->id.':shop', 60);
+    expect($held->get())->toBeTrue();
+
+    $started = microtime(true);
+    $job = finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23001, 'copies' => [], 'replicas' => 1]);
+    expect(microtime(true) - $started)->toBeLessThan(AppNodes::INGEST_WAIT + 1.5)
+        ->and(remoteRow($b)->state)->toBe('starting');
+    $queued = null;
+    Queue::assertPushed(FinishAppCopiesStep::class, function (FinishAppCopiesStep $step) use ($job, $web, &$queued) {
+        $queued = $step;
+
+        return $step->jobId === $job->id && $step->entryId === $web->id && $step->app === 'shop';
+    });
+
+    // The queue takes it once the lock is free.
+    $held->release();
+    $queued->handle($nodes);
+    expect(remoteRow($b)->state)->toBe('exposing');
 });

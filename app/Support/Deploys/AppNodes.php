@@ -2,6 +2,7 @@
 
 namespace App\Support\Deploys;
 
+use App\Jobs\FinishAppCopiesStep;
 use App\Models\AppRemote;
 use App\Models\DaemonJob;
 use App\Models\Machine;
@@ -70,6 +71,9 @@ final class AppNodes
 
     /** Seconds a step waits for another one of the same app to let go. */
     public static int $lockWait = 30;
+
+    /** Seconds the gateway waits for it before the step goes to the queue. */
+    public const int INGEST_WAIT = 2;
 
     /** @var array<string, true> app locks this process holds */
     private static array $holding = [];
@@ -502,16 +506,12 @@ final class AppNodes
 
     /**
      * A daemon job of a step finished: the rows waiting on it move on,
-     * each app's under its lock. One that can't be had in time is left to
-     * checkNodes(), which finds the step stuck.
+     * each app's under its lock. The gateway calls this as it takes the
+     * job's answer, so it waits only INGEST_WAIT for the lock; an app whose
+     * lock is held then goes to the queue (FinishAppCopiesStep).
      */
     public function jobFinished(DaemonJob $job): void
     {
-        $user = $job->user ?? $job->machine->workspace?->owner;
-        if ($user === null) {
-            return;
-        }
-
         /** @var array<string, array{0: Machine, 1: string}> $apps */
         $apps = [];
         // The app's own machine deployed, rolled back, or took a list.
@@ -522,17 +522,43 @@ final class AppNodes
         foreach (AppRemote::query()->where('job_id', $job->id)->with('machine')->get() as $row) {
             $apps[$row->machine_id.'|'.$row->service] ??= [$row->machine, $row->service];
         }
+        if ($apps === [] || $this->userFor($job) === null) {
+            return;
+        }
         foreach ($apps as [$entry, $app]) {
             try {
-                self::locked($entry, $app, fn () => $this->jobFinishedFor($job, $entry, $app, $user));
-            } catch (LockTimeoutException $e) {
-                report($e);
+                self::locked($entry, $app, fn () => $this->jobFinishedNow($job, $entry, $app), min(self::INGEST_WAIT, self::$lockWait));
+            } catch (LockTimeoutException) {
+                FinishAppCopiesStep::dispatch($job->id, $entry->id, $app);
             }
         }
     }
 
-    private function jobFinishedFor(DaemonJob $job, Machine $entry, string $app, User $user): void
+    /**
+     * jobFinished() for one app, waiting for its lock as long as any step
+     * does. One that can't be had in time is left to checkNodes(), which
+     * finds the step stuck.
+     */
+    public function jobFinishedFor(DaemonJob $job, Machine $entry, string $app): void
     {
+        try {
+            self::locked($entry, $app, fn () => $this->jobFinishedNow($job, $entry, $app));
+        } catch (LockTimeoutException $e) {
+            report($e);
+        }
+    }
+
+    private function userFor(DaemonJob $job): ?User
+    {
+        return $job->user ?? $job->machine->workspace?->owner;
+    }
+
+    private function jobFinishedNow(DaemonJob $job, Machine $entry, string $app): void
+    {
+        $user = $this->userFor($job);
+        if ($user === null) {
+            return;
+        }
         $own = $job->machine_id === $entry->id && $job->service === $app;
         if ($own && in_array($job->kind, ['deploy', 'rollback'], true) && $job->state === 'succeeded' && self::rows($entry, $app)->isNotEmpty()) {
             $this->roll($entry, $app, $user);
