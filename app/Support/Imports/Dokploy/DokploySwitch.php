@@ -28,7 +28,8 @@ use Symfony\Component\Yaml\Yaml;
  * is then asked through Traefik and must answer as its copy does; if one
  * doesn't, the routes from before go back. Switching back is removing the
  * file. Apps Traefik does more for than send them requests (basic auth,
- * redirects, middlewares, paths it rewrites) stay on Dokploy, and say why.
+ * redirects, middlewares, paths it rewrites), or whose env still names one
+ * of Dokploy's services, stay on Dokploy, and say why.
  *
  * @phpstan-import-type Service from DokploySnapshot
  * @phpstan-import-type Domain from DokploySnapshot
@@ -40,6 +41,9 @@ final class DokploySwitch
 {
     /** Dokploy's network, which its Traefik reaches services on. */
     public const NETWORK = 'dokploy-network';
+
+    /** Dokploy's own services on its network, besides the ones it runs for people. */
+    private const DOKPLOY_OWN = ['dokploy-postgres', 'dokploy-redis'];
 
     /** Traefik's folder of routes, inside its container and on the machine. */
     private const ROUTES_DIR = '/etc/dokploy/traefik/dynamic';
@@ -347,7 +351,9 @@ final class DokploySwitch
      * switch it, or leave it on Dokploy, and why. An app stays when Traefik
      * does more for it than send it requests (basic auth, redirects, paths
      * it strips or adds, middlewares, sign-in, its own entry point), when a
-     * domain isn't a plain one, or when its host also serves a path from
+     * domain isn't a plain one, when its env still names one of Dokploy's
+     * services (on Dokploy's network, which it joins, that name leads to
+     * Dokploy's service), or when its host also serves a path from
      * something that stays: an app switches with all its domains or none, so
      * no domain of it is left writing to Dokploy's databases.
      *
@@ -356,6 +362,7 @@ final class DokploySwitch
     public function plan(Import $import, Machine $machine): array
     {
         $services = self::services($import->snapshot ?? []);
+        $names = self::dokployNames($services);
         $candidates = [];
         $held = [];
         foreach ($import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get() as $item) {
@@ -368,9 +375,12 @@ final class DokploySwitch
             if ($spec === null) {
                 continue;
             }
-            $target = self::hold($service) ?? ($service['kind'] === 'compose'
-                ? $this->composeTarget($import, $item, $service, $spec)
-                : $this->appTarget($item, $service, $spec));
+            $reached = self::reaches($service, $spec, $names);
+            $target = self::hold($service)
+                ?? ($reached === null ? null : self::say('Stays on Dokploy when the domains switch: :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service.', ['key' => $reached[0], 'name' => $reached[1]]))
+                ?? ($service['kind'] === 'compose'
+                    ? $this->composeTarget($import, $item, $service, $spec)
+                    : $this->appTarget($item, $service, $spec));
             if (is_string($target)) {
                 $held[$item->key] = $target;
             } else {
@@ -438,6 +448,89 @@ final class DokploySwitch
             }
             if (($domain['entrypoint'] ?? null) !== null) {
                 return self::say('Stays on Dokploy when the domains switch: :host comes in on its own entry point (:name).', ['host' => $host, 'name' => (string) $domain['entrypoint']]);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The names Dokploy's services answer to on its network, each with a
+     * pattern that finds it as a host in an env value: every service's
+     * appName (a Compose app's containers are <appName>-<service>-<n>), and
+     * Dokploy's own database and Redis.
+     *
+     * @param  array<string, Service>  $services
+     * @return array<string, string>
+     */
+    private static function dokployNames(array $services): array
+    {
+        $names = [];
+        foreach (self::DOKPLOY_OWN as $name) {
+            $names[$name] = self::hostPattern($name);
+        }
+        foreach ($services as $service) {
+            $names[$service['appName']] = self::hostPattern($service['appName'], $service['kind'] === 'compose');
+        }
+
+        return $names;
+    }
+
+    /**
+     * A pattern that finds a name where it's a host: on its own, after
+     * "//" or "@", with a port or ".dokploy-network" after it. Not in a
+     * path, a longer name or a domain, nor as a URL's scheme or user.
+     */
+    private static function hostPattern(string $name, bool $containers = false): string
+    {
+        return '/(?<![A-Za-z0-9_.-])(?<!(?<!\/)\/)'.preg_quote($name, '/').($containers ? '(?:-[A-Za-z0-9_-]+)?' : '')
+            .'(?:\.'.preg_quote(self::NETWORK, '/').')?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])(?!:\/\/)(?![^@\s\/?#]*@)/i';
+    }
+
+    /**
+     * The first value in a moved app's env that names one of Dokploy's
+     * services, as [its key, the name]: the move points the databases it
+     * moved at ServerOS's copies, and on Dokploy's network any other name of
+     * Dokploy's leads to Dokploy's service, live. A Compose app's env is its
+     * settings, and the environment of each service that joins the network.
+     *
+     * @param  Service  $service
+     * @param  array<string, mixed>  $spec
+     * @param  array<string, string>  $names  as dokployNames() gives them
+     * @return array{0: string, 1: string}|null
+     */
+    private static function reaches(array $service, array $spec, array $names): ?array
+    {
+        $env = [];
+        foreach ((array) ($spec['env'] ?? []) as $key => $value) {
+            if (is_scalar($value)) {
+                $env[] = [(string) $key, (string) $value];
+            }
+        }
+        if ($service['kind'] === 'compose') {
+            $file = $spec['files']['compose.yaml'] ?? null;
+            try {
+                $compose = is_string($file) ? Yaml::parse($file) : null;
+            } catch (ParseException) {
+                $compose = null;
+            }
+            foreach (self::enabled($service['domains']) as $domain) {
+                $environment = is_array($compose) && is_string($domain['service']) ? ($compose['services'][$domain['service']]['environment'] ?? null) : null;
+                foreach (is_array($environment) ? $environment : [] as $key => $value) {
+                    if (is_int($key) && is_string($value)) {
+                        [$key, $value] = array_pad(explode('=', $value, 2), 2, '');
+                    }
+                    if (is_scalar($value)) {
+                        $env[] = [(string) $key, (string) $value];
+                    }
+                }
+            }
+        }
+        foreach ($env as [$key, $value]) {
+            foreach ($names as $name => $pattern) {
+                if (preg_match($pattern, $value) === 1) {
+                    return [$key, (string) $name];
+                }
             }
         }
 
@@ -1072,8 +1165,9 @@ final class DokploySwitch
     /**
      * Why a job would break domains switched to a moved app, or null: a
      * rollback (its release before the switch isn't on Dokploy's network),
-     * a deploy that leaves the network, removing it, or removing Dokploy's
-     * Traefik. Every job is asked as it's sent to the machine.
+     * a deploy that leaves the network, or whose env names one of Dokploy's
+     * services (which it would reach there), removing it, or removing
+     * Dokploy's Traefik. Every job is asked as it's sent to the machine.
      *
      * @param  array<string, mixed>  $job
      */
@@ -1092,19 +1186,23 @@ final class DokploySwitch
             // Routed, or in routes being written now.
             $items = $import->items()->whereNotNull('service')->where(fn ($q) => $q->where('routed', true)->orWhere('route_state', 'sent'))->get()
                 ->filter(fn (ImportItem $item) => $item->routed || in_array($import->switch_state, self::WRITING, true));
+            $services = self::services($import->snapshot ?? []);
             foreach ($items as $item) {
                 $app = (string) $item->service;
-                $refused = match ($kind) {
-                    'deploy' => $service === $app && ! self::keepsNetwork($import, $item, $job),
-                    'rollback' => $service === $app,
-                    default => collect(Placement::containers($machine, $app))->contains(fn (array $c) => ($c['key'] ?? null) === $service && ! AppReleases::retired($machine, $c)),
-                };
-                if ($refused) {
-                    return match ($kind) {
-                        'deploy' => __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]),
-                        'rollback' => __(':app serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.', ['app' => $app]),
-                        default => __(':app serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.', ['app' => $app]),
-                    };
+                if ($kind === 'deploy' && $service === $app) {
+                    if (! self::keepsNetwork($import, $item, $job)) {
+                        return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
+                    }
+                    $reached = isset($services[$item->key]) ? self::reaches($services[$item->key], $job, self::dokployNames($services)) : null;
+                    if ($reached !== null) {
+                        return __(':app serves domains switched from Dokploy, and :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service. Change it, or switch the domains back on the import first.', ['app' => $app, 'key' => $reached[0], 'name' => $reached[1]]);
+                    }
+                }
+                if ($kind === 'rollback' && $service === $app) {
+                    return __(':app serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.', ['app' => $app]);
+                }
+                if ($kind === 'service_remove' && collect(Placement::containers($machine, $app))->contains(fn (array $c) => ($c['key'] ?? null) === $service && ! AppReleases::retired($machine, $c))) {
+                    return __(':app serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.', ['app' => $app]);
                 }
             }
         }
