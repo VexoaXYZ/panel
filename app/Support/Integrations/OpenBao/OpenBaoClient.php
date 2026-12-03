@@ -5,8 +5,10 @@ namespace App\Support\Integrations\OpenBao;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\PinnedAddress;
 use App\Support\Integrations\ProviderClient;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Throwable;
 
 /**
  * OpenBao's HTTP API (openbao.org/docs/api), signed in with a token in
@@ -15,6 +17,9 @@ use Illuminate\Http\Client\Response;
  */
 final class OpenBaoClient extends ProviderClient
 {
+    /** Why the last connection failed, when it failed before any response (a certificate it doesn't trust). */
+    private ?string $transportError = null;
+
     public function __construct(
         private readonly string $address,
         #[\SensitiveParameter] private readonly string $token = '',
@@ -29,30 +34,40 @@ final class OpenBaoClient extends ProviderClient
 
     /**
      * Whether the server is set up and unsealed, and its version. It needs no
-     * token, and answers 200 when it's a standby, sealed or new.
+     * token, and answers 200 when it's a standby (a performance standby too),
+     * sealed or new.
      *
      * @return array<string, mixed>
      */
     public function health(): array
     {
-        return (new self($this->address))->get('sys/health', ['standbyok' => 'true', 'sealedcode' => 200, 'uninitcode' => 200]);
+        return (new self($this->address))->get('sys/health', ['standbyok' => 'true', 'perfstandbyok' => 'true', 'sealedcode' => 200, 'uninitcode' => 200]);
     }
 
     /**
-     * Swaps an AppRole's role ID and secret ID for a short-lived token.
+     * Swaps an AppRole's role ID and secret ID for a short-lived token, at
+     * the AppRole mounted at auth/{$path}.
+     *
+     * OpenBao answers a login it has no route for (no AppRole at that path,
+     * or another kind of sign-in there) with 403 "permission denied", and a
+     * role ID or secret ID it doesn't accept with 400 "invalid role or secret
+     * ID", so a 403 here is about the path, never the IDs.
      *
      * @return array{token: string, policies: list<string>}
      *
      * @throws IntegrationFailed
      */
-    public function login(string $roleId, #[\SensitiveParameter] string $secretId): array
+    public function login(string $roleId, #[\SensitiveParameter] string $secretId, string $path = 'approle'): array
     {
         try {
-            $auth = (new self($this->address, '', $this->namespace))->post('auth/approle/login', ['role_id' => $roleId, 'secret_id' => $secretId])['auth'] ?? null;
+            $auth = (new self($this->address, '', $this->namespace))->post('auth/'.$path.'/login', ['role_id' => $roleId, 'secret_id' => $secretId])['auth'] ?? null;
         } catch (IntegrationFailed $e) {
+            $said = strtolower($e->getMessage());
             throw match (true) {
-                $e->status === 404 || str_contains(strtolower($e->getMessage()), 'missing client token') => new IntegrationFailed($this->t('OpenBao has no AppRole sign-in at auth/approle. Turn it on there, or check the namespace.'), IntegrationFailed::NOT_FOUND, $e->status, 'role_id'),
-                in_array($e->status, [400, 403], true) => new IntegrationFailed($this->t('OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired.'), IntegrationFailed::CREDENTIALS, $e->status),
+                $e->field !== null => $e,
+                in_array($e->status, [403, 404], true) || str_contains($said, 'missing client token') => new IntegrationFailed($this->t('OpenBao has no AppRole sign-in at auth/:path. Turn AppRole on there, or check the AppRole path and the namespace.', ['path' => $path]), IntegrationFailed::NOT_FOUND, $e->status, 'auth_mount'),
+                $e->status === 400 && preg_match('/invalid (?:role|secret)/', $said) !== 1 => new IntegrationFailed($this->t('OpenBao turned the sign-in down: :reason', ['reason' => $e->getMessage()]), IntegrationFailed::CREDENTIALS, 400),
+                $e->status === 400 => new IntegrationFailed($this->t('OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.'), IntegrationFailed::CREDENTIALS, 400),
                 default => $e,
             };
         }
@@ -143,6 +158,19 @@ final class OpenBaoClient extends ProviderClient
         ], fn (string $value) => $value !== '');
     }
 
+    /**
+     * A namespace OpenBao doesn't have, which it answers on any route with 404
+     * "namespace not found" before it looks at the token or the path.
+     */
+    protected function failure(Response $response): ?IntegrationFailed
+    {
+        if ($response->status() === 404 && $this->namespace !== null && str_contains(strtolower((string) $this->providerMessage($response)), 'namespace not found')) {
+            return new IntegrationFailed($this->t('OpenBao has no namespace :namespace. Check its path, or leave it empty for the root namespace.', ['namespace' => $this->namespace]), IntegrationFailed::NOT_FOUND, 404, 'namespace');
+        }
+
+        return null;
+    }
+
     protected function providerMessage(Response $response): ?string
     {
         $message = $response->json('errors.0');
@@ -153,6 +181,38 @@ final class OpenBaoClient extends ProviderClient
     protected function request(): PendingRequest
     {
         return parent::request()->withOptions(PinnedAddress::options($this->address));
+    }
+
+    // A certificate problem is kept to be said in words, and not tried again: it won't fix itself in a second.
+    protected function retryable(Throwable $e, ?string $method): bool
+    {
+        if ($e instanceof ConnectionException) {
+            $this->transportError = $e->getMessage();
+            if (self::untrusted($e->getMessage())) {
+                return false;
+            }
+        }
+
+        return parent::retryable($e, $method);
+    }
+
+    protected function send(string $method, string $path, array $options): array
+    {
+        try {
+            return parent::send($method, $path, $options);
+        } catch (IntegrationFailed $e) {
+            throw $e->reason === IntegrationFailed::UNAVAILABLE && $e->status === null && $this->transportError !== null && self::untrusted($this->transportError)
+                ? new IntegrationFailed($this->t('ServerOS doesn’t trust the certificate at :host. Use an address whose certificate is from a public authority, like Let’s Encrypt, and names that host.', ['host' => PinnedAddress::host($this->address)]), IntegrationFailed::INVALID, null, 'url')
+                : $e;
+        } finally {
+            $this->transportError = null;
+        }
+    }
+
+    /** Whether a connection failed in the TLS handshake because of the certificate (the same signs ProxmoxClient reads). */
+    private static function untrusted(string $error): bool
+    {
+        return preg_match('/SSL certificate problem|self[- ]signed certificate|unable to get local issuer|certificate verify failed|no alternative certificate subject name|SSL: certificate subject name|cURL error (?:51|60)\b/i', $error) === 1;
     }
 
     /** @return list<string> */

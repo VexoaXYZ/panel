@@ -15,11 +15,14 @@ use Carbon\CarbonImmutable;
 /**
  * OpenBao, one you run yourself. A workspace connects it with an AppRole or
  * a token whose policy reads one key-value mount. Connecting only signs in
- * and checks the mount: nothing reads a secret from it yet.
+ * and checks the sign-in can see the mount: nothing reads a secret from it
+ * yet.
  */
 final class OpenBaoProvider extends Provider
 {
     public const string DEFAULT_MOUNT = 'secret';
+
+    public const string DEFAULT_AUTH_MOUNT = 'approle';
 
     private const string PATH = '/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/';
 
@@ -57,9 +60,18 @@ final class OpenBaoProvider extends Provider
                 rules: ['nullable', 'string', 'max:200', 'regex:/^\S+$/'],
             ),
             new ConnectField(
+                key: 'auth_mount',
+                label: self::t('AppRole path'),
+                secret: false,
+                help: self::t('Only for an AppRole turned on at another path than approle, like apps-approle for auth/apps-approle.'),
+                placeholder: self::DEFAULT_AUTH_MOUNT,
+                rules: ['nullable', 'string', 'max:100'],
+                value: self::DEFAULT_AUTH_MOUNT,
+            ),
+            new ConnectField(
                 key: 'secret',
                 label: self::t('AppRole secret ID or token'),
-                help: self::t('The AppRole’s secret ID, or a token. Give it the default policy and one that only reads the mount below. A root token is refused. Each check uses the secret ID once.'),
+                help: self::t('The AppRole’s secret ID, or a token. Give it the default policy and one that only reads the mount below. A root token is refused. Connecting and each Check again sign in with the secret ID, so make it with no use limit; a TTL is fine.'),
                 link: 'https://openbao.org/docs/auth/approle/',
                 linkLabel: self::t('How AppRole works'),
                 placeholder: self::t('Paste the secret ID or token'),
@@ -97,6 +109,8 @@ final class OpenBaoProvider extends Provider
             ?? throw new IntegrationFailed(self::t('Use the mount’s path, like secret or apps/kv.'), field: 'mount');
         $namespace = self::path($credentials['namespace'] ?? null, '')
             ?? throw new IntegrationFailed(self::t('Use the namespace’s path, like team-a or team-a/prod.'), field: 'namespace');
+        $authMount = self::path(preg_replace('#^\s*/*auth/#', '', (string) ($credentials['auth_mount'] ?? '')), self::DEFAULT_AUTH_MOUNT)
+            ?? throw new IntegrationFailed(self::t('Use the AppRole’s path, like approle or apps-approle.'), field: 'auth_mount');
         $roleId = trim((string) ($credentials['role_id'] ?? ''));
         $secret = (string) ($credentials['secret'] ?? '');
 
@@ -121,7 +135,7 @@ final class OpenBaoProvider extends Provider
 
         $expires = null;
         if ($roleId !== '') {
-            $login = $client->login($roleId, $secret);
+            $login = $client->login($roleId, $secret, $authMount);
             $client = $client->withToken($login['token']);
             $policies = $login['policies'];
         } else {
@@ -147,13 +161,14 @@ final class OpenBaoProvider extends Provider
                 'version' => $version,
                 'cluster' => is_string($health['cluster_name'] ?? null) ? $health['cluster_name'] : null,
                 'auth' => $roleId !== '' ? 'approle' : 'token',
+                'auth_mount' => $roleId !== '' ? $authMount : null,
                 'mount' => $mount,
                 'kv' => $kv,
                 'namespace' => $namespace === '' ? null : $namespace,
                 'policies' => implode(', ', $policies),
                 'expires' => $expires,
             ],
-            ['url' => $address, 'mount' => $mount, 'namespace' => $namespace],
+            ['url' => $address, 'mount' => $mount, 'namespace' => $namespace, 'auth_mount' => $authMount],
         );
     }
 
@@ -171,7 +186,11 @@ final class OpenBaoProvider extends Provider
         $facts = [
             ['label' => self::t('Address'), 'value' => PinnedAddress::host((string) ($meta['address'] ?? $integration->credential('url')))],
             ['label' => self::t('Version'), 'value' => (string) ($meta['version'] ?? '')],
-            ['label' => self::t('Signs in with'), 'value' => ($meta['auth'] ?? '') === 'approle' ? 'AppRole' : self::t('Access token')],
+            ['label' => self::t('Signs in with'), 'value' => match (true) {
+                ($meta['auth'] ?? '') !== 'approle' => self::t('Access token'),
+                is_string($meta['auth_mount'] ?? null) && $meta['auth_mount'] !== self::DEFAULT_AUTH_MOUNT => self::t('AppRole at auth/:path', ['path' => $meta['auth_mount']]),
+                default => 'AppRole',
+            }],
             ['label' => self::t('Secrets mount'), 'value' => self::t(':mount (key-value version :version)', ['mount' => (string) ($meta['mount'] ?? ''), 'version' => (int) ($meta['kv'] ?? 2)])],
         ];
         $namespace = $meta['namespace'] ?? null;
@@ -183,14 +202,19 @@ final class OpenBaoProvider extends Provider
         }
         $expires = $meta['expires'] ?? null;
         if (is_string($expires)) {
-            $facts[] = ['label' => self::t('Token runs out'), 'value' => CarbonImmutable::parse($expires)->diffForHumans()];
+            // What the last check saw: nothing renews the token yet.
+            $expires = CarbonImmutable::parse($expires);
+            $facts[] = ['label' => $expires->isPast() ? self::t('Token ran out') : self::t('Token runs out'), 'value' => $expires->diffForHumans()];
         }
 
         return $facts;
     }
 
     /**
-     * The mount's key-value version, once the sign-in has been seen to reach it.
+     * The mount's key-value version, once the sign-in is seen to reach it.
+     * sys/internal/ui/mounts answers when the policy grants anything on a
+     * path in the mount, so this proves the sign-in can see the mount, not
+     * that it can read a secret there: reading one comes with step 3.
      *
      * @throws IntegrationFailed
      */
@@ -199,8 +223,11 @@ final class OpenBaoProvider extends Provider
         try {
             $found = $client->mount($mount);
         } catch (IntegrationFailed $e) {
+            if ($e->field !== null) {
+                throw $e; // the namespace or the address, said already
+            }
             throw match ($e->status) {
-                403 => new IntegrationFailed(self::t('That sign-in can’t read anything in :mount. Give its policy read on that mount, or check the mount’s path.', ['mount' => $mount]), IntegrationFailed::PERMISSION, 403, 'mount'),
+                403 => new IntegrationFailed(self::t('That sign-in can’t see :mount. Give its policy read on that mount, or check the mount’s path.', ['mount' => $mount]), IntegrationFailed::PERMISSION, 403, 'mount'),
                 400, 404 => new IntegrationFailed(self::t('OpenBao has no mount at :mount.', ['mount' => $mount]), IntegrationFailed::NOT_FOUND, $e->status, 'mount'),
                 default => $e,
             };

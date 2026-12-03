@@ -4,8 +4,10 @@ use App\Models\Activity;
 use App\Models\Integration;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\Integrations\OpenBao\OpenBaoProvider;
 use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
@@ -103,7 +105,7 @@ test('a sign-in OpenBao turns down is never saved', function (array $credentials
     expect(Integration::query()->count())->toBe(0);
 })->with([
     'a wrong token' => [['secret' => 's.not-the-right-token'], 'OpenBao turned the token down. Check it’s copied in full, hasn’t expired and has the default policy.'],
-    'a wrong secret ID' => [['role_id' => FakeOpenBao::ROLE_ID, 'secret' => 'not-the-secret-id'], 'OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired.'],
+    'a wrong secret ID' => [['role_id' => FakeOpenBao::ROLE_ID, 'secret' => 'not-the-secret-id'], 'OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.'],
 ]);
 
 test('a root token is refused, and an AppRole that signs in as root gives its token back', function () {
@@ -123,7 +125,7 @@ test('the mount has to be a key-value mount the sign-in can see', function () {
     $bao->mounts['pki'] = ['type' => 'pki', 'options' => null];
     $workspace = Workspace::factory()->create();
 
-    openBaoConnect($workspace, ['mount' => 'other'])->assertSessionHasErrors(['credentials.mount' => 'That sign-in can’t read anything in other. Give its policy read on that mount, or check the mount’s path.']);
+    openBaoConnect($workspace, ['mount' => 'other'])->assertSessionHasErrors(['credentials.mount' => 'That sign-in can’t see other. Give its policy read on that mount, or check the mount’s path.']);
     openBaoConnect($workspace, ['mount' => 'pki'])->assertSessionHasErrors(['credentials.mount' => 'pki isn’t a key-value mount. Use the mount your secrets are in.']);
     openBaoConnect($workspace, ['mount' => 'secret/data'])->assertSessionHasErrors(['credentials.mount' => 'secret/data is inside the mount secret. Use secret.']);
     openBaoConnect($workspace, ['mount' => '../sys'])->assertSessionHasErrors(['credentials.mount' => 'Use the mount’s path, like secret or apps/kv.']);
@@ -186,5 +188,173 @@ test('only people who manage settings connect OpenBao, and Check again marks an 
     $this->actingAs($workspace->owner)->post($workspace->url('/integrations/'.$integration->id.'/check'))->assertRedirect();
 
     expect($integration->refresh()->status)->toBe(Integration::FAILING)
-        ->and($integration->last_error)->toBe('That sign-in can’t read anything in secret. Give its policy read on that mount, or check the mount’s path.');
+        ->and($integration->last_error)->toBe('That sign-in can’t see secret. Give its policy read on that mount, or check the mount’s path.');
 });
+
+test('an AppRole turned on at another path signs in there, and the account says where', function () {
+    $bao = FakeOpenBao::install();
+    $bao->approle = 'apps/approle';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => '/auth/apps/approle/'])->assertSessionHasNoErrors();
+
+    $integration = Integration::query()->sole();
+    expect($integration->credential('auth_mount'))->toBe('apps/approle')
+        ->and($integration->meta)->toMatchArray(['auth' => 'approle', 'auth_mount' => 'apps/approle'])
+        ->and($bao->called())->toBe(['GET sys/health', 'POST auth/apps/approle/login', 'GET sys/internal/ui/mounts/secret', 'POST auth/token/revoke-self']);
+    $this->actingAs($workspace->owner)->get($workspace->url('/integrations/'.$integration->id))
+        ->assertInertia(fn (Assert $p) => $p->where('integration.facts', fn ($facts) => collect($facts)->contains(['label' => 'Signs in with', 'value' => 'AppRole at auth/apps/approle'])));
+
+    $this->actingAs($workspace->owner)->post($workspace->url('/integrations/'.$integration->id.'/check'))->assertRedirect();
+    expect($integration->refresh()->status)->not->toBe(Integration::FAILING)
+        ->and($bao->calls[5]['path'])->toBe('auth/apps/approle/login');
+});
+
+test('the AppRole path has to be a path', function (string $path) {
+    $bao = FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => $path])
+        ->assertSessionHasErrors(['credentials.auth_mount' => 'Use the AppRole’s path, like approle or apps-approle.']);
+
+    expect($bao->calls)->toBe([]);
+})->with(['a way out' => ['../sys'], 'a space' => ['app role'], 'a query' => ['approle?x=1'], 'a dot segment' => ['apps/./approle']]);
+
+test('an OpenBao with no AppRole at the path says so on the AppRole path, not that the IDs are wrong', function (?string $approle, string $path) {
+    $bao = FakeOpenBao::install();
+    $bao->approle = $approle;
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID])
+        ->assertSessionHasErrors(['credentials.auth_mount' => "OpenBao has no AppRole sign-in at auth/{$path}. Turn AppRole on there, or check the AppRole path and the namespace."])
+        ->assertSessionDoesntHaveErrors('credentials.secret');
+
+    expect(Integration::query()->count())->toBe(0)
+        ->and(end($bao->calls))->toMatchArray(['path' => 'auth/approle/login', 'token' => null]);
+})->with([
+    'AppRole isn’t turned on' => [null, 'approle'],
+    'AppRole is at another path' => ['apps-approle', 'approle'],
+]);
+
+test('a namespace OpenBao doesn’t have is said on the namespace, for an AppRole and a token alike', function (array $credentials, string $call) {
+    $bao = FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, [...$credentials, 'namespace' => 'team-b'])
+        ->assertSessionHasErrors(['credentials.namespace' => 'OpenBao has no namespace team-b. Check its path, or leave it empty for the root namespace.'])
+        ->assertSessionDoesntHaveErrors(['credentials.secret', 'credentials.role_id', 'credentials.auth_mount']);
+
+    expect(Integration::query()->count())->toBe(0)
+        ->and(end($bao->calls))->toMatchArray(['path' => $call, 'namespace' => 'team-b']);
+})->with([
+    'an AppRole' => [['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID], 'auth/approle/login'],
+    'a token' => [[], 'auth/token/lookup-self'],
+]);
+
+test('a token signs in and checks the mount in its namespace', function () {
+    $bao = FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['namespace' => '/team-a/'])->assertSessionHasNoErrors();
+
+    expect(Integration::query()->sole()->meta)->toMatchArray(['auth' => 'token', 'auth_mount' => null, 'namespace' => 'team-a'])
+        ->and(array_column($bao->calls, 'namespace'))->toBe([null, 'team-a', 'team-a']);
+    Http::assertSent(fn (HttpRequest $r) => str_ends_with($r->url(), '/auth/token/lookup-self') && $r->hasHeader('X-Vault-Namespace', 'team-a') && $r->hasHeader('X-Vault-Token', FakeOpenBao::TOKEN));
+    Http::assertSent(fn (HttpRequest $r) => str_ends_with($r->url(), '/sys/internal/ui/mounts/secret') && $r->hasHeader('X-Vault-Namespace', 'team-a'));
+    Http::assertNotSent(fn (HttpRequest $r) => str_ends_with($r->url(), '/sys/health') && $r->hasHeader('X-Vault-Namespace'));
+});
+
+test('the token an AppRole signed in for is given back when the mount check fails', function (string $mount, string $message) {
+    $bao = FakeOpenBao::install();
+    $bao->mounts['pki'] = ['type' => 'pki', 'options' => null];
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'mount' => $mount])
+        ->assertSessionHasErrors(['credentials.mount' => $message]);
+
+    expect(Integration::query()->count())->toBe(0)
+        ->and($bao->called())->toBe(['GET sys/health', 'POST auth/approle/login', 'GET sys/internal/ui/mounts/'.$mount, 'POST auth/token/revoke-self'])
+        ->and(end($bao->calls)['token'])->toBe(FakeOpenBao::LOGIN_TOKEN);
+})->with([
+    'a mount it can’t see' => ['other', 'That sign-in can’t see other. Give its policy read on that mount, or check the mount’s path.'],
+    'a mount that isn’t key-value' => ['pki', 'pki isn’t a key-value mount. Use the mount your secrets are in.'],
+]);
+
+test('a token is never given back, even when the mount check fails', function () {
+    $bao = FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['mount' => 'other'])->assertSessionHasErrors('credentials.mount');
+
+    expect($bao->called())->not->toContain('POST auth/token/revoke-self');
+});
+
+test('OpenBao’s own words show when it refuses a login for another reason than the IDs', function () {
+    $bao = FakeOpenBao::install();
+    $bao->loginRefused = 'source address "203.0.113.9" unauthorized through CIDR restrictions on the secret ID';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID])
+        ->assertSessionHasErrors(['credentials.secret' => 'OpenBao turned the sign-in down: Source address "203.0.113.9" unauthorized through CIDR restrictions on the secret ID.']);
+});
+
+test('a secret ID with a use limit stops working on a later check, and one without keeps working', function (?int $uses, bool $failing) {
+    $bao = FakeOpenBao::install();
+    $bao->secretIdUses = $uses;
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID])->assertSessionHasNoErrors();
+    $integration = Integration::query()->sole();
+    $this->actingAs($workspace->owner)->post($workspace->url('/integrations/'.$integration->id.'/check'))->assertRedirect();
+
+    expect($integration->refresh()->status === Integration::FAILING)->toBe($failing);
+    if ($failing) {
+        expect($integration->last_error)->toBe('OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.');
+    }
+})->with([
+    'one use' => [1, true],
+    'no limit' => [null, false],
+]);
+
+test('the secret ID’s help asks for one with no use limit', function () {
+    $help = collect((new OpenBaoProvider)->fields())->firstWhere('key', 'secret')->help;
+
+    expect($help)->toContain('make it with no use limit; a TTL is fine')
+        ->not->toContain('uses the secret ID once');
+});
+
+test('a performance standby is an OpenBao like any other', function () {
+    $bao = FakeOpenBao::install();
+    $bao->performanceStandby = true;
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace)->assertSessionHasNoErrors();
+
+    expect(Integration::query()->count())->toBe(1);
+    Http::assertSent(fn (HttpRequest $r) => str_contains($r->url(), '/sys/health?') && str_contains($r->url(), 'perfstandbyok=true'));
+});
+
+test('a certificate ServerOS doesn’t trust is said in words about the certificate, without trying again', function () {
+    $bao = FakeOpenBao::install();
+    $bao->untrusted = true;
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace)->assertSessionHasErrors(['credentials.url' => 'ServerOS doesn’t trust the certificate at bao.example.com. Use an address whose certificate is from a public authority, like Let’s Encrypt, and names that host.']);
+
+    expect($bao->called())->toBe(['GET sys/health']);
+});
+
+test('the token’s end says it ran out once it’s past', function (string $expires, string $label, string $value) {
+    Carbon::setTestNow('2027-01-15T10:00:00Z');
+    $bao = FakeOpenBao::install();
+    $bao->expires = $expires;
+    $workspace = Workspace::factory()->create();
+    openBaoConnect($workspace)->assertSessionHasNoErrors();
+
+    $this->actingAs($workspace->owner)->get($workspace->url('/integrations/'.Integration::query()->sole()->id))
+        ->assertInertia(fn (Assert $p) => $p->where('integration.facts', fn ($facts) => collect($facts)->contains(['label' => $label, 'value' => $value])
+            && ! collect($facts)->contains('label', $label === 'Token ran out' ? 'Token runs out' : 'Token ran out')));
+})->with([
+    'still to come' => ['2027-01-18T10:00:00Z', 'Token runs out', '3 days from now'],
+    'past' => ['2027-01-12T10:00:00Z', 'Token ran out', '3 days ago'],
+]);
