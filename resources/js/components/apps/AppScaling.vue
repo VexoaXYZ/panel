@@ -56,9 +56,10 @@ type Scaling = {
     max: number;
     events: ScalingEvent[];
     here: number;
-    inProject: boolean;
     changing: boolean;
-    nodes: {
+    // Sent only once copies can run on other machines.
+    inProject?: boolean;
+    nodes?: {
         id: number;
         name: string;
         usable: boolean;
@@ -172,7 +173,12 @@ const dirty = computed(() => {
     const s = state.value?.setting;
     if (!s) return false;
     if (mode.value !== s.mode) return true;
-    if (mode.value !== 'off' && !sameNodes(nodes.value, s.nodes)) return true;
+    if (
+        mode.value !== 'off' &&
+        state.value?.nodes &&
+        !sameNodes(nodes.value, s.nodes)
+    )
+        return true;
     if (mode.value === 'manual') return replicas.value !== s.replicas;
     if (mode.value === 'auto')
         return (
@@ -194,7 +200,8 @@ async function save(): Promise<void> {
     errors.value = {};
     try {
         const body: Record<string, unknown> = { mode: mode.value };
-        if (mode.value !== 'off') body.nodes = nodes.value;
+        if (mode.value !== 'off' && state.value?.nodes)
+            body.nodes = nodes.value;
         if (mode.value === 'manual') body.replicas = replicas.value;
         if (mode.value === 'auto') {
             body.min = min.value;
@@ -243,7 +250,7 @@ function copies(n: number): string {
 const summary = computed(() => {
     const s = state.value;
     if (!s) return null;
-    const elsewhere = s.nodes.filter((n) => n.copies > 0);
+    const elsewhere = (s.nodes ?? []).filter((n) => n.copies > 0);
     const parts = [
         elsewhere.length
             ? trans(':app runs as :copies: :where.', {
@@ -374,7 +381,7 @@ function eventStatus(event: ScalingEvent): {
                 </SettingsRow>
 
                 <SettingsRow
-                    v-if="mode !== 'off'"
+                    v-if="mode !== 'off' && state.nodes"
                     :label="$t('Other machines')"
                     :hint="
                         !state.inProject

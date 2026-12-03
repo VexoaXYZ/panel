@@ -7572,6 +7572,13 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "应用也会响应这些域名，每个都有自己的证书。把每个域名的 DNS 指向这台机器。",
     "Edit domains": "编辑域名",
+    ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":machine 上的 :app 是 :entry 上 :app 的副本，由它保持同步。请在 :entry 上修改，或在该应用的“扩缩”标签页中把它从 :machine 移除。",
+    "Copies on :machine are stopped: the release :app rolled back to can’t be found, so they can’t follow it.": ":machine 上的副本已停止：找不到 :app 回滚到的版本，因此它们无法跟随。",
+    "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "保持不变：大多数机器同时没有报告，问题更可能在面板而不是机器。在重新收到它们的报告之前，它们的副本会留在代理中。",
+    ":machine is reporting again: starting its copies there again.": ":machine 恢复报告：正在那里重新启动它的副本。",
+    "1 of the app’s copies on :machine stopped: starting it again.": ":machine 上应用的 1 个副本已停止：正在重新启动。",
+    ":stopped of the app’s :count copies on :machine stopped: starting them again.": ":machine 上应用的 :count 个副本中有 :stopped 个已停止：正在重新启动。",
+    "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "保持不变：:machine 上的副本在 30 分钟内启动 :count 次后再次停止。请查看那里的应用日志。",
     "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "已关闭扩缩：:machine 上不再运行 :app 的任何容器。请重新部署后再扩缩。",
     "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "副本之间不共享保存在各自机器上的文件，也不共享内存中的会话。请把上传文件放在对象存储中，把会话放在数据库或 Redis 中。"
 }

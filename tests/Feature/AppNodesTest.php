@@ -19,6 +19,7 @@ use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -1051,4 +1052,304 @@ test('changing only the machines it may use is logged, with their names', functi
     $this->actingAs($workspace->owner)->putJson($url, ['mode' => 'manual', 'replicas' => 1, 'nodes' => []])->assertOk();
     expect(Activity::query()->where('action', 'app.scaling')->count())->toBe(2)
         ->and(Activity::query()->where('action', 'app.scaling')->latest('id')->first()->meta)->not->toHaveKey('nodes');
+});
+
+/** The copies on `node` as it lists them, made by an elsewhere deploy `$ago` minutes ago: `$running` of `$copies` running. */
+function copiesOn(Machine $node, int $copies = 2, ?int $running = null, int $ago = 10): DaemonJob
+{
+    $deploy = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $node->id, 'user_id' => $node->workspace->owner_id, 'kind' => 'deploy', 'service' => 'shop',
+        'state' => 'succeeded', 'log' => [], 'trigger' => AppNodes::TRIGGER, 'finished_at' => now()->subMinutes($ago),
+        'result' => ['commit' => NODES_COMMIT, 'port' => 23001, 'replicas' => $copies],
+        'command' => ['job' => [...DaemonJob::query()->where('service', 'shop')->oldest()->first()->command['job'], 'elsewhere' => true, 'replicas' => $copies]],
+    ]);
+    $deploy->forceFill(['created_at' => now()->subMinutes($ago)])->save();
+    $services = [];
+    foreach (range(1, $running ?? $copies) as $n) {
+        $services[] = ['key' => 'docker:node0000000'.$n, 'name' => 'serveros-shop-'.substr(NODES_COMMIT, 0, 12).($n > 1 ? "-c{$n}" : ''),
+            'kind' => 'app', 'manager' => 'docker', 'status' => 'running', 'ports' => [], 'origin' => 'created', 'details' => ['managed' => 'true']];
+    }
+    $node->forceFill(['inventory' => ['scanned_at' => now()->getTimestamp(), 'complete' => true, 'listeners' => [], 'services' => $services], 'inventory_scanned_at' => now()])->save();
+
+    return $deploy;
+}
+
+test('a copy can’t be stopped, removed or deployed from its own machine’s side: that names the app’s machine', function (string $how) {
+    config()->set('mcp.groups', [ServiceTools::class]);
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live, [23001, 23002]);
+    $copy = copiesOn($b);
+    $owner = $workspace->owner;
+    $actions = $workspace->url()."/machines/{$b->id}/services/docker:node00000001/actions";
+    $name = 'serveros-shop-'.substr(NODES_COMMIT, 0, 12);
+    $said = 'shop on worker-b is a copy of shop on web-1, which keeps it in step. Change it on web-1, or take it off worker-b on that app’s Scaling tab.';
+
+    match ($how) {
+        'stopping it on the page' => $this->actingAs($owner)->postJson($actions, ['action' => 'stop'])->assertStatus(409)->assertJsonPath('error', $said),
+        'removing it on the page' => $this->actingAs($owner)->postJson($actions, ['action' => 'remove', 'confirm' => $name])->assertStatus(409)->assertJsonPath('error', $said),
+        'stop_service' => expect(mcpCall($workspace, mcpKey($workspace), 'stop_service', ['machine' => 'worker-b', 'service' => 'docker:node00000001', 'confirm' => $name]))
+            ->toMatchArray(['error' => true])->text->toContain($said),
+        'remove_service' => expect(mcpCall($workspace, mcpKey($workspace), 'remove_service', ['machine' => 'worker-b', 'service' => 'docker:node00000001', 'confirm' => $name]))
+            ->toMatchArray(['error' => true])->text->toContain($said),
+        'deploying it there' => expect(fn () => app(DaemonJobQueue::class)->deploy($b, $owner, [...$live->command['job']]))->toThrow(RuntimeException::class, $said),
+        'trying its deploy again' => expect(fn () => app(DaemonJobQueue::class)->retry($copy, $owner))->toThrow(RuntimeException::class, $said),
+    };
+
+    // Nothing went to the machine, and the copies still serve.
+    expect(collect(nodeCommands())->where('machine', $b->uid))->toBeEmpty()
+        ->and(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23001, 23002]]);
+    // The app's own machine still changes them.
+    app(AppNodes::class)->setTarget($web, 'shop', $b->fresh(), 0, $owner);
+    finishNodeJob($web, 'upstreams');
+    expect(stoppedOn($b))->toBeTrue();
+})->with(['stopping it on the page', 'removing it on the page', 'stop_service', 'remove_service', 'deploying it there', 'trying its deploy again']);
+
+test('a machine marked lost that reports again gets its copies back, by hand or on auto', function (array $scaling) {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    $web->forceFill(['inventory_scanned_at' => now()])->save();
+    scaleShop($web, [...$scaling, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    $row = servingRow($web, $b, $live, [23001, 23002]);
+    // It went quiet, and its proxy was told.
+    $row->forceFill(['state' => 'lost', 'ports' => [], 'proxy_owed' => false, 'job_id' => null, 'failed_at' => now()->subMinutes(5)])->save();
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+
+    // Still quiet: nothing.
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toBe([]);
+
+    $b->forceFill(['last_seen_at' => now()])->save();
+    app(Autoscaler::class)->run();
+    $deploy = collect(nodeCommands('deploy'))->last();
+    expect($deploy['machine'])->toBe($b->uid)
+        ->and($deploy['job'])->toMatchArray(['elsewhere' => true, 'replicas' => 2, 'keep_previous' => false])
+        ->and(remoteRow($b)->state)->toBe('starting')
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'from_replicas', 'to_replicas', 'reason']))
+        ->toBe(['action' => 'up', 'from_replicas' => 1, 'to_replicas' => 3, 'reason' => 'worker-b is reporting again: starting its copies there again.']);
+
+    // Through the usual steps: offered, then listed.
+    finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23011, 'copies' => [['container' => 'serveros-shop-aaaaaaaaaaaa-c2', 'port' => 23012]], 'replicas' => 2]);
+    finishNodeJob($b, 'network', ['public_key' => base64_encode(str_repeat(chr(3), 32))]);
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23011, 23012]])
+        ->and(AppScaling::total($web->fresh(), 'shop'))->toBe(3);
+})->with([
+    'by hand' => [['mode' => 'manual', 'replicas' => 3]],
+    'on auto' => [['mode' => 'auto', 'min' => 1, 'max' => 3, 'cpu_target' => 60]],
+]);
+
+test('copies that stop on a machine that keeps reporting are started again there, three times in half an hour', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    $row = servingRow($web, $b, $live, [23001, 23002]);
+    $row->forceFill(['updated_at' => now()->subMinutes(10)])->saveQuietly();
+    // b lists one of its two copies, but only just after they started: too early to tell.
+    copiesOn($b, copies: 2, running: 1, ago: 1);
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('scale'))->toBe([]);
+
+    // Well after.
+    DaemonJob::query()->where('machine_id', $b->id)->update(['finished_at' => now()->subMinutes(10)]);
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('scale'))->toBe([['machine' => $b->uid, 'job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 2, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true]]])
+        ->and(remoteRow($b)->state)->toBe('starting')
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('1 of the app’s copies on worker-b stopped: starting it again.');
+    // Its proxy goes on sending to it until the restarted copies are listed again.
+    finishNodeJob($b, 'scale', ['port' => 23001, 'copies' => [['container' => 'serveros-shop-aaaaaaaaaaaa-c2', 'port' => 23002]], 'replicas' => 2]);
+    finishNodeJob($b, 'network', ['public_key' => base64_encode(str_repeat(chr(3), 32))]);
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23001, 23002]]);
+
+    // They keep stopping: after three starts in half an hour it holds.
+    foreach (range(1, 2) as $n) {
+        AppScaling::record($web, 'shop', 'up', 2, 3, 'restart', ['restart' => true, 'node' => $b->id, 'copies' => 2]);
+    }
+    remoteRow($b)->forceFill(['updated_at' => now()->subMinutes(10)])->saveQuietly();
+    DaemonJob::query()->where('machine_id', $b->id)->update(['finished_at' => now()->subMinutes(10)]);
+    $b->forceFill(['inventory_scanned_at' => now()])->save();
+    $decision = app(Autoscaler::class)->decide($web->fresh(), 'shop');
+    expect($decision['action'])->toBe('hold')
+        ->and($decision['reason']->english())->toBe('Holding steady: copies on worker-b stopped again after being started 3 times in 30 minutes. Check the app’s logs there.');
+});
+
+test('when most machines go quiet at once it’s the panel that’s late: nothing is marked lost', function (string $how) {
+    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    if ($how === 'none reports') {
+        Machine::query()->update(['last_seen_at' => now()->subMinutes(5)]);
+    } else {
+        // Seven reported in the last hour; five of them went quiet together.
+        foreach (range(1, 4) as $n) {
+            Machine::factory()->create()->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+        }
+        $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    }
+
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23001]])
+        ->and(nodeCommands('upstreams'))->toBe([])
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)
+        ->toBe('Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
+
+    // Once the others report again, the one still quiet is lost.
+    Machine::query()->whereKeyNot($b->id)->update(['last_seen_at' => now()]);
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    expect(app(AppNodes::class)->checkNodes())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('lost');
+})->with(['none reports', 'most went quiet']);
+
+/** A deploy on the app's machine that made `container`. */
+function entryDeploy(Machine $web, string $commit, string $container, array $env, int $minutesAgo, ?string $commandCommit = null): DaemonJob
+{
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $web->workspace->owner_id, 'kind' => 'deploy', 'service' => 'shop',
+        'state' => 'succeeded', 'log' => [], 'finished_at' => now()->subMinutes($minutesAgo),
+        'result' => ['replicas' => 1, 'port' => 21000, 'commit' => $commit, 'container' => $container],
+        'command' => ['job' => [...DaemonJob::query()->where('machine_id', $web->id)->where('service', 'shop')->oldest()->first()->command['job'], 'commit' => $commandCommit ?? $commit, 'env' => $env]],
+    ]);
+    $job->forceFill(['created_at' => now()->subMinutes($minutesAgo)])->save();
+
+    return $job;
+}
+
+function rollbackTo(Machine $web, string $commit, ?string $container): DaemonJob
+{
+    $rollback = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $web->workspace->owner_id, 'kind' => 'rollback', 'service' => 'shop',
+        'state' => 'succeeded', 'log' => [], 'finished_at' => now(),
+        'result' => array_filter(['commit' => $commit, 'container' => $container]),
+        'command' => ['job' => ['type' => 'rollback', 'service' => 'shop', 'release' => substr($commit, 0, 12), 'restore' => []]],
+    ]);
+    app(AppNodes::class)->jobFinished($rollback);
+
+    return $rollback;
+}
+
+test('a rollback gives the copies the very release it started again, not the newest deploy of its commit', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    $name = 'serveros-shop-'.substr(NODES_COMMIT, 0, 12);
+    $good = entryDeploy($web, NODES_COMMIT, $name, ['APP_ENV' => 'good'], 50);
+    // The same commit again, with a bad setting, in the other slot.
+    entryDeploy($web, NODES_COMMIT, $name.'-b', ['APP_ENV' => 'bad'], 40);
+    $next = entryDeploy($web, NODES_NEXT, 'serveros-shop-'.substr(NODES_NEXT, 0, 12), ['APP_ENV' => 'good'], 30);
+    servingRow($web, $b, $next)->forceFill(['commit' => NODES_NEXT])->save();
+
+    $rollback = rollbackTo($web, NODES_COMMIT, $name);
+    expect(AppNodes::restoredBy($rollback)?->id)->toBe($good->id)
+        ->and(AppNodes::liveRelease($web, 'shop'))->toMatchArray(['id' => $rollback->id, 'commit' => NODES_COMMIT])
+        ->and(collect(nodeCommands('deploy'))->last()['job'])->toMatchArray(['commit' => NODES_COMMIT, 'env' => ['APP_ENV' => 'good'], 'keep_previous' => true])
+        ->and(remoteRow($b)->only(['state', 'release_id']))->toBe(['state' => 'rolling', 'release_id' => $rollback->id]);
+
+    // A daemon that doesn't name the container: the last deploy of its commit, whatever the deploy wrote as the commit.
+    $short = entryDeploy($web, NODES_NEXT, 'x', ['APP_ENV' => 'short'], 20, commandCommit: substr(NODES_NEXT, 0, 7));
+    $older = DaemonJob::query()->create([...$rollback->only(['machine_id', 'user_id', 'kind', 'service', 'state', 'log', 'command']),
+        'id' => (string) Str::uuid(), 'result' => ['commit' => NODES_NEXT], 'finished_at' => now()]);
+    expect(AppNodes::restoredBy($older)?->id)->toBe($short->id);
+});
+
+test('a rollback to a release no deploy matches takes the copies away and says why', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'project' => $project, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+
+    rollbackTo($web, str_repeat('c', 40), 'serveros-shop-cccccccccccc');
+    expect(AppNodes::liveRelease($web, 'shop'))->toBeNull()
+        ->and(remoteRow($b)->state)->toBe('removing')
+        ->and(lastUpstreams())->toBe([])
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)
+        ->toBe('Copies on worker-b are stopped: the release shop rolled back to can’t be found, so they can’t follow it.');
+    finishNodeJob($web, 'upstreams');
+    expect(stoppedOn($b))->toBeTrue();
+});
+
+test('with copies elsewhere off, the minute’s checks read nothing and the Scaling tab lists no other machines', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live, 'url' => $url] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    servingRow($web, $b, $live);
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    config()->set('daemon.multi_server_since', null);
+
+    $read = [];
+    DB::listen(function ($query) use (&$read) {
+        $read[] = $query->sql;
+    });
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(collect($read)->filter(fn (string $sql) => str_contains($sql, 'app_remotes') || str_contains($sql, 'daemon_jobs')))->toBeEmpty()
+        ->and(remoteRow($b)->state)->toBe('serving');
+
+    $response = $this->actingAs($workspace->owner)->getJson($url)->assertOk();
+    expect($response->json())->not->toHaveKeys(['nodes', 'inProject']);
+
+    // Both off: the autoscaler sends nothing.
+    config()->set('daemon.scaling_since', null);
+    app(Autoscaler::class)->run();
+    expect(nodeCommands())->toBe([]);
+});
+
+test('the minute’s checks read lists by machine, and nothing at all without copies elsewhere', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    $read = [];
+    DB::listen(function ($query) use (&$read) {
+        $read[] = $query->sql;
+    });
+    app(AppNodes::class)->checkNodes();
+    expect(collect($read)->filter(fn (string $sql) => str_contains($sql, 'daemon_jobs')))->toBeEmpty();
+
+    servingRow($web, $b, $live);
+    $read = [];
+    app(AppNodes::class)->checkNodes();
+    $lists = collect($read)->filter(fn (string $sql) => str_contains($sql, 'daemon_jobs') && str_contains($sql, '"kind" = ?'));
+    expect($lists)->not->toBeEmpty()
+        ->and($lists->every(fn (string $sql) => str_contains($sql, '"machine_id" in')))->toBeTrue();
+});
+
+test('a step waits for another one of the same app, and the autoscaler holding the app’s scaling lock still changes copies', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    $nodes = app(AppNodes::class);
+    AppNodes::$lockWait = 0;
+    $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
+    expect(remoteRow($b)->state)->toBe('starting');
+
+    // Another step holds the app's copies: the job waits for checkNodes().
+    $held = Cache::lock('app-nodes:'.$web->id.':shop', 60);
+    expect($held->get())->toBeTrue();
+    $job = finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23001, 'copies' => [], 'replicas' => 1]);
+    expect(remoteRow($b)->state)->toBe('starting');
+    $held->release();
+    $nodes->jobFinished($job);
+    expect(remoteRow($b)->state)->toBe('exposing');
+
+    // The autoscaler holds the scaling lock while it changes copies: no deadlock.
+    AppNodes::$lockWait = 30;
+    $scaling = AppScaling::lock($web, 'shop');
+    expect($scaling->get())->toBeTrue();
+    remoteRow($b)->forceFill(['state' => 'serving', 'ports' => [23001], 'job_id' => null])->save();
+    expect($nodes->setTarget($web, 'shop', $b, 0, $workspace->owner))->not->toBeNull();
+    $scaling->release();
+});
+
+test('a machine that moves sends its copies’ jobs only once the move is committed', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    servingRow($web, $c, $live, [24001]);
+    $other = Workspace::factory()->onPlan(Plan::Pro)->create();
+
+    // Rolled back: nothing goes.
+    try {
+        DB::transaction(function () use ($b, $other, $workspace) {
+            app(MoveMachines::class)->move(collect([$b->fresh()]), $other, $workspace->owner);
+            throw new RuntimeException('changed my mind');
+        });
+    } catch (RuntimeException) {
+    }
+    expect(nodeCommands())->toBe([])
+        ->and(remoteRow($b)->state)->toBe('serving');
+
+    DB::transaction(function () use ($b, $other, $workspace) {
+        app(MoveMachines::class)->move(collect([$b->fresh()]), $other, $workspace->owner);
+        expect(nodeCommands('upstreams'))->toBe([]);
+    });
+    expect(nodeCommands('upstreams'))->toHaveCount(1)
+        ->and(remoteRow($b)->state)->toBe('removing');
 });

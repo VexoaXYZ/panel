@@ -7572,6 +7572,13 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "La app también responde en estos, cada uno con su propio certificado. Apunta el DNS de cada uno a esta máquina.",
     "Edit domains": "Editar dominios",
+    ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":app en :machine es una copia de :app en :entry, que la mantiene al día. Cámbiala en :entry, o quítala de :machine en la pestaña Escalado de esa app.",
+    "Copies on :machine are stopped: the release :app rolled back to can’t be found, so they can’t follow it.": "Las copias en :machine se detienen: no se encuentra la versión a la que volvió :app, así que no pueden seguirla.",
+    "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "Sin cambios: la mayoría de las máquinas dejaron de informar a la vez, lo que apunta al panel, no a ellas. Sus copias siguen en el proxy hasta que vuelva a saber de ellas.",
+    ":machine is reporting again: starting its copies there again.": ":machine vuelve a informar: se inician de nuevo sus copias allí.",
+    "1 of the app’s copies on :machine stopped: starting it again.": "1 de las copias de la app en :machine se detuvo: se inicia de nuevo.",
+    ":stopped of the app’s :count copies on :machine stopped: starting them again.": ":stopped de las :count copias de la app en :machine se detuvieron: se inician de nuevo.",
+    "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "Sin cambios: las copias en :machine se detuvieron otra vez tras iniciarse :count veces en 30 minutos. Revisa los logs de la app allí.",
     "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "Se desactivó el escalado: :machine ya no ejecuta ningún contenedor de :app. Despliégala de nuevo para escalarla.",
     "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "Las copias no comparten archivos guardados en su máquina ni sesiones en memoria. Guarda las subidas en almacenamiento de objetos y las sesiones en una base de datos o Redis."
 }

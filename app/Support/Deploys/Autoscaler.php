@@ -2,6 +2,7 @@
 
 namespace App\Support\Deploys;
 
+use App\Models\AppRemote;
 use App\Models\AppScalingEvent;
 use App\Models\DaemonJob;
 use App\Models\Machine;
@@ -223,9 +224,12 @@ final class Autoscaler
             return $this->up($machine, $app, $from, $setting['min'], $keys, ScalingReason::of('Below the minimum of :min.', ['min' => $setting['min']]), null);
         }
 
-        // Copies here that stopped are started again here.
+        // Copies here that stopped are started again here, and copies elsewhere there.
         if (($stopped = self::stopped($machine, AppScaling::running($machine, $app), $keys, $changedAt)) !== null) {
             return self::restart($machine, $app, $from, $stopped);
+        }
+        if (($repair = $this->nodeRepair($machine, $app, $setting)) !== null) {
+            return $repair;
         }
         $seen = array_sum(array_map(fn (array $group) => count($group[1]), $groups));
         if ($seen < $from) {
@@ -342,9 +346,7 @@ final class Autoscaler
      */
     private static function restart(Machine $machine, string $app, int $from, int $stopped): array
     {
-        $tries = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('action', 'up')
-            ->where('created_at', '>=', now()->subMinutes(30))->get(['metrics'])
-            ->filter(fn (AppScalingEvent $e) => ($e->metrics['restart'] ?? false) === true)->count();
+        $tries = self::restarts($machine, $app, null);
         if ($tries >= self::RESTARTS) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'metrics' => null,
                 'reason' => ScalingReason::of('Holding steady: copies stopped again after being started :count times in 30 minutes. Check the app’s logs.', ['count' => $tries])];
@@ -356,9 +358,18 @@ final class Autoscaler
                 : ScalingReason::of(':stopped of the app’s :count copies stopped: starting them again.', ['stopped' => $stopped, 'count' => $from])];
     }
 
+    /** Starts of stopped copies in the last half hour: on the app's own machine (`$node` null), or on `$node`. */
+    private static function restarts(Machine $machine, string $app, ?int $node): int
+    {
+        return AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('action', 'up')
+            ->where('created_at', '>=', now()->subMinutes(30))->get(['metrics'])
+            ->filter(fn (AppScalingEvent $e) => ($e->metrics['restart'] ?? false) === true && ($e->metrics['node'] ?? null) === $node)->count();
+    }
+
     /**
      * For an app scaled by hand: copies that stopped are started again, the
-     * same way. Null when nothing needs doing; it logs no holds.
+     * same way, here and on other machines. Null when nothing needs doing;
+     * it logs no holds.
      *
      * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}|null
      */
@@ -366,14 +377,105 @@ final class Autoscaler
     {
         // Never back over a limit lowered since.
         $from = min(AppScaling::running($machine, $app), AppScaling::most($machine));
-        if ($from < 2 || AppScaling::stoppedByHand($machine, $app) || AppScaling::changing($machine, $app) || ! $machine->isReporting() || AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app)) !== null
+        if (($from < 2 && AppNodes::rows($machine, $app)->isEmpty()) || AppScaling::stoppedByHand($machine, $app) || AppScaling::changing($machine, $app) || ! $machine->isReporting() || AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app)) !== null
             || $this->queue->unavailable($machine, 'scale') !== null || AppDeploys::busy($machine, $app) !== null || AppScaling::pending($machine, $app) !== null) {
             return null;
         }
-        [, $changedAt] = self::lastChange($machine, $app);
-        $stopped = self::stopped($machine, $from, AppScaling::containers($machine, $app), $changedAt);
+        if ($from >= 2) {
+            [, $changedAt] = self::lastChange($machine, $app);
+            $stopped = self::stopped($machine, $from, AppScaling::containers($machine, $app), $changedAt);
+            if ($stopped !== null) {
+                return self::restart($machine, $app, AppScaling::total($machine, $app), $stopped);
+            }
+        }
 
-        return $stopped === null ? null : self::restart($machine, $app, AppScaling::total($machine, $app), $stopped);
+        return $this->nodeRepair($machine, $app, AppScaling::setting($machine, $app));
+    }
+
+    /**
+     * Copies on other machines that should run and don't. A machine marked
+     * lost that reports again gets its copies back, as many as the app is
+     * short of (its number by hand, or its maximum); copies that stopped
+     * on a machine that kept reporting (missing from a list of services it
+     * sent SETTLE after their last change) are started again there. Each
+     * machine RESTARTS times in half an hour at most, then it holds.
+     *
+     * @param  array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null, nodes: list<int>}  $setting
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}|null
+     */
+    private function nodeRepair(Machine $entry, string $app, array $setting): ?array
+    {
+        $rows = AppNodes::rows($entry, $app);
+        if ($rows->isEmpty() || ! filled(config('daemon.multi_server_since'))) {
+            return null;
+        }
+        $total = AppScaling::total($entry, $app);
+        $wanted = min($setting['mode'] === 'manual' ? $setting['replicas'] : $setting['max'], AppScaling::most($entry));
+        foreach ($rows as $row) {
+            $node = $row->node;
+            if (! in_array($node->id, $setting['nodes'], true) || $node->workspace_id !== $entry->workspace_id || ! $node->isReporting() || ! DaemonJobQueue::canRunElsewhere($node)) {
+                continue;
+            }
+            if ($row->state === 'lost') {
+                // Out of the proxy first, and only up to what the app wants.
+                $count = min((int) $row->replicas, $wanted - $total);
+                if ($row->proxy_owed || $row->job_id !== null || $count < 1 || $this->queue->unavailable($node, 'deploy') !== null) {
+                    continue;
+                }
+
+                return $this->restartOn($entry, $app, $node, $total, $total + $count, $count,
+                    ScalingReason::of(':machine is reporting again: starting its copies there again.', ['machine' => $node->name]));
+            }
+            if ($row->state !== 'serving' || $row->replicas < 1 || $this->queue->unavailable($node, 'scale') !== null) {
+                continue;
+            }
+            $stopped = self::stoppedThere($row);
+            if ($stopped !== null) {
+                return $this->restartOn($entry, $app, $node, $total - $stopped, $total, (int) $row->replicas, $stopped === 1
+                    ? ScalingReason::of('1 of the app’s copies on :machine stopped: starting it again.', ['machine' => $node->name])
+                    : ScalingReason::of(':stopped of the app’s :count copies on :machine stopped: starting them again.', ['stopped' => $stopped, 'count' => $row->replicas, 'machine' => $node->name]));
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * How many of a machine's copies stopped while it kept reporting.
+     * Null when none did, or its list is too early to tell.
+     */
+    private static function stoppedThere(AppRemote $row): ?int
+    {
+        $node = $row->node;
+        $scanned = $node->inventory_scanned_at?->getTimestamp();
+        if ($scanned === null || ($node->inventory['complete'] ?? false) !== true) {
+            return null;
+        }
+        $done = DaemonJob::query()->where('machine_id', $node->id)->where('service', $row->service)->where('state', 'succeeded')->max('finished_at');
+        $changedAt = max($row->updated_at?->getTimestamp() ?? 0, $done === null ? 0 : CarbonImmutable::parse($done)->getTimestamp());
+        if ($scanned - $changedAt < self::SETTLE) {
+            return null;
+        }
+        $running = count(AppScaling::containers($node, $row->service));
+
+        return $running < $row->replicas ? (int) $row->replicas - $running : null;
+    }
+
+    /**
+     * Starts copies on another machine again, unless it did RESTARTS times
+     * in half an hour already.
+     *
+     * @return array{action: string, from: int, to: int, reason: ScalingReason, metrics: array<string, mixed>|null}
+     */
+    private function restartOn(Machine $entry, string $app, Machine $node, int $from, int $to, int $copies, ScalingReason $reason): array
+    {
+        $tries = self::restarts($entry, $app, $node->id);
+        if ($tries >= self::RESTARTS) {
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'metrics' => null,
+                'reason' => ScalingReason::of('Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.', ['machine' => $node->name, 'count' => $tries])];
+        }
+
+        return ['action' => 'up', 'from' => $from, 'to' => $to, 'metrics' => ['restart' => true, 'node' => $node->id, 'copies' => $copies], 'reason' => $reason];
     }
 
     /**
@@ -578,7 +680,11 @@ final class Autoscaler
             return;
         }
         try {
-            if (($decision['metrics']['restart'] ?? false) === true) {
+            if (($decision['metrics']['restart'] ?? false) === true && is_int($decision['metrics']['node'] ?? null)) {
+                $node = Machine::query()->findOrFail($decision['metrics']['node']);
+                $job = app(AppNodes::class)->restartThere($machine, $app, $node, (int) ($decision['metrics']['copies'] ?? 1), $user);
+                AppScaling::record($machine, $app, 'up', $decision['from'], $decision['to'], $decision['reason'], $decision['metrics'], $job);
+            } elseif (($decision['metrics']['restart'] ?? false) === true) {
                 $this->scaling->restartHere($machine, $app, $decision['from'], $decision['to'], $user, $decision['reason'], $decision['metrics']);
             } else {
                 $this->scaling->scale($machine, $app, $decision['from'], $decision['to'], $user, $decision['action'], $decision['reason'], $decision['metrics'], auto: true);

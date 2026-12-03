@@ -117,14 +117,14 @@ final class AppScaling
     {
         $stopped = $machine->app_settings[$app]['stopped'] ?? null;
 
-        return is_string($stopped) && $stopped === (AppNodes::liveRelease($machine, $app)['id'] ?? null);
+        return is_string($stopped) && $stopped === AppNodes::liveJob($machine, $app)?->id;
     }
 
     /** Notes the app as stopped by hand (at its live release), or started again. */
     public static function markStopped(Machine $machine, string $app, bool $stopped): void
     {
         $settings = $machine->app_settings ?? [];
-        $release = $stopped ? (AppNodes::liveRelease($machine, $app)['id'] ?? null) : null;
+        $release = $stopped ? AppNodes::liveJob($machine, $app)?->id : null;
         if (($settings[$app]['stopped'] ?? null) === $release) {
             return;
         }
@@ -810,27 +810,20 @@ final class AppScaling
     }
 
     /**
-     * What the app's Scaling tab shows.
+     * The Scaling tab's other machines: those copies can run on, what runs
+     * on each, and why one can't be picked; also machines with copies, or
+     * picked before, that can't be any more, so they can be unpicked.
      *
-     * @return array<string, mixed>
+     * @param  array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null, nodes: list<int>}  $setting
+     * @return array{inProject: bool, nodes: array<int, array<string, mixed>>}
      */
-    public static function props(Machine $machine, string $app): array
+    private static function nodeProps(Machine $machine, string $app, array $setting): array
     {
-        $spec = AppDeploys::spec($machine, $app);
-        $keys = self::containers($machine, $app);
-        $pending = self::pending($machine, $app);
-        $setting = self::setting($machine, $app);
         $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
         $candidates = AppNodes::candidates($machine, $app);
 
         return [
-            'setting' => [...$setting, 'userId' => null],
-            'running' => self::total($machine, $app),
-            'here' => self::running($machine, $app),
             'inProject' => AppNodes::project($machine, $app) !== null,
-            // Machines copies can run on, what runs on each, and why one
-            // can't be picked: also machines with copies, or picked before,
-            // that can't be any more, so they can be unpicked.
             'nodes' => $candidates->concat(Machine::query()->where('workspace_id', $machine->workspace_id)
                 ->whereIn('id', collect($setting['nodes'])->concat($rows->keys())->diff($candidates->pluck('id')))->orderBy('name')->get())
                 ->map(function (Machine $node) use ($rows, $app, $machine, $candidates) {
@@ -848,6 +841,27 @@ final class AppScaling
                         'error' => $row?->error,
                     ];
                 })->values()->all(),
+        ];
+    }
+
+    /**
+     * What the app's Scaling tab shows.
+     *
+     * @return array<string, mixed>
+     */
+    public static function props(Machine $machine, string $app): array
+    {
+        $spec = AppDeploys::spec($machine, $app);
+        $keys = self::containers($machine, $app);
+        $pending = self::pending($machine, $app);
+        $setting = self::setting($machine, $app);
+
+        return [
+            'setting' => [...$setting, 'userId' => null],
+            'running' => self::total($machine, $app),
+            'here' => self::running($machine, $app),
+            // Copies on other machines, once a daemon release runs them.
+            ...(filled(config('daemon.multi_server_since')) ? self::nodeProps($machine, $app, $setting) : []),
             'changing' => AppNodes::busy($machine, $app),
             'seen' => count($keys),
             'unavailable' => self::unavailable($machine, $app, $spec),

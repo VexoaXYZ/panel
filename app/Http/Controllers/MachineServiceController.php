@@ -310,6 +310,11 @@ class MachineServiceController extends Controller
             default => ['service_action', ['type' => 'service_action', 'service' => $service, 'action' => $data['action']]],
         };
 
+        // A copy of another machine's app changes only with that app.
+        if (($reason = AppNodes::copyRefusal($machine, $kind, $job, $service)) !== null) {
+            return response()->json(['error' => $reason], 409);
+        }
+
         try {
             if ($data['action'] === 'remove' && $found['app'] !== null) {
                 foreach (Placement::containers($machine, $found['app']) as $older) {

@@ -7572,6 +7572,13 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "Die App antwortet auch unter diesen, jede mit eigenem Zertifikat. Richte das DNS jeder Domain auf diese Maschine.",
     "Edit domains": "Domains bearbeiten",
+    ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":app auf :machine ist eine Kopie von :app auf :entry, das sie aktuell hält. Ändern Sie sie auf :entry, oder nehmen Sie sie im Tab „Skalierung“ dieser App von :machine.",
+    "Copies on :machine are stopped: the release :app rolled back to can’t be found, so they can’t follow it.": "Die Kopien auf :machine werden gestoppt: Das Release, auf das :app zurückgesetzt wurde, ist nicht auffindbar, daher können sie ihm nicht folgen.",
+    "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "Unverändert: Die meisten Maschinen sind gleichzeitig verstummt, was auf das Panel hindeutet, nicht auf sie. Ihre Kopien bleiben im Proxy, bis es wieder von ihnen hört.",
+    ":machine is reporting again: starting its copies there again.": ":machine meldet sich wieder: Die Kopien dort werden neu gestartet.",
+    "1 of the app’s copies on :machine stopped: starting it again.": "1 Kopie der App auf :machine wurde gestoppt: sie wird neu gestartet.",
+    ":stopped of the app’s :count copies on :machine stopped: starting them again.": ":stopped von :count Kopien der App auf :machine wurden gestoppt: sie werden neu gestartet.",
+    "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "Unverändert: Die Kopien auf :machine wurden nach :count Starts in 30 Minuten wieder gestoppt. Prüfen Sie die Logs der App dort.",
     "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "Die Skalierung wurde ausgeschaltet: :machine führt keinen Container von :app mehr aus. Deployen Sie die App erneut, um sie zu skalieren.",
     "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "Kopien teilen keine auf ihrer Maschine gespeicherten Dateien und keine Sitzungen im Arbeitsspeicher. Legen Sie Uploads in Object Storage und Sitzungen in einer Datenbank oder Redis ab."
 }

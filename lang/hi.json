@@ -7572,6 +7572,13 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "ऐप इन पर भी जवाब देता है, हर एक का अपना सर्टिफिकेट होता है। हर एक का DNS इस मशीन पर पॉइंट करें।",
     "Edit domains": "डोमेन एडिट करें",
+    ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":machine पर :app, :entry पर चल रहे :app की कॉपी है, जो इसे अपडेट रखता है। इसे :entry पर बदलें, या उस ऐप के स्केलिंग टैब में इसे :machine से हटाएँ।",
+    "Copies on :machine are stopped: the release :app rolled back to can’t be found, so they can’t follow it.": ":machine पर कॉपियाँ रोकी गईं: :app जिस रिलीज़ पर रोलबैक हुआ वह नहीं मिली, इसलिए वे उसे फ़ॉलो नहीं कर सकतीं।",
+    "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "स्थिर रखा: ज़्यादातर मशीनें एक साथ चुप हो गईं, जो पैनल की ओर इशारा करता है, उनकी ओर नहीं। उनकी कॉपियाँ प्रॉक्सी में रहेंगी जब तक पैनल को उनसे फिर से खबर न मिले।",
+    ":machine is reporting again: starting its copies there again.": ":machine फिर से रिपोर्ट कर रही है: वहाँ उसकी कॉपियाँ फिर से शुरू की जा रही हैं।",
+    "1 of the app’s copies on :machine stopped: starting it again.": ":machine पर ऐप की 1 कॉपी रुक गई: उसे फिर से शुरू किया जा रहा है।",
+    ":stopped of the app’s :count copies on :machine stopped: starting them again.": ":machine पर ऐप की :count में से :stopped कॉपियाँ रुक गईं: उन्हें फिर से शुरू किया जा रहा है।",
+    "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "स्थिर रखा: :machine पर कॉपियाँ 30 मिनट में :count बार शुरू होने के बाद फिर रुक गईं। वहाँ ऐप के लॉग देखें।",
     "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "स्केलिंग बंद कर दी गई: :machine पर अब :app का कोई कंटेनर नहीं चलता। इसे स्केल करने के लिए फिर से डिप्लॉय करें।",
     "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "कॉपियाँ अपनी मशीन पर सेव की गई फ़ाइलें या मेमोरी में रखे सेशन शेयर नहीं करतीं। अपलोड ऑब्जेक्ट स्टोरेज में और सेशन डेटाबेस या Redis में रखें।"
 }
