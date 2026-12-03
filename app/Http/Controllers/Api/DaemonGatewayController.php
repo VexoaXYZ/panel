@@ -16,6 +16,7 @@ use App\Support\Backups\BackupRunner;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\ServiceLabels;
@@ -328,7 +329,7 @@ class DaemonGatewayController extends Controller
                             $changes['inventory'] = $this->withoutService($inventory, $job->service);
                             $changes['services_count'] = ServiceLabels::shownCount($machine, $changes['inventory']['services'] ?? []);
                             try {
-                                AppScaling::removed($machine, $job->service, $inventory);
+                                AppScaling::removed($machine, $job->service, $inventory, $job->user);
                             } catch (Throwable $e) {
                                 report($e);
                             }
@@ -586,6 +587,9 @@ class DaemonGatewayController extends Controller
             app(DaemonJobQueue::class)->followUp($job);
             if ($job->kind === 'network') {
                 app(ProjectNetwork::class)->jobFinished($job);
+            }
+            if (in_array($job->kind, ['deploy', 'rollback', 'scale', 'upstreams', 'retire'], true)) {
+                app(AppNodes::class)->jobFinished($job);
             }
             if (in_array($job->kind, ['deploy', 'rollback'], true) && is_string($job->service)) {
                 app(DeployOnPush::class)->release($job->machine, $job->service);

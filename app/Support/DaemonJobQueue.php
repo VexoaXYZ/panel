@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Events\DeployQueued;
 use App\Models\Activity;
+use App\Models\AppRemote;
 use App\Models\ContainerRegistry;
 use App\Models\DaemonJob;
 use App\Models\DaemonRelease;
@@ -14,11 +15,13 @@ use App\Models\User;
 use App\Support\Audit\AuditContext;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppLimits;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -30,15 +33,54 @@ class DaemonJobQueue
 
     private const array READS = ['database_query', 'service_logs', 'service_inspect', 'discover', 'file_list', 'file_read', 'package_updates', 'disk_usage', 'docker_resources', 'image_packages', 'repo_inspect'];
 
+    /** @var list<callable(): void>|null jobs recorded in afterCommit(), sent once it commits */
+    private static ?array $deferred = null;
+
     public function __construct(private readonly DaemonGatewayClient $gateway) {}
 
-    public function unavailable(Machine $machine, ?string $kind = null): ?string
+    /**
+     * Runs `$work` inside a transaction with the jobs it queues recorded
+     * now and sent to their machines only once the transaction commits:
+     * none goes out for changes rolled back. One that can't be sent then
+     * is marked refused, as it would have been straight away.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $work
+     * @return T
+     */
+    public static function afterCommit(callable $work): mixed
+    {
+        $outer = self::$deferred;
+        self::$deferred = [];
+        try {
+            $result = $work();
+            /** @var list<callable(): void> $sends filled by send() while `$work` ran */
+            $sends = self::$deferred;
+        } finally {
+            self::$deferred = $outer;
+        }
+        DB::afterCommit(function () use ($sends) {
+            foreach ($sends as $send) {
+                try {
+                    $send();
+                } catch (RuntimeException $e) {
+                    report($e);
+                }
+            }
+        });
+
+        return $result;
+    }
+
+    /** @param  array<string, mixed>  $job */
+    public function unavailable(Machine $machine, ?string $kind = null, array $job = []): ?string
     {
         if (! config('daemon.commands_enabled')) {
             return 'Sending work to machines isn’t turned on for this panel.';
         }
 
-        if ($kind !== null && ($reason = self::needsPlan($machine, $kind)) !== null) {
+        if ($kind !== null && ($reason = self::needsPlan($machine, $kind, $job)) !== null) {
             return $reason;
         }
 
@@ -49,10 +91,18 @@ class DaemonJobQueue
         return null;
     }
 
-    public static function needsPlan(Machine $machine, string $kind): ?string
+    /** @param  array<string, mixed>  $job */
+    public static function needsPlan(Machine $machine, string $kind, array $job = []): ?string
     {
         // A package's own machine is paid for by the package (agent time on ServerOS's machines).
         if (! in_array($kind, self::NEEDS_PLAN, true) || $machine->hosted_by !== null || $machine->workspace->isActive()) {
+            return null;
+        }
+        // Fewer of an app's copies for another machine (stopping them, or
+        // draining some) is clean-up, never new work.
+        if ($kind === 'scale' && ($job['elsewhere'] ?? false) === true && is_int($job['replicas'] ?? null)
+            && ($job['replicas'] === 0 || $job['replicas'] < (int) AppRemote::query()->where('node_machine_id', $machine->id)
+                ->where('service', is_string($job['service'] ?? null) ? $job['service'] : '')->max('replicas'))) {
             return null;
         }
 
@@ -69,7 +119,7 @@ class DaemonJobQueue
      *
      * @throws RuntimeException
      */
-    public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = []): DaemonJob
+    public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = [], ?bool $snapshot = null): DaemonJob
     {
         $job = SentryReleases::withRelease($machine, AppScaling::forJob($machine, AppLimits::forJob($machine, $job)));
         // Building from scratch is for the one deploy that asks for it: the
@@ -80,7 +130,8 @@ class DaemonJobQueue
         if ($noCache) {
             $job['build'] = [...(is_array($job['build'] ?? null) ? $job['build'] : ['method' => 'dockerfile']), 'no_cache' => true];
         }
-        $job['snapshot_before'] = $machine->snapshotsBeforeDeploy((string) $job['service']);
+        // A caller whose service holds no data (copies for another machine) says so; others follow the app's setting.
+        $job['snapshot_before'] = $snapshot ?? $machine->snapshotsBeforeDeploy((string) $job['service']);
         $database = $job['snapshot_before'] ? AppDatabase::for($machine, (string) $job['service'], (array) ($job['env'] ?? [])) : null;
         $job['snapshot_also'] = $database === null ? [] : [$database['key']];
 
@@ -132,7 +183,12 @@ class DaemonJobQueue
      */
     public function queue(Machine $machine, User $user, string $kind, array $job, ?string $service, int $timeoutSecs = 300, ?array $then = null, array $meta = [], bool $hold = false, ?string $trigger = null, bool $audit = true, array $secretEnv = []): DaemonJob
     {
-        if (($reason = self::needsPlan($machine, $kind)) !== null) {
+        if (($reason = self::needsPlan($machine, $kind, $job)) !== null) {
+            throw new RuntimeException($reason);
+        }
+        // Copies of another machine's app change only with that app.
+        if ($trigger !== AppNodes::TRIGGER && (($reason = AppNodes::copyRefusal($machine, $kind, $job, $service)) !== null
+            || ($then !== null && ($reason = AppNodes::copyRefusal($machine, $then['kind'], $then['job'], $then['service'])) !== null))) {
             throw new RuntimeException($reason);
         }
         if ($hold && $secretEnv !== []) {
@@ -346,7 +402,8 @@ class DaemonJobQueue
     public function retry(DaemonJob $job, User $user): DaemonJob
     {
         $command = $job->command ?? throw new RuntimeException('This deploy can’t be retried.');
-        if (($reason = self::needsPlan($job->machine, $job->kind)) !== null) {
+        if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []))) !== null
+            || ($reason = AppNodes::copyRefusal($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->service)) !== null) {
             throw new RuntimeException($reason);
         }
         $session = AuditContext::viewAsSession($user);
@@ -476,6 +533,14 @@ class DaemonJobQueue
     public static function canResolveRef(Machine $machine): bool
     {
         return self::atLeast($machine, (string) config('daemon.resolve_ref_since'));
+    }
+
+    /** Whether the daemon runs copies for another machine's proxy, and serves copies elsewhere. */
+    public static function canRunElsewhere(Machine $machine): bool
+    {
+        $since = config('daemon.multi_server_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
     }
 
     /** Whether the daemon runs an app as several copies (the scale job). */
@@ -660,6 +725,11 @@ class DaemonJobQueue
      */
     private function send(Machine $machine, DaemonJob $record, array $command, array $secretEnv = []): void
     {
+        if (self::$deferred !== null) {
+            self::$deferred[] = fn () => $this->send($machine, $record, $command, $secretEnv);
+
+            return;
+        }
         if ($secretEnv !== []) {
             $command['job']['env'] = [...(array) ($command['job']['env'] ?? []), ...$secretEnv];
         }

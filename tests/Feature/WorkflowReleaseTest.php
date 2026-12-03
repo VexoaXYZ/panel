@@ -308,3 +308,92 @@ test('only a push to the app’s own repository changes what a redeploy builds',
         ->and(WorkflowEngine::pushedCommit($spec, []))->toBeNull()
         ->and(WorkflowEngine::pushedCommit(['repo' => 'https://serveros.com/api/deploy-sources/x', 'commit' => 'x'], ['repo' => 'acme/shop', 'commit' => str_repeat('a', 40)]))->toBeNull();
 });
+
+function turnedAway(DaemonJob $job, string $path = '/var/www/shop'): void
+{
+    $job->forceFill(['state' => 'failed', 'error' => [
+        'phase' => 'prepare', 'message' => "{$path} is already being released", 'next_step' => 'Wait for that release to finish, then try again.',
+    ]])->save();
+    app(WorkflowEngine::class)->jobFinished($job->fresh());
+}
+
+test('a release that arrives while another is running waits and then goes out', function () {
+    [, , $workflow] = releaseFlow();
+    $graph = $workflow->graph;
+    $graph['nodes'][] = ['id' => 'a', 'kind' => 'alert', 'x' => 0, 'y' => 400, 'title' => 'Release failed', 'description' => '', 'rules' => ['message' => 'It failed']];
+    $graph['edges'][] = ['id' => 'f', 'source' => 'r', 'port' => 'failed', 'target' => 'a'];
+    $workflow->forceFill(['graph' => WorkflowSteps::clean($graph)])->save();
+
+    push(['repository' => ['pushed_at' => 1_700_000_000]])->assertJson(['started' => 1]);
+    $run = WorkflowRun::query()->sole();
+    $first = DaemonJob::query()->sole();
+
+    turnedAway($first);
+
+    $run->refresh();
+    expect($run->state)->toBe('running')
+        ->and($run->steps['r'])->toMatchArray(['state' => 'waiting', 'message' => 'Another release is running there. This one starts when it finishes.'])
+        ->and($run->steps)->not->toHaveKey('a')
+        ->and($run->wake_at)->not->toBeNull();
+
+    $this->travel(20)->seconds();
+    app(WorkflowEngine::class)->tick();
+
+    $run->refresh();
+    $second = DaemonJob::query()->where('id', '!=', $first->id)->sole();
+    expect($run->steps['r']['state'])->toBe('running')
+        ->and($run->steps['r']['jobs'])->toBe([$second->id])
+        ->and($second->command['job']['commit'])->toBe(str_repeat('a', 40));
+
+    $second->forceFill(['state' => 'succeeded', 'result' => ['release' => '20261203', 'commit' => str_repeat('a', 40)]])->save();
+    app(WorkflowEngine::class)->jobFinished($second->fresh());
+
+    expect($run->fresh()->state)->toBe('succeeded')
+        ->and($run->fresh()->steps['r']['port'])->toBe('out');
+});
+
+test('a waiting release steps aside when a newer push comes in', function () {
+    releaseFlow();
+
+    push(['after' => str_repeat('a', 40), 'repository' => ['pushed_at' => 1_700_000_000]])->assertJson(['started' => 1]);
+    $older = WorkflowRun::query()->sole();
+    turnedAway(DaemonJob::query()->sole());
+
+    push(['after' => str_repeat('c', 40), 'repository' => ['pushed_at' => 1_700_000_100]])->assertJson(['started' => 1]);
+    $newer = WorkflowRun::query()->where('id', '!=', $older->id)->sole();
+    turnedAway(DaemonJob::query()->where('workflow_run_id', $newer->id)->sole());
+
+    $this->travel(20)->seconds();
+    app(WorkflowEngine::class)->tick();
+
+    $older->refresh();
+    $newer->refresh();
+    expect($older->state)->toBe('succeeded')
+        ->and($older->steps['r'])->toMatchArray(['state' => 'succeeded', 'port' => 'skipped', 'message' => 'Skipped. A newer push is being released instead.'])
+        ->and($newer->steps['r']['state'])->toBe('running')
+        ->and(DaemonJob::query()->where('workflow_run_id', $older->id)->count())->toBe(1)
+        ->and(DaemonJob::query()->where('workflow_run_id', $newer->id)->count())->toBe(2);
+});
+
+test('a release stops waiting when the other one never finishes, and other failures still fail', function () {
+    releaseFlow();
+
+    push(['repository' => ['pushed_at' => 1_700_000_000]])->assertJson(['started' => 1]);
+    $run = WorkflowRun::query()->sole();
+    turnedAway(DaemonJob::query()->sole());
+
+    $this->travel(WorkflowEngine::JOB_TIMEOUT_MINUTES + 1)->minutes();
+    app(WorkflowEngine::class)->tick();
+
+    expect($run->fresh()->state)->toBe('failed')
+        ->and($run->fresh()->steps['r']['message'])->toBe('Another release was still running there after 45 minutes. Run this again when it’s finished.')
+        ->and(DaemonJob::query()->count())->toBe(1);
+
+    $this->travelBack();
+    push(['after' => str_repeat('c', 40), 'repository' => ['pushed_at' => 1_700_000_100]])->assertJson(['started' => 1]);
+    $broken = DaemonJob::query()->latest('created_at')->first();
+    $broken->forceFill(['state' => 'failed', 'error' => ['phase' => 'steps', 'message' => 'composer install stopped (exit code 2)']])->save();
+    app(WorkflowEngine::class)->jobFinished($broken->fresh());
+
+    expect(WorkflowRun::query()->find($broken->workflow_run_id)->steps['r'])->toMatchArray(['state' => 'failed', 'message' => 'composer install stopped (exit code 2)']);
+});

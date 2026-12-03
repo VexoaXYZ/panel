@@ -39,7 +39,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use RuntimeException;
 use Throwable;
 
-/** @phpstan-type StepResult array{state: string, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
+/** @phpstan-type StepResult array{state: string, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, releaseBy?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
 class WorkflowEngine
 {
     public const MAX_STEPS = 50;
@@ -173,6 +173,12 @@ class WorkflowEngine
 
                 return;
             }
+            if ($failed && $node['kind'] === 'release' && self::alreadyReleasing($failed)) {
+                $this->settle($run, $node, $this->held($run, (int) ($step['releaseBy'] ?? now()->addMinutes(self::JOB_TIMEOUT_MINUTES)->getTimestamp())));
+                $run->save();
+
+                return;
+            }
             foreach ($jobs as $j) {
                 foreach (array_slice($j->log ?? [], -8) as $line) {
                     $this->log($run, $node['id'], 'info', mb_substr((string) $line, 0, 300));
@@ -286,6 +292,23 @@ class WorkflowEngine
         $step = $run->steps[$node['id']];
         if ($node['kind'] === 'check_monitor') {
             $this->settle($run, $node, $this->checkMonitor($run, (array) $node['rules'], (int) ($step['deadline'] ?? 0)));
+
+            return;
+        }
+        if ($node['kind'] === 'release') {
+            $held = $this->held($run, (int) ($step['releaseBy'] ?? 0));
+            if ($held['state'] === 'waiting') {
+                $steps = $run->steps;
+                $steps[$node['id']]['startedAt'] = now()->getTimestamp();
+                $run->steps = $steps;
+                try {
+                    $held = $this->execute($run, $node);
+                } catch (Throwable $e) {
+                    report($e);
+                    $held = ['state' => 'failed', 'message' => self::failure($e)];
+                }
+            }
+            $this->settle($run, $node, $held);
 
             return;
         }
@@ -1124,6 +1147,49 @@ class WorkflowEngine
         }
 
         return [$key, $service, null];
+    }
+
+    /**
+     * The machine releases one commit to a folder at a time, and turns away a
+     * second that arrives meanwhile. That's a queue, not a failure.
+     */
+    private static function alreadyReleasing(DaemonJob $job): bool
+    {
+        return is_array($job->error)
+            && ($job->error['phase'] ?? null) === 'prepare'
+            && str_ends_with((string) ($job->error['message'] ?? ''), 'is already being released');
+    }
+
+    /**
+     * What a release does while another one has the folder: step aside for a
+     * newer push, give up after $releaseBy, or try again shortly.
+     *
+     * @return StepResult
+     */
+    private function held(WorkflowRun $run, int $releaseBy): array
+    {
+        if ($this->newerPush($run)) {
+            return ['state' => 'succeeded', 'port' => 'skipped', 'message' => 'Skipped. A newer push is being released instead.'];
+        }
+        if ($releaseBy <= now()->getTimestamp()) {
+            return ['state' => 'failed', 'message' => 'Another release was still running there after '.self::JOB_TIMEOUT_MINUTES.' minutes. Run this again when it’s finished.'];
+        }
+
+        return ['state' => 'waiting', 'until' => now()->getTimestamp() + 15, 'releaseBy' => $releaseBy, 'message' => 'Another release is running there. This one starts when it finishes.'];
+    }
+
+    /** Whether a later push to the same branch started this workflow after this run. */
+    private function newerPush(WorkflowRun $run): bool
+    {
+        $push = fn (WorkflowRun $r): ?string => ($r->trigger['kind'] ?? null) === 'git.push'
+            ? ($r->trigger['data']['repo'] ?? '').'@'.($r->trigger['data']['branch'] ?? '')
+            : null;
+        if (($mine = $push($run)) === null) {
+            return false;
+        }
+
+        return $run->workflow->runs()->where('id', '>', $run->id)->where('state', '!=', 'cancelled')->get(['id', 'trigger'])
+            ->contains(fn (WorkflowRun $r) => $push($r) === $mine);
     }
 
     private function jobError(DaemonJob $job): string

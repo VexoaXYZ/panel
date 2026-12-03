@@ -21,6 +21,7 @@ use App\Support\Databases\DatabaseConsole;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppDomainChange;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppVersions;
@@ -57,6 +58,7 @@ use Inertia\Inertia;
 use Inertia\Response;
 use PDOException;
 use RuntimeException;
+use Throwable;
 
 class MachineServiceController extends Controller
 {
@@ -308,6 +310,11 @@ class MachineServiceController extends Controller
             default => ['service_action', ['type' => 'service_action', 'service' => $service, 'action' => $data['action']]],
         };
 
+        // A copy of another machine's app changes only with that app.
+        if (($reason = AppNodes::copyRefusal($machine, $kind, $job, $service)) !== null) {
+            return response()->json(['error' => $reason], 409);
+        }
+
         try {
             if ($data['action'] === 'remove' && $found['app'] !== null) {
                 foreach (Placement::containers($machine, $found['app']) as $older) {
@@ -322,6 +329,13 @@ class MachineServiceController extends Controller
                 : $queue->queue($machine, $request->user(), $kind, $job, $service);
         } catch (RuntimeException $e) {
             return response()->json(['error' => $e->getMessage()], 503);
+        }
+        // Removing or stopping an app stops its copies on other machines too,
+        // once that's on its way.
+        try {
+            app(AppNodes::class)->serviceAction($machine, $found, $data['action'], $request->user());
+        } catch (Throwable $e) {
+            report($e);
         }
 
         return response()->json(['jobId' => $record->id, 'state' => 'queued'], 202);

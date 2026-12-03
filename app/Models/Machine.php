@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Enums\MachineEnvironment;
 use App\Exceptions\MachineLimitReached;
 use App\Models\Concerns\HasTags;
+use App\Support\Deploys\AppNodes;
 use App\Support\Machines\MachineDisks;
 use Carbon\CarbonImmutable;
 use Database\Factories\MachineFactory;
@@ -103,6 +104,8 @@ class Machine extends Model
                 throw MachineLimitReached::for($machine->workspace);
             }
         });
+        // App copies on it, or of its apps on other machines, go with it.
+        static::deleting(fn (Machine $machine) => app(AppNodes::class)->machineLeaving($machine, null, deleting: true));
     }
 
     /** @return array<string, string> */
