@@ -124,11 +124,22 @@ final class DokployData
 
     /**
      * A copy's job finished: the adopt that lets it run in Dokploy's
-     * container (then the copy starts), or the copy itself. Only the first
-     * word of it counts, whether from the machine or from settle().
+     * container (then the copy starts), the copy itself, or the unadopt
+     * that lets go of the container after. Only the first word of it
+     * counts, whether from the machine or from settle().
      */
     public function jobFinished(DaemonJob $job): void
     {
+        if ($job->kind === 'unadopt') {
+            // Let go of only once the machine says so: imports:tidy asks again until then.
+            if ($job->state === 'succeeded' && $job->service !== null) {
+                ImportItem::query()->where('data_adopted', $job->service)
+                    ->whereHas('import', fn ($q) => $q->where('machine_id', $job->machine_id))
+                    ->update(['data_adopted' => null]);
+            }
+
+            return;
+        }
         if (! in_array($job->kind, ['adopt', 'service_exec'], true)) {
             return;
         }
@@ -143,7 +154,7 @@ final class DokployData
             $adopted = $job->state === 'succeeded';
             // On to the copy in one statement, so the machine's word and settle() can't both start one.
             $won = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->where('data_state', 'adopting')
-                ->update(['data_state' => 'copying', 'data_job_id' => null, 'data_adopted' => $adopted, 'updated_at' => now()]);
+                ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()] + ($adopted ? ['data_adopted' => $job->service] : []));
             if ($won === 0) {
                 return;
             }
@@ -151,7 +162,7 @@ final class DokployData
             $service = self::services($item->import->snapshot ?? [])[$item->key] ?? null;
             if (! $adopted || $service === null || $user === null || $machine === null) {
                 $this->fail($item, is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s container to copy from it.'));
-                $this->release($item, $job->service, $user, $machine);
+                $this->release($item, $user, $machine);
 
                 return;
             }
@@ -159,7 +170,7 @@ final class DokployData
                 $this->copy($item, $user, $machine, (string) $job->service, $service);
             } catch (RuntimeException $e) {
                 $this->fail($item, $e->getMessage());
-                $this->release($item, $job->service, $user, $machine);
+                $this->release($item, $user, $machine);
             }
 
             return;
@@ -175,7 +186,7 @@ final class DokployData
             return;
         }
         $item->refresh();
-        $this->release($item, $job->service, $user, $machine);
+        $this->release($item, $user, $machine);
         if ($copied) {
             Activity::system($item->import->workspace_id, 'import.data', $item->service, $machine, ['note' => $item->data_note]);
         }
@@ -271,21 +282,28 @@ final class DokployData
 
     /**
      * Lets go of Dokploy's container once a copy that adopted it is over,
-     * so it isn't a service the panel can stop or remove. One the machine
-     * can't be asked about now is let go by imports:tidy later.
+     * so it isn't a service the panel can stop or remove. The item keeps
+     * the container it adopted until the machine says it let go
+     * (jobFinished), so imports:tidy asks again when the machine couldn't
+     * be asked, or the unadopt failed there.
      */
-    private function release(ImportItem $item, ?string $source, ?User $user, ?Machine $machine): void
+    private function release(ImportItem $item, ?User $user, ?Machine $machine): void
     {
-        if (! $item->data_adopted || $source === null || $user === null || $machine === null) {
+        $source = $item->data_adopted;
+        if ($source === null || $user === null || $machine === null) {
             return;
         }
-        if (ImportItem::query()->whereKey($item->id)->where('data_adopted', true)->update(['data_adopted' => false]) === 0) {
+        $last = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'unadopt')->where('service', $source)
+            ->orderByDesc('created_at')->first();
+        // One on its way is waited for. One that failed is asked again, but not every few minutes.
+        if ($last !== null && ($last->isActive() ? ! self::unheard($last)
+            : $last->state !== 'succeeded' && ($last->updated_at?->gt(now()->subMinutes(30)) ?? false))) {
             return;
         }
         try {
             $this->queue->queue($machine, $user, 'unadopt', ['type' => 'unadopt', 'service' => $source], $source);
         } catch (RuntimeException) {
-            ImportItem::query()->whereKey($item->id)->update(['data_adopted' => true]);
+            // The machine can't be asked now: imports:tidy asks again.
         }
     }
 
@@ -340,7 +358,7 @@ final class DokployData
                 $won = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->whereIn('data_state', self::BUSY)
                     ->update(['data_state' => 'failed', 'data_note' => __(':machine stopped reporting on the copy. Copy the data again.', ['machine' => $item->import->machine->name ?? '']), 'updated_at' => now()]);
                 if ($won === 1) {
-                    $this->release($item->refresh(), $job->service, $job->user ?? $item->import->user, $item->import->machine);
+                    $this->release($item->refresh(), $job->user ?? $item->import->user, $item->import->machine);
                 }
                 $settled++;
 
@@ -358,11 +376,9 @@ final class DokployData
             $settled++;
         }
 
-        foreach (ImportItem::query()->where('data_adopted', true)->where(fn ($q) => $q->whereNull('data_state')->orWhereNotIn('data_state', self::BUSY))
+        foreach (ImportItem::query()->whereNotNull('data_adopted')->where(fn ($q) => $q->whereNull('data_state')->orWhereNotIn('data_state', self::BUSY))
             ->with('import.machine')->get() as $item) {
-            $source = $item->import->snapshot === null || $item->import->machine === null ? null
-                : self::container($item->import->machine, (self::services($item->import->snapshot)[$item->key] ?? ['appName' => ''])['appName']);
-            $this->release($item, isset($source['key']) ? (string) $source['key'] : null, $item->import->user, $item->import->machine);
+            $this->release($item, $item->import->user, $item->import->machine);
         }
 
         return $settled;

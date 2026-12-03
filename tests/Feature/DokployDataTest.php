@@ -129,9 +129,13 @@ test('copying adopts Dokploy’s database container, copies into the ServerOS on
     $note = 'Rows match in 3 tables. Not copied: analytics, logs, also on Dokploy’s server. Move them yourself if apps use them.';
     expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => $note])
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.data')->sole()))->toContain("copied the data of shop-db from Dokploy ({$note})")
-        // Dokploy's container is let go of again.
+        // Dokploy's container is let go of again, once the machine says so.
         ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:pg1'])
-        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeFalsy();
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBe('docker:pg1');
+    $unadopt = DaemonJob::query()->where('kind', 'unadopt')->sole();
+    $unadopt->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    app(DokployData::class)->jobFinished($unadopt);
+    expect(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeNull();
 
     // A copy whose rows don't match fails, saying which, and lets go too.
     finishCopyJob(copyJobOf('mysql:my'), 'succeeded');
@@ -338,7 +342,7 @@ test('a copy stuck adopting or copying is settled from its job, or failed once i
         'kind' => 'service_exec', 'service' => 'docker:pg1', 'state' => $state, 'result' => $result, 'log' => $log, 'created_at' => $at ?? now(), 'updated_at' => $at ?? now(), 'command' => ['timeout_secs' => 3660, 'job' => ['type' => 'service_exec']]]);
     // Postgres's copy finished without word reaching it; MySQL's adopt never went out; MariaDB's copy is still running;
     // Redis's (as if it had one) is said to run on a machine that's said nothing for longer than it may take.
-    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_adopted' => true, 'data_job_id' => $job('succeeded', ['exit_code' => 0], ['serveros-copy rows 2'])->id]);
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copying', 'data_adopted' => 'docker:pg1', 'data_job_id' => $job('succeeded', ['exit_code' => 0], ['serveros-copy rows 2'])->id]);
     ImportItem::query()->where('key', 'mysql:my')->update(['data_state' => 'adopting', 'data_job_id' => null]);
     ImportItem::query()->where('key', 'mariadb:gone')->update(['data_state' => 'copying', 'data_job_id' => $job('running')->id]);
     ImportItem::query()->where('key', 'redis:rd')->update(['data_state' => 'copying', 'data_job_id' => $job('running', at: now()->subSeconds(3660 + 121))->id]);
@@ -356,12 +360,64 @@ test('a copy stuck adopting or copying is settled from its job, or failed once i
 
 test('a container the panel couldn’t let go of is let go of by imports:tidy', function () {
     [$workspace, , $import] = dokployCopyImport();
-    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => true]);
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => 'docker:pg1']);
 
     $this->artisan('imports:tidy')->assertSuccessful();
 
     expect(dokployCopyJobsSent())->toBe([['type' => 'unadopt', 'service' => 'docker:pg1']])
-        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeFalsy();
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBe('docker:pg1');
+});
+
+test('an unadopt that fails on the machine is asked again by imports:tidy, and only one that worked lets go', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    $data = app(DokployData::class);
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => 'docker:pg1']);
+    $unadopts = fn () => collect(dokployCopyJobsSent())->where('type', 'unadopt')->count();
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+    $first = DaemonJob::query()->where('kind', 'unadopt')->sole();
+    // On its way: not asked twice.
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(1);
+
+    // It failed on the machine: the container is still adopted.
+    $first->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['message' => 'state store locked']])->save();
+    $data->jobFinished($first);
+    expect(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBe('docker:pg1');
+
+    // Asked again, though not straight away.
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(1);
+    $this->travel(31)->minutes();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(2);
+
+    // An unadopt of another container on the same machine, or of this one on another machine, lets nothing go.
+    $second = DaemonJob::query()->where('kind', 'unadopt')->whereKeyNot($first->id)->sole();
+    $other = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => Machine::factory()->create()->id, 'kind' => 'unadopt', 'service' => 'docker:pg1', 'state' => 'succeeded']);
+    $data->jobFinished($other);
+    expect(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBe('docker:pg1');
+
+    $second->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    $data->jobFinished($second);
+    expect(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeNull();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(2);
+});
+
+test('the machine’s word on an unadopt lets go of the container and has the machine scanned again', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => 'docker:pg1']);
+    $this->artisan('imports:tidy')->assertSuccessful();
+    $unadopt = DaemonJob::query()->where('kind', 'unadopt')->sole();
+
+    $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $unadopt->id, 'state' => 'succeeded', 'log' => []]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    // Scanned again, so the inventory stops saying it's managed, and the next copy adopts it again.
+    expect(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBeNull()
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->toBe(['unadopt', 'discover']);
 });
 
 test('how a copy stopped is said plainly', function (int $code, string $note) {
