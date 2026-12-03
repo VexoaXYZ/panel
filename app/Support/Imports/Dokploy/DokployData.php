@@ -640,13 +640,15 @@ final class DokployData
 
         // Rows are counted as the brackets that open them, once the dump's strings are taken out: an INSERT
         // has its rows on one line (mysqldump) or one row a line (MariaDB 11), and a string never spans lines.
+        // The load's first statement fails unless it's in ServerOS's container, which stops the client before
+        // anything is dropped. A plain select into a variable, so it prints nothing: MariaDB's `do` drops the error.
         return strtr(<<<'SH'
             deadline
             seen=$({TARGET} -N -B -r -e 'select @@hostname')
             if [ "$seen" != "$TARGET_ID" ]; then {ELSEWHERE}; fi
             deadline
             {SOURCE} -N -B -r -e "select concat('serveros-copy other ', schema_name) from information_schema.schemata where schema_name not in ('mysql', 'information_schema', 'performance_schema', 'sys') and schema_name <> database() order by 1" "$SOURCE_DB"
-            printf '%s\n' "do (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> '$TARGET_ID');" > "$D/pre.sql"
+            printf '%s\n' "select (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> '$TARGET_ID') into @serveros_check;" > "$D/pre.sql"
             printf 'drop database if exists `%s`;\ncreate database `%s`;\nuse `%s`;\n' "$TARGET_DB" "$TARGET_DB" "$TARGET_DB" >> "$D/pre.sql"
             cat > "$D/count.awk" <<'AWK'
             NR == 1 { while ((getline l < pre) > 0) print l; close(pre) }

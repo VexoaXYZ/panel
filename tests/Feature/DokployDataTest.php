@@ -528,13 +528,13 @@ test('a copy stops itself at its deadline', function () {
 });
 
 /** @return array<string, string> stand-ins for the MySQL clients, with the dump given */
-function mysqlStubs(string $dump, string $target): array
+function mysqlStubs(string $dump, string $target, string $seen = 'aaaaaaaaaaaa', string $client = 'mysql', string $dumper = 'mysqldump'): array
 {
     return [
-        'mysqldump' => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
-        'mysql' => <<<SH
+        $dumper => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
+        $client => <<<SH
             case "\$*" in
-              *"select @@hostname"*) echo aaaaaaaaaaaa; exit ;;
+              *"select @@hostname"*) echo {$seen}; exit ;;
               *"serveros-copy other"*) exit ;;
             esac
             in=\$(cat)
@@ -554,12 +554,44 @@ test('the MySQL copy counts each table’s rows from the dump, one INSERT a tabl
 
     expect($run['code'])->toBe(0, $run['out'])
         ->and($run['out'])->toContain("serveros-copy rows 3\n")
-        // The load checks where it is before it drops anything.
-        ->and((string) $run['loaded'])->toStartWith("do (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> 'aaaaaaaaaaaa');\ndrop database if exists `blog`;");
+        // The load checks where it is before it drops anything, with a select: MariaDB's `do` drops the error.
+        ->and((string) $run['loaded'])->toStartWith("select (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> 'aaaaaaaaaaaa') into @serveros_check;\ndrop database if exists `blog`;");
 })->with([
     'mysqldump' => ["INSERT INTO `posts` VALUES (1,'a''b),(c'),(2,'x\\\\y\\'('),(3,NULL);"],
     'MariaDB 11' => ["INSERT INTO `posts` VALUES\n(1,'a''b),(c'),\n(2,'x\\\\y\\'('),\n(3,NULL);"],
 ]);
+
+test('the MySQL and MariaDB copies change nothing when ServerOS’s port leads to another container', function (string $kind, string $client, string $dumper) {
+    $run = runCopyScript($kind, ['SOURCE_PASSWORD' => 'pw', 'SOURCE_DB' => 'blog', 'TARGET_PASSWORD' => 'pw', 'TARGET_DB' => 'blog'],
+        mysqlStubs("CREATE TABLE `posts` (\n  `id` int\n);", 'posts 0', 'dddddddddddd', $client, $dumper));
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('The database on port 5433 isn’t in ServerOS’s container, so nothing changed.')
+        ->and($run['loaded'])->toBeNull()
+        ->and($run['calls'])->not->toContain($dumper);
+})->with([
+    'MySQL' => ['mysql', 'mysql', 'mysqldump'],
+    'MariaDB' => ['mariadb', 'mariadb', 'mariadb-dump'],
+]);
+
+test('the MongoDB copy changes nothing when ServerOS’s port leads to another container', function (string $when) {
+    // Another container answers on the port at first, or only by the time the copy empties it.
+    $stubs = [
+        'mongosh' => <<<SH
+            case "\$*" in
+              *guard.js*) echo "guard EMPTY=\$EMPTY" >> "\$STUB/calls"; if [ "{$when}" = first ] || [ "\$EMPTY" = 1 ]; then exit 4; fi ;;
+            esac
+            SH,
+        'mongodump' => 'echo archive',
+        'mongorestore' => 'cat > "$STUB/loaded"',
+    ];
+    $run = runCopyScript('mongo', ['SOURCE_URI' => 'mongodb://m:p@127.0.0.1:27017/', 'TARGET_URI' => 'mongodb://m:p@172.17.0.1:5433/'], $stubs);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('The database on port 5433 isn’t in ServerOS’s container, so nothing changed.')
+        ->and($run['loaded'])->toBeNull()
+        ->and($run['calls'])->not->toContain('mongodump')->not->toContain('mongorestore');
+})->with(['first', 'emptying']);
 
 test('the MongoDB copy counts each collection’s documents from what mongorestore restored, failures included', function (string $restored, int $code) {
     $stubs = [
