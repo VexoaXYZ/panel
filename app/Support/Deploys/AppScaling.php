@@ -345,9 +345,13 @@ final class AppScaling
      * come off other machines first, the one running most, then its own
      * (never below 1). A machine that hasn't the memory gets none.
      *
-     * @return array{here: int, nodes: array<int, int>, total: int}
+     * For the autoscaler (`$auto`), a machine whose copies failed gets none
+     * while they wait to be started again, or once they were started too
+     * often (Autoscaler::waiting()): those machines are listed in `waiting`.
+     *
+     * @return array{here: int, nodes: array<int, int>, total: int, waiting: list<string>}
      */
-    public static function plan(Machine $machine, string $app, int $to): array
+    public static function plan(Machine $machine, string $app, int $to, bool $auto = false): array
     {
         $setting = self::setting($machine, $app);
         $keys = self::containers($machine, $app);
@@ -360,10 +364,15 @@ final class AppScaling
         // Copies on a machine that was lost may still run there, but they're
         // replaced or stopped before any start: their memory is free.
         $held = [];
+        $backingOff = [];
         foreach (AppNodes::rows($machine, $app) as $row) {
             $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
             $held[$row->node_machine_id] = $row->state === 'lost' ? (int) $row->replicas * $per : 0;
+            if ($auto && Autoscaler::waiting($machine, $app, $row)) {
+                $backingOff[$row->node_machine_id] = true;
+            }
         }
+        $waiting = [];
         $clashes = AppNodes::clashing($usable->only($setting['nodes'])->values(), $app, $machine);
         foreach ($setting['nodes'] as $id) {
             $node = $usable->get($id);
@@ -371,6 +380,12 @@ final class AppScaling
                 continue;
             }
             $nodes[$id] ??= 0;
+            if (isset($backingOff[$id])) {
+                $room[$id] = 0;
+                $waiting[] = $node->name;
+
+                continue;
+            }
             $spare = self::spareMb($node);
             $room[$id] = $spare === null ? 0 : max(0, intdiv($spare + ($held[$id] ?? 0), $per));
         }
@@ -403,7 +418,7 @@ final class AppScaling
             }
         }
 
-        return ['here' => $here, 'nodes' => $nodes, 'total' => $here + array_sum($nodes)];
+        return ['here' => $here, 'nodes' => $nodes, 'total' => $here + array_sum($nodes), 'waiting' => $waiting];
     }
 
     /**
@@ -607,7 +622,7 @@ final class AppScaling
         // that start come first; where others go at the same time (they
         // move to other machines), those go once the new ones serve.
         $reason = is_string($reason) ? ScalingReason::of($reason) : $reason;
-        $plan = self::plan($machine, $app, $to);
+        $plan = self::plan($machine, $app, $to, $auto);
         $nodes = app(AppNodes::class);
         $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
         $have = fn (int $id) => ($row = $rows->get($id)) === null || in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
@@ -620,6 +635,7 @@ final class AppScaling
         /** @var list<array{machine: string, error: string}> $failed */
         $failed = [];
         $later = 0;
+        $retried = [];
         if ($plan['here'] !== self::running($machine, $app)) {
             $first = $this->queue->queue($machine, $user, 'scale', [
                 'type' => 'scale',
@@ -657,6 +673,11 @@ final class AppScaling
             if ($job !== null) {
                 $first ??= $job;
                 $where[] = ScalingReason::of(':count on :machine.', ['count' => $count, 'machine' => $node->name]);
+                // Copies that failed there, started again: it counts as a
+                // start there, as Autoscaler::nodeRepair()'s do.
+                if ($auto && $rows->get($id)?->state === 'failed') {
+                    $retried[] = $id;
+                }
             }
         }
         if ($first === null && $failed !== [] && $later === 0) {
@@ -670,6 +691,9 @@ final class AppScaling
         }
         if ($plan['total'] !== $to) {
             $reason = $reason->then('Only :count fit in the machines’ memory.', ['count' => $plan['total']]);
+        }
+        if ($retried !== []) {
+            $metrics = [...($metrics ?? []), 'retried' => $retried];
         }
         self::record($machine, $app, $action, $from, $plan['total'], $reason, $metrics, $first, $auto ? null : $user);
 

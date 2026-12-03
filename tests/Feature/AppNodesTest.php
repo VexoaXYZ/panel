@@ -1614,3 +1614,49 @@ test('a copy’s own page has no Scaling tab: it names the app and machine it’
 test('finished jobs find the copies waiting on them through an index', function () {
     expect(collect(Schema::getIndexes('app_remotes'))->contains(fn (array $index) => $index['columns'] === ['job_id']))->toBeTrue();
 });
+
+test('on auto, a scale up starts no copies on a machine whose copies failed until its wait is over, and counts it as a start there', function (array $scaling, float $cpu) {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    // web has no room: only b could take copies.
+    $web->forceFill(['inventory_scanned_at' => now(), 'memory_used_mb' => 3600])->save();
+    scaleShop($web, [...$scaling, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002])->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'failed_at' => now(), 'error' => 'wg not found'])->save();
+    $reporting = function () use ($web, $b, $cpu) {
+        Machine::query()->whereKey([$web->id, $b->id])->update(['last_seen_at' => now()]);
+        $samples = [];
+        for ($ago = 0; $ago <= 120; $ago += 15) {
+            $samples[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp() - $ago, 'cpu' => $cpu];
+        }
+        ServiceSample::query()->insert($samples);
+    };
+    $onB = fn () => collect(nodeCommands('deploy'))->where('machine', $b->uid)->count();
+    $reporting();
+
+    // Just failed: nothing starts there for a minute.
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(0)
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'reason']))
+        ->toMatchArray(['action' => 'hold'])
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toEndWith('Holding steady: copies on worker-b failed, so it waits before starting more there.');
+
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('starting');
+
+    // That start counts: after failing again it waits two minutes, not one.
+    finishNodeJob($b, 'deploy', state: 'failed', error: ['message' => 'image pull failed']);
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(1);
+    $this->travel(60)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(2);
+})->with([
+    'below its minimum' => [['mode' => 'auto', 'min' => 3, 'max' => 6, 'cpu_target' => 60], 15.0],
+    'over its CPU target' => [['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 60], 37.5],
+]);

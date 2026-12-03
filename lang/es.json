@@ -2736,6 +2736,7 @@
     "Holding steady: :machine said it hasn’t the memory for another copy.": "Sin cambios: :machine indicó que no tiene memoria para otra copia.",
     "Holding steady: :reason": "Sin cambios: :reason",
     "Holding steady: copies on :machine failed again after being started :count times in 30 minutes. Check the failed jobs and the app’s logs there.": "Sin cambios: las copias en :machine fallaron otra vez tras iniciarse :count veces en 30 minutos. Revisa los trabajos fallidos y los logs de la app allí.",
+    "Holding steady: copies on :machine failed, so it waits before starting more there.": "Sin cambios: las copias en :machine fallaron, así que espera antes de iniciar más allí.",
     "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "Sin cambios: las copias en :machine se detuvieron otra vez tras iniciarse :count veces en 30 minutos. Revisa los logs de la app allí.",
     "Holding steady: copies stopped again after being started :count times in 30 minutes. Check the app’s logs.": "Sin cambios: las copias se detuvieron de nuevo tras iniciarse :count veces en 30 minutos. Revisa los registros de la app.",
     "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "Sin cambios: la mayoría de las máquinas dejaron de informar a la vez, lo que apunta al panel, no a ellas. Sus copias siguen en el proxy hasta que vuelva a saber de ellas.",

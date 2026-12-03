@@ -360,12 +360,33 @@ final class Autoscaler
                 : ScalingReason::of(':stopped of the app’s :count copies stopped: starting them again.', ['stopped' => $stopped, 'count' => $from])];
     }
 
-    /** Starts of stopped copies in the last half hour: on the app's own machine (`$node` null), or on `$node`. */
+    /**
+     * Starts of stopped copies in the last half hour: on the app's own
+     * machine (`$node` null), or on `$node`, where a scale up that put
+     * copies on it after they failed there counts too.
+     */
     private static function restarts(Machine $machine, string $app, ?int $node): int
     {
         return AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('action', 'up')
             ->where('created_at', '>=', now()->subMinutes(30))->get(['metrics'])
-            ->filter(fn (AppScalingEvent $e) => ($e->metrics['restart'] ?? false) === true && ($e->metrics['node'] ?? null) === $node)->count();
+            ->filter(fn (AppScalingEvent $e) => (($e->metrics['restart'] ?? false) === true && ($e->metrics['node'] ?? null) === $node)
+                || ($node !== null && in_array($node, (array) ($e->metrics['retried'] ?? []), true)))->count();
+    }
+
+    /**
+     * Whether copies that failed on another machine aren't to be started
+     * there yet: a minute after they failed, then 2, then 4, and not at all
+     * after RESTARTS starts in half an hour. Every start the autoscaler
+     * makes there keeps to it.
+     */
+    public static function waiting(Machine $entry, string $app, AppRemote $row): bool
+    {
+        if ($row->state !== 'failed') {
+            return false;
+        }
+        $tries = self::restarts($entry, $app, $row->node_machine_id);
+
+        return $tries >= self::RESTARTS || now()->getTimestamp() - ($row->failed_at?->getTimestamp() ?? 0) < 60 * 2 ** $tries;
     }
 
     /**
@@ -588,7 +609,11 @@ final class Autoscaler
         }
         // Over several machines, as far as their memory goes together.
         $spread = AppScaling::setting($machine, $app)['nodes'] !== [] || AppNodes::rows($machine, $app)->isNotEmpty();
-        $fits = $spread ? max(0, AppScaling::plan($machine, $app, $to)['total'] - $from) : AppScaling::fits($machine, $app, $keys);
+        $plan = $spread ? AppScaling::plan($machine, $app, $to, auto: true) : null;
+        $fits = $plan !== null ? max(0, $plan['total'] - $from) : AppScaling::fits($machine, $app, $keys);
+        if ($plan !== null && $fits === 0 && $plan['waiting'] !== []) {
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: copies on :machine failed, so it waits before starting more there.', ['machine' => $plan['waiting'][0]]), 'metrics' => $metrics];
+        }
         if ($spread && $fits === 0) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: none of its machines has the memory for another copy.'), 'metrics' => $metrics];
         }

@@ -2736,6 +2736,7 @@
     "Holding steady: :machine said it hasn’t the memory for another copy.": "保持不变：:machine 表示没有内存再运行一个副本。",
     "Holding steady: :reason": "保持不变：:reason",
     "Holding steady: copies on :machine failed again after being started :count times in 30 minutes. Check the failed jobs and the app’s logs there.": "保持不变：:machine 上的副本在 30 分钟内启动 :count 次后再次失败。请查看那里失败的任务和应用日志。",
+    "Holding steady: copies on :machine failed, so it waits before starting more there.": "保持不变：:machine 上的副本失败，因此在那里启动更多副本前会先等待。",
     "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "保持不变：:machine 上的副本在 30 分钟内启动 :count 次后再次停止。请查看那里的应用日志。",
     "Holding steady: copies stopped again after being started :count times in 30 minutes. Check the app’s logs.": "保持不变：副本在 30 分钟内启动了 :count 次后又停止了。请查看应用的日志。",
     "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "保持不变：大多数机器同时没有报告，问题更可能在面板而不是机器。在重新收到它们的报告之前，它们的副本会留在代理中。",

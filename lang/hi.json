@@ -2736,6 +2736,7 @@
     "Holding steady: :machine said it hasn’t the memory for another copy.": "स्थिर रखा: :machine ने बताया कि उसमें एक और कॉपी के लिए मेमोरी नहीं है।",
     "Holding steady: :reason": "स्थिर रखा: :reason",
     "Holding steady: copies on :machine failed again after being started :count times in 30 minutes. Check the failed jobs and the app’s logs there.": "स्थिर रखा: :machine पर कॉपियाँ 30 मिनट में :count बार शुरू होने के बाद फिर फ़ेल हो गईं। वहाँ फ़ेल हुए जॉब और ऐप के लॉग देखें।",
+    "Holding steady: copies on :machine failed, so it waits before starting more there.": "स्थिर रखा: :machine पर कॉपियाँ फ़ेल हो गईं, इसलिए वहाँ और शुरू करने से पहले इंतज़ार किया जा रहा है।",
     "Holding steady: copies on :machine stopped again after being started :count times in 30 minutes. Check the app’s logs there.": "स्थिर रखा: :machine पर कॉपियाँ 30 मिनट में :count बार शुरू होने के बाद फिर रुक गईं। वहाँ ऐप के लॉग देखें।",
     "Holding steady: copies stopped again after being started :count times in 30 minutes. Check the app’s logs.": "स्थिर रखा: 30 मिनट में :count बार शुरू करने के बाद भी कॉपी फिर रुक गईं। ऐप के लॉग देखें।",
     "Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "स्थिर रखा: ज़्यादातर मशीनें एक साथ चुप हो गईं, जो पैनल की ओर इशारा करता है, उनकी ओर नहीं। उनकी कॉपियाँ प्रॉक्सी में रहेंगी जब तक पैनल को उनसे फिर से खबर न मिले।",
