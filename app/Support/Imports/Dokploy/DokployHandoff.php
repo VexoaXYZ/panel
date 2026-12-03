@@ -157,10 +157,13 @@ final class DokployHandoff
         if ($targets === [] && $problems === []) {
             $problems[] = self::t('No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.');
         }
-        $warnings = [];
-        if (($dashboard = self::dashboardDomain($import)) !== null) {
-            $warnings[] = self::dashboardWarning($machine, $dashboard);
-        }
+        $warnings = [
+            // Read at its domain, it goes offline; read at the machine's port 3000, or from an export, that's where it's reached.
+            ($dashboard = self::dashboardDomain($import)) !== null
+                ? self::dashboardWarning($machine, $dashboard)
+                : self::t('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://:address:3000.', ['address' => self::address($machine)]),
+            self::t('If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.'),
+        ];
 
         return ['targets' => $targets, 'problems' => $problems, 'warnings' => $warnings];
     }
@@ -589,7 +592,11 @@ final class DokployHandoff
                 $machine = $import->machine;
                 $note = implode("\n", [
                     __('ServerOS’s proxy has ports 80 and 443, and every domain answered from the machine, over HTTPS with a valid certificate where it had one.'),
-                    ...($machine === null ? [] : array_map(fn (string $domain) => self::dashboardWarning($machine, $domain), self::facts($import)['dashboard'])),
+                    ...match (true) {
+                        $machine === null => [],
+                        self::facts($import)['dashboard'] === [] => [self::t('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://:address:3000.', ['address' => self::address($machine)])],
+                        default => array_map(fn (string $domain) => self::dashboardWarning($machine, $domain), self::facts($import)['dashboard']),
+                    },
                 ]);
                 if ($this->record($import, $job, 'verifying', ['handoff_state' => 'handed', 'handoff_job_id' => null, 'handoff_note' => $note])) {
                     Activity::system($import->workspace_id, 'import.handed', $import->label, $import->machine);
@@ -2058,7 +2065,13 @@ final class DokployHandoff
 
     private static function dashboardWarning(Machine $machine, string $domain): string
     {
-        return self::t('Dokploy’s own page at :domain goes offline with its Traefik. Reach it at http://:address:3000 while ServerOS’s proxy has the ports.', ['domain' => $domain, 'address' => $machine->ip_address ?: $machine->name]);
+        return self::t('Dokploy’s own page at :domain goes offline with its Traefik. Reach it at http://:address:3000 while ServerOS’s proxy has the ports.', ['domain' => $domain, 'address' => self::address($machine)]);
+    }
+
+    /** Where the machine is reached, for Dokploy's dashboard on its port 3000. */
+    private static function address(Machine $machine): string
+    {
+        return $machine->ip_address ?: $machine->name;
     }
 
     /**

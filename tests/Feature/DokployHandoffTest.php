@@ -444,7 +444,7 @@ test('an agent hands the ports over, and back, and its key needs to change thing
         ->and($over['data']['import']['handoff']['state'])->toBe('checking')
         // How long the sites are down, and that Dokploy's own page goes offline with Traefik.
         ->and($over['data']['minutes'])->toBe(3)
-        ->and($over['data']['warnings'])->toBe(['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.'])
+        ->and($over['data']['warnings'])->toBe(['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.'])
         ->and($over['text'])->not->toContain('opensesame1');
 
     // Back while Traefik is still being asked stops the check, which hadn't changed anything; then there's nothing to hand back.
@@ -1670,13 +1670,13 @@ test('the page says how long the sites are down, and that Dokploy’s own page g
     // The first app installs the proxy, then the rest go together, the one behind basic auth deployed twice: 1 + 1 + 2 minutes,
     // with the stop and the check.
     $page()->assertInertia(fn ($page) => $page->where('handoffMinutes', 5)
-        ->where('handoffWarnings', ['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.']));
+        ->where('handoffWarnings', ['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
     // Installed already, they all go at once.
     $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'], ['key' => 'systemd:caddy.service', 'name' => 'caddy']]]])->save();
     $page()->assertInertia(fn ($page) => $page->where('handoffMinutes', 3));
-    // Read from an export, Dokploy's own page isn't known.
+    // Read from an export, Dokploy's own page's domain isn't known: it's on the machine's port 3000 all the same.
     $import->forceFill(['source' => 'file', 'label' => 'shop.json.enc'])->save();
-    $page()->assertInertia(fn ($page) => $page->where('handoffWarnings', []));
+    $page()->assertInertia(fn ($page) => $page->where('handoffWarnings', ['While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
 });
 
 test('a handoff that stalls once Traefik may have stopped is handed back by itself', function () {
@@ -2127,4 +2127,26 @@ test('each step’s container is removed once its step is done, and nothing else
     $running->forceFill(['state' => 'running', 'finished_at' => null])->save();
     finishHandoffJob($running->id, 'failed');
     expect($machine->fresh()->rescan_wanted_at)->not->toBeNull();
+});
+
+test('before handing over, the page says where Dokploy’s dashboard is, read at the machine’s port 3000 too, and that only the panel hands back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['label' => 'http://203.0.113.10:3000'])->save();
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn ($page) => $page->where('handoffWarnings', [
+        'While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.',
+        'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.',
+    ]));
+
+    // Handed over with no domain of Dokploy's own in Traefik: the note says where its dashboard is all the same.
+    $routers = collect(json_decode(dokployRouters(), true))->reject(fn (array $router) => $router['name'] === 'dokploy-router-app@file')->values()->all();
+    handoffStopped($workspace, $import, traefikAnswer((string) json_encode($routers)));
+    finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+    finishHandoffJob(ImportItem::query()->where('service', 'edge')->sole()->handoff_job_id, 'succeeded');
+    foreach (range(1, 3) as $step) {
+        finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+    }
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('handed')
+        ->and($import->fresh()->handoff_note)->toEndWith("\nWhile ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.");
 });

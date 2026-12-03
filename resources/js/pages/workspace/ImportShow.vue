@@ -1269,7 +1269,7 @@ function discard(): void {
                                         'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
                                     )
                                   : $t(
-                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app is deployed again with its domains on ServerOS’s own proxy, which gets its own certificates over ports 80 and 443. Apps behind basic auth keep their login. Then each domain is asked for from the machine: if one doesn’t answer, or an app doesn’t take its domains, Traefik gets the ports back. Dokploy’s own page goes offline with Traefik if it has a domain: reach it on port 3000 of the machine.',
+                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app is deployed again with its domains on ServerOS’s own proxy, which gets its own certificates over ports 80 and 443. Apps behind basic auth keep their login. Then each domain is asked for from the machine: if one doesn’t answer, or an app doesn’t take its domains, Traefik gets the ports back.',
                                     )
                         }}
                     </DialogDescription>
@@ -1286,6 +1286,16 @@ function discard(): void {
                                 { minutes: String(handoffMinutes) },
                             )
                         }}
+                    </p>
+                    <p
+                        v-for="warning in confirmingHandoff === 'over'
+                            ? handoffWarnings
+                            : []"
+                        :key="warning"
+                        class="pt-1 text-[13px]/5 text-pretty text-(--ds-text-muted)"
+                        data-test="handoff-dialog-warning"
+                    >
+                        {{ warning }}
                     </p>
                 </div>
                 <div class="flex justify-end gap-2">
