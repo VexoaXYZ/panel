@@ -7571,5 +7571,6 @@
     "Remove :domain": "移除 :domain",
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "应用也会响应这些域名，每个都有自己的证书。把每个域名的 DNS 指向这台机器。",
-    "Edit domains": "编辑域名"
+    "Edit domains": "编辑域名",
+    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "已关闭扩缩：:machine 上不再运行 :app 的任何容器。请重新部署后再扩缩。"
 }

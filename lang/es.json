@@ -7571,5 +7571,6 @@
     "Remove :domain": "Quitar :domain",
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "La app también responde en estos, cada uno con su propio certificado. Apunta el DNS de cada uno a esta máquina.",
-    "Edit domains": "Editar dominios"
+    "Edit domains": "Editar dominios",
+    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "Se desactivó el escalado: :machine ya no ejecuta ningún contenedor de :app. Despliégala de nuevo para escalarla."
 }

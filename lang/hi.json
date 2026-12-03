@@ -7571,5 +7571,6 @@
     "Remove :domain": ":domain हटाएं",
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "ऐप इन पर भी जवाब देता है, हर एक का अपना सर्टिफिकेट होता है। हर एक का DNS इस मशीन पर पॉइंट करें।",
-    "Edit domains": "डोमेन एडिट करें"
+    "Edit domains": "डोमेन एडिट करें",
+    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "स्केलिंग बंद कर दी गई: :machine पर अब :app का कोई कंटेनर नहीं चलता। इसे स्केल करने के लिए फिर से डिप्लॉय करें।"
 }

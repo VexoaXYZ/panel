@@ -451,6 +451,25 @@ final class AppScaling
     }
 
     /**
+     * The app went from its machine without a removal the panel saw
+     * (Autoscaler::vanished()): its scaling is turned off, as a removal
+     * would, its copies elsewhere stop, and the log says why. Deploying it
+     * again starts it as one copy.
+     */
+    public function vanished(Machine $machine, string $app): void
+    {
+        $user = $machine->workspace?->owner;
+        if ($user !== null && AppNodes::rows($machine, $app)->isNotEmpty()) {
+            app(AppNodes::class)->forget($machine, $app, $user, tellEntry: false);
+        }
+        $settings = $machine->app_settings ?? [];
+        unset($settings[$app]['scaling']);
+        $machine->forceFill(['app_settings' => $settings])->save();
+        $total = self::running($machine, $app);
+        self::record($machine, $app, 'refused', $total, $total, ScalingReason::of('Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.', ['machine' => $machine->name, 'app' => $app]));
+    }
+
+    /**
      * Records a decision. A hold or refusal for the same reason as the
      * one before it counts up that row instead of adding one.
      *

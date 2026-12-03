@@ -385,8 +385,15 @@ final class Autoscaler
     {
         $failed = 0;
         $lastAt = null;
+        // A deploy or rollback since, or the settings saved again, starts
+        // the count over: what failed may be fixed.
+        $saved = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('action', 'manual')->max('id');
+        $deployed = DaemonJob::query()->where('machine_id', $machine->id)->where('service', $app)->whereIn('kind', DaemonJob::LONG_KINDS)
+            ->where('state', 'succeeded')->max('finished_at');
+        $since = max(now()->subMinutes(30), $deployed === null ? now()->subMinutes(30) : CarbonImmutable::parse($deployed));
         $ups = AppScalingEvent::query()->with('job:id,state,finished_at')->where('machine_id', $machine->id)->where('service', $app)
-            ->where('action', 'up')->where('created_at', '>=', now()->subMinutes(30))->latest('id')->limit(self::FAILED_UPS)->get();
+            ->where('action', 'up')->where('created_at', '>=', $since)->when($saved !== null, fn ($query) => $query->where('id', '>', $saved))
+            ->latest('id')->limit(self::FAILED_UPS)->get();
         // Copies started on other machines can fail after the job that
         // started them succeeded: once their network or the proxy fails.
         $elsewhere = AppNodes::rows($machine, $app)->where('state', 'failed')->pluck('failed_at')->filter();
@@ -475,7 +482,16 @@ final class Autoscaler
         $auto = [];
         Machine::query()->whereNotNull('app_settings')->select(['id', 'app_settings'])
             ->lazyById(500)->each(function (Machine $machine) use (&$auto) {
-                $apps = array_keys(array_filter($machine->app_settings ?? [], fn (array $s) => in_array($s['scaling']['mode'] ?? null, ['auto', 'manual'], true)));
+                // One machine's odd settings never stop the others.
+                try {
+                    /** @var mixed $settings as stored, whatever it holds */
+                    $settings = $machine->app_settings;
+                    $apps = array_keys(array_filter(is_array($settings) ? $settings : [], fn (mixed $s) => is_array($s) && is_array($s['scaling'] ?? null)
+                        && in_array($s['scaling']['mode'] ?? null, ['auto', 'manual'], true)));
+                } catch (Throwable $e) {
+                    report($e);
+                    $apps = [];
+                }
                 if ($apps !== []) {
                     $auto[$machine->id] = $apps;
                 }
@@ -506,9 +522,39 @@ final class Autoscaler
         return $counts;
     }
 
+    /**
+     * Whether the app went from its machine without a removal the panel
+     * saw (a reinstall, `docker rm` on the server, its data cleared): a
+     * complete list of services, sent while the machine reports and well
+     * after the last change, has no container of it at all, and nothing
+     * is deploying it.
+     */
+    public static function vanished(Machine $machine, string $app): bool
+    {
+        $scanned = $machine->inventory_scanned_at;
+        if ($scanned === null || ($machine->inventory['complete'] ?? false) !== true || ! $machine->isReporting()
+            || $scanned->lt(now()->subMinutes(10)) || AppDeploys::busy($machine, $app) !== null) {
+            return false;
+        }
+        foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
+            if (is_array($service) && (AppReleases::parse(is_string($service['name'] ?? null) ? $service['name'] : null)['app'] ?? null) === $app) {
+                return false;
+            }
+        }
+        [, $changedAt] = self::lastChange($machine, $app);
+
+        return $scanned->getTimestamp() - ($changedAt ?? 0) >= self::SETTLE;
+    }
+
     /** @param  array{up: int, down: int, held: int}  $counts */
     private function runOne(Machine $machine, string $app, array &$counts): void
     {
+        if (self::vanished($machine, $app)) {
+            $this->scaling->vanished($machine, $app);
+            $counts['held']++;
+
+            return;
+        }
         $decision = $this->decide($machine, $app);
         if ($decision === null) {
             return;
