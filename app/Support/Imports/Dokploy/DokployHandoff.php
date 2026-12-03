@@ -54,7 +54,7 @@ use Symfony\Component\Yaml\Yaml;
  *
  * Each one-off container says it's done on the machine's loopback, where its
  * deploy's health check asks: a step that fails, or runs out of time, fails
- * its deploy, however long it took.
+ * its deploy, however long it took. Each runs once only.
  *
  * @phpstan-import-type Service from DokploySnapshot
  *
@@ -88,6 +88,9 @@ final class DokployHandoff
 
     /** How long a machine is quiet, with Traefik stopped, before the restore waits for it to come back. */
     private const OFFLINE = 120;
+
+    /** Where each step leaves its mark on the machine, so a step run once never runs again. */
+    private const MARKS = '/var/lib/serveros-dokploy-handoff';
 
     /** Seconds each one-off step may take before its deploy fails. */
     private const STEP_SECONDS = ['stop' => 120, 'verify' => 240, 'restore' => 150];
@@ -678,7 +681,7 @@ final class DokployHandoff
         try {
             // Run when Traefik's answer comes, so the machine may have gone, or left the workspace, since the handoff began.
             $machine = $this->machine($import);
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::stopCommand($checked, self::facts($import)['restart']), self::STEP_SECONDS['stop']));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::stopCommand($checked, self::facts($import)['restart']), 'stop'));
         } catch (RuntimeException $e) {
             // The gateway may have taken it before its answer was lost, so Traefik may stop yet: it stays counted as handed over,
             // and Hand back (harmless if it didn't stop) puts it back.
@@ -989,7 +992,7 @@ final class DokployHandoff
         }
         try {
             $machine = $this->machine($import);
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::verifyCommand($checks, self::STEP_SECONDS['verify'] - 30), self::STEP_SECONDS['verify']));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::verifyCommand($checks, self::STEP_SECONDS['verify'] - 30), 'verify'));
         } catch (RuntimeException $e) {
             if ($this->record($import, null, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
                 $this->restore($import, $user, $e->getMessage());
@@ -1089,7 +1092,7 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart']), self::STEP_SECONDS['restore'], host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart']), 'restore', host: true));
         } catch (RuntimeException $e) {
             $machine = $import->machine;
             // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
@@ -1195,12 +1198,23 @@ final class DokployHandoff
      * the machine's loopback, which the deploy's health check asks for as
      * long as the step may take.
      *
+     * Every step is the same service, so the daemon runs them one at a time,
+     * in the order they're sent: a hand back sent while the stop still runs
+     * waits for it. Each run leaves its mark on the machine first, and a run
+     * that finds its mark there does nothing: when a later step's deploy
+     * fails, the daemon brings the release before it back up, and the step
+     * it ran (the stop, say) mustn't run again.
+     *
+     * @param  'stop'|'verify'|'restore'  $step
      * @return array<string, mixed>
      */
-    private function helper(Import $import, Machine $machine, string $command, int $seconds, bool $host = false): array
+    private function helper(Import $import, Machine $machine, string $command, string $step, bool $host = false): array
     {
         $port = self::signalPort($machine);
-        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'network_mode' => 'host', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock'], 'command' => ['sh', '-c', self::composeCommand(self::step($command, $port, $seconds))]];
+        $seconds = self::STEP_SECONDS[$step];
+        $mark = $step.'-'.bin2hex(random_bytes(16));
+        $script = self::step($command, $port, $seconds, $mark, required: $step === 'stop');
+        $service = ['image' => self::HELPER_IMAGE, 'restart' => 'no', 'network_mode' => 'host', 'volumes' => ['/var/run/docker.sock:/var/run/docker.sock', self::MARKS.':/marks'], 'command' => ['sh', '-c', self::composeCommand($script)]];
         if ($host) {
             $service += ['pid' => 'host', 'privileged' => true];
         }
@@ -1226,10 +1240,22 @@ final class DokployHandoff
         return str_replace('$', '$$', $script);
     }
 
-    /** A step's command, followed, once it succeeds, by its word on the port. One that fails exits, and never says it. */
-    public static function step(string $command, int $port, int $seconds): string
+    /**
+     * A step's command, followed, once it succeeds, by its word on the port. One that fails exits, and never says it.
+     * With a mark, it runs only once: a second run finds its mark and stops before its command. A step that has to
+     * run only once (the stop) doesn't run at all when it can't leave its mark.
+     */
+    public static function step(string $command, int $port, int $seconds, ?string $mark = null, bool $required = false): string
     {
+        $once = $mark === null ? [] : [
+            '[ ! -e /marks/'.$mark.' ] || { echo '.escapeshellarg(self::t('This step ran before, so it didn’t run again.')).'; exit 0; }',
+            'mkdir /marks/'.$mark.($required
+                ? ' || { echo '.escapeshellarg(self::t('This step couldn’t note on the machine that it ran, so it didn’t run.')).'; exit 1; }'
+                : ' 2>/dev/null || true'),
+        ];
+
         return implode("\n", [
+            ...$once,
             '(',
             $command,
             ') || exit $?',

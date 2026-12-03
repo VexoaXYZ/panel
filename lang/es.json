@@ -6348,6 +6348,8 @@
     "This site’s server runs in the container :name, so ServerOS won’t change its config. Turn on its access log in the container’s config instead.": "El servidor de este sitio funciona en el contenedor :name, así que ServerOS no cambiará su configuración. Activa su log de acceso en la configuración del contenedor.",
     "This step": "Este paso",
     "This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.": "Este paso pertenece al traspaso de una importación de Dokploy. Usa Traspasar puertos o Devolver en la importación.",
+    "This step couldn’t note on the machine that it ran, so it didn’t run.": "Este paso no pudo dejar constancia en la máquina de que se ejecutó, así que no se ejecutó.",
+    "This step ran before, so it didn’t run again.": "Este paso ya se ejecutó, así que no se volvió a ejecutar.",
     "This takes the lines ServerOS added out of :site’s config, and nothing else. ServerOS stops counting what they logged.": "Esto quita de la configuración de :site las líneas que añadió ServerOS, y nada más. ServerOS deja de contar lo que registraban.",
     "This team has reached its droplet limit at DigitalOcean. Raise it there, or delete a droplet first.": "Este equipo ha llegado a su límite de droplets en DigitalOcean. Súbelo allí o elimina antes un droplet.",
     "This team name is reserved and cannot be used.": "Este nombre de equipo está reservado y no se puede usar.",

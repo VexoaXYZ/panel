@@ -198,10 +198,11 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     $helper = Yaml::parse($free['files']['compose.yaml'])['services']['handoff'];
     $stop = DokployHandoff::stopCommand(DokployHandoff::fingerprint(traefikAnswer(dokployRouters())), 'always');
     expect($free)->toMatchArray(['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'compose_file' => 'compose.yaml', 'port' => 47100])
-        ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock'])
+        // The Docker socket, and where each step leaves its mark on the machine, so it never runs twice.
+        ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock', '/var/lib/serveros-dokploy-handoff:/marks'])
         // It says it's done on the machine's loopback, where the deploy's health check asks for as long as the stop may take.
         ->and($helper['network_mode'])->toBe('host')
-        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step($stop, 47100, 120))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step($stop, 47100, 120, stepMark($helper), required: true))
         ->and($free['health'])->toMatchArray(['path' => '/', 'expected_status' => 200, 'start_period_secs' => 120, 'retries' => 1])
         // Only on the routes that were checked: their fingerprint, compared with Traefik's answer right before it stops.
         ->and($stop)->toStartWith('[ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routesCommand().'\'')
@@ -264,7 +265,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     expect($import->fresh()->handoff_state)->toBe('verifying')
         ->and($verify['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper['network_mode'])->toBe('host')
-        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::verifyCommand([['https', 'shop.example.com'], ['http', 'edge.example.com'], ['http', 'admin.example.com']], 210), $verify['port'], 240));
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::verifyCommand([['https', 'shop.example.com'], ['http', 'edge.example.com'], ['http', 'admin.example.com']], 210), $verify['port'], 240, stepMark($helper)));
 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect(Imports::present($import->fresh())['handoff'])->toMatchArray(['state' => 'handed', 'stale' => false])
@@ -304,7 +305,7 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
     $helper = Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'];
     expect($restore['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
-        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 150))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 150, stepMark($helper)))
         ->and($import->fresh()->handoff_state)->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.')
         ->and($import->fresh()->handoff_note)->toContain('edge: Not tried: the app before it didn’t get ServerOS’s proxy going.')
@@ -1009,6 +1010,18 @@ test('Traefik’s answer reaches the panel whole, though its servers’ addresse
 function composeInterpolated(string $command): string
 {
     return (string) preg_replace_callback('/\$\$|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*/', fn (array $m) => $m[0] === '$$' ? '$' : '', $command);
+}
+
+/**
+ * The mark a step's container leaves on the machine: its step, and a token of its own.
+ *
+ * @param  array<string, mixed>  $helper  the step's service in its Compose file
+ */
+function stepMark(array $helper): string
+{
+    preg_match('#/marks/((?:stop|verify|restore)-[0-9a-f]{32}) \]#', (string) $helper['command'][2], $m);
+
+    return $m[1] ?? '';
 }
 
 function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true): array
@@ -1819,4 +1832,51 @@ test('every step reaches the machine’s shell as written, through the Compose f
         ->and(str_replace('$$', '', $command))->not->toContain('$');
     exec('sh -n -c '.escapeshellarg($shell).' 2>&1', $out, $code);
     expect($code)->toBe(0);
+});
+
+test('a step runs only once: brought up again, as the daemon does with the release before a deploy that failed, it does nothing', function () {
+    $dir = sys_get_temp_dir().'/once-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    mkdir("{$dir}/marks");
+    file_put_contents("{$dir}/bin/nc", "#!/bin/sh\necho \"nc \$*\" >> \"\$DIR/calls\"\n");
+    file_put_contents("{$dir}/bin/date", "#!/bin/sh\nhead -n 1 \"\$DIR/dates\"\nsed -i 1d \"\$DIR/dates\"\n");
+    chmod("{$dir}/bin/nc", 0755);
+    chmod("{$dir}/bin/date", 0755);
+    // The machine's marks, kept here instead.
+    $run = function (string $script) use ($dir) {
+        // The clock: the end is worked out, then one turn of the loop, then it's past the end.
+        file_put_contents("{$dir}/dates", "1000\n1000\n9999\n");
+        $out = [];
+        exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' DIR='.escapeshellarg($dir).' sh -c '.escapeshellarg(str_replace('/marks/', "{$dir}/marks/", $script)).' 2>&1', $out, $code);
+
+        return [$code, $out, is_file("{$dir}/ran") ? count((array) file("{$dir}/ran")) : 0];
+    };
+    $stop = DokployHandoff::step('echo stopped >> "$DIR/ran"', 47100, 0, 'stop-'.str_repeat('a', 32), required: true);
+
+    // The first time it runs, and leaves its mark.
+    expect($run($stop))->toBe([0, [], 1])
+        ->and(is_dir("{$dir}/marks/stop-".str_repeat('a', 32)))->toBeTrue();
+    // Again (the daemon putting this release back after a later step's deploy failed, or someone starting its container): it
+    // finds its mark, and stops before its command, without saying it's done.
+    $calls = (string) file_get_contents("{$dir}/calls");
+    expect($run($stop))->toBe([0, ['This step ran before, so it didn’t run again.'], 1])
+        ->and((string) file_get_contents("{$dir}/calls"))->toBe($calls);
+
+    // The stop doesn't run at all when it can't leave its mark; the other steps run all the same.
+    exec('rm -rf '.escapeshellarg("{$dir}/marks"));
+    [$code, $out, $ran] = $run(DokployHandoff::step('echo stopped >> "$DIR/ran"', 47100, 0, 'stop-'.str_repeat('b', 32), required: true));
+    expect([$code, end($out), $ran])->toBe([1, 'This step couldn’t note on the machine that it ran, so it didn’t run.', 1])
+        ->and($run(DokployHandoff::step('echo restored >> "$DIR/ran"', 47100, 0, 'restore-'.str_repeat('c', 32)))[2])->toBe(2);
+    exec('rm -rf '.escapeshellarg($dir));
+
+    // Each run of a step has a mark of its own: a hand back sent twice runs twice.
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $marks = collect(dokployHandoffJobsSent())->map(fn (array $job) => stepMark(Yaml::parse($job['files']['compose.yaml'])['services']['handoff']));
+    expect($marks)->toHaveCount(2)
+        ->and($marks[0])->toStartWith('restore-')
+        ->and($marks[0])->not->toBe($marks[1]);
 });

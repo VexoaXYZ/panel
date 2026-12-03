@@ -6348,6 +6348,8 @@
     "This site’s server runs in the container :name, so ServerOS won’t change its config. Turn on its access log in the container’s config instead.": "此站点的服务器运行在容器 :name 中，因此 ServerOS 不会更改其配置。请改为在容器配置中开启访问日志。",
     "This step": "此步骤",
     "This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.": "此步骤属于 Dokploy 导入的端口移交。请在导入页面上使用“移交端口”或“交还”。",
+    "This step couldn’t note on the machine that it ran, so it didn’t run.": "此步骤无法在机器上记录它已运行，因此没有运行。",
+    "This step ran before, so it didn’t run again.": "此步骤之前已运行过，因此没有再次运行。",
     "This takes the lines ServerOS added out of :site’s config, and nothing else. ServerOS stops counting what they logged.": "此操作仅会从 :site 的配置中移除 ServerOS 添加的行，不做其他更改。ServerOS 将停止统计这些行记录的数据。",
     "This team has reached its droplet limit at DigitalOcean. Raise it there, or delete a droplet first.": "此团队在 DigitalOcean 的 Droplet 数量已达上限。请先在 DigitalOcean 提高上限，或删除一个 Droplet。",
     "This team name is reserved and cannot be used.": "此团队名称已被保留，无法使用。",
