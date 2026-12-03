@@ -629,6 +629,68 @@ function dokploySwitchService(Import $import, string $name, Closure $change): vo
     $import->forceFill(['snapshot' => $snapshot])->save();
 }
 
+/** A database of Dokploy's in the import's snapshot, called shop-db-6rlc1x on Dokploy's network. */
+function dokploySwitchDatabase(Import $import): void
+{
+    $snapshot = $import->fresh()->snapshot;
+    $services = $snapshot['projects'][0]['environments'][0]['services'];
+    $snapshot['projects'][0]['environments'][0]['services'][] = [...$services[0], 'kind' => 'postgres', 'id' => 'db', 'name' => 'shop-db', 'appName' => 'shop-db-6rlc1x', 'domains' => []];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+}
+
+/** Changes a moved app's latest deploy. */
+function dokploySwitchSpec(string $service, Closure $change): void
+{
+    $job = DaemonJob::query()->where('service', $service)->where('kind', 'deploy')->sole();
+    $job->forceFill(['command' => ['job' => $change($job->command['job'])]])->save();
+}
+
+test('an app whose env still names one of Dokploy’s services stays on Dokploy, and its row says why', function (string $value, ?string $name) {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchDatabase($import);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'env' => ['PORT' => '3000', 'DATABASE_URL' => $value]]);
+
+    $plan = app(DokploySwitch::class)->plan($import->fresh(), $import->machine);
+    if ($name === null) {
+        expect(collect($plan['targets'])->pluck('item.service')->all())->toBe(['storefront', 'edge']);
+
+        return;
+    }
+    $why = "Stays on Dokploy when the domains switch: DATABASE_URL in its env names {$name}, which on Dokploy’s network leads to Dokploy’s own service.";
+    expect(collect($plan['targets'])->pluck('item.service')->all())->toBe(['edge'])
+        ->and($plan['held']['application:store'])->toBe($why);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switchable', 1)->where('routes.application:store', ['held' => $why, 'live' => false]));
+
+    // Held before it joins Dokploy's network, so it never does.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect(collect(dokploySwitchJobsSent())->pluck('service')->all())->toBe(['edge']);
+})->with([
+    'Dokploy’s database, by its name' => ['postgres://shop:secret@shop-db-6rlc1x:5432/shop', 'shop-db-6rlc1x'],
+    'its name on Dokploy’s network' => ['shop-db-6rlc1x.dokploy-network', 'shop-db-6rlc1x'],
+    'in capitals' => ['SHOP-DB-6RLC1X:5432', 'shop-db-6rlc1x'],
+    'Dokploy’s own database' => ['postgres://dokploy:secret@dokploy-postgres:5432/dokploy', 'dokploy-postgres'],
+    'Dokploy’s own Redis' => ['redis://dokploy-redis:6379', 'dokploy-redis'],
+    'a container of a Compose app of Dokploy’s' => ['http://shop-edge-1-web-1:80', 'shop-edge-1'],
+    'the moved database, on the bridge' => ['postgres://shop:secret@172.17.0.1:5433/shop', null],
+    'a domain with the name in it' => ['https://shop-db-6rlc1x.example.com', null],
+    'a path with the name in it' => ['/srv/shop-db-6rlc1x/data', null],
+    'a longer name' => ['shop-db-6rlc1x2:5432', null],
+    'the name as a user' => ['postgres://shop-db-6rlc1x:secret@172.17.0.1:5433/shop', null],
+]);
+
+test('a Compose app stays on Dokploy when a service that joins Dokploy’s network names one of Dokploy’s services', function () {
+    [, , $import] = dokploySwitchImport();
+    // The cache doesn't join Dokploy's network: what it names doesn't matter there.
+    $compose = "services:\n  web:\n    image: nginx\n    environment:\n      - APP_ENV=production\n  cache:\n    image: redis:7\n    environment:\n      UPSTREAM: dokploy-redis\n";
+    dokploySwitchSpec('edge', fn (array $spec) => [...$spec, 'files' => ['compose.yaml' => $compose]]);
+    expect(collect(app(DokploySwitch::class)->targets($import->fresh(), $import->machine))->pluck('item.service')->all())->toBe(['storefront', 'edge']);
+
+    dokploySwitchSpec('edge', fn (array $spec) => [...$spec, 'files' => ['compose.yaml' => str_replace('APP_ENV=production', 'CACHE_URL=redis://dokploy-redis:6379', $compose)]]);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $import->machine)['held']['compose:edge'])
+        ->toBe('Stays on Dokploy when the domains switch: CACHE_URL in its env names dokploy-redis, which on Dokploy’s network leads to Dokploy’s own service.');
+});
+
 test('an app with a domain that isn’t a plain one stays on Dokploy with all its domains', function (string $host, string $path) {
     [, , $import] = dokploySwitchImport();
     dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'domains' => [
@@ -1038,6 +1100,23 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $queue->queue($machine, $owner, 'rollback', ['type' => 'rollback', 'service' => 'storefront', 'release' => 'cccccccccccc', 'restore' => []], 'storefront');
     expect(DaemonJob::query()->where('kind', 'rollback')->where('state', 'queued')->exists())->toBeTrue();
+});
+
+test('while its domains are switched, a moved app can’t be deployed with env that names one of Dokploy’s services', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchDatabase($import);
+    dokploySwitchJoined($import);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'build' => ['method' => 'image', 'image' => 'nginx']]);
+    dokploySwitchAll($workspace, $import);
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->sole()->command['job'];
+    $queue = app(DaemonJobQueue::class);
+
+    expect(fn () => $queue->deploy($machine, $workspace->owner, [...$storefront, 'env' => ['DB_HOST' => 'shop-db-6rlc1x', 'DB_PORT' => '5432']]))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, and DB_HOST in its env names shop-db-6rlc1x, which on Dokploy’s network leads to Dokploy’s own service. Change it, or switch the domains back on the import first.');
+
+    // Pointed at ServerOS's copy, it goes ahead.
+    $queue->deploy($machine, $workspace->owner, [...$storefront, 'env' => ['DB_HOST' => '172.17.0.1', 'DB_PORT' => '5433']]);
+    expect(DaemonJob::query()->where('service', 'storefront')->where('state', 'queued')->exists())->toBeTrue();
 });
 
 test('switching back lets Dokploy’s Traefik go when a switch adopted it, once nothing on the machine is switched', function () {
