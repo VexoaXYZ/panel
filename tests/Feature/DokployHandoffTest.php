@@ -447,6 +447,10 @@ test('an agent hands the ports over, and back, and its key needs to change thing
         ->and($over['data']['warnings'])->toBe(['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.'])
         ->and($over['text'])->not->toContain('opensesame1');
 
+    // Back while Traefik is still being asked stops the check, which hadn't changed anything; then there's nothing to hand back.
+    $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    expect($back['error'])->toBeFalse()
+        ->and($back['data']['import']['handoff']['state'])->toBe('restored');
     $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
     expect($back['error'])->toBeTrue()->and($back['text'])->toContain('nothing to hand back');
 });
@@ -1880,3 +1884,50 @@ test('a step runs only once: brought up again, as the daemon does with the relea
         ->and($marks[0])->toStartWith('restore-')
         ->and($marks[0])->not->toBe($marks[1]);
 });
+
+test('Hand back takes over a step on its way, as it does a stuck one, and the restore goes after it on the machine', function () {
+    $back = fn (Workspace $workspace, Import $import) => test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true]);
+
+    // Asking Traefik: only the check stops, since nothing changed, and its answer, coming late, sends nothing.
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    $check = $import->fresh()->handoff_job_id;
+    expect(Imports::present($import->fresh())['handoff']['stale'])->toBeFalse();
+    $back($workspace, $import)->assertSessionHasNoErrors();
+    finishHandoffJob($check, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+
+    // Stopping Traefik: the restore is the same service as the stop, so the daemon runs it once the stop is done. The stop's
+    // word, coming after, changes nothing.
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    $stop = $import->fresh()->handoff_job_id;
+    $back($workspace, $import)->assertSessionHasNoErrors();
+    [$stopSpec, $restoreSpec] = collect(dokployHandoffJobsSent())->where('type', 'deploy')->values()->slice(-2)->values()->all();
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($restoreSpec['service'])->toBe($stopSpec['service'])
+        ->and(stepMark(Yaml::parse($restoreSpec['files']['compose.yaml'])['services']['handoff']))->toStartWith('restore-');
+    finishHandoffJob($stop, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+});
+
+test('Hand back takes over while the apps get their domains, or each domain is asked for, but not while it hands back already', function (string $step) {
+    [$workspace, , $import] = dokployHandoffImport();
+    $step === 'routing' ? handoffStopped($workspace, $import) : handoffVerifying($workspace, $import);
+    expect(Imports::present($import->fresh())['handoff'])->toMatchArray(['state' => $step, 'stale' => false]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+    // An app still deploying, done after, isn't taken further.
+    $sent = count(dokployHandoffJobsSent());
+    if ($step === 'routing') {
+        finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+    }
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and(count(dokployHandoffJobsSent()))->toBe($sent);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'It’s handing the ports back already. Wait for it to finish.']);
+})->with(['routing', 'verifying']);

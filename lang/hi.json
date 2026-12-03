@@ -3232,6 +3232,7 @@
     "It’s behind Cloudflare’s proxy. Set it to DNS only until HTTPS is issued, with": "यह Cloudflare की प्रॉक्सी के पीछे है। HTTPS जारी होने तक इसे DNS only पर सेट करें, इसके साथ",
     "It’s deleted from the machine straight away, with no backup. This can’t be undone.": "यह मशीन से तुरंत डिलीट हो जाता है, बिना बैकअप के। यह वापस नहीं हो सकता।",
     "It’s fixed, and everything is working again.": "ठीक हो गया है, और सब फिर से काम कर रहा है।",
+    "It’s handing the ports back already. Wait for it to finish.": "पोर्ट पहले से वापस सौंपे जा रहे हैं। इसके पूरा होने तक रुकें।",
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "पोर्ट पहले से सौंपे जा रहे हैं, या डोमेन स्विच हो रहे हैं। इसके पूरा होने तक रुकें।",
     "It’s handing the ports over already. Wait for it to finish.": "पोर्ट पहले से सौंपे जा रहे हैं। इसके पूरा होने तक रुकें।",
     "It’s handing the ports over. Wait for it to finish, then read it again.": "पोर्ट सौंपे जा रहे हैं। इसके पूरा होने तक रुकें, फिर इसे फिर से पढ़ें।",

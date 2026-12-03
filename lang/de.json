@@ -3232,6 +3232,7 @@
     "It’s behind Cloudflare’s proxy. Set it to DNS only until HTTPS is issued, with": "Sie befindet sich hinter dem Cloudflare-Proxy. Stellen Sie sie auf „DNS only“, bis das HTTPS-Zertifikat ausgestellt ist, mit",
     "It’s deleted from the machine straight away, with no backup. This can’t be undone.": "Es wird sofort und ohne Backup von der Maschine gelöscht. Dies kann nicht rückgängig gemacht werden.",
     "It’s fixed, and everything is working again.": "Das Problem ist behoben und alles funktioniert wieder.",
+    "It’s handing the ports back already. Wait for it to finish.": "Die Ports werden bereits zurückgegeben. Warte, bis es fertig ist.",
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "Die Ports werden bereits übergeben, oder die Domains werden umgestellt. Warte, bis es fertig ist.",
     "It’s handing the ports over already. Wait for it to finish.": "Die Ports werden bereits übergeben. Warte, bis es fertig ist.",
     "It’s handing the ports over. Wait for it to finish, then read it again.": "Die Ports werden gerade übergeben. Warte, bis es fertig ist, und lies es dann erneut.",

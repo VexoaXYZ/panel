@@ -422,13 +422,19 @@ final class DokployHandoff
     /** @return 'cancelled'|'restoring' whether it only stopped a check that hadn't changed anything, or is giving the ports back */
     public function back(Import $import, User $user): string
     {
-        $stale = $this->stale($import);
+        // A step on its way (asking Traefik, the stop, the apps, the check) is taken over as a stuck one is: whatever it
+        // would send next finds the handoff no longer its own. The restore goes after a step still running on the machine,
+        // since every step is the same service. One handing back already is left to finish, unless it's stuck.
+        $takeover = $this->stale($import) || in_array($import->handoff_state, ['checking', ...self::STOPPED], true);
+        if ($import->handoff_state === 'restoring' && ! $takeover) {
+            throw new RuntimeException(__('It’s handing the ports back already. Wait for it to finish.'));
+        }
         $from = ['handed', 'failed', 'awaiting'];
-        if ((! in_array($import->handoff_state, $from, true) && ! $stale) || ($import->handoff_state === 'failed' && $import->handed_at === null && ! $stale)) {
+        if ((! in_array($import->handoff_state, $from, true) && ! $takeover) || ($import->handoff_state === 'failed' && $import->handed_at === null && ! $takeover)) {
             throw new RuntimeException(__('ServerOS’s proxy doesn’t have the ports, so there’s nothing to hand back.'));
         }
-        // Stuck while asking Traefik, before anything changed: there's nothing to give back, so nothing runs on the machine.
-        if ($stale && $import->handoff_state === 'checking' && $import->handed_at === null) {
+        // Still asking Traefik, before anything changed: there's nothing to give back, so nothing runs on the machine.
+        if ($takeover && $import->handoff_state === 'checking' && $import->handed_at === null) {
             if (! $this->claim($import, [], 'restored', true, set: ['handoff_note' => self::t('Stopped before anything changed: Dokploy’s Traefik kept the ports.')])) {
                 throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
             }
@@ -441,7 +447,7 @@ final class DokployHandoff
         if (($others = $this->otherDomains($import, $machine)) !== []) {
             throw new RuntimeException(__('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]));
         }
-        if (! $this->claim($import, $from, 'restoring', $stale)) {
+        if (! $this->claim($import, $from, 'restoring', $takeover)) {
             throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
         }
         // Kept as failed, to try again; said here too, since nothing was sent.

@@ -100,34 +100,39 @@ const handingOff = computed(
         HANDING.includes(props.summary.handoff?.state ?? '') &&
         !handoffStuck.value,
 );
-// ServerOS's proxy has the ports (or may, after a hand back that didn't finish).
-// Stuck before Traefik was touched: Hand back only stops the check.
+// Before Traefik was touched: Hand back only stops the check.
 const cancelsCheck = computed(
     () =>
-        handoffStuck.value &&
         props.summary.handoff?.state === 'checking' &&
         !props.summary.handoff?.at,
 );
+// ServerOS's proxy has the ports (or may, after a hand back that didn't finish).
 const handedOver = computed(
     () =>
         props.summary.handoff?.state === 'handed' ||
         !!props.summary.handoff?.at,
 );
-// A move queued or running (before any service is deploying, or between
-// runs), a switch, apps leaving Dokploy's network after a switch back, a
-// service still deploying, or a database's data being copied.
-const moving = computed(
+// A step on its way can be taken over by Hand back, as a stuck one can; a hand back already on its way can't.
+const takesBack = computed(
+    () =>
+        handedOver.value ||
+        handoffStuck.value ||
+        (handingOff.value && props.summary.handoff?.state !== 'restoring'),
+);
+// A move queued or running, apps moving, data copying, domains switching or apps leaving Dokploy's network,
+// besides the handoff.
+const movingApps = computed(
     () =>
         props.summary.moving ||
         switching.value ||
         switchLeaving.value ||
-        handingOff.value ||
         Object.values(moves.value).some(
             (move) =>
                 move.state === 'deploying' ||
                 ['adopting', 'copying'].includes(move.data?.state ?? ''),
         ),
 );
+const moving = computed(() => movingApps.value || handingOff.value);
 // With the domains on ServerOS (or maybe, after a switch back that didn't run), its databases take the writes.
 const switchedOver = computed(
     () =>
@@ -926,9 +931,13 @@ function discard(): void {
                         @click="confirmingHandoff = 'over'"
                     />
                     <DashButton
-                        v-if="handedOver || handoffStuck"
+                        v-if="takesBack"
                         :label="$t('Hand back')"
-                        :disabled="moving"
+                        :disabled="
+                            movingApps ||
+                            (handingOff &&
+                                summary.handoff?.state === 'restoring')
+                        "
                         data-test="hand-back"
                         @click="confirmingHandoff = 'back'"
                     />

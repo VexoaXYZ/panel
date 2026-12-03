@@ -3232,6 +3232,7 @@
     "It’s behind Cloudflare’s proxy. Set it to DNS only until HTTPS is issued, with": "它位于 Cloudflare 代理之后。在签发 HTTPS 之前，请将其设置为仅 DNS，并使用",
     "It’s deleted from the machine straight away, with no backup. This can’t be undone.": "它会立即从机器上删除，且没有备份。此操作无法撤销。",
     "It’s fixed, and everything is working again.": "已修复，一切恢复正常。",
+    "It’s handing the ports back already. Wait for it to finish.": "正在交还端口。请等待完成。",
     "It’s handing the ports over already, or the domains are switching. Wait for it to finish.": "正在移交端口，或域名正在切换。请等待完成。",
     "It’s handing the ports over already. Wait for it to finish.": "正在移交端口。请等待完成。",
     "It’s handing the ports over. Wait for it to finish, then read it again.": "正在移交端口。请等待其完成，然后重新读取。",
