@@ -309,8 +309,26 @@ test('an agent copies data only with a key that may run commands', function () {
         ->and($writeOnly['text'])->toContain('can’t run commands')
         ->and(dokployCopyJobsSent())->toBe([]);
 
-    $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'copy_import_data', ['import' => $import->id]);
+    $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'copy_import_data', ['import' => $import->id, 'confirm' => 'old-box']);
     expect($commands['error'])->toBeFalse()
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->toBe(['adopt', 'adopt']);
+});
+
+test('an agent copies data only once it passes the machine’s name to confirm', function () {
+    [$workspace, , $import] = dokployCopyImport();
+    $key = mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]);
+
+    $none = mcpCall($workspace, $key, 'copy_import_data', ['import' => $import->id]);
+    expect($none['error'])->toBeTrue()
+        ->and($none['text'])->toContain('Check with the person first, then call again with confirm set to the machine’s name exactly: “old-box”.');
+    $wrong = mcpCall($workspace, $key, 'copy_import_data', ['import' => $import->id, 'confirm' => 'new-box']);
+    expect($wrong['error'])->toBeTrue()
+        ->and($wrong['text'])->toContain('confirm doesn’t match')
+        ->and(dokployCopyJobsSent())->toBe([])
+        ->and(ImportItem::query()->whereNotNull('data_state')->count())->toBe(0)
+        ->and(app(CopyImportData::class)->inputSchema()['required'])->toBe(['import', 'confirm']);
+
+    expect(mcpCall($workspace, $key, 'copy_import_data', ['import' => $import->id, 'confirm' => ' old-box '])['error'])->toBeFalse()
         ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->toBe(['adopt', 'adopt']);
 });
 
