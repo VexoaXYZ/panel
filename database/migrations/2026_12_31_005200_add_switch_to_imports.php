@@ -20,6 +20,7 @@ return new class extends Migration
             $table->string('route_job_id', 36)->nullable()->index()->after('route_state');
             $table->text('route_note')->nullable()->after('route_job_id');
             $table->boolean('routed')->default(false)->after('route_note');
+            $table->text('route_from')->nullable()->after('routed');
         });
     }
 
@@ -27,7 +28,7 @@ return new class extends Migration
     {
         Schema::table('import_items', function (Blueprint $table) {
             $table->dropIndex(['route_job_id']);
-            $table->dropColumn(['route_state', 'route_job_id', 'route_note', 'routed']);
+            $table->dropColumn(['route_state', 'route_job_id', 'route_note', 'routed', 'route_from']);
         });
         Schema::table('imports', function (Blueprint $table) {
             $table->dropIndex(['switch_job_id']);

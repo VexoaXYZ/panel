@@ -99,7 +99,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -122,6 +122,8 @@ final class Imports
                 'at' => $import->switched_at?->toIso8601String(),
                 // Stuck partway: Switch back, or Switch domains again, takes it over.
                 'stale' => in_array($import->switch_state, DokploySwitch::BUSY, true) && app(DokploySwitch::class)->stuck($import),
+                // Switched back, with apps still on Dokploy's network: Switch back again takes them off.
+                'joined' => app(DokploySwitch::class)->joinedStill($import),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

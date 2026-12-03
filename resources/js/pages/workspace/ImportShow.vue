@@ -77,6 +77,8 @@ const SWITCHING = [
 ];
 // A switch stuck partway (its job ended without word) can be switched back or started again.
 const switchStuck = computed(() => !!props.summary.switch?.stale);
+// Switched back, with apps still on Dokploy's network: Switch back again takes them off.
+const switchJoined = computed(() => !!props.summary.switch?.joined);
 const switching = computed(
     () =>
         SWITCHING.includes(props.summary.switch?.state ?? '') &&
@@ -680,6 +682,7 @@ function discard(): void {
                         v-if="
                             summary.switch &&
                             (switchStuck ||
+                                switchJoined ||
                                 ['switched', 'failed'].includes(
                                     summary.switch.state,
                                 ))
@@ -959,7 +962,7 @@ function discard(): void {
                         {{
                             confirmingSwitch === 'back'
                                 ? $t(
-                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away.',
+                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away. Then the moved apps go back to the network they had.',
                                   )
                                 : $t(
                                       'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each copy answers before and after, and if one doesn’t, the domains stay where they were. Copy the data again first: Dokploy’s apps took writes until now. Apps Traefik does more for, like basic auth or redirects, stay on Dokploy, and their rows say why.',
