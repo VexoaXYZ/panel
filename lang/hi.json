@@ -7572,5 +7572,6 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "ऐप इन पर भी जवाब देता है, हर एक का अपना सर्टिफिकेट होता है। हर एक का DNS इस मशीन पर पॉइंट करें।",
     "Edit domains": "डोमेन एडिट करें",
-    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "स्केलिंग बंद कर दी गई: :machine पर अब :app का कोई कंटेनर नहीं चलता। इसे स्केल करने के लिए फिर से डिप्लॉय करें।"
+    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "स्केलिंग बंद कर दी गई: :machine पर अब :app का कोई कंटेनर नहीं चलता। इसे स्केल करने के लिए फिर से डिप्लॉय करें।",
+    "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "कॉपियाँ अपनी मशीन पर सेव की गई फ़ाइलें या मेमोरी में रखे सेशन शेयर नहीं करतीं। अपलोड ऑब्जेक्ट स्टोरेज में और सेशन डेटाबेस या Redis में रखें।"
 }

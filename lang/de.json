@@ -7572,5 +7572,6 @@
     "www.example.com": "www.example.com",
     "The app answers on these too, each with its own certificate. Point each one’s DNS at this machine.": "Die App antwortet auch unter diesen, jede mit eigenem Zertifikat. Richte das DNS jeder Domain auf diese Maschine.",
     "Edit domains": "Domains bearbeiten",
-    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "Die Skalierung wurde ausgeschaltet: :machine führt keinen Container von :app mehr aus. Deployen Sie die App erneut, um sie zu skalieren."
+    "Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.": "Die Skalierung wurde ausgeschaltet: :machine führt keinen Container von :app mehr aus. Deployen Sie die App erneut, um sie zu skalieren.",
+    "Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.": "Kopien teilen keine auf ihrer Maschine gespeicherten Dateien und keine Sitzungen im Arbeitsspeicher. Legen Sie Uploads in Object Storage und Sitzungen in einer Datenbank oder Redis ab."
 }

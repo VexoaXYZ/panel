@@ -397,6 +397,13 @@ function eventStatus(event: ScalingEvent): {
                         v-if="state.nodes.length"
                         class="flex flex-col gap-1.5"
                     >
+                        <p class="text-[12px]/[17px] text-fg-muted">
+                            {{
+                                $t(
+                                    'Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.',
+                                )
+                            }}
+                        </p>
                         <label
                             v-for="node in state.nodes"
                             :key="node.id"
