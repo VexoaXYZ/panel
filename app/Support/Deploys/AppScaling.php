@@ -357,8 +357,12 @@ final class AppScaling
         // Memory not reported counts as none.
         $room = ['here' => self::fits($machine, $app, $keys) ?? 0];
         $usable = AppNodes::candidates($machine, $app)->keyBy('id');
+        // Copies on a machine that was lost may still run there, but they're
+        // replaced or stopped before any start: their memory is free.
+        $held = [];
         foreach (AppNodes::rows($machine, $app) as $row) {
             $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
+            $held[$row->node_machine_id] = $row->state === 'lost' ? (int) $row->replicas * $per : 0;
         }
         $clashes = AppNodes::clashing($usable->only($setting['nodes'])->values(), $app, $machine);
         foreach ($setting['nodes'] as $id) {
@@ -368,7 +372,7 @@ final class AppScaling
             }
             $nodes[$id] ??= 0;
             $spare = self::spareMb($node);
-            $room[$id] = $spare === null ? 0 : max(0, intdiv($spare, $per));
+            $room[$id] = $spare === null ? 0 : max(0, intdiv($spare + ($held[$id] ?? 0), $per));
         }
         // Machines no longer chosen (or gone) give their copies up.
         foreach (array_keys($nodes) as $id) {

@@ -888,13 +888,36 @@ final class AppNodes
                 if ($row === null || $row->busy()) {
                     throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
                 }
-                if ($row->state === 'lost') {
+                if (in_array($row->state, ['lost', 'failed'], true)) {
                     return $this->setTargetNow($entry, $app, $node, $count, $user);
                 }
                 $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => (int) $row->replicas, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
                 $row->forceFill(['state' => 'starting', 'target' => $row->replicas, 'job_id' => $job->id, 'error' => null])->save();
 
                 return $job;
+            }, 10);
+        } catch (LockTimeoutException) {
+            throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
+        }
+    }
+
+    /**
+     * A machine marked lost reports again, but the app has the copies it
+     * needs: the ones still running there stop. Its proxy stopped sending
+     * to them already; they go the way of any copies taken away
+     * (`removing`, then a scale to 0 there), and the row with them.
+     *
+     * @throws RuntimeException when it can't be done now
+     */
+    public function retireLost(Machine $entry, string $app, Machine $node, User $user): void
+    {
+        try {
+            self::locked($entry, $app, function () use ($entry, $app, $node, $user) {
+                $row = AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->where('node_machine_id', $node->id)->with(['machine', 'node'])->first();
+                if ($row === null || $row->state !== 'lost' || $row->proxy_owed || $row->job_id !== null) {
+                    throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
+                }
+                $this->remove(collect([$row]), $entry, $app, $user);
             }, 10);
         } catch (LockTimeoutException) {
             throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
