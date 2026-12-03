@@ -881,6 +881,11 @@ final class DokploySwitch
                 if (in_array('websecure', $entry, true) && (($tls['certResolver'] ?? null) !== ($mine['tls']['certResolver'] ?? null) || array_diff_key($tls, ['certResolver' => true]) !== [])) {
                     return self::say('Stays on Dokploy when the domains switch: Traefik’s certificate settings for :host aren’t the ones Dokploy keeps.', ['host' => $host]);
                 }
+                // TLS with no resolver (tls: {}) serves a certificate kept in Traefik. ServerOS's route has no TLS of its
+                // own then, so it wouldn't be the one to answer HTTPS, however its check went.
+                if (in_array('websecure', $entry, true) && is_array($router['tls'] ?? null) && $mine['tls'] === null) {
+                    return self::say('Stays on Dokploy when the domains switch: Traefik serves :host with a certificate it keeps, which ServerOS’s route wouldn’t.', ['host' => $host]);
+                }
             }
             // Its name on Dokploy's network leads to its own containers only.
             foreach ($dns[$route['alias']] ?? [] as $answer) {

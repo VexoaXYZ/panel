@@ -5671,6 +5671,7 @@
     "Stays on Dokploy when the domains switch: ServerOS doesn’t know the port :host goes to.": "切换域名时留在 Dokploy：ServerOS 不知道 :host 指向哪个端口。",
     "Stays on Dokploy when the domains switch: Traefik has another route for :host (:route).": "切换域名时留在 Dokploy：Traefik 为 :host 还有另一条路由（:route）。",
     "Stays on Dokploy when the domains switch: Traefik runs middlewares for :host (:names).": "切换域名时留在 Dokploy：Traefik 为 :host 运行中间件（:names）。",
+    "Stays on Dokploy when the domains switch: Traefik serves :host with a certificate it keeps, which ServerOS’s route wouldn’t.": "切换域名时留在 Dokploy：Traefik 使用它保存的证书为 :host 提供服务，而 ServerOS 的路由不会这样做。",
     "Stays on Dokploy when the domains switch: Traefik’s certificate settings for :host aren’t the ones Dokploy keeps.": "切换域名时留在 Dokploy：Traefik 中 :host 的证书设置与 Dokploy 保存的不同。",
     "Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to :name too.": "切换域名时留在 Dokploy：Dokploy 网络上的另一个服务也响应 :name。",
     "Stays on Dokploy when the domains switch: it has basic auth there.": "切换域名时留在 Dokploy：它在那里有基本认证。",
