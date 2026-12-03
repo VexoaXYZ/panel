@@ -597,6 +597,26 @@ test('switching waits for a data copy that’s running', function () {
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
 });
 
+test('switching waits for a data copy stopped in the panel until its time is up, as it may still run on the machine', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport();
+    $copy = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:pg1', 'state' => 'running', 'command' => ['timeout_secs' => 3600, 'job' => ['type' => 'service_exec']]]);
+    ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => 'postgres:db', 'service' => 'db', 'state' => ImportItem::DONE, 'data_state' => 'copying', 'data_job_id' => $copy->id]);
+
+    // Stopped a moment ago: the copy says it failed, but its script goes on in Dokploy's container.
+    $copy->forceFill(['state' => 'cancelled', 'finished_at' => now()])->save();
+    ImportItem::query()->where('key', 'postgres:db')->update(['data_state' => 'failed']);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'A database’s data is still copying. Wait for it to finish, then switch.']);
+    expect($import->fresh()->switch_state)->toBeNull();
+
+    // Once its time is up, it has stopped itself.
+    $this->travel(3600 + 61)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('preparing');
+});
+
 test('switching again marks each app afresh, whatever an earlier switch left on it', function () {
     [$workspace, , $import] = dokploySwitchImport();
     ImportItem::query()->update(['route_state' => 'joining', 'route_job_id' => (string) Str::uuid()]);
