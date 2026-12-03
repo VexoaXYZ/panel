@@ -27,15 +27,17 @@ use Symfony\Component\Yaml\Yaml;
  * which changes nothing about it), ahead of Dokploy's routes. Each domain
  * is then asked through Traefik and must answer as its copy does; if one
  * doesn't, the routes from before go back. Switching back is removing the
- * file. Apps Traefik does more for than send them requests (basic auth,
- * redirects, middlewares, paths it rewrites), or whose env still names one
- * of Dokploy's services, stay on Dokploy, and say why.
+ * file, then putting each app back on the network it had. Apps Traefik
+ * does more for than send them requests (basic auth, redirects,
+ * middlewares, paths it rewrites), or whose env still names one of
+ * Dokploy's services, stay on Dokploy, and say why.
  *
  * @phpstan-import-type Service from DokploySnapshot
  * @phpstan-import-type Domain from DokploySnapshot
  *
  * @phpstan-type Route array{host: string, path: string, port: int, https: bool, alias: string, tls: array<string, string>|null}
- * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string}
+ * @phpstan-type From array{network?: string|null, services?: array<string, list<mixed>>, top?: list<mixed>}
+ * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string, from: From}
  */
 final class DokploySwitch
 {
@@ -101,6 +103,10 @@ final class DokploySwitch
             // What's routed now stays so: those routes are in Traefik until this switch, or a switch back, replaces them.
             $import->items()->update(['route_state' => null, 'route_job_id' => null, 'route_note' => null]);
             $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, $joining))->update(['route_state' => 'joining']);
+            // What each had before it joins, for Switch back to put back. Kept from the first switch that joined it.
+            foreach ($joining as $target) {
+                $import->items()->whereKey($target['item']->id)->whereNull('route_from')->update(['route_from' => json_encode($target['from'])]);
+            }
             $import->items()->whereKey(array_map(fn (array $t) => $t['item']->id, array_filter($targets, fn (array $t) => $t['joined'])))->update(['route_state' => 'ready']);
 
             return true;
@@ -136,13 +142,19 @@ final class DokploySwitch
         return array_values(array_unique(array_merge(...array_map(fn (array $t) => array_column($t['domains'], 'host'), $targets))));
     }
 
-    /** Takes ServerOS's routes out of Traefik, so Dokploy serves every domain again. */
+    /**
+     * Takes ServerOS's routes out of Traefik, so Dokploy serves every domain
+     * again, then puts each app a switch joined to Dokploy's network back on
+     * the one it had (leave()).
+     */
     public function back(Import $import, User $user): void
     {
         $machine = $this->machine($import);
         // One stuck partway can be switched back too: taking the routes out is always safe.
         $stale = $this->stale($import);
-        if ((! in_array($import->switch_state, ['switched', 'failed'], true) && ! $stale) || ! $this->claim($import, false, ['switched', 'failed'], 'reverting', $stale)) {
+        // And one switched back already, whose apps didn't all leave Dokploy's network.
+        $from = ['switched', 'failed', ...($this->joinedStill($import) ? ['reverted'] : [])];
+        if ((! in_array($import->switch_state, $from, true) && ! $stale) || ! $this->claim($import, false, $from, 'reverting', $stale)) {
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
         try {
@@ -283,9 +295,15 @@ final class DokploySwitch
         };
     }
 
-    /** An app joined Dokploy's network, or didn't: once all have, the check starts. */
+    /** An app joined Dokploy's network, or didn't: once all have, the check starts. Or one left it again (leave()). */
     private function joined(DaemonJob $job): void
     {
+        $leaving = ImportItem::query()->where('route_job_id', $job->id)->where('route_state', 'leaving')->first();
+        if ($leaving !== null) {
+            $this->left($leaving, $job);
+
+            return;
+        }
         $importId = ImportItem::query()->where('route_job_id', $job->id)->value('import_id');
         if ($importId === null) {
             return;
@@ -626,6 +644,8 @@ final class DokploySwitch
             'rejoin' => [...$spec, 'network' => self::NETWORK],
             // The daemon names an app on its network after the app, which it can't change; its release containers are serveros-<app>-<commit>.
             'own' => '^serveros-'.self::ere($alias).'-[0-9a-f]{7,12}(-b)?\.'.self::ere(self::NETWORK).'\.?$',
+            // Docker's bridge when it had none set.
+            'from' => ['network' => is_string($spec['network'] ?? null) ? $spec['network'] : null],
         ];
     }
 
@@ -648,6 +668,9 @@ final class DokploySwitch
         }
         $domains = [];
         $joined = true;
+        $original = $compose;
+        // Each service's networks as they were, and Dokploy's network at the top, as a list of the one value or none.
+        $from = ['services' => [], 'top' => is_array($original['networks'] ?? null) && array_key_exists(self::NETWORK, $original['networks']) ? [$original['networks'][self::NETWORK]] : []];
         foreach (self::enabled($service['domains']) as $domain) {
             $web = $domain['service'];
             if (! is_string($web) || ! is_array($compose) || ! is_array($compose['services'][$web] ?? null)) {
@@ -665,6 +688,7 @@ final class DokploySwitch
                 continue;
             }
             $joined = false;
+            $from['services'][$web] ??= is_array($original) && array_key_exists('networks', $original['services'][$web]) ? [$original['services'][$web]['networks']] : [];
             $aliases = array_values(array_unique([...(array) ($own[self::NETWORK]['aliases'] ?? []), $alias]));
             $compose['services'][$web]['networks'] = [...$own, self::NETWORK => [...(is_array($own[self::NETWORK] ?? null) ? $own[self::NETWORK] : []), 'aliases' => $aliases]];
             $compose['networks'] = [...(is_array($compose['networks'] ?? null) ? $compose['networks'] : []), self::NETWORK => ['external' => true]];
@@ -681,6 +705,7 @@ final class DokploySwitch
             'rejoin' => [...$spec, 'files' => ['compose.yaml' => $rejoined], 'commit' => sha1("dokploy-compose\n".$rejoined)],
             // Compose names the stack's containers serveros-<app>-<service>-<n>.
             'own' => '^serveros-'.self::ere((string) $item->service).'-[a-z0-9_.-]+-[0-9]+\.'.self::ere(self::NETWORK).'\.?$',
+            'from' => $from,
         ];
     }
 
@@ -1093,7 +1118,133 @@ final class DokploySwitch
         if ($this->record($import, $job, 'reverting', ['switch_state' => 'reverted', 'switch_note' => $note, 'switched_at' => null])) {
             $import->items()->update(['routed' => false]);
             $this->released($import);
+            $this->leave($import, $job->user ?? $import->user);
         }
+    }
+
+    /**
+     * Puts each app a switch joined to Dokploy's network back on the network
+     * it had: on Dokploy's, its env's names of Dokploy's services lead to
+     * Dokploy's, so it doesn't stay there once nothing routes to it. Each
+     * redeploys from its latest deploy, with only that changed.
+     */
+    private function leave(Import $import, ?User $user): void
+    {
+        $machine = $import->machine;
+        if ($machine === null || $user === null) {
+            return;
+        }
+        foreach ($import->items()->whereNotNull('route_from')->whereNotNull('service')->orderBy('id')->get() as $item) {
+            $leaving = $item->route_state === 'leaving' && $item->route_job_id !== null ? DaemonJob::query()->find($item->route_job_id) : null;
+            if ($leaving !== null && self::mayRun($leaving)) {
+                continue;
+            }
+            $spec = Placement::latestDeploy($machine, (string) $item->service)?->command['job'] ?? null;
+            $left = is_array($spec) ? self::unjoined((array) $item->route_from, $spec) : null;
+            if ($left === null) {
+                // Off Dokploy's network already (deployed elsewhere since), or nothing to go back to.
+                $item->forceFill(['route_from' => null, 'route_state' => null, 'route_job_id' => null])->save();
+
+                continue;
+            }
+            try {
+                $job = $this->queue->deploy($machine, $user, $left);
+            } catch (RuntimeException $e) {
+                $this->leaveFailed($import, $item, $e->getMessage());
+
+                continue;
+            }
+            $item->forceFill(['route_state' => 'leaving', 'route_job_id' => $job->id, 'route_note' => null])->save();
+            $this->settle($job);
+        }
+    }
+
+    /**
+     * A deploy spec with the network an app had before a switch joined it
+     * to Dokploy's ($from), or null when it isn't on Dokploy's network now.
+     *
+     * @param  array<string, mixed>  $from
+     * @param  array<string, mixed>  $spec
+     * @return array<string, mixed>|null
+     */
+    private static function unjoined(array $from, array $spec): ?array
+    {
+        if (! isset($from['services'])) {
+            if (($spec['network'] ?? null) !== self::NETWORK) {
+                return null;
+            }
+            $left = $spec;
+            unset($left['network']);
+
+            return is_string($from['network'] ?? null) ? [...$left, 'network' => $from['network']] : $left;
+        }
+        $file = $spec['files']['compose.yaml'] ?? null;
+        try {
+            $compose = is_string($file) ? Yaml::parse($file) : null;
+        } catch (ParseException) {
+            return null;
+        }
+        if (! is_array($compose)) {
+            return null;
+        }
+        $was = $compose;
+        foreach ((array) $from['services'] as $web => $networks) {
+            if (! is_array($compose['services'][$web] ?? null)) {
+                continue;
+            }
+            if ($networks === [] || ! is_array($networks)) {
+                unset($compose['services'][$web]['networks']);
+            } else {
+                $compose['services'][$web]['networks'] = $networks[0];
+            }
+        }
+        $top = (array) ($from['top'] ?? []);
+        if ($top === []) {
+            if (is_array($compose['networks'] ?? null)) {
+                unset($compose['networks'][self::NETWORK]);
+                if ($compose['networks'] === []) {
+                    unset($compose['networks']);
+                }
+            }
+        } else {
+            $compose['networks'] = [...(is_array($compose['networks'] ?? null) ? $compose['networks'] : []), self::NETWORK => $top[0]];
+        }
+        if ($compose === $was) {
+            return null;
+        }
+        $left = Yaml::dump($compose, 8, 2, Yaml::DUMP_NULL_AS_TILDE);
+
+        return [...$spec, 'files' => [...(array) ($spec['files'] ?? []), 'compose.yaml' => $left], 'commit' => sha1("dokploy-compose\n".$left)];
+    }
+
+    /** A deploy taking an app off Dokploy's network again finished. */
+    private function left(ImportItem $item, DaemonJob $job): void
+    {
+        $done = ImportItem::query()->whereKey($item->id)->where('route_job_id', $job->id)->where('route_state', 'leaving');
+        if ($job->state === 'succeeded') {
+            $done->update(['route_state' => null, 'route_job_id' => null, 'route_from' => null, 'updated_at' => now()]);
+
+            return;
+        }
+        if ((clone $done)->exists()) {
+            $this->leaveFailed($item->import, $item, is_string($job->error['message'] ?? null) ? $job->error['message'] : __('Its deploy didn’t finish.'));
+        }
+    }
+
+    /** Says on the import that an app is still on Dokploy's network, and why: Switch back tries again. */
+    private function leaveFailed(Import $import, ImportItem $item, string $why): void
+    {
+        $note = __(':app is still on Dokploy’s network: :why Switch back again to take it off.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.']);
+        $item->forceFill(['route_state' => 'failed', 'route_job_id' => null, 'route_note' => mb_substr($note, 0, 1000)])->save();
+        $import->refresh()->forceFill(['switch_note' => trim(($import->switch_note ?? '')."\n".$note)])->save();
+    }
+
+    /** Whether apps a switch joined to Dokploy's network are still on it, after a switch back, and none is leaving it now. */
+    public function joinedStill(Import $import): bool
+    {
+        return $import->switch_state === 'reverted' && $import->items()->whereNotNull('route_from')->exists()
+            && ! $import->items()->whereNotNull('route_from')->where('route_state', 'leaving')->get()
+                ->contains(fn (ImportItem $item) => ($job = DaemonJob::query()->find($item->route_job_id)) !== null && self::mayRun($job));
     }
 
     /**

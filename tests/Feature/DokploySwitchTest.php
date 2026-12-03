@@ -1145,6 +1145,97 @@ test('switching back lets Dokploy’s Traefik go when a switch adopted it, once 
         ->and($import->fresh()->switch_adopted)->toBeFalse();
 });
 
+test('switching back puts each app the switch joined to Dokploy’s network back on the network it had', function (?string $network) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchSpec('storefront', function (array $spec) use ($network) {
+        unset($spec['network']);
+
+        return $network === null ? $spec : [...$spec, 'network' => $network];
+    });
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    expect($import->fresh()->switch_state)->toBe('switched');
+    $sent = count(dokploySwitchJobsSent());
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    // Nothing leaves before the routes are out.
+    expect(count(dokploySwitchJobsSent()))->toBe($sent + 1);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+
+    $deploys = collect(dokploySwitchJobsSent())->slice($sent + 1)->keyBy('service');
+    expect($deploys->keys()->all())->toBe(['storefront', 'edge'])
+        ->and($deploys['storefront']['network'] ?? null)->toBe($network)
+        ->and($deploys['storefront'])->toMatchArray(['image' => 'nginx', 'port' => 3000])
+        // The Compose file as it was, without Dokploy's network or the name the routes used.
+        ->and(Yaml::parse($deploys['edge']['files']['compose.yaml']))->toBe(Yaml::parse("services:\n  web:\n    image: nginx:1.27-alpine\n  cache:\n    image: redis:7\n"))
+        ->and($deploys['edge']['files']['compose.yaml'])->not->toContain('dokploy-network')
+        ->and(ImportItem::query()->whereNotNull('route_state')->pluck('route_state', 'service')->all())->toBe(['storefront' => 'leaving', 'edge' => 'leaving'])
+        ->and(Imports::present($import->fresh())['switch']['joined'])->toBeFalse();
+
+    foreach (ImportItem::query()->where('route_state', 'leaving')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    expect(ImportItem::query()->whereNotNull('route_from')->exists())->toBeFalse()
+        ->and(ImportItem::query()->whereNotNull('route_state')->exists())->toBeFalse()
+        ->and($import->fresh()->switch_state)->toBe('reverted');
+
+    // Switched again, they join again, and the network to go back to is the one they had.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect(ImportItem::query()->where('service', 'storefront')->sole()->route_from)->toBe(['network' => $network]);
+})->with([
+    'Docker’s bridge' => [null],
+    'a network of its own' => ['serveros'],
+]);
+
+test('an app that couldn’t leave Dokploy’s network says so, and switching back again takes it off', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+
+    $storefront = ImportItem::query()->where('service', 'storefront')->sole();
+    DaemonJob::query()->findOrFail($storefront->route_job_id)->forceFill(['error' => ['message' => 'The image couldn’t be pulled.']])->save();
+    finishSwitchJob($storefront->route_job_id, 'failed');
+    finishSwitchJob(ImportItem::query()->where('service', 'edge')->sole()->route_job_id, 'succeeded');
+
+    expect($import->fresh()->switch_state)->toBe('reverted')
+        ->and($import->fresh()->switch_note)->toBe("Dokploy serves every domain again.\nstorefront is still on Dokploy’s network: The image couldn’t be pulled. Switch back again to take it off.")
+        ->and(ImportItem::query()->whereNotNull('route_from')->pluck('service')->all())->toBe(['storefront']);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('summary.switch.joined', true));
+
+    // Switch back runs again, from a switch back that's over, and the app leaves this time.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    $again = collect(dokploySwitchJobsSent())->last();
+    expect($again)->toMatchArray(['type' => 'deploy', 'service' => 'storefront', 'network' => 'serveros']);
+    finishSwitchJob(ImportItem::query()->where('service', 'storefront')->sole()->route_job_id, 'succeeded');
+    expect(ImportItem::query()->whereNotNull('route_from')->exists())->toBeFalse()
+        ->and(Imports::present($import->fresh())['switch']['joined'])->toBeFalse();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'Its domains aren’t switched, so there’s nothing to switch back.']);
+});
+
+test('apps that were on Dokploy’s network before the switch stay there when it’s switched back', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $sent = count(dokploySwitchJobsSent());
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe(['service_exec']);
+});
+
 test('a Traefik adopted before any switch stays adopted after switching back', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);

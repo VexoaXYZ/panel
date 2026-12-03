@@ -26,6 +26,8 @@ export type ImportSummary = {
         at: string | null;
         // Stuck partway: Switch back, or Switch domains again, takes it over.
         stale: boolean;
+        // Switched back, with apps still on Dokploy's network: Switch back again takes them off.
+        joined: boolean;
     } | null;
     createdAt: string | null;
 };

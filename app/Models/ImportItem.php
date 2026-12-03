@@ -27,10 +27,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $data_note what the copy said: its row check, or why it failed
  * @property CarbonImmutable|null $data_at when its data last copied
  * @property string|null $data_adopted the Dokploy container ServerOS adopted to copy from, until the machine says it let go of it
- * @property string|null $route_state for an app with domains, in the latest switch: joining (Dokploy's network), ready, failed, held (on Dokploy, route_note says why) or sent (its routes went to Traefik)
- * @property string|null $route_job_id the deploy that joins it to Dokploy's network
+ * @property string|null $route_state for an app with domains, in the latest switch: joining (Dokploy's network), ready, failed, held (on Dokploy, route_note says why), sent (its routes went to Traefik), or leaving (Dokploy's network, after a switch back)
+ * @property string|null $route_job_id the deploy that joins it to Dokploy's network, or takes it off again
  * @property string|null $route_note why it stays on Dokploy when the domains switch, as Traefik showed
  * @property bool $routed whether its domains are, or may be, routed to it through Dokploy's Traefik
+ * @property array<string, mixed>|null $route_from the network it had before a switch joined it to Dokploy's, until a switch back puts it back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
@@ -50,7 +51,7 @@ class ImportItem extends Model
 
     protected function casts(): array
     {
-        return ['data_at' => 'datetime', 'routed' => 'boolean'];
+        return ['data_at' => 'datetime', 'routed' => 'boolean', 'route_from' => 'array'];
     }
 
     /** @return BelongsTo<Import, $this> */
