@@ -1241,7 +1241,14 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
     $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
         ->assertInertia(fn ($page) => $page->where('summary.switch.joined', true));
 
-    // Switch back runs again, from a switch back that's over, and the app leaves this time.
+    // Switch back runs again, from a switch back that's over: one that can't run leaves it switched back.
+    $traefik = $import->machine->inventory;
+    $import->machine->forceFill(['inventory' => ['services' => []]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasErrors('import');
+    expect($import->fresh()->switch_state)->toBe('reverted');
+
+    // Once it runs, the app leaves this time.
+    $import->machine->forceFill(['inventory' => $traefik])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $again = collect(dokploySwitchJobsSent())->last();
