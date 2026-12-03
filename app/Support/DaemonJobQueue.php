@@ -20,6 +20,7 @@ use App\Support\Deploys\DeployOnPush;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -31,7 +32,45 @@ class DaemonJobQueue
 
     private const array READS = ['database_query', 'service_logs', 'service_inspect', 'discover', 'file_list', 'file_read', 'package_updates', 'disk_usage', 'docker_resources', 'image_packages', 'repo_inspect'];
 
+    /** @var list<callable(): void>|null jobs recorded in afterCommit(), sent once it commits */
+    private static ?array $deferred = null;
+
     public function __construct(private readonly DaemonGatewayClient $gateway) {}
+
+    /**
+     * Runs `$work` inside a transaction with the jobs it queues recorded
+     * now and sent to their machines only once the transaction commits:
+     * none goes out for changes rolled back. One that can't be sent then
+     * is marked refused, as it would have been straight away.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $work
+     * @return T
+     */
+    public static function afterCommit(callable $work): mixed
+    {
+        $outer = self::$deferred;
+        self::$deferred = [];
+        try {
+            $result = $work();
+            /** @var list<callable(): void> $sends filled by send() while `$work` ran */
+            $sends = self::$deferred;
+        } finally {
+            self::$deferred = $outer;
+        }
+        DB::afterCommit(function () use ($sends) {
+            foreach ($sends as $send) {
+                try {
+                    $send();
+                } catch (RuntimeException $e) {
+                    report($e);
+                }
+            }
+        });
+
+        return $result;
+    }
 
     /** @param  array<string, mixed>  $job */
     public function unavailable(Machine $machine, ?string $kind = null, array $job = []): ?string
@@ -679,6 +718,11 @@ class DaemonJobQueue
      */
     private function send(Machine $machine, DaemonJob $record, array $command, array $secretEnv = []): void
     {
+        if (self::$deferred !== null) {
+            self::$deferred[] = fn () => $this->send($machine, $record, $command, $secretEnv);
+
+            return;
+        }
         if ($secretEnv !== []) {
             $command['job']['env'] = [...(array) ($command['job']['env'] ?? []), ...$secretEnv];
         }

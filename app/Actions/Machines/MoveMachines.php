@@ -17,6 +17,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceStatusPage;
 use App\Support\Backups\BackupReceivers;
+use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
 use App\Support\Machines\MachinePolicies;
 use App\Support\Projects\ProjectNetwork;
@@ -63,7 +64,8 @@ class MoveMachines
 
                 // App copies never cross workspaces: its apps' copies on
                 // machines it leaves stop, and so do other apps' copies on it.
-                $this->nodes->machineLeaving($machine, $by ?? $from->owner);
+                // Their jobs go to the machines once the move is committed.
+                DaemonJobQueue::afterCommit(fn () => $this->nodes->machineLeaving($machine, $by ?? $from->owner));
                 $left = $this->leaveProjects($machine);
                 if ($left !== []) {
                     $notes[] = "{$machine->name} left its projects in {$from->name}, as projects stay with their workspace.";
