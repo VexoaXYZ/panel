@@ -109,7 +109,8 @@ final class OpenBaoProvider extends Provider
             ?? throw new IntegrationFailed(self::t('Use the mount’s path, like secret or apps/kv.'), field: 'mount');
         $namespace = self::path($credentials['namespace'] ?? null, '')
             ?? throw new IntegrationFailed(self::t('Use the namespace’s path, like team-a or team-a/prod.'), field: 'namespace');
-        $authMount = self::path(preg_replace('#^\s*/*auth/#', '', (string) ($credentials['auth_mount'] ?? '')), self::DEFAULT_AUTH_MOUNT)
+        // Taken as it is, never with a leading auth/ dropped: Check again reads back what was saved, so dropping one would turn a path saved as auth/team-login into team-login.
+        $authMount = self::path($credentials['auth_mount'] ?? null, self::DEFAULT_AUTH_MOUNT)
             ?? throw new IntegrationFailed(self::t('Use the AppRole’s path, like approle or apps-approle.'), field: 'auth_mount');
         $roleId = trim((string) ($credentials['role_id'] ?? ''));
         $secret = (string) ($credentials['secret'] ?? '');

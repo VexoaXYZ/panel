@@ -44,7 +44,7 @@ final class FakeOpenBao
     /** How many more logins the secret ID allows, null for no limit. */
     public ?int $secretIdUses = null;
 
-    /** A 400 OpenBao gives for the login instead of a token, like a CIDR the secret ID is bound to. */
+    /** A 400 OpenBao gives for the login instead of a token, like a CIDR the secret ID is bound to; '' for one with no body. */
     public ?string $loginRefused = null;
 
     /** @var list<string> */
@@ -113,7 +113,7 @@ final class FakeOpenBao
     private function login(array $body): PromiseInterface
     {
         if ($this->loginRefused !== null) {
-            return Http::response(['errors' => [$this->loginRefused]], 400);
+            return Http::response($this->loginRefused === '' ? null : ['errors' => [$this->loginRefused]], 400);
         }
         if (($body['role_id'] ?? null) !== self::ROLE_ID || ($body['secret_id'] ?? null) !== self::SECRET_ID || $this->secretIdUses === 0) {
             return Http::response(['errors' => ['invalid role or secret ID']], 400);

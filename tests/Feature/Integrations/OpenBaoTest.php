@@ -196,7 +196,7 @@ test('an AppRole turned on at another path signs in there, and the account says 
     $bao->approle = 'apps/approle';
     $workspace = Workspace::factory()->create();
 
-    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => '/auth/apps/approle/'])->assertSessionHasNoErrors();
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => '/apps/approle/'])->assertSessionHasNoErrors();
 
     $integration = Integration::query()->sole();
     expect($integration->credential('auth_mount'))->toBe('apps/approle')
@@ -366,4 +366,27 @@ test('OpenBao’s errors are said in the person’s language', function () {
 
     openBaoConnect($workspace, ['namespace' => 'team-b'])
         ->assertSessionHasErrors(['credentials.namespace' => 'OpenBao hat keinen Namespace team-b. Prüfen Sie den Pfad, oder lassen Sie ihn für den Root-Namespace leer.']);
+});
+
+test('a 400 with no words from OpenBao is about the IDs, not OpenBao’s words twice', function () {
+    $bao = FakeOpenBao::install();
+    $bao->loginRefused = '';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID])
+        ->assertSessionHasErrors(['credentials.secret' => 'OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.']);
+});
+
+test('an AppRole path is kept as it was typed, so Check again signs in at the same one', function () {
+    $bao = FakeOpenBao::install();
+    $bao->approle = 'auth/team-login';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => 'auth/team-login'])->assertSessionHasNoErrors();
+    $integration = Integration::query()->sole();
+    $this->actingAs($workspace->owner)->post($workspace->url('/integrations/'.$integration->id.'/check'))->assertRedirect();
+
+    expect($integration->refresh()->credential('auth_mount'))->toBe('auth/team-login')
+        ->and($integration->status)->toBe(Integration::CONNECTED)
+        ->and(array_values(array_filter($bao->called(), fn (string $call) => str_ends_with($call, '/login'))))->toBe(['POST auth/auth/team-login/login', 'POST auth/auth/team-login/login']);
 });

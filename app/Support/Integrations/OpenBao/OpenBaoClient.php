@@ -20,6 +20,9 @@ final class OpenBaoClient extends ProviderClient
     /** Why the last connection failed, when it failed before any response (a certificate it doesn't trust). */
     private ?string $transportError = null;
 
+    /** OpenBao's own words for the last failed response, null when its body had none. */
+    private ?string $said = null;
+
     public function __construct(
         private readonly string $address,
         #[\SensitiveParameter] private readonly string $token = '',
@@ -51,7 +54,9 @@ final class OpenBaoClient extends ProviderClient
      * OpenBao answers a login it has no route for (no AppRole at that path,
      * or another kind of sign-in there) with 403 "permission denied", and a
      * role ID or secret ID it doesn't accept with 400 "invalid role or secret
-     * ID", so a 403 here is about the path, never the IDs.
+     * ID", so a 403 here is about the path, never the IDs. Another 400 is
+     * shown in OpenBao's words when it gave some; one with no words is about
+     * the IDs, the only thing the login sends.
      *
      * @return array{token: string, policies: list<string>}
      *
@@ -59,14 +64,15 @@ final class OpenBaoClient extends ProviderClient
      */
     public function login(string $roleId, #[\SensitiveParameter] string $secretId, string $path = 'approle'): array
     {
+        $bare = new self($this->address, '', $this->namespace);
         try {
-            $auth = (new self($this->address, '', $this->namespace))->post('auth/'.$path.'/login', ['role_id' => $roleId, 'secret_id' => $secretId])['auth'] ?? null;
+            $auth = $bare->post('auth/'.$path.'/login', ['role_id' => $roleId, 'secret_id' => $secretId])['auth'] ?? null;
         } catch (IntegrationFailed $e) {
-            $said = strtolower($e->getMessage());
+            $said = strtolower((string) $bare->said);
             throw match (true) {
                 $e->field !== null => $e,
                 in_array($e->status, [403, 404], true) || str_contains($said, 'missing client token') => new IntegrationFailed($this->t('OpenBao has no AppRole sign-in at auth/:path. Turn AppRole on there, or check the AppRole path and the namespace.', ['path' => $path]), IntegrationFailed::NOT_FOUND, $e->status, 'auth_mount'),
-                $e->status === 400 && preg_match('/invalid (?:role|secret)/', $said) !== 1 => new IntegrationFailed($this->t('OpenBao turned the sign-in down: :reason', ['reason' => $e->getMessage()]), IntegrationFailed::CREDENTIALS, 400),
+                $e->status === 400 && $said !== '' && preg_match('/invalid (?:role|secret)/', $said) !== 1 => new IntegrationFailed($this->t('OpenBao turned the sign-in down: :reason', ['reason' => $e->getMessage()]), IntegrationFailed::CREDENTIALS, 400),
                 $e->status === 400 => new IntegrationFailed($this->t('OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.'), IntegrationFailed::CREDENTIALS, 400),
                 default => $e,
             };
@@ -164,6 +170,7 @@ final class OpenBaoClient extends ProviderClient
      */
     protected function failure(Response $response): ?IntegrationFailed
     {
+        $this->said = $this->providerMessage($response);
         if ($response->status() === 404 && $this->namespace !== null && str_contains(strtolower((string) $this->providerMessage($response)), 'namespace not found')) {
             return new IntegrationFailed($this->t('OpenBao has no namespace :namespace. Check its path, or leave it empty for the root namespace.', ['namespace' => $this->namespace]), IntegrationFailed::NOT_FOUND, 404, 'namespace');
         }
