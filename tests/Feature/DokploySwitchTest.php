@@ -204,7 +204,9 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
     // Two domains, up to 15 seconds each from the copy and 8 more through Traefik, and room to spare.
     expect($check)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => DokploySwitch::checkCommand(), 'timeout_secs' => 120])
         ->and($check['env'])->not->toHaveKey('ROUTES')
-        ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1 -\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2 -")
+        // Each with the names of the copy's own containers, which its name on Dokploy's network must lead to only.
+        ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1 - ".'^serveros-storefront-[0-9a-f]{7,12}(-b)?\.dokploy-network\.?$'
+            ."\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2 - ".'^serveros-edge-[a-z0-9_.-]+-[0-9]+\.dokploy-network\.?$')
         ->and($import->fresh()->switch_adopted)->toBeTrue();
 
     // Then the routes go in, from inside Traefik's container.
@@ -223,7 +225,9 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
     $name = explode(' ', explode("\n", $exec['env']['PROBES'])[0])[5];
     expect($name)->toMatch("/^serveros-import-{$import->id}-[a-z0-9]{6}-1$/")
         // With what each domain answered through Traefik before, which its copy mustn't answer worse than.
-        ->and(explode(' ', explode("\n", $exec['env']['PROBES'])[0])[6])->toBe('200');
+        ->and(explode(' ', explode("\n", $exec['env']['PROBES'])[0])[6])->toBe('200')
+        ->and(preg_match('~'.explode(' ', explode("\n", $exec['env']['PROBES'])[0])[7].'~', 'serveros-storefront-abcdef1-b.dokploy-network'))->toBe(1)
+        ->and(preg_match('~'.explode(' ', explode("\n", $exec['env']['PROBES'])[0])[7].'~', 'serveros-storefront-api-abcdef1.dokploy-network'))->toBe(0);
     $base = substr($name, 0, -2);
     $routes = Yaml::parse($exec['env']['ROUTES'])['http'];
     expect($routes)->not->toHaveKey('middlewares')
@@ -913,7 +917,7 @@ test('a copy answering a server error, or an error where the domain answers with
 
     if ($why === null) {
         expect($import->fresh()->switch_state)->toBe('switching')
-            ->and(explode("\n", collect(dokploySwitchJobsSent())->last()['env']['PROBES'])[0])->toEndWith(" {$before}");
+            ->and(explode(' ', explode("\n", collect(dokploySwitchJobsSent())->last()['env']['PROBES'])[0])[6])->toBe($before);
     } else {
         expect($import->fresh())->switch_state->toBe('failed')->switch_note->toBe($why)
             ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
@@ -1134,8 +1138,7 @@ function runSwitchScript(string $script, array $env, array $answers = [], array 
     $env = [
         'PATH' => "{$dir}/bin:/usr/bin:/bin", 'D' => $dir,
         'FILE' => "{$dir}/dyn/serveros-import-7.yml", 'PREV' => "{$dir}/dyn/serveros-import-7.prev", 'PENDING' => "{$dir}/dyn/serveros-import-7.pending", 'LOCK' => "{$dir}/lock",
-        'LIMIT' => '120', 'MODE' => 'switch', 'ROUTES' => 'routes',
-        'PROBES' => "shop.example.com / http storefront 3000 serveros-import-7-abc-1\nedge.example.com /api https serveros-7-edge-web 80 serveros-import-7-abc-2",
+        'LIMIT' => '120', 'MODE' => 'switch', 'ROUTES' => 'routes', 'PROBES' => switchProbes(),
         ...$env,
     ];
     exec('env -i '.implode(' ', array_map(fn ($k, $v) => $k.'='.escapeshellarg($v), array_keys($env), $env)).' sh '.escapeshellarg("{$dir}/script.sh").' 2>&1', $out, $code);
@@ -1146,7 +1149,9 @@ function runSwitchScript(string $script, array $env, array $answers = [], array 
 /** The two domains the scripts are run for, with what each answered through Traefik before the switch. */
 function switchProbes(string $before = '-'): string
 {
-    return "shop.example.com / http storefront 3000 serveros-import-7-abc-1 {$before}\nedge.example.com /api https serveros-7-edge-web 80 serveros-import-7-abc-2 {$before}";
+    $own = '^serveros-storefront-[0-9a-f]{7,12}(-b)?\.dokploy-network\.?$';
+
+    return "shop.example.com / http storefront 3000 serveros-import-7-abc-1 {$before} {$own}\nedge.example.com /api https serveros-7-edge-web 80 serveros-import-7-abc-2 {$before} {$own}";
 }
 
 /** Both domains answering, straight from their copies and through Traefik. */
@@ -1216,6 +1221,29 @@ test('a copy answering worse than its domain did is found before anything is wri
     'an error where it answered 200' => ['HTTP/1.1 404 Not Found', '200', 'shop.example.com/ answered 404 from ServerOS’s copy, and 200 before the switch.'],
 ]);
 
+test('a copy whose name leads to another service on Dokploy’s network too isn’t switched to, asked before the routes go in and once they are', function (int $after, string $said) {
+    // Docker's DNS answers with the copy, and from the $after-th question on, with a service of Dokploy's of the same name too.
+    $nslookup = <<<SH
+        for a; do q=\$a; done
+        case "\$q" in
+          *.) n=\$(( \$(cat "\$D/asked" 2>/dev/null || echo 0) + 1 )); echo \$n > "\$D/asked"
+              printf 'Name:\t%s\nAddress: 10.0.1.9\n' "\${q%.}"
+              [ "\$n" -le {$after} ] || printf 'Address: 10.0.1.19\n' ;;
+          10.0.1.19) printf '19.1.0.10.in-addr.arpa\tname = storefront.1.x8k2.dokploy-network\n' ;;
+          *) printf '9.1.0.10.in-addr.arpa\tname = serveros-storefront-abcdef1.dokploy-network\n' ;;
+        esac
+        SH;
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(), stubs: ['nslookup' => $nslookup]);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('Another service on Dokploy’s network answers to storefront too, so shop.example.com/ could reach it.')->toContain("@live none\n{$said}")
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'before anything is written' => [0, 'Nothing changed: the domains are where they were.'],
+    'once the routes are in' => [2, 'Switched back: Dokploy serves every domain again.'],
+]);
+
 test('a switch that fails puts back the routes from before', function () {
     $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(routed: 'HTTP/1.1 502 Bad Gateway'), ['serveros-import-7.yml' => "before\n"]);
 
@@ -1236,7 +1264,7 @@ test('a switch Traefik doesn’t take puts everything back', function () {
 });
 
 test('a switch ends by itself before its time is up, however many domains hang', function () {
-    $probes = implode("\n", array_map(fn (int $i) => "d{$i}.example.com / http storefront 3000 serveros-import-7-abc-{$i}", range(1, 10)));
+    $probes = implode("\n", array_map(fn (int $i) => "d{$i}.example.com / http storefront 3000 serveros-import-7-abc-{$i} - ^serveros-storefront-", range(1, 10)));
     $answers = [];
     foreach (range(1, 10) as $i) {
         $answers["storefront 3000 d{$i}.example.com"] = 'HTTP/1.1 200 OK';
