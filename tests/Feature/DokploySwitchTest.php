@@ -1068,6 +1068,9 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
         ...$machine->inventory['services'],
         ['key' => 'docker:sf1', 'name' => 'serveros-storefront-aaaaaaaaaaaa', 'status' => 'running', 'details' => ['managed' => 'true'], 'origin' => 'created'],
         ['key' => 'docker:sf0', 'name' => 'serveros-storefront-cccccccccccc', 'status' => 'exited', 'details' => ['managed' => 'true'], 'origin' => 'created'],
+        // The Compose app's stack.
+        ['key' => 'docker:ed1', 'name' => 'serveros-edge-web-1', 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => 'serveros-edge', 'compose_service' => 'web'], 'origin' => 'created'],
+        ['key' => 'docker:ed2', 'name' => 'serveros-edge-cache-1', 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => 'serveros-edge', 'compose_service' => 'cache'], 'origin' => 'created'],
     ]]])->save();
     // Moved as an image, as Dokploy's docker apps are.
     $deploy = DaemonJob::query()->where('service', 'storefront')->sole();
@@ -1090,6 +1093,11 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
         ->assertStatus(503)->assertJsonPath('error', 'storefront serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.');
     $this->actingAs($owner)->postJson($workspace->url()."/machines/{$machine->id}/services/docker:tr1/actions", ['action' => 'remove', 'confirm' => 'dokploy-traefik'])
         ->assertStatus(503)->assertJsonPath('error', 'Dokploy’s Traefik serves domains switched to ServerOS, so it can’t be removed now. Switch the domains back on the import first.');
+    // Nor can the switched Compose app, its web service or the rest of its stack.
+    $this->actingAs($owner)->postJson($workspace->url()."/machines/{$machine->id}/services/docker:ed1/actions", ['action' => 'remove', 'confirm' => 'serveros-edge-web-1'])
+        ->assertStatus(503)->assertJsonPath('error', 'edge serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.');
+    expect(fn () => $queue->queue($machine, $owner, 'service_remove', ['type' => 'service_remove', 'service' => 'docker:ed2', 'delete_data' => true], 'docker:ed2'))
+        ->toThrow(RuntimeException::class, 'edge serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.');
 
     // A deploy that keeps it on the network goes ahead (a push, say), and a release it's done with can go.
     $queue->deploy($machine, $owner, [...$storefront, 'commit' => str_repeat('d', 40)]);
