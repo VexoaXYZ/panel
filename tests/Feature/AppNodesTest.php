@@ -1353,3 +1353,67 @@ test('a machine that moves sends its copies’ jobs only once the move is commit
     expect(nodeCommands('upstreams'))->toHaveCount(1)
         ->and(remoteRow($b)->state)->toBe('removing');
 });
+
+test('stopping or starting the app keeps a settings save made meanwhile, and notes nothing while it isn’t scaled', function () {
+    ['workspace' => $workspace, 'web' => $web, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    $service = $web->fresh()->inventory['services'][0];
+    $nodes = app(AppNodes::class);
+
+    // The machine as the request read it, then a save of other settings lands.
+    $stale = $web->fresh();
+    $saved = Machine::query()->find($web->id);
+    $settings = $saved->app_settings;
+    $settings['shop']['limits']['memory_mb'] = 1024;
+    $settings['blog'] = ['limits' => ['cpus' => 2.0]];
+    $saved->forceFill(['app_settings' => $settings])->save();
+
+    $nodes->serviceAction($stale, $service, 'stop', $workspace->owner);
+    $after = $web->fresh()->app_settings;
+    expect($after['shop']['stopped'])->toBe($live->id)
+        ->and($after['shop']['limits']['memory_mb'])->toBe(1024)
+        ->and($after['blog'])->toEqual(['limits' => ['cpus' => 2.0]])
+        ->and($stale->isDirty('app_settings'))->toBeFalse();
+
+    // Started again from the same stale machine: only the note goes.
+    $stale = Machine::query()->find($web->id);
+    $saved = Machine::query()->find($web->id);
+    $settings = $saved->app_settings;
+    $settings['shop']['limits']['memory_mb'] = 2048;
+    $saved->forceFill(['app_settings' => $settings])->save();
+    $nodes->serviceAction($stale, $service, 'start', $workspace->owner);
+    expect($web->fresh()->app_settings['shop'])->not->toHaveKey('stopped')
+        ->and($web->fresh()->app_settings['shop']['limits']['memory_mb'])->toBe(2048);
+
+    // Not scaled, or scaling not released yet: stopping writes nothing.
+    scaleShop($web, ['mode' => 'off']);
+    $before = $web->fresh()->app_settings;
+    $nodes->serviceAction($web->fresh(), $service, 'stop', $workspace->owner);
+    expect($web->fresh()->app_settings)->toBe($before);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    config()->set('daemon.scaling_since', null);
+    $before = $web->fresh()->app_settings;
+    DB::enableQueryLog();
+    $nodes->serviceAction($web->fresh(), $service, 'stop', $workspace->owner);
+    $writes = collect(DB::getQueryLog())->filter(fn (array $q) => str_starts_with($q['query'], 'update "machines"'));
+    DB::disableQueryLog();
+    expect($web->fresh()->app_settings)->toBe($before)
+        ->and($writes)->toBeEmpty();
+});
+
+test('removing the app clears the note that it was stopped by hand', function () {
+    ['workspace' => $workspace, 'web' => $web, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    app(AppNodes::class)->serviceAction($web->fresh(), $web->fresh()->inventory['services'][0], 'stop', $workspace->owner);
+    expect($web->fresh()->app_settings['shop']['stopped'])->toBe($live->id);
+
+    $job = app(DaemonJobQueue::class)->queue($web->fresh(), $workspace->owner, 'service_remove', ['type' => 'service_remove', 'service' => 'docker:web000000001', 'delete_data' => false, 'delete_adopted_volumes' => false], 'docker:web000000001');
+    $this->postJson('/api/gateway/machines/'.$web->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => []]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    expect($web->fresh()->app_settings['shop'])->not->toHaveKeys(['stopped', 'scaling'])
+        ->and($web->fresh()->app_settings['shop']['limits'])->toEqual(['cpus' => 1.0, 'memory_mb' => 512]);
+});
