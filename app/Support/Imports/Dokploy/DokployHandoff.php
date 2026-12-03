@@ -56,7 +56,8 @@ use Symfony\Component\Yaml\Yaml;
  *
  * Each one-off container says it's done on the machine's loopback, where its
  * deploy's health check asks: a step that fails, or runs out of time, fails
- * its deploy, however long it took. Each runs once only.
+ * its deploy, however long it took. Each runs once only, and is removed
+ * once it's done.
  *
  * @phpstan-import-type Service from DokploySnapshot
  *
@@ -502,6 +503,11 @@ final class DokployHandoff
     /** One of the handoff's jobs finished. */
     public function jobFinished(DaemonJob $job): void
     {
+        // A step that failed leaves its container too, but no fresh look at the machine follows a failed deploy as one follows
+        // a deploy that worked: one is asked for, so its container shows up to be removed.
+        if ($job->kind === 'deploy' && $job->state !== 'succeeded' && ! $job->isActive() && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
+            Machine::query()->whereKey($job->machine_id)->whereNull('rescan_wanted_at')->update(['rescan_wanted_at' => now()]);
+        }
         if (in_array($job->kind, ['deploy', 'site_options'], true)) {
             $item = ImportItem::query()->where('handoff_job_id', $job->id)->whereIn('handoff_state', ['guarding', 'locking', 'routing'])->with('import')->first();
             if ($item !== null) {
@@ -628,7 +634,8 @@ final class DokployHandoff
      * is handed back by itself. A machine that went quiet can't be sent the
      * restore, so it waits for it, and goes out as soon as it's back. A hand
      * back that didn't finish (its job failed, or never reached the machine)
-     * is tried again, less often each time.
+     * is tried again, less often each time. And each step's container that's
+     * done is removed.
      *
      * Only while the panel runs: with the panel down, nothing hands back.
      *
@@ -643,6 +650,11 @@ final class DokployHandoff
             ->with('machine', 'user')->get();
         foreach ($imports as $import) {
             $acted += $this->watchOne($import) ? 1 : 0;
+        }
+        // Any machine a handoff ran on may have a step's container left: one that ran while the machine was offline, say.
+        $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')->select('machine_id'))->get();
+        foreach ($machines as $machine) {
+            rescue(fn () => $this->tidy($machine));
         }
 
         return $acted;
@@ -702,6 +714,10 @@ final class DokployHandoff
             return false;
         }
         if ($this->otherDomains($import, $machine) !== []) {
+            return false;
+        }
+        // The last step's container is being removed: the restore waits a minute rather than run beside it.
+        if ($this->removing($machine, self::HELPER_PREFIX.$import->id)) {
             return false;
         }
         $note = self::t('The hand back didn’t finish, so ServerOS is trying again by itself (:try of :tries).', ['try' => (string) ($tries + 1), 'tries' => (string) count(self::RETRY_AFTER)]);
@@ -1266,7 +1282,85 @@ final class DokployHandoff
      */
     private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
     {
+        // A removal runs beside a deploy, and takes every container of the step's service with it, this one's too.
+        if ($this->removing($machine, (string) $spec['service'])) {
+            throw new RuntimeException(self::t('ServerOS is removing the last step’s container on :machine. Try again in a minute.', ['machine' => $machine->name]));
+        }
+
         return $this->queue->deployHandoffStep($machine, $user, $spec);
+    }
+
+    /**
+     * Removes each step's container once its step is done: left on the
+     * machine with its Docker socket (and, after a hand back, privileged in
+     * its process space), it could be started again from the services list,
+     * outside the handoff. Only that container: it has no data, and nothing
+     * else is touched. Never while its handoff is partway, when the next
+     * step may go out at any moment, nor while a step of it runs.
+     *
+     * @return int how many removals it sent
+     */
+    public function tidy(Machine $machine): int
+    {
+        $found = self::helperContainers($machine);
+        if ($found === [] || $this->queue->unavailable($machine) !== null) {
+            return 0;
+        }
+        $services = array_values(array_unique(array_column($found, 'service')));
+        $running = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->whereIn('service', $services)
+            ->whereIn('state', ['queued', 'running'])->pluck('service')->all();
+        // Sent lately already: one that failed is tried again a while later, not every minute.
+        $sent = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'service_remove')->whereIn('service', array_column($found, 'key'))
+            ->where('created_at', '>', now()->subMinutes(10))->pluck('service')->all();
+        $imports = Import::query()->whereIn('id', array_column($found, 'import'))->with('user')->get()->keyBy('id');
+        $removed = 0;
+        foreach ($found as $container) {
+            $import = $imports[$container['import']] ?? null;
+            if (in_array($container['service'], $running, true) || in_array($container['key'], $sent, true)
+                || in_array($import?->handoff_state, self::BUSY, true)) {
+                continue;
+            }
+            $user = $import->user ?? $machine->workspace?->owner;
+            if ($user === null) {
+                continue;
+            }
+            try {
+                $this->queue->queue($machine, $user, 'service_remove', ['type' => 'service_remove', 'service' => $container['key'], 'delete_data' => false, 'delete_adopted_volumes' => false], $container['key']);
+                $removed++;
+            } catch (RuntimeException) {
+                break;
+            }
+        }
+
+        return $removed;
+    }
+
+    /** Whether a step's container of this service is being removed. */
+    private function removing(Machine $machine, string $service): bool
+    {
+        $keys = array_column(array_filter(self::helperContainers($machine), fn (array $c) => $c['service'] === $service), 'key');
+
+        return $keys !== [] && DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'service_remove')->whereIn('service', $keys)
+            ->whereIn('state', ['queued', 'running'])->get()->contains(fn (DaemonJob $job) => ! $job->isStale());
+    }
+
+    /**
+     * The steps' containers the machine last reported: each by the Compose
+     * project the daemon runs it in, "serveros-dokploy-handoff-<import>".
+     *
+     * @return list<array{key: string, service: string, import: int}>
+     */
+    private static function helperContainers(Machine $machine): array
+    {
+        $found = [];
+        foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
+            $project = is_array($service) ? (string) ($service['details']['compose_project'] ?? '') : '';
+            if (preg_match('/^serveros-('.preg_quote(self::HELPER_PREFIX, '/').'(\d+))$/', $project, $m) === 1 && is_string($service['key'] ?? null) && str_starts_with($service['key'], 'docker:')) {
+                $found[] = ['key' => $service['key'], 'service' => $m[1], 'import' => (int) $m[2]];
+            }
+        }
+
+        return $found;
     }
 
     /**

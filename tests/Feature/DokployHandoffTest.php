@@ -2069,3 +2069,62 @@ test('a job lost in a quick reboot is noticed soon after the machine is back, no
     expect($import->fresh())->handoff_state->toBe('restoring')
         ->handoff_note->toBe('It stalled partway, so Dokploy’s Traefik got the ports back by itself.');
 });
+
+test('each step’s container is removed once its step is done, and nothing else', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now(), 'handoff_facts' => ['restart' => 'always', 'dashboard' => []]])->save();
+    $service = "dokploy-handoff-{$import->id}";
+    $step = fn (string $key) => ['key' => $key, 'name' => "serveros-{$service}-handoff-1", 'status' => 'exited', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$service}"]];
+    $report = fn (array $also) => test()->postJson("/api/gateway/machines/{$machine->uid}/ingest", ['envelopes' => [['v' => 1, 'kind' => 'inventory', 'payload' => [
+        'scanned_at' => now()->timestamp, 'complete' => true, 'listeners' => [], 'unknown' => [], 'warnings' => [],
+        'services' => [
+            ['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true', 'restart_policy' => 'always']],
+            ['key' => 'docker:b1', 'name' => 'serveros-blog-web-1', 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => 'serveros-blog']],
+            ...$also,
+        ],
+    ]]]], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+    $removals = fn () => collect(dokployHandoffJobsSent())->where('type', 'service_remove')->values()->all();
+
+    // The machine reports the last step's container: only it is removed, keeping what it holds (nothing), and only once.
+    $report([$step('docker:h1')]);
+    $report([$step('docker:h1')]);
+    expect($removals())->toBe([['type' => 'service_remove', 'service' => 'docker:h1', 'delete_data' => false, 'delete_adopted_volumes' => false]]);
+
+    // While it's being removed, no step goes out beside it: the removal takes every container of the step's service.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'ServerOS is removing the last step’s container on old-box. Try again in a minute.']);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
+    // Nor does the watchdog try the hand back again by itself until the removal is done, and the wait costs it no try.
+    $this->travel(61)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('failed')
+        ->and($import->fresh()->handoff_facts['restores'] ?? 0)->toBe(0)
+        ->and(Activity::query()->where('action', 'import.handoff_retry')->exists())->toBeFalse()
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
+
+    // Partway through a handoff, or while a step runs, the next step may go out at any moment: left for later.
+    DaemonJob::query()->where('kind', 'service_remove')->update(['state' => 'failed', 'finished_at' => now()]);
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'routing']);
+    $report([$step('docker:h2')]);
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'handed']);
+    $running = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+        'service' => $service, 'state' => 'running', 'command' => ['job' => ['type' => 'deploy', 'service' => $service]]]);
+    $report([$step('docker:h2')]);
+    expect($removals())->toHaveCount(1);
+
+    // Once it's done, it goes; and one whose removal failed is tried again a while later, by the watchdog.
+    $running->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    $report([$step('docker:h1'), $step('docker:h2')]);
+    expect(collect($removals())->pluck('service')->all())->toBe(['docker:h1', 'docker:h2']);
+    $this->travel(11)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(collect($removals())->pluck('service')->all())->toBe(['docker:h1', 'docker:h2', 'docker:h1', 'docker:h2']);
+
+    // A step that failed is looked for on the machine, since no fresh look follows a failed deploy.
+    $machine->forceFill(['rescan_wanted_at' => null])->save();
+    $running->forceFill(['state' => 'running', 'finished_at' => null])->save();
+    finishHandoffJob($running->id, 'failed');
+    expect($machine->fresh()->rescan_wanted_at)->not->toBeNull();
+});
