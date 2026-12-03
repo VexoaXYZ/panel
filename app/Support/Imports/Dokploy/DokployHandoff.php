@@ -1623,30 +1623,14 @@ final class DokployHandoff
     private static function resolvers(string $text): array
     {
         $resolvers = [];
-        $inside = false;
-        $indent = null;
-        $current = null;
         foreach (preg_split('/\R/', $text) ?: [] as $line) {
-            if (trim($line) === '') {
+            if (preg_match('/^\s*resolver\s+([A-Za-z0-9_.-]+)(?:\s+(http|tls|dns))?\s*$/', $line, $m) !== 1) {
                 continue;
             }
-            $depth = strlen($line) - strlen(ltrim($line));
-            if ($depth === 0) {
-                $inside = str_starts_with($line, 'certificatesResolvers:');
-                $indent = null;
-                $current = null;
-
-                continue;
-            }
-            if (! $inside) {
-                continue;
-            }
-            $indent ??= $depth;
-            if ($depth === $indent && preg_match('/^\s*([A-Za-z0-9_.-]+):\s*$/', $line, $m) === 1) {
-                $current = $m[1];
-                $resolvers[$current] ??= 'unknown';
-            } elseif ($current !== null && preg_match('/\b(http|tls|dns)Challenge\b/', $line, $m) === 1 && $resolvers[$current] !== 'dns') {
-                $resolvers[$current] = $m[1];
+            $resolvers[$m[1]] ??= 'unknown';
+            // A DNS challenge anywhere in it is how it gets some of its certificates.
+            if (($m[2] ?? '') !== '' && $resolvers[$m[1]] !== 'dns') {
+                $resolvers[$m[1]] = $m[2];
             }
         }
 
@@ -1827,8 +1811,21 @@ final class DokployHandoff
     public static function routersCommand(): string
     {
         return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services'])
-            .' && echo "resolvers:" && { sed -n \'/^certificatesResolvers:/,/^[^[:space:]#]/p\' /etc/traefik/traefik.yml 2>/dev/null | grep -E \'^[[:space:]]*[A-Za-z0-9_.-]+:[[:space:]]*$|Challenge\'; true; }';
+            .' && echo "resolvers:" && { awk \''.self::RESOLVERS_AWK.'\' /etc/traefik/traefik.yml 2>/dev/null; true; }';
     }
+
+    /**
+     * Each resolver in Traefik's settings as a line of its own, "resolver
+     * <name>", and "resolver <name> <http|tls|dns>" for how it gets
+     * certificates: worked out on the machine, since the job's log keeps
+     * no line's leading spaces, and YAML's nesting is in them.
+     */
+    private const RESOLVERS_AWK = <<<'AWK'
+        /^certificatesResolvers:/ { on = 1; next }
+        on && /^[^[:space:]#]/ { on = 0 }
+        on && /^[[:space:]]*[A-Za-z0-9_.-]+:[[:space:]]*$/ { match($0, /^[[:space:]]*/); if (ind == "" || RLENGTH == ind) { ind = RLENGTH; name = $1; sub(/:$/, "", name); print "resolver " name; next } }
+        on && name != "" && match($0, /(http|tls|dns)Challenge/) { print "resolver " name " " substr($0, RSTART, RLENGTH - 9) }
+        AWK;
 
     /**
      * Its routers alone, as the stop compares them: the services also say

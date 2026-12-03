@@ -133,7 +133,7 @@ function finishHandoffJob(string $id, string $state, array $result = [], array $
 function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null, ?string $resolvers = null): string
 {
     $services ??= dokployServices();
-    $resolvers ??= "certificatesResolvers:\n  letsencrypt:\n    acme:\n      httpChallenge:\n";
+    $resolvers ??= "resolver letsencrypt\nresolver letsencrypt http\n";
 
     return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\nresolvers:\n{$resolvers}";
 }
@@ -694,7 +694,7 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
     $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
-        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'resolvers:', 'certificatesResolvers:', '  letsencrypt:', '    acme:', '      httpChallenge:'], 'result' => ['exit_code' => 0]]]],
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'resolvers:', 'resolver letsencrypt', 'resolver letsencrypt http'], 'result' => ['exit_code' => 0]]]],
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
@@ -1473,9 +1473,9 @@ test('a certificate Traefik doesn’t get over ports 80 and 443 stops the handof
 
     // Let's Encrypt over HTTP, as Dokploy sets it up: ServerOS's proxy gets one the same way.
     expect($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt']))['problems'])->toBe([])
-        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'tlsonly'], "certificatesResolvers:\n  tlsonly:\n    acme:\n      tlsChallenge: {}\n"))['problems'])->toBe([])
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'tlsonly'], "resolver tlsonly\nresolver tlsonly tls\n"))['problems'])->toBe([])
         // A DNS challenge, a wildcard, one Traefik was given, or a resolver it can't tell about.
-        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'cloudflare'], "certificatesResolvers:\n  letsencrypt:\n    acme:\n      httpChallenge:\n  cloudflare:\n    acme:\n      dnsChallenge:\n")))
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'cloudflare'], "resolver letsencrypt\nresolver letsencrypt http\nresolver cloudflare\nresolver cloudflare dns\n")))
         ->toBe(['problems' => ['shop.example.com: Traefik gets its certificate with a DNS challenge (cloudflare). ServerOS’s proxy gets its own over ports 80 and 443 instead. Switch it to Let’s Encrypt over HTTP in Dokploy, then hand over again.'], 'dashboard' => ['dokploy.example.com']])
         ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt', 'domains' => [['main' => 'example.com', 'sans' => ['*.example.com']]]]))['problems'])
         ->toBe(['shop.example.com: Traefik serves a wildcard certificate for it, which needs a DNS challenge. ServerOS’s proxy gets one certificate per domain over ports 80 and 443 instead. Give it a certificate of its own in Dokploy (Let’s Encrypt), then hand over again.'])
@@ -1488,7 +1488,7 @@ test('a certificate Traefik doesn’t get over ports 80 and 443 stops the handof
 
     // On the machine: Traefik isn't stopped.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
-    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$answer(['certResolver' => 'cloudflare'], "certificatesResolvers:\n  cloudflare:\n    acme:\n      dnsChallenge:\n")]);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$answer(['certResolver' => 'cloudflare'], "resolver cloudflare\nresolver cloudflare dns\n")]);
     expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
         ->and($import->fresh()->handoff_note)->toBe("Nothing changed: ServerOS’s proxy wouldn’t serve these as Dokploy’s Traefik does.\nshop.example.com: Traefik gets its certificate with a DNS challenge (cloudflare). ServerOS’s proxy gets its own over ports 80 and 443 instead. Switch it to Let’s Encrypt over HTTP in Dokploy, then hand over again.")
         ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
@@ -1508,12 +1508,18 @@ test('Traefik’s resolvers are read from its settings, without what they’re s
 
     // Only the resolvers' names and how each gets certificates: no email, no DNS provider, nothing of acme.json.
     expect($code)->toBe(0)
-        ->and(substr($output, (int) strpos($output, 'resolvers:')))->toBe("resolvers:\ncertificatesResolvers:\n  letsencrypt:\n    acme:\n      httpChallenge:\n  cloudflare:\n    acme:\n      dnsChallenge:\n        resolvers:\nproviders:")
+        ->and(substr($output, (int) strpos($output, 'resolvers:')))->toBe("resolvers:\nresolver letsencrypt\nresolver letsencrypt http\nresolver cloudflare\nresolver cloudflare dns")
         ->and($output)->not->toContain('me@example.com')->not->toContain('provider: cloudflare');
+    // As the job's log brings it back: every line without its leading spaces, which is where YAML's nesting was.
+    $logged = implode("\n", array_map('trim', $out));
+    $resolvers = substr($logged, strlen('resolvers:') + (int) strpos($logged, 'resolvers:'));
     $routers = json_decode(dokployRouters(), true);
     $routers[2]['tls'] = ['certResolver' => 'cloudflare'];
-    expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers), resolvers: substr($output, strlen('resolvers:') + (int) strpos($output, 'resolvers:'))))['problems'])
+    expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers), resolvers: $resolvers))['problems'])
         ->toHaveCount(1)->each->toContain('DNS challenge (cloudflare)');
+    // Dokploy's own, Let's Encrypt over HTTP, is one ServerOS's proxy gets the same way.
+    $routers[2]['tls'] = ['certResolver' => 'letsencrypt'];
+    expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers), resolvers: $resolvers))['problems'])->toBe([]);
 });
 
 test('a middleware ServerOS’s proxy wouldn’t carry over stops the handoff, but the HTTPS redirect and a carried-over login don’t', function () {
