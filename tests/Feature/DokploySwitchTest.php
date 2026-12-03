@@ -886,6 +886,36 @@ test('Traefik’s own routes for an app can keep it on Dokploy, and the rest swi
     }, 'Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to storefront too.'],
 ]);
 
+test('an https domain whose route in Traefik serves a certificate Traefik keeps stays on Dokploy', function (?array $tls, ?string $why) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    // An uploaded certificate: no resolver, so ServerOS's route would have no TLS of its own.
+    dokploySwitchService($import, 'storefront', fn (array $s) => array_replace_recursive($s, ['domains' => [['certificate' => 'custom', 'certResolver' => null]]]));
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) use ($tls) {
+        if ($tls === null) {
+            unset($said['routers']['shop.example.com'][1]['tls']);
+        } else {
+            $said['routers']['shop.example.com'][1]['tls'] = $tls;
+        }
+
+        return $said;
+    });
+
+    $routes = collect(dokploySwitchJobsSent())->last()['env']['ROUTES'];
+    if ($why === null) {
+        expect($routes)->toContain('shop.example.com');
+    } else {
+        expect($routes)->not->toContain('shop.example.com')
+            ->and(ImportItem::query()->where('key', 'application:store')->sole())->route_state->toBe('held')->route_note->toBe($why);
+    }
+})->with([
+    'tls: {}, as Traefik shows it' => [[], 'Stays on Dokploy when the domains switch: Traefik serves shop.example.com with a certificate it keeps, which ServerOS’s route wouldn’t.'],
+    'tls with its default options' => [['options' => 'default'], 'Stays on Dokploy when the domains switch: Traefik serves shop.example.com with a certificate it keeps, which ServerOS’s route wouldn’t.'],
+    // As ServerOS's: the entry point decides for both.
+    'no tls on the route' => [null, null],
+]);
+
 test('a copy that doesn’t answer straight from Traefik fails the switch before any route is written', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);
