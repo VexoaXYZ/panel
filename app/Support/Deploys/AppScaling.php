@@ -1,0 +1,575 @@
+<?php
+
+namespace App\Support\Deploys;
+
+use App\Enums\Limit;
+use App\Models\AppScalingEvent;
+use App\Models\DaemonJob;
+use App\Models\Machine;
+use App\Models\ServiceSample;
+use App\Models\User;
+use App\Support\DaemonJobQueue;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use RuntimeException;
+
+/**
+ * Running an app as several copies on its machine, behind the machine's
+ * reverse proxy. Off by default. Set on the app's page, kept with its other
+ * switches (machines.app_settings[<app>]['scaling']):
+ *
+ * - manual: a number of copies, started or stopped straight away;
+ * - auto: a minimum and maximum, and the CPU each copy should use, which
+ *   the autoscaler (Autoscaler) keeps the app at.
+ *
+ * The daemon does the work in a `scale` job: copies are health checked
+ * before the proxy sends them anything, and taken out of the proxy and
+ * drained before they stop. Every decision, and every time the autoscaler
+ * held steady and why, is kept in app_scaling_events for the page's log.
+ */
+final class AppScaling
+{
+    public const int MAX = 20;
+
+    public const int DEFAULT_TARGET = 70;
+
+    public const int MIN_TARGET = 20;
+
+    public const int MAX_TARGET = 95;
+
+    public const array MODES = ['off', 'manual', 'auto'];
+
+    public const string TRIGGER = 'autoscale';
+
+    /** How long a copy taken out of the proxy has to finish its requests. */
+    public const int DRAIN_SECS = 10;
+
+    /** Memory a copy is counted as needing at the least, in MB. */
+    public const int MIN_COPY_MB = 64;
+
+    private const array DATABASES = ['postgres', 'postgresql', 'mysql', 'mariadb', 'mongo', 'mongodb', 'redis', 'valkey', 'keydb', 'dragonfly',
+        'clickhouse', 'elasticsearch', 'opensearch', 'cassandra', 'couchdb', 'influxdb', 'rabbitmq', 'minio', 'etcd', 'memcached', 'neo4j', 'cockroach', 'timescaledb'];
+
+    public function __construct(private readonly DaemonJobQueue $queue) {}
+
+    /**
+     * The most copies an app on this machine may run as: the workspace's
+     * limit (Limit::AppCopies), and never over MAX.
+     */
+    public static function most(Machine $machine): int
+    {
+        $limit = $machine->workspace?->limitOf(Limit::AppCopies);
+
+        return max(1, min(self::MAX, $limit ?? self::MAX));
+    }
+
+    /** Seconds a save waits for the autoscaler to let go of the app. */
+    public static int $lockWait = 5;
+
+    /**
+     * Held while a person saves an app's scaling and while the autoscaler
+     * decides for it, so neither acts on what the other is changing.
+     */
+    public static function lock(Machine $machine, string $app): Lock
+    {
+        return Cache::lock('app-scaling:'.$machine->id.':'.$app, 60);
+    }
+
+    /** @return array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null} */
+    public static function setting(Machine $machine, string $app): array
+    {
+        $s = $machine->app_settings[$app]['scaling'] ?? [];
+        $s = is_array($s) ? $s : [];
+        $int = fn (string $key, int $default) => is_numeric($s[$key] ?? null) ? (int) $s[$key] : $default;
+        // A limit lowered after the app was scaled brings it down to it.
+        $most = $s === [] ? self::MAX : self::most($machine);
+        $min = max(1, min($most, $int('min', 1)));
+
+        return [
+            'mode' => in_array($s['mode'] ?? null, self::MODES, true) ? $s['mode'] : 'off',
+            'replicas' => max(1, min($most, $int('replicas', 1))),
+            'min' => $min,
+            'max' => max($min, min($most, $int('max', 4))),
+            'cpuTarget' => max(self::MIN_TARGET, min(self::MAX_TARGET, $int('cpu_target', self::DEFAULT_TARGET))),
+            'userId' => is_int($s['user_id'] ?? null) ? $s['user_id'] : null,
+        ];
+    }
+
+    /**
+     * Why copies of this app wouldn't be safe, or null when they would be.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unsafeReason(Machine $machine, string $app, ?array $spec): ?ScalingReason
+    {
+        if ($spec === null || ! AppDeploys::isApp($spec)) {
+            return ScalingReason::of('Only apps ServerOS builds or runs from an image can run as several copies.');
+        }
+        if (filled($spec['compose_file'] ?? null)) {
+            return ScalingReason::of('This app runs from a Compose file. Set replicas there instead.');
+        }
+        if (self::isDatabase($machine, $app, $spec)) {
+            return ScalingReason::of('This app is a database. Copies of it would each keep their own data, so it runs as one.');
+        }
+        if (! empty($spec['volumes'])) {
+            return ScalingReason::of('This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.');
+        }
+        if (AppSchedules::of($machine, $app) !== []) {
+            return ScalingReason::of('This app runs scheduled commands, which have to run once. Move them to an app of their own first.');
+        }
+        if (! is_array($spec['health'] ?? null) || blank($spec['health']['path'] ?? null)) {
+            return ScalingReason::of('This app has no health check, so a new copy can’t be told to be up before it gets requests. Add one in its deploy settings.');
+        }
+        $domains = array_filter((array) ($spec['domains'] ?? []), 'is_string');
+        if ($domains === [] || $machine->proxy === 'none') {
+            return ScalingReason::of('Copies share requests through ServerOS’s reverse proxy, so the app needs a domain it serves.');
+        }
+
+        return null;
+    }
+
+    /**
+     * Why copies of this app wouldn't be safe, in the reader's language,
+     * or null when they would be.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unsafe(Machine $machine, string $app, ?array $spec): ?string
+    {
+        return self::unsafeReason($machine, $app, $spec)?->translated();
+    }
+
+    /**
+     * Why the app can't be scaled at all here, in the reader's language,
+     * or null when it can.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unavailable(Machine $machine, string $app, ?array $spec): ?string
+    {
+        return self::unavailableReason($machine, $app, $spec)?->translated();
+    }
+
+    /**
+     * Why the app can't be scaled at all here, or null when it can.
+     *
+     * @param  array<string, mixed>|null  $spec
+     */
+    public static function unavailableReason(Machine $machine, string $app, ?array $spec): ?ScalingReason
+    {
+        if (! DaemonJobQueue::canScale($machine)) {
+            return ScalingReason::of(':machine’s daemon is too old to run an app as several copies. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]);
+        }
+
+        return self::unsafeReason($machine, $app, $spec);
+    }
+
+    /** @param  array<string, mixed>  $spec */
+    private static function isDatabase(Machine $machine, string $app, array $spec): bool
+    {
+        $image = ImageDeploy::of($spec)['reference'] ?? null;
+        $name = $image !== null ? $image->repository : (is_string($spec['build']['image'] ?? null) ? $spec['build']['image'] : null);
+        if ($name !== null) {
+            $last = strtolower(preg_replace('/[:@].*$/', '', substr((string) strrchr('/'.$name, '/'), 1)) ?? '');
+            if (in_array($last, self::DATABASES, true)) {
+                return true;
+            }
+        }
+        $found = AppReleases::find($machine, $app);
+
+        return ($found['kind'] ?? null) === 'database';
+    }
+
+    /** How many copies the app runs now, as the machine last said. */
+    public static function running(Machine $machine, string $app): int
+    {
+        $job = DaemonJob::query()
+            ->where('machine_id', $machine->id)
+            ->where('service', $app)
+            ->whereIn('kind', ['deploy', 'rollback', 'scale'])
+            ->where('state', 'succeeded')
+            ->orderByDesc('finished_at')
+            ->orderByDesc('created_at')
+            ->first();
+        $replicas = $job?->result['replicas'] ?? null;
+
+        return is_int($replicas) && $replicas > 0 ? $replicas : 1;
+    }
+
+    /** A scale of the app the machine is still working on. */
+    public static function pending(Machine $machine, string $app): ?DaemonJob
+    {
+        return DaemonJob::query()
+            ->where('machine_id', $machine->id)
+            ->where('service', $app)
+            ->where('kind', 'scale')
+            ->whereIn('state', ['queued', 'running'])
+            ->where('created_at', '>=', now()->subMinutes(30))
+            ->latest()
+            ->get()
+            ->first(fn (DaemonJob $job) => ! $job->isStale());
+    }
+
+    /**
+     * What one more copy is counted as needing, in MB: its memory limit,
+     * or what its copies use now with a quarter on top.
+     *
+     * @param  list<string>  $keys  the app's containers
+     */
+    public static function perCopyMb(Machine $machine, string $app, array $keys): int
+    {
+        $limit = AppLimits::setting($machine, $app)['memoryMb'] ?? 0;
+        $stats = $machine->service_stats ?? [];
+        $used = collect($keys)->map(fn (string $key) => $stats[$key]['memUsed'] ?? null)->filter(fn ($v) => is_numeric($v));
+        $usedMb = $used->isEmpty() ? 0 : (int) ceil(((float) $used->avg()) / 1048576 * 1.25);
+
+        return max((int) $limit, $usedMb, self::MIN_COPY_MB);
+    }
+
+    /**
+     * How many more copies fit in the machine's free memory, keeping a
+     * tenth of it (256 MB at least) for everything else. Null when the
+     * machine hasn't said how much it has.
+     *
+     * @param  list<string>  $keys
+     */
+    public static function fits(Machine $machine, string $app, array $keys): ?int
+    {
+        $totalMb = intdiv((int) ($machine->facts['memory_bytes'] ?? 0), 1048576);
+        if ($totalMb <= 0 || $machine->memory_used_mb === null) {
+            return null;
+        }
+        $spare = $totalMb - $machine->memory_used_mb - max(256, intdiv($totalMb, 10));
+
+        return max(0, intdiv($spare, self::perCopyMb($machine, $app, $keys)));
+    }
+
+    /**
+     * The app's containers on the machine now: its live release's own
+     * and its copies, by service key.
+     *
+     * @return list<string>
+     */
+    public static function containers(Machine $machine, string $app): array
+    {
+        $live = AppReleases::live($machine)[$app] ?? null;
+        $keys = [];
+        foreach ($machine->inventory['services'] ?? [] as $service) {
+            $release = is_array($service) ? AppReleases::parse($service['name'] ?? null) : null;
+            if ($release === null || $release['app'] !== $app || ($live !== null && $release['commit'] !== $live)) {
+                continue;
+            }
+            if (($service['status'] ?? null) === 'running' && is_string($service['key'] ?? null)) {
+                $keys[] = $service['key'];
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * The job with the app's copies on it: as many as it should run, when
+     * it's scaled and its daemon can. Without scaling the daemon keeps as
+     * many as run already, which is one.
+     *
+     * @param  array<string, mixed>  $job
+     * @return array<string, mixed>
+     */
+    public static function forJob(Machine $machine, array $job): array
+    {
+        unset($job['replicas']);
+        $app = (string) ($job['service'] ?? '');
+        $setting = self::setting($machine, $app);
+        if (! DaemonJobQueue::canScale($machine)) {
+            return $job;
+        }
+        // Off, or no longer safe to copy: copies that still run go.
+        if ($setting['mode'] === 'off' || self::unsafe($machine, $app, $job) !== null) {
+            return self::running($machine, $app) > 1 ? [...$job, 'replicas' => 1] : $job;
+        }
+
+        // Auto: the daemon keeps as many as run when the deploy starts.
+        return $setting['mode'] === 'manual' ? [...$job, 'replicas' => $setting['replicas']] : $job;
+    }
+
+    /**
+     * The app was removed (a service_remove of its live release, from its
+     * page, MCP, or its environment or project going): its scaling and
+     * log go with it, so nothing scales an app that's gone, and a new app
+     * of the same name starts with none. Removing an older release, or a
+     * copy, keeps them.
+     *
+     * @param  array<string, mixed>  $before  the machine's inventory with it
+     */
+    public static function removed(Machine $machine, string $key, array $before): bool
+    {
+        $gone = collect((array) ($before['services'] ?? []))->first(fn ($service) => is_array($service) && ($service['key'] ?? null) === $key);
+        $release = is_array($gone) ? AppReleases::parse(is_string($gone['name'] ?? null) ? $gone['name'] : null) : null;
+        if ($release === null || $release['copy'] > 1 || (AppReleases::live($machine)[$release['app']] ?? null) !== $release['commit']) {
+            return false;
+        }
+        $app = $release['app'];
+        AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
+        $settings = $machine->app_settings ?? [];
+        if (! isset($settings[$app]['scaling'])) {
+            return false;
+        }
+        unset($settings[$app]['scaling']);
+        $machine->forceFill(['app_settings' => $settings])->save();
+
+        return true;
+    }
+
+    /**
+     * Records a decision. A hold or refusal for the same reason as the
+     * one before it counts up that row instead of adding one.
+     *
+     * @param  array<string, mixed>|null  $metrics
+     */
+    public static function record(Machine $machine, string $app, string $action, int $from, int $to, ScalingReason|string $reason, ?array $metrics = null, ?DaemonJob $job = null, ?User $user = null): AppScalingEvent
+    {
+        $reason = is_string($reason) ? ScalingReason::of($reason) : $reason;
+        $text = mb_substr($reason->english(), 0, 500);
+        $last = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->latest('id')->first();
+        // Holds that differ only in their numbers (CPU now) are the same hold.
+        if ($last !== null && in_array($action, ['hold', 'refused'], true) && $last->action === $action
+            && ScalingReason::stored($last->reason_parts, $last->reason)->shape() === $reason->shape() && $last->from_replicas === $from) {
+            $last->forceFill(['repeats' => $last->repeats + 1, 'reason' => $text, 'reason_parts' => $reason->toArray(), 'metrics' => $metrics, 'updated_at' => now()])->save();
+
+            return $last;
+        }
+
+        $event = AppScalingEvent::query()->create([
+            'machine_id' => $machine->id,
+            'service' => $app,
+            'action' => $action,
+            'from_replicas' => $from,
+            'to_replicas' => $to,
+            'reason' => $text,
+            'reason_parts' => $reason->toArray(),
+            'metrics' => $metrics,
+            'daemon_job_id' => $job?->id,
+            'user_id' => $user?->id,
+        ]);
+
+        $old = AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)
+            ->orderByDesc('id')->skip(AppScalingEvent::KEEP)->value('id');
+        if ($old !== null) {
+            AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->where('id', '<=', $old)->delete();
+        }
+
+        return $event;
+    }
+
+    /**
+     * Asks the machine to run the app as `$to` copies, and logs why.
+     *
+     * @param  array<string, mixed>|null  $metrics
+     *
+     * @throws RuntimeException when the job can't be sent
+     */
+    public function scale(Machine $machine, string $app, int $from, int $to, User $user, string $action, ScalingReason|string $reason, ?array $metrics = null, bool $auto = false): DaemonJob
+    {
+        $job = $this->queue->queue($machine, $user, 'scale', [
+            'type' => 'scale',
+            'service' => $app,
+            'replicas' => $to,
+            'drain_secs' => self::DRAIN_SECS,
+        ], $app, 600, trigger: $auto ? self::TRIGGER : null, audit: false);
+        self::record($machine, $app, $action, $from, $to, $reason, $metrics, $job, $auto ? null : $user);
+
+        return $job;
+    }
+
+    /**
+     * Saves the app's scaling, and starts or stops copies when that's
+     * needed now: a manual number that differs from what runs, auto limits
+     * that what runs is outside of, or scaling turned off with copies
+     * running.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null}, job: DaemonJob|null}
+     *
+     * @throws ValidationException
+     */
+    public function change(Machine $machine, string $app, array $input, User $user): array
+    {
+        $lock = self::lock($machine, $app);
+        try {
+            // The autoscaler holds it for a moment each minute.
+            $lock->block(self::$lockWait);
+        } catch (LockTimeoutException) {
+            throw ValidationException::withMessages(['scaling' => __(':app is already being scaled. Try again once that’s finished.', ['app' => $app])]);
+        }
+        try {
+            return $this->save($machine->fresh() ?? $machine, $app, $input, $user);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array{setting: array{mode: string, replicas: int, min: int, max: int, cpuTarget: int, userId: int|null}, job: DaemonJob|null}
+     *
+     * @throws ValidationException
+     */
+    private function save(Machine $machine, string $app, array $input, User $user): array
+    {
+        $fail = fn (string $message, string $field = 'scaling') => throw ValidationException::withMessages([$field => $message]);
+        $most = self::most($machine);
+        $data = Validator::make($input, [
+            'mode' => ['required', 'in:'.implode(',', self::MODES)],
+            'replicas' => ['required_if:mode,manual', 'nullable', 'integer', 'between:1,'.$most],
+            'min' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most],
+            'max' => ['required_if:mode,auto', 'nullable', 'integer', 'between:1,'.$most, 'gte:min'],
+            'cpu_target' => ['required_if:mode,auto', 'nullable', 'integer', 'between:'.self::MIN_TARGET.','.self::MAX_TARGET],
+        ], [
+            'max.gte' => __('The most copies can’t be fewer than the least.'),
+            'replicas.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'min.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'max.between' => __('Run between 1 and :max copies.', ['max' => $most]),
+            'cpu_target.between' => __('Aim for between :min% and :max% CPU.', ['min' => self::MIN_TARGET, 'max' => self::MAX_TARGET]),
+        ])->validate();
+
+        $spec = AppDeploys::spec($machine, $app);
+        if ($spec === null) {
+            $fail(__(':app has no deploy to scale yet.', ['app' => $app]));
+        }
+        if ($data['mode'] !== 'off' && ($reason = self::unavailable($machine, $app, $spec)) !== null) {
+            $fail($reason);
+        }
+
+        $running = self::running($machine, $app);
+        $want = match ($data['mode']) {
+            'off' => 1,
+            'manual' => (int) $data['replicas'],
+            default => max((int) $data['min'], min((int) $data['max'], $running)),
+        };
+        // While a change is being made, even one that matches what runs now
+        // could be undone by it: wait for it.
+        if (self::pending($machine, $app) !== null) {
+            $fail(__(':app is already being scaled. Try again once that’s finished.', ['app' => $app]));
+        }
+        if ($want !== $running) {
+            if (($busy = AppDeploys::busy($machine, $app)) !== null) {
+                $fail($busy->kind === 'rollback'
+                    ? __(':app is rolling back. Change its copies once that’s finished.', ['app' => $app])
+                    : __(':app is deploying. Change its copies once that’s finished.', ['app' => $app]));
+            }
+            if (($reason = $this->queue->unavailable($machine, 'scale')) !== null) {
+                $fail($reason);
+            }
+            if ($want > $running) {
+                // One app's copies at a time on a machine, so two never size
+                // into the same free memory.
+                $other = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'scale')->where('service', '!=', $app)
+                    ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
+                    ->first(fn (DaemonJob $job) => ! $job->isStale());
+                if ($other !== null) {
+                    $fail(__(':app is being scaled on :machine. Add copies once that’s finished.', ['app' => $other->service, 'machine' => $machine->name]));
+                }
+                $fits = self::fits($machine, $app, self::containers($machine, $app));
+                if ($fits !== null && $want - $running > $fits) {
+                    $per = self::perCopyMb($machine, $app, self::containers($machine, $app));
+                    $fail(match ($fits) {
+                        0 => __(':machine has memory for no more copies, at about :mb MB each.', ['machine' => $machine->name, 'mb' => $per]),
+                        1 => __(':machine has memory for 1 more copy, at about :mb MB each.', ['machine' => $machine->name, 'mb' => $per]),
+                        default => __(':machine has memory for :count more copies, at about :mb MB each.', ['machine' => $machine->name, 'count' => $fits, 'mb' => $per]),
+                    }, $data['mode'] === 'manual' ? 'replicas' : 'min');
+                }
+            }
+        }
+
+        $old = $machine->app_settings;
+        $before = self::setting($machine, $app);
+        $settings = $machine->app_settings ?? [];
+        $settings[$app] = $settings[$app] ?? [];
+        $settings[$app]['scaling'] = array_filter([
+            'mode' => $data['mode'],
+            'replicas' => $data['mode'] === 'manual' ? (int) $data['replicas'] : null,
+            'min' => $data['mode'] === 'auto' ? (int) $data['min'] : ($before['mode'] === 'auto' ? $before['min'] : null),
+            'max' => $data['mode'] === 'auto' ? (int) $data['max'] : ($before['mode'] === 'auto' ? $before['max'] : null),
+            'cpu_target' => $data['mode'] === 'auto' ? (int) $data['cpu_target'] : ($before['mode'] === 'auto' ? $before['cpuTarget'] : null),
+            // The autoscaler sends its jobs as whoever set it: auto-scaling,
+            // and starting again copies that stopped.
+            'user_id' => $data['mode'] !== 'off' ? $user->id : null,
+        ], fn ($v) => $v !== null);
+        if ($data['mode'] === 'off') {
+            unset($settings[$app]['scaling']);
+        }
+        $machine->forceFill(['app_settings' => $settings])->save();
+
+        $job = null;
+        if ($want !== $running) {
+            $reason = match ($data['mode']) {
+                'off' => ScalingReason::of('Scaling was turned off, so the app runs as one copy again.'),
+                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
+                default => $want < $running
+                    ? ScalingReason::of('Auto-scaling was set to :min to :max copies, fewer than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])
+                    : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']]),
+            };
+            try {
+                $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
+            } catch (RuntimeException $e) {
+                $machine->forceFill(['app_settings' => $old])->save();
+                $fail($e->getMessage());
+            }
+        } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {
+            self::record($machine, $app, 'manual', $running, $running, match ($data['mode']) {
+                'off' => ScalingReason::of('Scaling was turned off.'),
+                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
+                default => ScalingReason::of('Auto-scaling is on: :min to :max copies, aiming for :target% CPU a copy.', ['min' => (int) $data['min'], 'max' => (int) $data['max'], 'target' => (int) $data['cpu_target']]),
+            }, user: $user);
+        }
+
+        return ['setting' => self::setting($machine, $app), 'job' => $job];
+    }
+
+    /**
+     * What the app's Scaling tab shows.
+     *
+     * @return array<string, mixed>
+     */
+    public static function props(Machine $machine, string $app): array
+    {
+        $spec = AppDeploys::spec($machine, $app);
+        $keys = self::containers($machine, $app);
+        $pending = self::pending($machine, $app);
+        $setting = self::setting($machine, $app);
+
+        return [
+            'setting' => [...$setting, 'userId' => null],
+            'running' => self::running($machine, $app),
+            'seen' => count($keys),
+            'unavailable' => self::unavailable($machine, $app, $spec),
+            'pending' => $pending === null ? null : ['id' => $pending->id, 'replicas' => $pending->command['job']['replicas'] ?? null, 'state' => $pending->state],
+            'fits' => self::fits($machine, $app, $keys),
+            'perCopyMb' => self::perCopyMb($machine, $app, $keys),
+            'cpu' => Autoscaler::utilization($machine, $app, $keys, now()->getTimestamp() - 120),
+            'max' => self::most($machine),
+            'events' => AppScalingEvent::query()->with(['job:id,state,error', 'user:id,name'])
+                ->where('machine_id', $machine->id)->where('service', $app)
+                ->latest('id')->limit(50)->get()
+                ->map(fn (AppScalingEvent $e) => [
+                    'id' => $e->id,
+                    'action' => $e->action,
+                    'from' => $e->from_replicas,
+                    'to' => $e->to_replicas,
+                    'reason' => ScalingReason::stored($e->reason_parts, $e->reason)->translated(),
+                    'cpu' => is_numeric($e->metrics['cpu'] ?? null) ? (float) $e->metrics['cpu'] : null,
+                    'repeats' => $e->repeats,
+                    'jobId' => $e->daemon_job_id,
+                    'jobState' => $e->job?->state,
+                    'jobError' => is_string($e->job?->error['message'] ?? null) ? $e->job->error['message'] : null,
+                    'by' => $e->user?->name,
+                    'at' => $e->created_at?->toIso8601String(),
+                    'lastAt' => $e->updated_at?->toIso8601String(),
+                ])->all(),
+            'samplesEvery' => ServiceSample::EVERY_SECONDS,
+        ];
+    }
+}

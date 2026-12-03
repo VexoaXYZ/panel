@@ -1,0 +1,228 @@
+<?php
+
+namespace App\Support\Integrations\OpenBao;
+
+use App\Models\Integration;
+use App\Support\Integrations\Capability;
+use App\Support\Integrations\ConnectedAccount;
+use App\Support\Integrations\ConnectField;
+use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\PinnedAddress;
+use App\Support\Integrations\Provider;
+use App\Support\Integrations\WorkspaceIntegrations;
+use Carbon\CarbonImmutable;
+
+/**
+ * OpenBao, one you run yourself. A workspace connects it with an AppRole or
+ * a token whose policy reads one key-value mount. Connecting only signs in
+ * and checks the mount: nothing reads a secret from it yet.
+ */
+final class OpenBaoProvider extends Provider
+{
+    public const string DEFAULT_MOUNT = 'secret';
+
+    private const string PATH = '/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/';
+
+    public function key(): string
+    {
+        return 'openbao';
+    }
+
+    public function name(): string
+    {
+        return 'OpenBao';
+    }
+
+    public function ability(): string
+    {
+        return WorkspaceIntegrations::SETTINGS;
+    }
+
+    public function fields(): array
+    {
+        return [
+            new ConnectField(
+                key: 'url',
+                label: self::t('OpenBao address'),
+                secret: false,
+                help: self::t('The address OpenBao’s API answers at, like https://bao.example.com:8200.'),
+                placeholder: 'https://bao.example.com:8200',
+                rules: ['required', 'string', 'max:200'],
+            ),
+            new ConnectField(
+                key: 'role_id',
+                label: self::t('AppRole role ID'),
+                secret: false,
+                help: self::t('Only for an AppRole. Leave it empty to sign in with a token.'),
+                rules: ['nullable', 'string', 'max:200', 'regex:/^\S+$/'],
+            ),
+            new ConnectField(
+                key: 'secret',
+                label: self::t('AppRole secret ID or token'),
+                help: self::t('The AppRole’s secret ID, or a token. Give it the default policy and one that only reads the mount below. A root token is refused. Each check uses the secret ID once.'),
+                link: 'https://openbao.org/docs/auth/approle/',
+                linkLabel: self::t('How AppRole works'),
+                placeholder: self::t('Paste the secret ID or token'),
+                rules: ['required', 'string', 'min:8', 'max:500', 'regex:/^\S+$/'],
+            ),
+            new ConnectField(
+                key: 'mount',
+                label: self::t('Secrets mount'),
+                secret: false,
+                help: self::t('The key-value mount your secrets are in.'),
+                placeholder: self::DEFAULT_MOUNT,
+                rules: ['nullable', 'string', 'max:100'],
+                value: self::DEFAULT_MOUNT,
+            ),
+            new ConnectField(
+                key: 'namespace',
+                label: self::t('Namespace'),
+                secret: false,
+                help: self::t('Only if you use namespaces. Leave it empty for the root namespace.'),
+                rules: ['nullable', 'string', 'max:200'],
+            ),
+        ];
+    }
+
+    public function capabilities(): array
+    {
+        return [Capability::SecretsMount];
+    }
+
+    public function verify(array $credentials): ConnectedAccount
+    {
+        $address = OpenBaoClient::normalise($credentials['url'] ?? null)
+            ?? throw new IntegrationFailed(self::t('That isn’t an OpenBao address. Use the https:// address its API answers at.'), field: 'url');
+        $mount = self::path($credentials['mount'] ?? null, self::DEFAULT_MOUNT)
+            ?? throw new IntegrationFailed(self::t('Use the mount’s path, like secret or apps/kv.'), field: 'mount');
+        $namespace = self::path($credentials['namespace'] ?? null, '')
+            ?? throw new IntegrationFailed(self::t('Use the namespace’s path, like team-a or team-a/prod.'), field: 'namespace');
+        $roleId = trim((string) ($credentials['role_id'] ?? ''));
+        $secret = (string) ($credentials['secret'] ?? '');
+
+        $client = new OpenBaoClient($address, '', $namespace === '' ? null : $namespace);
+        try {
+            $health = $client->health();
+        } catch (IntegrationFailed $e) {
+            throw $e->status !== null && $e->status < 500
+                ? new IntegrationFailed(self::t('That address answered, but not the way OpenBao does. Check it’s your OpenBao’s API address.'), IntegrationFailed::INVALID, $e->status, 'url')
+                : new IntegrationFailed($e->getMessage(), $e->reason, $e->status, 'url');
+        }
+        $version = $health['version'] ?? null;
+        if (! is_string($version) || $version === '') {
+            throw new IntegrationFailed(self::t('That address answered, but not the way OpenBao does. Check it’s your OpenBao’s API address.'), field: 'url');
+        }
+        if (($health['initialized'] ?? true) === false) {
+            throw new IntegrationFailed(self::t('That OpenBao isn’t set up yet. Initialize it, then try again.'), IntegrationFailed::UNAVAILABLE, field: 'url');
+        }
+        if (($health['sealed'] ?? false) === true) {
+            throw new IntegrationFailed(self::t('That OpenBao is sealed. Unseal it, then try again.'), IntegrationFailed::UNAVAILABLE, field: 'url');
+        }
+
+        $expires = null;
+        if ($roleId !== '') {
+            $login = $client->login($roleId, $secret);
+            $client = $client->withToken($login['token']);
+            $policies = $login['policies'];
+        } else {
+            $client = $client->withToken($secret);
+            ['policies' => $policies, 'expires' => $expires] = $client->lookup();
+        }
+
+        try {
+            if (in_array('root', $policies, true)) {
+                throw new IntegrationFailed(self::t('That signs in as root. Use an AppRole or token with a policy that only reads your secrets mount.'), IntegrationFailed::PERMISSION, field: 'secret');
+            }
+            $kv = $this->keyValue($client, $mount);
+        } finally {
+            if ($roleId !== '') {
+                $client->revokeSelf();
+            }
+        }
+
+        return new ConnectedAccount(
+            PinnedAddress::host($address),
+            [
+                'address' => $address,
+                'version' => $version,
+                'cluster' => is_string($health['cluster_name'] ?? null) ? $health['cluster_name'] : null,
+                'auth' => $roleId !== '' ? 'approle' : 'token',
+                'mount' => $mount,
+                'kv' => $kv,
+                'namespace' => $namespace === '' ? null : $namespace,
+                'policies' => implode(', ', $policies),
+                'expires' => $expires,
+            ],
+            ['url' => $address, 'mount' => $mount, 'namespace' => $namespace],
+        );
+    }
+
+    public function summary(Integration $integration): string
+    {
+        return self::t(':mount on :host', [
+            'mount' => (string) ($integration->meta['mount'] ?? self::DEFAULT_MOUNT),
+            'host' => PinnedAddress::host((string) ($integration->meta['address'] ?? $integration->credential('url'))),
+        ]);
+    }
+
+    public function facts(Integration $integration): array
+    {
+        $meta = $integration->meta ?? [];
+        $facts = [
+            ['label' => self::t('Address'), 'value' => PinnedAddress::host((string) ($meta['address'] ?? $integration->credential('url')))],
+            ['label' => self::t('Version'), 'value' => (string) ($meta['version'] ?? '')],
+            ['label' => self::t('Signs in with'), 'value' => ($meta['auth'] ?? '') === 'approle' ? 'AppRole' : self::t('Access token')],
+            ['label' => self::t('Secrets mount'), 'value' => self::t(':mount (key-value version :version)', ['mount' => (string) ($meta['mount'] ?? ''), 'version' => (int) ($meta['kv'] ?? 2)])],
+        ];
+        $namespace = $meta['namespace'] ?? null;
+        if (is_string($namespace)) {
+            $facts[] = ['label' => self::t('Namespace'), 'value' => $namespace];
+        }
+        if (($meta['policies'] ?? '') !== '') {
+            $facts[] = ['label' => self::t('Policies'), 'value' => (string) $meta['policies']];
+        }
+        $expires = $meta['expires'] ?? null;
+        if (is_string($expires)) {
+            $facts[] = ['label' => self::t('Token runs out'), 'value' => CarbonImmutable::parse($expires)->diffForHumans()];
+        }
+
+        return $facts;
+    }
+
+    /**
+     * The mount's key-value version, once the sign-in has been seen to reach it.
+     *
+     * @throws IntegrationFailed
+     */
+    private function keyValue(OpenBaoClient $client, string $mount): int
+    {
+        try {
+            $found = $client->mount($mount);
+        } catch (IntegrationFailed $e) {
+            throw match ($e->status) {
+                403 => new IntegrationFailed(self::t('That sign-in can’t read anything in :mount. Give its policy read on that mount, or check the mount’s path.', ['mount' => $mount]), IntegrationFailed::PERMISSION, 403, 'mount'),
+                400, 404 => new IntegrationFailed(self::t('OpenBao has no mount at :mount.', ['mount' => $mount]), IntegrationFailed::NOT_FOUND, $e->status, 'mount'),
+                default => $e,
+            };
+        }
+        if ($found['path'] !== '' && $found['path'] !== $mount) {
+            throw new IntegrationFailed(self::t(':mount is inside the mount :path. Use :path.', ['mount' => $mount, 'path' => $found['path']]), field: 'mount');
+        }
+        if ($found['type'] !== 'kv') {
+            throw new IntegrationFailed(self::t(':mount isn’t a key-value mount. Use the mount your secrets are in.', ['mount' => $mount]), field: 'mount');
+        }
+
+        return $found['version'];
+    }
+
+    /** A mount or namespace path without its slashes, $default when empty, null when it isn't one. */
+    private static function path(?string $value, string $default): ?string
+    {
+        $value = trim((string) $value, " \t\n/");
+        if ($value === '') {
+            return $default;
+        }
+
+        return preg_match(self::PATH, $value) === 1 ? $value : null;
+    }
+}

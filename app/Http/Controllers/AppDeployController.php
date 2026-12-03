@@ -17,6 +17,7 @@ use App\Support\Deploys\AppCommits;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppEdits;
 use App\Support\Deploys\AppPage;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\AppSchedules;
 use App\Support\Deploys\BuildSettings;
 use App\Support\Deploys\DeployFailure;
@@ -163,7 +164,7 @@ class AppDeployController extends Controller
         $record = DaemonJob::query()->where('machine_id', $machine->id)->whereKey($job)->first();
         $schedules = array_map(fn (array $s) => AppSchedules::TRIGGER.$s['id'], AppSchedules::of($machine, $service));
         $ours = $record !== null && (
-            (in_array($record->kind, DaemonJob::LONG_KINDS, true) && $record->service === $service)
+            (in_array($record->kind, [...DaemonJob::LONG_KINDS, 'scale'], true) && $record->service === $service)
             || ($record->kind === 'service_exec' && in_array($record->trigger, $schedules, true))
         );
         abort_unless($ours, 404);
@@ -219,6 +220,10 @@ class AppDeployController extends Controller
         $data = $request->validate(AppSchedules::rules());
         if (($reason = AppSchedules::unavailable($spec)) !== null) {
             throw ValidationException::withMessages(['schedules' => $reason]);
+        }
+        // Each copy would run them.
+        if ($data['schedules'] !== [] && AppScaling::setting($machine, $service)['mode'] !== 'off') {
+            throw ValidationException::withMessages(['schedules' => __('This app runs as several copies, and each would run its schedules. Turn off its scaling first, or move them to an app of their own.')]);
         }
         $user = $request->user();
         if ($data['schedules'] !== [] && $console->requiresSetup($user)) {

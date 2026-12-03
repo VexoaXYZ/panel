@@ -158,11 +158,13 @@ class UpdatesController extends Controller
     private static function summary(Collection $machines, Collection $rows): array
     {
         $checked = $machines->whereNotNull('updates_checked_at');
+        // A package listed once per architecture is still one update on that machine.
+        $perMachine = fn (MachinePackageUpdate $row) => $row->machine_id.'|'.$row->name;
 
         return [
-            'updates' => $rows->count(),
+            'updates' => $rows->unique($perMachine)->count(),
             'packages' => $rows->pluck('name')->unique()->count(),
-            'security' => $rows->where('security', true)->count(),
+            'security' => $rows->where('security', true)->unique($perMachine)->count(),
             'machines' => $rows->pluck('machine_id')->unique()->count(),
             'total' => $machines->count(),
             'unchecked' => $machines->count() - $checked->count(),

@@ -373,6 +373,11 @@ final class ActivityLine
                 default => $set('made a deploy hook for'),
             },
             'app.schedules' => $set('changed the scheduled commands of'),
+            'app.scaling' => match ($meta['mode'] ?? null) {
+                'manual' => $set('scaled', $t('to :count', ['count' => trans_choice(':count copy|:count copies', (int) ($meta['replicas'] ?? 1), ['count' => (int) ($meta['replicas'] ?? 1)])])),
+                'auto' => $set('turned on auto-scaling for', $t('(:min to :max copies, :target% CPU)', ['min' => (int) ($meta['min'] ?? 1), 'max' => (int) ($meta['max'] ?? 1), 'target' => (int) ($meta['cpu_target'] ?? 0)])),
+                default => $set('turned off scaling for', null, 'warn'),
+            },
             'app.schedule_skipped' => $set('didn’t run a scheduled command in', $t(':schedule: :reason', ['schedule' => (string) ($meta['schedule'] ?? ''), 'reason' => rtrim((string) ($meta['reason'] ?? ''), '.')]), 'warn'),
             'app.dns_point' => $set($t('pointed :domain at', ['domain' => (string) ($meta['domain'] ?? '')]), ($meta['change'] ?? null) === 'took_over' ? 'through Cloudflare, in place of the record that was there' : 'through Cloudflare'),
             'app.dns_remove' => ($meta['deleted'] ?? false)

@@ -34,6 +34,7 @@ enum Capability: string
     case AlertButtons = 'alert_buttons';
     case SlashCommand = 'slash_command';
     case ChatCommands = 'chat_commands';
+    case SecretsMount = 'secrets_mount';
 
     public function label(): string
     {
@@ -68,6 +69,7 @@ enum Capability: string
             self::AlertButtons => 'Act from the alert',
             self::SlashCommand => 'The /serveros command',
             self::ChatCommands => 'Slash commands',
+            self::SecretsMount => 'Check the secrets mount',
         });
     }
 
@@ -104,6 +106,7 @@ enum Capability: string
             self::AlertButtons => 'Check now, Restart the service behind a monitor and Mute 1 hour run as the person who presses them, when their role can manage machines.',
             self::SlashCommand => 'Shows what’s up and down, one machine, and deploys an app’s latest code after you confirm.',
             self::ChatCommands => '/status, /machine, /checknow and /mute in the chat: anyone who sees the alerts can read, and changes need a linked account whose role can manage machines.',
+            self::SecretsMount => 'Signs in with an AppRole or a token and checks it can see the key-value mount your secrets are in.',
         });
     }
 

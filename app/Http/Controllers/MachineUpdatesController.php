@@ -112,7 +112,7 @@ class MachineUpdatesController extends Controller
 
     /**
      * @param  array<string, mixed>  $result
-     * @return array{manager: mixed, packages: list<array{name: string, from: string|null, to: string, security: bool}>, rebootRequired: bool, applied: bool, held: list<string>, complete: bool}
+     * @return array{manager: mixed, packages: list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>, rebootRequired: bool, applied: bool, held: list<string>, complete: bool}
      */
     public static function report(array $result): array
     {
@@ -120,7 +120,7 @@ class MachineUpdatesController extends Controller
 
         return [
             'manager' => $result['manager'] ?? null,
-            'packages' => array_map(fn (array $row) => ['name' => $row['name'], 'from' => $row['installed'], 'to' => $row['candidate'], 'security' => $row['security']], $rows),
+            'packages' => PackageUpdates::merge($rows),
             'rebootRequired' => (bool) ($result['reboot_required'] ?? false),
             'applied' => (bool) ($result['applied'] ?? false),
             'held' => array_values(array_filter(is_array($result['held'] ?? null) ? $result['held'] : [], 'is_string')),

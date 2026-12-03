@@ -45,6 +45,7 @@ Schedule::command('plans:end-grace')->hourly()->withoutOverlapping();
 Schedule::command('deploy-sources:prune')->hourly()->withoutOverlapping();
 Schedule::command('deploys:release-waiting')->everyMinute()->withoutOverlapping(5);
 Schedule::command('apps:run-schedules')->everyMinute()->withoutOverlapping(5)->onOneServer();
+Schedule::command('apps:autoscale')->everyMinute()->withoutOverlapping(5)->onOneServer();
 Schedule::command('ssh-access:end')->everyMinute()->withoutOverlapping(5);
 
 if (Edition::selfHosted()) {

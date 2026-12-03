@@ -7,7 +7,6 @@ use App\Models\Activity;
 use App\Models\Backup;
 use App\Models\DaemonJob;
 use App\Models\Machine;
-use App\Models\MachinePackageUpdate;
 use App\Models\MachineSample;
 use App\Models\MaintenanceWindow;
 use App\Models\ProjectNode;
@@ -22,6 +21,7 @@ use App\Support\Health\WorkspaceHealth;
 use App\Support\Imports\Dokploy\DokployInstalls;
 use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Integrations\Tailscale\TailscaleDevices;
+use App\Support\Machines\PackageUpdates;
 use App\Support\Machines\Readme\MachineReadmes;
 use App\Support\Machines\SshAccess;
 use App\Support\ScheduledTasks;
@@ -183,19 +183,7 @@ class MachineController extends Controller
                 'security' => $machine->security_updates_count,
                 'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
                 'rebootRequired' => $machine->reboot_required,
-                'packages' => MachinePackageUpdate::query()
-                    ->where('machine_id', $machine->id)
-                    ->orderByDesc('security')
-                    ->orderBy('name')
-                    ->limit(200)
-                    ->get()
-                    ->map(fn (MachinePackageUpdate $update) => [
-                        'name' => $update->name,
-                        'from' => $update->installed,
-                        'to' => $update->candidate,
-                        'security' => $update->security,
-                    ])
-                    ->all(),
+                'packages' => array_slice(PackageUpdates::sorted(PackageUpdates::stored($machine)), 0, 200),
             ],
             'backup' => [
                 'schedule' => $machine->backup_schedule,

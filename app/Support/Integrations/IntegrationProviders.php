@@ -17,6 +17,7 @@ use App\Support\Integrations\Grafana\GrafanaProvider;
 use App\Support\Integrations\Hetzner\HetznerProvider;
 use App\Support\Integrations\Linear\LinearProvider;
 use App\Support\Integrations\N8n\N8nProvider;
+use App\Support\Integrations\OpenBao\OpenBaoProvider;
 use App\Support\Integrations\OVHcloud\OVHcloudProvider;
 use App\Support\Integrations\PagerDuty\PagerDutyProvider;
 use App\Support\Integrations\Proxmox\ProxmoxProvider;
@@ -61,6 +62,7 @@ final class IntegrationProviders
         $this->register(new OllamaProvider);
         $this->register(new N8nProvider);
         $this->register(new GrafanaProvider);
+        $this->register(new OpenBaoProvider);
     }
 
     public function register(Provider $provider): void

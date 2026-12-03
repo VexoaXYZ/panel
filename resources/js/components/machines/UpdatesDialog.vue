@@ -24,6 +24,7 @@ import AppButton from '@/components/workspace/AppButton.vue';
 import TickBox from '@/components/workspace/TickBox.vue';
 import { errorMessage, failIfBad, jobReason } from '@/lib/errors';
 import { onWorkspace } from '@/lib/workspaceRoute';
+import { allPicked, toggle, uniqueUpdates } from '@/lib/updatePicks';
 import machinesRoutes from '@/routes/workspace/machines';
 import type { RouteDefinition } from '@/wayfinder';
 
@@ -40,6 +41,7 @@ type Package = {
     from: string | null;
     to: string | null;
     security: boolean;
+    archs?: string[];
 };
 type Report = {
     manager: string | null;
@@ -86,32 +88,21 @@ const logBox = useTemplateRef<HTMLElement>('logBox');
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let active = false;
 
-const security = computed(
-    () => report.value?.packages.filter((p) => p.security) ?? [],
-);
-const total = computed(() => report.value?.packages.length ?? 0);
+// One row per package name: the name is what installs, so it's the key.
+const sorted = computed(() => uniqueUpdates(report.value?.packages ?? []));
+const security = computed(() => sorted.value.filter((p) => p.security));
+const total = computed(() => sorted.value.length);
 
 const selected = ref<string[]>([]);
 const canPick = ref(false);
-const sorted = computed(() =>
-    [...(report.value?.packages ?? [])].sort(
-        (a, b) => Number(b.security) - Number(a.security),
-    ),
-);
-const allSelected = computed(
-    () => total.value > 0 && selected.value.length === total.value,
-);
+const allSelected = computed(() => allPicked(selected.value, sorted.value));
 
 function pick(name: string, on: boolean): void {
-    selected.value = on
-        ? [...new Set([...selected.value, name])]
-        : selected.value.filter((n) => n !== name);
+    selected.value = toggle(selected.value, name, on);
 }
 
 function pickAll(on: boolean): void {
-    selected.value = on
-        ? (report.value?.packages.map((p) => p.name) ?? [])
-        : [];
+    selected.value = on ? sorted.value.map((p) => p.name) : [];
 }
 
 function pickSecurity(): void {
@@ -214,7 +205,7 @@ async function check(): Promise<void> {
             rebootRequired: kept.rebootRequired,
             applied: false,
         };
-        selected.value = kept.packages.map((p) => p.name);
+        pickAll(true);
         canPick.value = kept.canPick;
         checkedAt.value = kept.checkedAt;
         held.value = kept.held;
@@ -235,7 +226,7 @@ async function check(): Promise<void> {
             return;
         }
         report.value = status.report;
-        selected.value = status.report.packages.map((p) => p.name);
+        pickAll(true);
         canPick.value = status.canPick;
         checkedAt.value = new Date().toISOString();
         held.value = status.report.held ?? held.value;
@@ -480,6 +471,11 @@ onBeforeUnmount(() => {
                                 <span class="truncate font-ui-mono text-xs/5">{{
                                     pkg.name
                                 }}</span>
+                                <span
+                                    v-if="(pkg.archs?.length ?? 0) > 1"
+                                    class="hidden shrink-0 font-ui-mono text-[11px]/5 text-(--ds-text-faint) sm:inline"
+                                    >{{ pkg.archs!.join(', ') }}</span
+                                >
                                 <span
                                     v-if="pkg.security"
                                     class="shrink-0 rounded-[4px] bg-(--ds-amber)/12 px-1.5 text-[11px]/4.5 font-medium text-(--ds-amber)"

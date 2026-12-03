@@ -16,6 +16,7 @@ use App\Support\Backups\BackupRunner;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\Files\FileJobs;
@@ -328,6 +329,11 @@ class DaemonGatewayController extends Controller
                             $changes['inventory'] = $this->withoutService($inventory, $job->service);
                             $changes['services_count'] = ServiceLabels::shownCount($machine, $changes['inventory']['services'] ?? []);
                             try {
+                                AppScaling::removed($machine, $job->service, $inventory);
+                            } catch (Throwable $e) {
+                                report($e);
+                            }
+                            try {
                                 if (app(GitLabHooks::class)->removed($machine, $job->service, $inventory, $changes['inventory'])) {
                                     SyncGitLabHooks::dispatch($machine->workspace_id);
                                 }
@@ -622,6 +628,9 @@ class DaemonGatewayController extends Controller
         $disks = [];
         foreach (array_slice($samples, 0, 64) as $disk) {
             if (! is_array($disk) || ! is_string($disk['mount'] ?? null) || ! is_numeric($disk['used_bytes'] ?? null) || ! is_numeric($disk['free_bytes'] ?? null)) {
+                continue;
+            }
+            if ((float) $disk['used_bytes'] + (float) $disk['free_bytes'] >= MachineDisks::ABSURD) {
                 continue;
             }
             $mount = substr($disk['mount'], 0, 200);

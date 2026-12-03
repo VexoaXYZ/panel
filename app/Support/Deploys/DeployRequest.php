@@ -129,20 +129,48 @@ final class DeployRequest
         if (blank($domain)) {
             return;
         }
-        $owner = self::domainOwner($machine, (string) $domain, $service);
-        if ($owner !== null) {
-            throw ValidationException::withMessages([$field => "{$domain} is already {$owner}’s domain on {$machine->name}. Give this one another, or move {$owner} first."]);
+        self::assertDomainsFree($machine, [(string) $domain => $field], $service);
+    }
+
+    /**
+     * assertDomainFree for several domains, reading the machine's deploys once.
+     *
+     * @param  array<string, string>  $fields  each domain and the field its error goes on
+     *
+     * @throws ValidationException
+     */
+    public static function assertDomainsFree(Machine $machine, array $fields, string $service): void
+    {
+        if ($fields === []) {
+            return;
+        }
+        $owners = self::domainOwners($machine, $service);
+        foreach ($fields as $domain => $field) {
+            $owner = $owners[strtolower((string) $domain)] ?? null;
+            if ($owner !== null) {
+                throw ValidationException::withMessages([$field => "{$domain} is already {$owner}’s domain on {$machine->name}. Give this one another, or move {$owner} first."]);
+            }
         }
     }
 
     /** The other app on the machine that serves a domain now, if any. */
     public static function domainOwner(Machine $machine, string $domain, string $except): ?string
     {
-        $domain = strtolower($domain);
+        return self::domainOwners($machine, $except)[strtolower($domain)] ?? null;
+    }
+
+    /**
+     * Every domain the other live apps on the machine serve, and which app.
+     *
+     * @return array<string, string>
+     */
+    private static function domainOwners(Machine $machine, string $except): array
+    {
         $jobs = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')
             ->where('service', '!=', $except)->whereNotNull('service')
             ->whereIn('state', ['queued', 'running', 'succeeded'])
             ->latest()->get();
+        $owners = [];
         foreach ($jobs->groupBy('service') as $app => $deploys) {
             $app = (string) $app;
             $latest = $deploys->first();
@@ -150,13 +178,21 @@ final class DeployRequest
             if (! $live) {
                 continue;
             }
-            $domains = array_map('strtolower', array_filter((array) ($latest->command['job']['domains'] ?? []), 'is_string'));
-            if (in_array($domain, $domains, true)) {
-                return $app;
+            foreach (array_filter((array) ($latest->command['job']['domains'] ?? []), 'is_string') as $domain) {
+                $owners[strtolower($domain)] ??= $app;
             }
         }
 
-        return null;
+        return $owners;
+    }
+
+    /**
+     * Where a domain is named as a whole host in a value: in
+     * https://acme.io/x or user@acme.io, but not in www.acme.io or acme.io.example.com.
+     */
+    public static function hostPattern(string $domain): string
+    {
+        return '/(?<![a-z0-9.-])'.preg_quote($domain, '/').'(?![a-z0-9-]|\.[a-z0-9])/i';
     }
 
     public static function assertBaseDir(Machine $machine, ?string $baseDir): void

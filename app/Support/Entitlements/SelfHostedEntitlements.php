@@ -24,6 +24,7 @@ class SelfHostedEntitlements implements Entitlements
     {
         $value = config('serveros.self_hosted.'.$limit->value);
 
-        return $value === null ? null : (int) $value;
+        // Set but empty in .env: not set.
+        return $value === null || $value === '' ? null : (int) $value;
     }
 }

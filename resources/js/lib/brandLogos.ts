@@ -28,6 +28,7 @@ import {
     siNginx,
     siNodedotjs,
     siOllama,
+    siOpenbao,
     siOpenrouter,
     siOvh,
     siPagerduty,
@@ -124,6 +125,7 @@ export const brandLogos = {
     ollama: mono(siOllama),
     openrouter: mono(siOpenrouter),
     grafana: mark(siGrafana),
+    openbao: mark(siOpenbao),
 } satisfies Record<string, BrandMark>;
 
 export type BrandName = keyof typeof brandLogos;

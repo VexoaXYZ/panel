@@ -17,6 +17,7 @@ import {
 } from '@/components/apps/appTypes';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
+import DashUnitField from '@/components/dash/DashUnitField.vue';
 import DashTray from '@/components/dash/DashTray.vue';
 import FieldSelect from '@/components/machines/settings/FieldSelect.vue';
 import type { FieldOption } from '@/components/machines/settings/FieldSelect.vue';
@@ -767,18 +768,15 @@ const group =
                     :error="errors['health.start_period_secs']"
                     :stack="narrow"
                 >
-                    <div class="dash-field w-[120px]" :title="oldTitle">
-                        <input
-                            id="build-health-start"
-                            v-model="draft.startPeriod"
-                            :class="mono"
-                            inputmode="numeric"
-                            :disabled="!editable || old"
-                        />
-                        <span class="text-[12px] text-fg-muted">{{
-                            $t('s')
-                        }}</span>
-                    </div>
+                    <DashUnitField
+                        id="build-health-start"
+                        v-model="draft.startPeriod"
+                        :unit="$t('seconds')"
+                        :input-class="mono"
+                        :title="oldTitle"
+                        inputmode="numeric"
+                        :disabled="!editable || old"
+                    />
                 </SettingsRow>
             </template>
 

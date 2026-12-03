@@ -38,6 +38,7 @@ final class IntegrationCatalogue
             $entry('cloudflare', 'Cloudflare', 'developer', 'cloudflare', self::t('Points your apps’ domains at their machines and purges the cache after each deploy.'), ['DNS', 'Cache']),
             $entry('docker-hub', 'Docker Hub', 'developer', 'docker', self::t('Deploy your images, private ones too, redeploy when a new one is pushed, and see when an app is behind its tag.'), ['Deploys', 'Images', 'Webhooks']),
             $entry('sentry', 'Sentry', 'developer', 'sentry', self::t('A release for each deploy with its commit, rollbacks marked, and new issues on the Deploys card.'), ['Releases', 'Deploys']),
+            $entry('openbao', 'OpenBao', 'developer', 'openbao', self::t('Connect your own OpenBao with an AppRole or a token, and check it can see the mount your secrets are in.'), ['Secrets']),
 
             $entry('slack', 'Slack', 'communication', 'slack', self::t('Alerts with Check now, Restart and Mute buttons that change to fixed when it’s back, deploys with Roll back, and /serveros in any channel.'), ['Alerts', 'Deploys', 'Commands']),
             $entry('discord', 'Discord', 'communication', 'discord', self::t('Alerts with Check now, Restart and Mute buttons, edited when they’re fixed, deploy notices, and /status, /machine and /checknow in your server.'), ['Alerts', 'Deploys', 'Commands']),

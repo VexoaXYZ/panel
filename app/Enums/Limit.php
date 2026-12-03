@@ -21,4 +21,7 @@ enum Limit: string
     case StatusSubscribers = 'status_subscribers';
 
     case ApiRequestsPerMinute = 'api_requests_per_minute';
+
+    /** The most copies one app may run as. Null: as many as the panel allows (AppScaling::MAX). */
+    case AppCopies = 'app_copies';
 }

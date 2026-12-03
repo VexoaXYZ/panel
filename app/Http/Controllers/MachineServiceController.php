@@ -5,7 +5,6 @@ namespace App\Http\Controllers;
 use App\Http\Resources\MachineResource;
 use App\Models\Activity;
 use App\Models\DaemonJob;
-use App\Models\DeploySource;
 use App\Models\LogEntry;
 use App\Models\Machine;
 use App\Models\ProjectLink;
@@ -21,6 +20,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Deploys\AppDomainChange;
 use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppVersions;
@@ -146,8 +146,7 @@ class MachineServiceController extends Controller
                 'repo' => str_contains((string) ($deploy->command['job']['repo'] ?? ''), '/api/deploy-sources/') ? null : ($deploy->command['job']['repo'] ?? null),
                 'domains' => $deploy->command['job']['domains'] ?? [],
                 'mentions' => AppVersionController::mentions($deploy),
-                'canMove' => filled($deploy->command['job']['repo'] ?? null) && ! str_contains((string) $deploy->command['job']['repo'], '/api/deploy-sources/')
-                    || (DeploySource::fromRepoUrl($deploy->command['job']['repo'] ?? null)?->usable() ?? false),
+                'canMove' => AppDomainChange::possible((array) $deploy->command['job'], $workspace->id),
                 'deployedAt' => $deploy->created_at?->toIso8601String(),
                 'snapshotBefore' => $machine->snapshotsBeforeDeploy($deploy->service),
                 'deployOnPush' => DeployOnPush::supports($workspace, is_string($deploy->command['job']['repo'] ?? null) ? $deploy->command['job']['repo'] : null) ? DeployOnPush::setting($machine, (string) $deploy->service) : null,

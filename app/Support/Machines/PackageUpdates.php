@@ -50,6 +50,8 @@ final class PackageUpdates
         $now = now();
 
         DB::transaction(function () use ($machine, $rows, $complete, $result, $job, $now) {
+            // Two checks finishing together would each delete, then each insert: every row twice.
+            Machine::query()->whereKey($machine->id)->lockForUpdate()->first();
             MachinePackageUpdate::query()->where('machine_id', $machine->id)->delete();
             foreach (array_chunk($rows, 500) as $chunk) {
                 MachinePackageUpdate::query()->insert(array_map(fn (array $row) => [
@@ -97,13 +99,14 @@ final class PackageUpdates
     /** @param  array<string, mixed>  $result */
     private static function summarise(Machine $machine, array $result): void
     {
-        $counts = MachinePackageUpdate::query()->where('machine_id', $machine->id)
-            ->selectRaw('count(*) as total, sum(case when security then 1 else 0 end) as security')
-            ->first();
+        $packages = self::merge(MachinePackageUpdate::query()->where('machine_id', $machine->id)
+            ->get(['name', 'arch', 'installed', 'candidate', 'security'])
+            ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'arch' => $p->arch, 'installed' => $p->installed, 'candidate' => $p->candidate, 'security' => $p->security])
+            ->all());
 
         $changes = [
-            'updates_count' => (int) ($counts->total ?? 0),
-            'security_updates_count' => (int) ($counts->security ?? 0),
+            'updates_count' => count($packages),
+            'security_updates_count' => count(array_filter($packages, fn (array $p) => $p['security'])),
         ];
         if (array_key_exists('reboot_required', $result)) {
             $changes['reboot_required'] = (bool) $result['reboot_required'];
@@ -144,7 +147,7 @@ final class PackageUpdates
                 ];
             }
 
-            return [$rows, true];
+            return [self::unique($rows), true];
         }
 
         $security = array_values(array_filter(is_array($result['security'] ?? null) ? $result['security'] : [], 'is_string'));
@@ -164,7 +167,54 @@ final class PackageUpdates
             ];
         }
 
-        return [$rows, false];
+        return [self::unique($rows), false];
+    }
+
+    /**
+     * One row per package and architecture, as apt and dnf list them.
+     *
+     * @param  list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool}>  $rows
+     * @return list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool}>
+     */
+    private static function unique(array $rows): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $key = $row['name']."\0".($row['arch'] ?? '');
+            if (isset($out[$key])) {
+                $out[$key]['security'] = $out[$key]['security'] || $row['security'];
+
+                continue;
+            }
+            $out[$key] = $row;
+        }
+
+        return array_values($out);
+    }
+
+    /**
+     * One entry per package name. A multiarch machine lists a package once per
+     * architecture (libc6 for amd64 and i386); installing by name moves them
+     * together, so they're one update to pick, not several with the same name.
+     *
+     * @param  iterable<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool}>  $rows
+     * @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>
+     */
+    public static function merge(iterable $rows): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $name = $row['name'];
+            if (! isset($out[$name])) {
+                $out[$name] = ['name' => $name, 'from' => $row['installed'], 'to' => $row['candidate'], 'security' => false, 'archs' => []];
+            }
+            $out[$name]['security'] = $out[$name]['security'] || $row['security'];
+            if ($row['arch'] !== null && ! in_array($row['arch'], $out[$name]['archs'], true)) {
+                $out[$name]['archs'][] = $row['arch'];
+            }
+        }
+
+        return array_values($out);
     }
 
     /**
@@ -183,7 +233,7 @@ final class PackageUpdates
         return $out;
     }
 
-    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, arch: string|null}>} */
+    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>} */
     public static function snapshot(Machine $machine): array
     {
         return [
@@ -192,11 +242,30 @@ final class PackageUpdates
             'rebootRequired' => $machine->reboot_required,
             'held' => $machine->held_packages ?? [],
             'os' => self::osName($machine),
-            'packages' => array_values(MachinePackageUpdate::query()->where('machine_id', $machine->id)
-                ->orderByDesc('security')->orderBy('name')->get()
-                ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'from' => $p->installed, 'to' => $p->candidate, 'security' => $p->security, 'arch' => $p->arch])
-                ->all()),
+            'packages' => self::sorted(self::stored($machine)),
         ];
+    }
+
+    /** @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}> */
+    public static function stored(Machine $machine): array
+    {
+        return self::merge(MachinePackageUpdate::query()->where('machine_id', $machine->id)
+            ->orderBy('name')->orderBy('id')->get()
+            ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'arch' => $p->arch, 'installed' => $p->installed, 'candidate' => $p->candidate, 'security' => $p->security])
+            ->all());
+    }
+
+    /**
+     * Security updates first, then by name.
+     *
+     * @param  list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>  $packages
+     * @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>
+     */
+    public static function sorted(array $packages): array
+    {
+        usort($packages, fn (array $a, array $b) => [$b['security'], $a['name']] <=> [$a['security'], $b['name']]);
+
+        return $packages;
     }
 
     public static function osName(Machine $machine): ?string

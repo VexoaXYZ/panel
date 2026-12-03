@@ -79,6 +79,7 @@ export type MachineOverviewData = {
             from: string | null;
             to: string | null;
             security: boolean;
+            archs?: string[];
         }[];
     };
     backup: { schedule: string; destination: string | null };
@@ -309,7 +310,7 @@ const volumes = computed(() => {
                 ? -1
                 : b.mount === '/'
                   ? 1
-                  : a.mount.localeCompare(b.mount),
+                  : b.total - a.total || a.mount.localeCompare(b.mount),
         )
         .slice(0, 3)
         .map((disk) => {
