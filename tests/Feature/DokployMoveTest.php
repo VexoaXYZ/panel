@@ -734,6 +734,22 @@ test('an app’s bind mounts and files are said not to come along, and its volum
     expect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->toBe([['name' => 'nginx', 'path' => '/var/cache/nginx']]);
 });
 
+test('the preview says a moved app shares what’s outside the machine with Dokploy’s copy', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $line = 'A moved app runs next to Dokploy’s copy with the same env, so both copies use anything outside the machine at once: a managed database, a queue, S3, scheduled jobs, mail.';
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->where('preview.warnings', fn ($warnings) => collect($warnings)->contains($line)));
+
+    // Databases alone are new ones here, so there's nothing outside for two copies to share.
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'] = array_map(fn (array $environment) => [...$environment,
+        'services' => array_values(array_filter($environment['services'], fn (array $service) => $service['kind'] === 'postgres'))], $snapshot['projects'][0]['environments']);
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    expect(Imports::preview($import)['warnings'])->not->toContain($line);
+});
+
 test('moving from the page may deploy Compose apps on every run, and a run that may not leaves them and says why', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);

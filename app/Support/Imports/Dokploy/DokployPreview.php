@@ -97,6 +97,11 @@ final class DokployPreview
         }
         $count = fn (string $state) => count(array_filter($rows, fn (array $row) => $row['state'] === $state));
         $counts = ['ready' => $count(self::READY), 'input' => $count(self::INPUT), 'skip' => $count(self::SKIP)];
+        $warnings = $this->snapshot['warnings'];
+        if (collect($rows)->contains(fn (array $row) => in_array($row['kind'], ['application', 'compose'], true) && $row['state'] !== self::SKIP)) {
+            // Its databases here are new, but what it reaches outside the machine is the one Dokploy's copy uses.
+            $warnings[] = self::t('A moved app runs next to Dokploy’s copy with the same env, so both copies use anything outside the machine at once: a managed database, a queue, S3, scheduled jobs, mail.');
+        }
 
         return [
             'rows' => $rows,
@@ -104,7 +109,7 @@ final class DokployPreview
             'projects' => count($this->snapshot['projects']),
             'domains' => array_sum(array_map(fn (array $row) => count($row['domains']), $rows)),
             'databases' => count(array_filter($rows, fn (array $row) => isset(self::DATABASES[$row['kind']]))),
-            'warnings' => $this->snapshot['warnings'],
+            'warnings' => $warnings,
         ];
     }
 

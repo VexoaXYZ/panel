@@ -333,7 +333,7 @@ test('a git address keeps its credentials out of the preview, and a cut-off impo
 
     $preview = (new DokployPreview($snapshot, $workspace, null))->build();
     expect(DokploySnapshot::count($snapshot))->toBe(DokploySnapshot::MAX_SERVICES)
-        ->and($preview['warnings'])->toBe(['ServerOS reads 300 services at most, so 3 more aren’t shown here.'])
+        ->and($preview['warnings'])->toBe(['ServerOS reads 300 services at most, so 3 more aren’t shown here.', 'A moved app runs next to Dokploy’s copy with the same env, so both copies use anything outside the machine at once: a managed database, a queue, S3, scheduled jobs, mail.'])
         ->and($preview['rows'][0]['from'])->toBe('https://git.example.com/acme/api.git @ main')
         ->and($preview['rows'][0]['state'])->toBe('ready')
         ->and($preview['rows'][0]['notes'][0])->toBe(['tone' => 'warn', 'text' => 'If https://git.example.com/acme/api.git is private, add a ServerOS deploy key to it.'])

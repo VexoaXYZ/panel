@@ -7541,6 +7541,7 @@
     "Move 1 service": "1 सर्विस ले जाएँ",
     "Move :count services": ":count सर्विस ले जाएँ",
     "Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: their data moves in a later step.": "ले जाने पर हर तैयार सर्विस Dokploy के बगल में मशीन पर आती है, उसके डोमेन के बिना, इसलिए Dokploy सर्व करता रहता है। डेटाबेस खाली शुरू होते हैं: उनका डेटा बाद के चरण में आएगा।",
+    "A moved app runs next to Dokploy’s copy with the same env, so both copies use anything outside the machine at once: a managed database, a queue, S3, scheduled jobs, mail.": "ले जाया गया ऐप उसी env के साथ Dokploy की कॉपी के बगल में चलता है, इसलिए मशीन के बाहर की हर चीज़ दोनों कॉपियाँ एक साथ इस्तेमाल करती हैं: managed डेटाबेस, queue, S3, शेड्यूल किए गए जॉब, मेल।",
     "Move to :machine?": ":machine पर ले जाएँ?",
     "Moved": "ले जाया गया",
     "Moving": "ले जाया जा रहा है",
