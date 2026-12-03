@@ -592,16 +592,57 @@ test('a Compose app on data Dokploy’s copy also uses waits, and isn’t deploy
     'a path from a variable' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - \${DATA_DIR}:/var/lib/postgresql/data\n", '${DATA_DIR}'],
     'an external volume' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    external: true\n", 'pg'],
     'a named volume' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    name: shop-pg\n", 'pg'],
+    'a volume bound to a host path' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: /srv/pg\n", 'pg'],
+    'a volume on NFS' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - type: volume\n        source: pg\n        target: /var/lib/postgresql/data\nvolumes:\n  pg:\n    driver_opts:\n      type: nfs\n      o: addr=10.0.0.5,rw\n      device: ':/exports/pg'\n", 'pg'],
+    'a volume from another driver' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\nvolumes:\n  pg:\n    driver: rexray/ebs\n", 'pg'],
+    'another container’s volumes' => ["services:\n  db:\n    image: postgres:16\n    volumes_from:\n      - container:shop-pg-1:ro\n", 'volumes_from: container:shop-pg-1'],
+    'another service’s volumes' => ["services:\n  db:\n    image: postgres:16\n  backup:\n    image: alpine\n    volumes_from:\n      - db\n", 'volumes_from: db'],
 ]);
 
-test('a Compose app with volumes of its own moves, and says they start empty', function () {
+test('a Compose app that keeps files in its Compose folder waits, since every deploy empties that folder', function (string $file, string $paths) {
     [$workspace, $machine] = moveMachine();
-    $file = "services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\n      - ./conf:/etc/conf\n      - /tmp/scratch\nvolumes:\n  pg: {}\n";
+    $import = withCompose(movableImport($workspace, $machine), $file);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
+    expect($row['state'])->toBe('input')
+        ->and($row['notes'][0])->toBe(['tone' => 'input', 'text' => "Its Compose file keeps files in {$paths}, in the folder ServerOS empties on every deploy. Give it a named volume in Dokploy, then read it again."]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web'])
+        ->and(Imports::moves($import))->not->toHaveKey('compose:cmp_edge');
+})->with([
+    'a folder next to the file' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - ./data:/var/lib/postgresql/data\n", './data'],
+    'a folder by its name, long form' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - type: bind\n        source: data\n        target: /var/lib/postgresql/data\n", 'data'],
+    'a path that climbs back in' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - ./a/../b:/srv/b\n      - ../compose/c:/srv/c\n", './a/../b, ../compose/c'],
+    'the folder itself' => ["services:\n  web:\n    image: nginx:1.27-alpine\n    volumes:\n      - .:/usr/share/nginx/html\n", '.'],
+]);
+
+test('a Compose app that mounts a folder above its own waits, since other apps keep theirs there', function (string $file, string $paths) {
+    [$workspace, $machine] = moveMachine();
+    $import = withCompose(movableImport($workspace, $machine), $file);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
+    expect($row['state'])->toBe('input')
+        ->and($row['notes'][0])->toBe(['tone' => 'input', 'text' => "Its Compose file mounts {$paths}, outside its own folder on the machine, where other apps keep their files. Give it a named volume in Dokploy, then read it again."]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(Imports::moves($import))->not->toHaveKey('compose:cmp_edge');
+})->with([
+    'two levels up' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - ../../shared:/srv/shared\n", '../../shared'],
+    'another app’s files' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - type: bind\n        source: ../files/../../storefront/files/x\n        target: /srv/x\n", '../files/../../storefront/files/x'],
+]);
+
+test('a Compose app with volumes and folders of its own moves, and says they start empty', function () {
+    [$workspace, $machine] = moveMachine();
+    // The daemon runs it from /var/lib/serveros/apps/edge/compose: ../files and ../../edge/… are edge's own, and last.
+    $file = "services:\n  db:\n    image: postgres:16\n    volumes:\n      - pg:/var/lib/postgresql/data\n      - ../files/conf:/etc/conf\n      - type: bind\n        source: ../../edge/uploads\n        target: /srv/uploads\n      - /tmp/scratch\nvolumes:\n  pg:\n    driver: local\n";
     $import = withCompose(movableImport($workspace, $machine), $file);
 
     $row = collect(Imports::preview($import)['rows'])->firstWhere('key', 'compose:cmp_edge');
     expect($row['state'])->toBe('ready')
-        ->and($row['notes'])->toContain(['tone' => 'warn', 'text' => 'Its volumes start empty here. Their files stay with Dokploy’s copy.']);
+        ->and($row['notes'])->toContain(['tone' => 'warn', 'text' => 'Its volumes start empty here. Their files stay with Dokploy’s copy.'])
+        ->and($row['notes'])->toContain(['tone' => 'warn', 'text' => 'Its folder ../files/conf starts empty here. Dokploy’s copy keeps its files.'])
+        ->and($row['notes'])->toContain(['tone' => 'warn', 'text' => 'Its folder ../../edge/uploads starts empty here. Dokploy’s copy keeps its files.']);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
     expect(collect(movedDeploys())->firstWhere('service', 'edge')['files']['compose.yaml'])->toBe($file);
