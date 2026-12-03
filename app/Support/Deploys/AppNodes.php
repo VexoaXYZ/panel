@@ -64,6 +64,12 @@ final class AppNodes
      */
     public const int INGEST_QUIET = 60;
 
+    /**
+     * How long the minute's checks may go without running before the gap
+     * counts as one in reports too: two runs missed, at least.
+     */
+    public const int CHECKS_QUIET = 150;
+
     /** Job kinds that change what runs of an app on a machine. */
     private const array GUARDED = ['deploy', 'release', 'rollback', 'scale', 'retire', 'upstreams', 'service_action', 'service_remove', 'service_repair', 'image_update', 'adopt'];
 
@@ -794,22 +800,58 @@ final class AppNodes
 
     /**
      * Whether the panel is the one that's late: it took no machine's report
-     * in INGEST_QUIET, or didn't within the last LOST_AFTER. Machines
-     * report every few seconds, so while any one gets through the panel's
-     * intake works, and a machine that's quiet then really is, however
-     * many others are. After a gap every machine gets LOST_AFTER to be
-     * heard again before any is marked lost.
+     * in INGEST_QUIET, or didn't within LOST_AFTER of reports coming back.
+     * Machines report every few seconds, so while any one gets through the
+     * panel's intake works, and a machine that's quiet then really is,
+     * however many others are. After a gap every machine gets LOST_AFTER
+     * from when reports came back (reported()) to be heard again before
+     * any is marked lost. A gap in these checks themselves (CHECKS_QUIET)
+     * counts as one too: the panel may have been down with them, and its
+     * first report back can hide that.
      */
     public static function panelLate(): bool
     {
+        $now = now()->getTimestamp();
+        $checked = Cache::get('app-nodes:checked-at');
+        Cache::forever('app-nodes:checked-at', $now);
+        if (is_int($checked) && $now - $checked > self::CHECKS_QUIET) {
+            self::holdFromNow();
+        }
         $newest = Machine::query()->whereNotNull('uid')->max('last_seen_at');
         if ($newest === null || CarbonImmutable::parse($newest)->lt(now()->subSeconds(self::INGEST_QUIET))) {
-            Cache::put('app-nodes:panel-late', now()->getTimestamp(), now()->addSeconds(self::LOST_AFTER));
+            self::holdFromNow();
 
             return true;
         }
 
         return Cache::has('app-nodes:panel-late');
+    }
+
+    /**
+     * A machine's report got through: when it's the first in over
+     * INGEST_QUIET from any machine, every machine gets LOST_AFTER from
+     * now to be heard again (panelLate()).
+     */
+    public static function reported(): void
+    {
+        if (! filled(config('daemon.multi_server_since'))) {
+            return;
+        }
+        $now = now()->getTimestamp();
+        $last = Cache::get('app-nodes:reported-at');
+        if (is_int($last) && $now - $last > self::INGEST_QUIET) {
+            self::holdFromNow();
+        }
+        // Machines report every few seconds: noting it every few is enough.
+        if (! is_int($last) || $now - $last >= 5) {
+            Cache::forever('app-nodes:reported-at', $now);
+        }
+    }
+
+    /** Nothing is marked lost or stuck for LOST_AFTER from now. */
+    private static function holdFromNow(): void
+    {
+        Cache::put('app-nodes:panel-late', now()->getTimestamp(), now()->addSeconds(self::LOST_AFTER));
     }
 
     /**

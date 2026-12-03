@@ -95,6 +95,7 @@ class DaemonGatewayController extends Controller
             return response()->json(['error' => 'The daemon protocol is unsupported.', 'code' => 'protocol_unsupported'], 422);
         }
 
+        AppNodes::reported();
         $versionBefore = $machine->daemon_version;
         $machine->forceFill([
             'name' => self::nameAfterHello($machine, $data['hello']['facts']),
@@ -168,6 +169,8 @@ class DaemonGatewayController extends Controller
             'envelopes.*.payload' => ['required', 'array'],
         ]);
 
+        // After a gap in every machine's reports, all get time to come back.
+        AppNodes::reported();
         $changes = ['last_seen_at' => now(), 'disconnected_at' => null];
         $traffic = [];
         $firstInventory = $machine->inventory === null;

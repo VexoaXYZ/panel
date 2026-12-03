@@ -1660,3 +1660,79 @@ test('on auto, a scale up starts no copies on a machine whose copies failed unti
     'below its minimum' => [['mode' => 'auto', 'min' => 3, 'max' => 6, 'cpu_target' => 60], 15.0],
     'over its CPU target' => [['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 60], 37.5],
 ]);
+
+/** A report from the machine, through the gateway. */
+function reportIn(Machine $machine): void
+{
+    test()->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', ['envelopes' => [['v' => 1, 'kind' => 'heartbeat', 'payload' => ['daemon_version' => $machine->daemon_version]]]], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+}
+
+test('after the panel heard from no machine, every machine gets LOST_AFTER from when reports came back, not from the last check', function () {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    reportIn($web);
+    reportIn($b);
+    app(AppNodes::class)->checkNodes();
+    // Nothing gets through for five minutes, while the checks run every minute.
+    foreach (range(1, 5) as $minute) {
+        $this->travel(60)->seconds();
+        expect(app(AppNodes::class)->checkNodes())->toBe(0);
+    }
+    // Reports come back just before a check; b is still reconnecting.
+    $this->travel(59)->seconds();
+    reportIn($web);
+    $this->travel(1)->seconds();
+    $reporting = function (int $seconds) use ($web) {
+        for ($s = 0; $s < $seconds; $s += 30) {
+            $this->travel(min(30, $seconds - $s))->seconds();
+            reportIn($web);
+        }
+    };
+
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(61);
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('lost');
+});
+
+test('when the panel and its checks were down together, every machine gets LOST_AFTER once it’s back', function (bool $gateway) {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    reportIn($web);
+    reportIn($b);
+    app(AppNodes::class)->checkNodes();
+    $report = function () use ($web, $gateway) {
+        if ($gateway) {
+            reportIn($web);
+        } else {
+            // A report the gap went unnoticed by: only the checks' own gap shows it.
+            $web->forceFill(['last_seen_at' => now()])->save();
+        }
+    };
+    $reporting = function (int $seconds) use ($report) {
+        for ($s = 0; $s < $seconds; $s += 30) {
+            $this->travel(min(30, $seconds - $s))->seconds();
+            $report();
+        }
+    };
+
+    // Five minutes with no reports and no checks; web is back first.
+    $this->travel(5)->minutes();
+    $report();
+    $this->travel(5)->seconds();
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('lost');
+})->with([
+    'the first report after the gap' => [true],
+    'the gap in the checks alone' => [false],
+]);
