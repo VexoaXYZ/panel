@@ -89,6 +89,12 @@ final class DokployHandoff
     /** How long a machine is quiet, with Traefik stopped, before the restore waits for it to come back. */
     private const OFFLINE = 120;
 
+    /**
+     * How long after the machine says hello again a job sent before it, with no word since, counts as lost: a daemon that
+     * restarted says what it had running within moments, and one still running a step logs every few seconds.
+     */
+    private const LOST_AFTER = 180;
+
     /** Where each step leaves its mark on the machine, so a step run once never runs again. */
     private const MARKS = '/var/lib/serveros-dokploy-handoff';
 
@@ -1767,10 +1773,32 @@ final class DokployHandoff
         if ($ids === []) {
             return $longAgo;
         }
+        $jobs = DaemonJob::query()->whereKey($ids)->get();
+        $lost = fn (DaemonJob $job) => $this->lost($import, $job);
 
-        // One the machine never answered, quiet for longer than its whole time, isn't running either.
-        return $longAgo && ! DaemonJob::query()->whereKey($ids)->get()->contains(fn (DaemonJob $job) => ($job->isActive() && ! $job->isStale())
-            || ($job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(self::TIMEOUT))));
+        // One the machine never answered, quiet for longer than its whole time, isn't running either; nor is one it lost.
+        if ($jobs->contains(fn (DaemonJob $job) => ($job->isActive() && ! $job->isStale() && ! $lost($job))
+            || ($job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(self::TIMEOUT))))) {
+            return false;
+        }
+
+        // A lost job is known for one at once, without waiting for the handoff to go quiet.
+        return $longAgo || $jobs->contains($lost);
+    }
+
+    /**
+     * Whether the machine lost a job: sent before it last said hello, with
+     * no word since, a while after. A daemon that restarts says straight
+     * away how each job it had ended, and a step still running logs every
+     * few seconds; a machine that rebooted before a job reached it never
+     * says anything of it.
+     */
+    private function lost(Import $import, DaemonJob $job): bool
+    {
+        $hello = $import->machine?->connected_at;
+
+        return $job->isActive() && ! $job->held && $hello !== null && $job->updated_at !== null
+            && $job->updated_at->lt($hello) && $hello->lt(now()->subSeconds(self::LOST_AFTER));
     }
 
     /** A job the machine finished before anything was linked to it. */

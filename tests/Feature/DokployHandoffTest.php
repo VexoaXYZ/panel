@@ -1931,3 +1931,26 @@ test('Hand back takes over while the apps get their domains, or each domain is a
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
         ->assertSessionHasErrors(['import' => 'It’s handing the ports back already. Wait for it to finish.']);
 })->with(['routing', 'verifying']);
+
+test('a job lost in a quick reboot is noticed soon after the machine is back, not once its time is up', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    $storefront = DaemonJob::query()->findOrFail(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id);
+
+    // The machine restarts and says hello again; the deploy sent before never reached it, so nothing is said of it.
+    $this->travel(30)->seconds();
+    $machine->forceFill(['connected_at' => now(), 'last_seen_at' => now()])->save();
+    expect(Imports::present($import->fresh())['handoff']['stale'])->toBeFalse();
+
+    // Three minutes on, with no word of it since: it's lost, and the handoff is handed back.
+    $this->travel(190)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    // One that spoke since the machine came back is still running.
+    DaemonJob::query()->whereKey($storefront->id)->update(['updated_at' => now()->subMinute()]);
+    expect(Imports::present($import->fresh())['handoff']['stale'])->toBeFalse();
+    DaemonJob::query()->whereKey($storefront->id)->update(['updated_at' => now()->subMinutes(4)]);
+    expect(Imports::present($import->fresh())['handoff']['stale'])->toBeTrue();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh())->handoff_state->toBe('restoring')
+        ->handoff_note->toBe('It stalled partway, so Dokploy’s Traefik got the ports back by itself.');
+});
