@@ -460,11 +460,23 @@ final class DokployData
             : __('The domains are on ServerOS now, so its databases take the writes. Switch the domains back before copying again.');
     }
 
-    /** Whether any of its databases is copying now, and not just said to be. */
+    /**
+     * Whether any of its databases is copying now, and not just said to be:
+     * a copy stopped in the panel counts too until its time is up, since its
+     * script may still run in the container until then.
+     */
     public static function copying(Import $import): bool
     {
-        return $import->items()->whereIn('data_state', self::BUSY)->get()
-            ->contains(fn (ImportItem $item) => ! self::stale($item));
+        return $import->items()->where(fn ($q) => $q->whereIn('data_state', self::BUSY)->orWhereNotNull('data_job_id'))->get()
+            ->contains(fn (ImportItem $item) => in_array($item->data_state, self::BUSY, true) ? ! self::stale($item) : self::stopped($item));
+    }
+
+    /** Whether a copy's job was stopped in the panel and may still run on the machine, as stale() counts one. */
+    private static function stopped(ImportItem $item): bool
+    {
+        $job = $item->data_job_id === null ? null : DaemonJob::query()->find($item->data_job_id);
+
+        return $job?->state === 'cancelled' && ! ($job->updated_at?->lt(now()->subSeconds(self::TIMEOUT + 60)) ?? true);
     }
 
     /**
