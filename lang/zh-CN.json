@@ -7545,6 +7545,7 @@
     "Moved": "已移动",
     "Moving": "移动中",
     "Moving started.": "已开始移动。",
+    "It’s already moving. Move it again once that’s done.": "它已在移动中。请在完成后再移动一次。",
     "Only https git addresses can be moved for now.": "目前只能移动 https 开头的 git 地址。",
     "ServerOS couldn’t read its Compose file.": "ServerOS 无法读取它的 Compose 文件。",
     "ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: their data moves in a later step.": "ServerOS 会创建项目，并在 Dokploy 旁边部署每个就绪的服务，带上其环境变量但不带域名。Dokploy 会继续提供服务，Dokploy 中的内容也不会改变。数据库初始为空：其数据会在之后的步骤中移动。",

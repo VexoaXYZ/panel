@@ -16,6 +16,7 @@ use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
 use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
@@ -155,6 +156,26 @@ test('an agent moves a Compose app only with a key that may run commands', funct
     $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'move_import', ['import' => $import->id]);
     expect($commands['error'])->toBeFalse()
         ->and($commands['data']['moves']['compose:c1']['state'])->toBe('deploying');
+});
+
+test('an agent is told an import is already moving, rather than queuing a move that does nothing', function () {
+    Queue::fake();
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create(['name' => 'web-1']);
+    $snapshot = DokploySnapshot::make([[
+        'project' => ['projectId' => 'p', 'name' => 'Blog'],
+        'environments' => [['environmentId' => 'e', 'name' => 'production']],
+        'services' => [['kind' => 'redis', 'redisId' => 'r1', 'environmentId' => 'e', 'name' => 'cache', 'appName' => 'blog-cache-x1', 'databasePassword' => 'redis-secret']],
+    ]]);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'snapshot' => $snapshot]);
+    // A move from the page holds the import's lock.
+    Cache::lock("import-move:{$import->id}", 90)->get();
+
+    $moved = mcpCall($workspace, mcpKey($workspace), 'move_import', ['import' => $import->id]);
+    expect($moved['error'])->toBeTrue()
+        ->and($moved['text'])->toContain('It’s already moving.')
+        ->and(Activity::query()->where('action', 'import.move')->count())->toBe(0);
+    Queue::assertNothingPushed();
 });
 
 test('an agent is told to read an import again once what it read is cleared', function () {

@@ -177,9 +177,11 @@ class ImportController extends Controller
             throw ValidationException::withMessages(['machine' => $e->getMessage()]);
         }
 
-        Activity::record($workspace, 'import.move', $import->label, $import->machine);
         // On the page it's the person's own Compose file going onto their own machine.
-        MoveImport::dispatch($import->id, (int) $request->user()?->id, compose: true);
+        if (! MoveImport::start($import, $request->user(), compose: true)) {
+            throw ValidationException::withMessages(['import' => __('It’s already moving. Move it again once that’s done.')]);
+        }
+        Activity::record($workspace, 'import.move', $import->label, $import->machine);
 
         return back();
     }

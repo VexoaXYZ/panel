@@ -83,9 +83,11 @@ final class MoveImport extends Tool
                 : 'This import has a Compose app, and its Compose file can control Docker on the machine (root access), so moving it needs a connection allowed to run commands. Reconnect and allow “Run commands” (it needs two-factor authentication), or move it from the import page.');
         }
 
-        $context->record('import.move', $import->label, $import->machine);
         // Kept for every run after this one, so a Compose app that only turns ready later still needs the scope.
-        MoveImportJob::dispatch($import->id, $context->user->id, compose: $context->allows(Scopes::COMMANDS));
+        if (! MoveImportJob::start($import, $context->user, compose: $context->allows(Scopes::COMMANDS))) {
+            throw new ToolError('It’s already moving. Follow it with get_import, and move it again once that’s done.');
+        }
+        $context->record('import.move', $import->label, $import->machine);
 
         return [
             'import' => Imports::present($import),

@@ -337,6 +337,38 @@ test('a move stops between services when its time is up, and one move runs at a 
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
 });
 
+test('a Move while the import is already moving, or queued to, is refused and says so', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $move = fn () => $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+
+    // An agent's run holds the import's lock.
+    $running = Cache::lock("import-move:{$import->id}", 90);
+    $running->get();
+    $move()->assertSessionHasErrors(['import' => 'It’s already moving. Move it again once that’s done.']);
+    expect(movedDeploys())->toBe([])
+        ->and(Activity::query()->where('action', 'import.move')->count())->toBe(0);
+    $running->release();
+
+    // A move that's queued holds it until it runs.
+    Queue::fake();
+    $move()->assertSessionHasNoErrors();
+    $move()->assertSessionHasErrors(['import' => 'It’s already moving. Move it again once that’s done.']);
+    $queued = null;
+    Queue::assertPushed(MoveImport::class, function (MoveImport $job) use (&$queued) {
+        $queued = $job;
+
+        return true;
+    });
+    Queue::assertPushed(MoveImport::class, 1);
+
+    // It runs, and lets go when it's done.
+    $queued->handle(app(DokployMove::class));
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
+    $move()->assertSessionHasNoErrors();
+    Queue::assertPushed(MoveImport::class, 2);
+});
+
 test('a service tried again never takes the name another service of the import moved to', function () {
     [$workspace, $machine] = moveMachine();
     // Two databases that both become "db".

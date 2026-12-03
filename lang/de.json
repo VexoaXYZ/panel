@@ -7545,6 +7545,7 @@
     "Moved": "Verschoben",
     "Moving": "Wird verschoben",
     "Moving started.": "Das Verschieben hat begonnen.",
+    "It’s already moving. Move it again once that’s done.": "Es wird bereits verschoben. Verschiebe es erneut, sobald das fertig ist.",
     "Only https git addresses can be moved for now.": "Vorerst lassen sich nur https-Git-Adressen verschieben.",
     "ServerOS couldn’t read its Compose file.": "ServerOS konnte seine Compose-Datei nicht lesen.",
     "ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: their data moves in a later step.": "ServerOS legt die Projekte an und deployt jeden bereiten Dienst neben Dokploy, mit seiner Env, aber ohne seine Domains. Dokploy liefert weiter aus, und in Dokploy ändert sich nichts. Datenbanken starten leer: Ihre Daten werden in einem späteren Schritt verschoben.",
