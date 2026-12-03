@@ -2747,6 +2747,7 @@
     "Holding steady: the last :count scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.": "स्थिर रखा: पिछले 30 मिनट में आख़िरी :count स्केल अप फ़ेल हुए। फ़ेल हुए जॉब और ऐप के लॉग देखें।",
     "Holding steady: the last change is still being made.": "स्थिर रखा: पिछला बदलाव अभी हो रहा है।",
     "Holding steady: the last scale-up failed, so it waits :minutes minutes before trying again.": "स्थिर रखा: पिछला स्केल अप फ़ेल हुआ, इसलिए फिर कोशिश करने से पहले :minutes मिनट रुकेगा।",
+    "Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "स्थिर रखा: पैनल को कुछ समय तक किसी भी मशीन से खबर नहीं मिली, जो पैनल की ओर इशारा करता है, उनकी ओर नहीं। उनकी कॉपियाँ प्रॉक्सी में रहेंगी जब तक पैनल को उनसे फिर से खबर न मिले।",
     "Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.": "स्थिर रखा: उपयोग डेटा अभी पिछले 10 मिनट को कवर नहीं करता, इसलिए पता नहीं चलता कि एक कम कॉपी काफ़ी होगी।",
     "Holding steady: usage is missing for 1 of 1 copy.": "स्थिर रखा: 1 में से 1 कॉपी का उपयोग डेटा नहीं है।",
     "Holding steady: usage is missing for :missing of :count copies.": "स्थिर रखा: :count में से :missing कॉपी का उपयोग डेटा नहीं है।",

@@ -1184,31 +1184,42 @@ test('copies that stop on a machine that keeps reporting are started again there
         ->and($decision['reason']->english())->toBe('Holding steady: copies on worker-b stopped again after being started 3 times in 30 minutes. Check the app’s logs there.');
 });
 
-test('when most machines go quiet at once it’s the panel that’s late: nothing is marked lost', function (string $how) {
-    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+test('when the panel hears from no machine it’s the one that’s late: nothing is marked lost until every machine had time to report again', function () {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
     servingRow($web, $b, $live);
-    if ($how === 'none reports') {
-        Machine::query()->update(['last_seen_at' => now()->subMinutes(5)]);
-    } else {
-        // Seven reported in the last hour; five of them went quiet together.
-        foreach (range(1, 4) as $n) {
-            Machine::factory()->create()->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
-        }
-        $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
-    }
+    Machine::query()->update(['last_seen_at' => now()->subMinutes(5)]);
 
     expect(app(AppNodes::class)->checkNodes())->toBe(0)
         ->and(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23001]])
         ->and(nodeCommands('upstreams'))->toBe([])
         ->and(AppScalingEvent::query()->latest('id')->first()->reason)
-        ->toBe('Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
+        ->toBe('Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
 
-    // Once the others report again, the one still quiet is lost.
-    Machine::query()->whereKeyNot($b->id)->update(['last_seen_at' => now()]);
-    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    // Reports get through again: b still gets LOST_AFTER to be heard.
+    $web->forceFill(['last_seen_at' => now()])->save();
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $this->travel(AppNodes::LOST_AFTER + 1)->seconds();
+    $web->forceFill(['last_seen_at' => now()])->save();
     expect(app(AppNodes::class)->checkNodes())->toBe(1)
         ->and(remoteRow($b)->state)->toBe('lost');
-})->with(['none reports', 'most went quiet']);
+});
+
+test('a small install that really loses most of its machines isn’t held: other workspaces’ machines don’t count either', function () {
+    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    servingRow($web, $c, $live, [24001]);
+    // Two of three went quiet, and so did every machine of another workspace.
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    $c->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    foreach (range(1, 6) as $n) {
+        Machine::factory()->create()->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now()->subMinutes(5)])->save();
+    }
+
+    expect(app(AppNodes::class)->checkNodes())->toBe(2)
+        ->and(remoteRow($b)->state)->toBe('lost')
+        ->and(remoteRow($c)->state)->toBe('lost');
+});
 
 /** A deploy on the app's machine that made `container`. */
 function entryDeploy(Machine $web, string $commit, string $container, array $env, int $minutesAgo, ?string $commandCommit = null): DaemonJob

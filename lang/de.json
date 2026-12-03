@@ -2747,6 +2747,7 @@
     "Holding steady: the last :count scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.": "Unverändert: die letzten :count Hochskalierungen sind innerhalb von 30 Minuten fehlgeschlagen. Prüfen Sie die fehlgeschlagenen Jobs und die Logs der App.",
     "Holding steady: the last change is still being made.": "Unverändert: die letzte Änderung läuft noch.",
     "Holding steady: the last scale-up failed, so it waits :minutes minutes before trying again.": "Unverändert: die letzte Hochskalierung ist fehlgeschlagen, daher wird :minutes Minuten gewartet, bevor es erneut versucht wird.",
+    "Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "Unverändert: Das Panel hat eine Weile von keiner Maschine gehört, was auf das Panel hindeutet, nicht auf sie. Ihre Kopien bleiben im Proxy, bis es wieder von ihnen hört.",
     "Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.": "Unverändert: die Nutzungsdaten decken die letzten 10 Minuten noch nicht ab, daher lässt sich nicht sagen, ob eine Kopie weniger reicht.",
     "Holding steady: usage is missing for 1 of 1 copy.": "Unverändert: für 1 von 1 Kopie fehlen Nutzungsdaten.",
     "Holding steady: usage is missing for :missing of :count copies.": "Unverändert: für :missing von :count Kopien fehlen Nutzungsdaten.",

@@ -12,6 +12,7 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Projects\ProjectNetwork;
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
@@ -58,13 +59,10 @@ final class AppNodes
     public const int REPLACE_WITHIN = 1800;
 
     /**
-     * When the panel itself is late hearing from machines: if more than
-     * this share of the machines that reported in the last hour went quiet
-     * at once (with at least LATE_FLEET of them), nothing is marked lost.
+     * When the panel itself is late hearing from machines: no machine's
+     * report got through in this long (panelLate()).
      */
-    public const float LATE_SHARE = 0.5;
-
-    public const int LATE_FLEET = 5;
+    public const int INGEST_QUIET = 60;
 
     /** Job kinds that change what runs of an app on a machine. */
     private const array GUARDED = ['deploy', 'release', 'rollback', 'scale', 'retire', 'upstreams', 'service_action', 'service_remove', 'service_repair', 'image_update', 'adopt'];
@@ -758,7 +756,7 @@ final class AppNodes
         }
         $rows = AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace.owner', 'node'])->get();
         if (self::panelLate()) {
-            $why = ScalingReason::of('Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
+            $why = ScalingReason::of('Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
             foreach ($rows->filter(fn (AppRemote $row) => ! $row->node->isReporting())->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
                 $total = AppScaling::total($row->machine, $row->service);
                 AppScaling::record($row->machine, $row->service, 'hold', $total, $total, $why);
@@ -795,24 +793,23 @@ final class AppNodes
     }
 
     /**
-     * Whether the panel is the one that's late: no machine reported in
-     * LOST_AFTER, or more than LATE_SHARE of those that reported in the
-     * last hour went quiet at once. Machines don't all stop together; the
-     * panel's own intake of their reports does.
+     * Whether the panel is the one that's late: it took no machine's report
+     * in INGEST_QUIET, or didn't within the last LOST_AFTER. Machines
+     * report every few seconds, so while any one gets through the panel's
+     * intake works, and a machine that's quiet then really is, however
+     * many others are. After a gap every machine gets LOST_AFTER to be
+     * heard again before any is marked lost.
      */
     public static function panelLate(): bool
     {
-        $quietSince = now()->subSeconds(self::LOST_AFTER);
-        if (! Machine::query()->where('last_seen_at', '>=', $quietSince)->exists()) {
+        $newest = Machine::query()->whereNotNull('uid')->max('last_seen_at');
+        if ($newest === null || CarbonImmutable::parse($newest)->lt(now()->subSeconds(self::INGEST_QUIET))) {
+            Cache::put('app-nodes:panel-late', now()->getTimestamp(), now()->addSeconds(self::LOST_AFTER));
+
             return true;
         }
-        $recent = Machine::query()->where('last_seen_at', '>=', now()->subHour());
-        $all = (clone $recent)->count();
-        if ($all < self::LATE_FLEET) {
-            return false;
-        }
 
-        return (clone $recent)->where('last_seen_at', '<', $quietSince)->count() / $all > self::LATE_SHARE;
+        return Cache::has('app-nodes:panel-late');
     }
 
     /**

@@ -2747,6 +2747,7 @@
     "Holding steady: the last :count scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.": "保持不变：最近 :count 次扩容在 30 分钟内都失败了。请查看失败的任务和应用的日志。",
     "Holding steady: the last change is still being made.": "保持不变：上一次变更仍在进行。",
     "Holding steady: the last scale-up failed, so it waits :minutes minutes before trying again.": "保持不变：上次扩容失败，将等待 :minutes 分钟后再试。",
+    "Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.": "保持不变：面板有一段时间没有收到任何机器的报告，问题更可能在面板而不是机器。在重新收到它们的报告之前，它们的副本会留在代理中。",
     "Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.": "保持不变：用量数据还没有覆盖最近 10 分钟，无法判断少一个副本是否足够。",
     "Holding steady: usage is missing for 1 of 1 copy.": "保持不变：1 个副本中有 1 个缺少用量数据。",
     "Holding steady: usage is missing for :missing of :count copies.": "保持不变：:count 个副本中有 :missing 个缺少用量数据。",
