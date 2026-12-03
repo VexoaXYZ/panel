@@ -532,7 +532,7 @@ final class DokploySwitch
             'joined' => ($spec['network'] ?? null) === self::NETWORK,
             'rejoin' => [...$spec, 'network' => self::NETWORK],
             // The daemon names an app on its network after the app, which it can't change; its release containers are serveros-<app>-<commit>.
-            'own' => '/^serveros-'.preg_quote($alias, '/').'-[0-9a-f]{7,12}(-b)?\.'.preg_quote(self::NETWORK, '/').'\.?$/',
+            'own' => '^serveros-'.self::ere($alias).'-[0-9a-f]{7,12}(-b)?\.'.self::ere(self::NETWORK).'\.?$',
         ];
     }
 
@@ -587,8 +587,14 @@ final class DokploySwitch
             'joined' => $joined,
             'rejoin' => [...$spec, 'files' => ['compose.yaml' => $rejoined], 'commit' => sha1("dokploy-compose\n".$rejoined)],
             // Compose names the stack's containers serveros-<app>-<service>-<n>.
-            'own' => '/^serveros-'.preg_quote((string) $item->service, '/').'-[a-z0-9_.-]+-\d+\.'.preg_quote(self::NETWORK, '/').'\.?$/',
+            'own' => '^serveros-'.self::ere((string) $item->service).'-[a-z0-9_.-]+-[0-9]+\.'.self::ere(self::NETWORK).'\.?$',
         ];
+    }
+
+    /** A name as it is in an extended regular expression, which the scripts' grep -E and preg_match both read. */
+    private static function ere(string $name): string
+    {
+        return addcslashes($name, '.[]()*+?{}|^$\\');
     }
 
     /** A Compose service's name on Dokploy's network: the import's own, and a DNS label at most. */
@@ -879,7 +885,7 @@ final class DokploySwitch
             // Its name on Dokploy's network leads to its own containers only.
             foreach ($dns[$route['alias']] ?? [] as $answer) {
                 [, $ptr] = explode(' ', $answer.' ', 2);
-                if ($answer !== 'none' && preg_match($target['own'], trim($ptr)) !== 1) {
+                if ($answer !== 'none' && preg_match('~'.$target['own'].'~', trim($ptr)) !== 1) {
                     return self::say('Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to :name too.', ['name' => $route['alias']]);
                 }
             }
@@ -1185,9 +1191,11 @@ final class DokploySwitch
     /**
      * One line for each domain, for the scripts: its host, path, scheme, the
      * copy's name on Dokploy's network and port, its routers' name, in the
-     * order routes() numbers them, and what it answered through Traefik
-     * before the switch (- when not known yet). Hosts and paths are plain
-     * (host()), so none has a space.
+     * order routes() numbers them, what it answered through Traefik before
+     * the switch (- when not known yet), and the names of the copy's own
+     * containers on Dokploy's network, as an extended regular expression.
+     * Hosts and paths are plain (host()), so none has a space; nor has the
+     * expression, from app and service names.
      *
      * @param  list<Target>  $targets
      * @param  array<string, string>  $before  by "host path", as the check said
@@ -1199,7 +1207,7 @@ final class DokploySwitch
         foreach ($targets as $target) {
             foreach ($target['domains'] as $domain) {
                 $n++;
-                $lines[] = implode(' ', [$domain['host'], $domain['path'], $domain['https'] ? 'https' : 'http', $domain['alias'], $domain['port'], "serveros-import-{$import->id}-{$run}-{$n}", $before["{$domain['host']} {$domain['path']}"] ?? '-']);
+                $lines[] = implode(' ', [$domain['host'], $domain['path'], $domain['https'] ? 'https' : 'http', $domain['alias'], $domain['port'], "serveros-import-{$import->id}-{$run}-{$n}", $before["{$domain['host']} {$domain['path']}"] ?? '-', $target['own']]);
             }
         }
 
@@ -1235,6 +1243,16 @@ final class DokploySwitch
           case "$2" in [1-3][0-9][0-9]) case "$1" in [1-3][0-9][0-9]) ;; *) return 1 ;; esac ;; esac
           return 0
         }
+        # Whether name $1 leads only to containers on Dokploy's network whose names match $2 (grep -E), and to one at least:
+        # another service answering to it too would get some of the domain's requests.
+        ours() {
+          [ -n "$2" ] || return 1
+          ips=$(nslookup -type=a "$1." 2>/dev/null </dev/null | sed -n 's/^Address: \([0-9.]*\)$/\1/p')
+          [ -n "$ips" ] || return 1
+          for ip in $ips; do
+            nslookup "$ip" 2>/dev/null </dev/null | sed -n 's/.*name = //p' | head -n 1 | grep -Eq -- "$2" || return 1
+          done
+        }
         # What the domain answered before the switch, for a note.
         was() { case "$1" in [0-9][0-9][0-9]) printf ', and %s before the switch' "$1" ;; esac; }
         # The copy's answer, asked again for up to 15 seconds while it has none.
@@ -1268,7 +1286,7 @@ final class DokploySwitch
               [ -n "$ips" ] || echo "@dns $a none"
               for ip in $ips; do echo "@dns $a $ip $(nslookup "$ip" 2>/dev/null </dev/null | sed -n 's/.*name = //p' | head -n 1)"; done
             done
-            while read -r h p s a o r b; do
+            while read -r h p s a o r b w; do
               [ -n "$h" ] || continue
               c=$(direct "$h" "$p" "$s" "$a" "$o")
               echo "@direct $a $o $h $p ${c:-none}"
@@ -1286,11 +1304,13 @@ final class DokploySwitch
      * the routes (keeping the ones from before), waits for Traefik to take
      * them, then asks each domain through Traefik until it answers as its
      * copy does. A copy answering worse than the domain did before the
-     * switch (fine()) counts as not answering. When one doesn't, the routes
-     * from before go back. It holds
-     * a lock all along, and ends itself before its time is up, so a switch
-     * stopped in the panel (which doesn't stop the script in the container)
-     * still finishes, and whatever comes next waits for it.
+     * switch (fine()) counts as not answering, and so does one whose name
+     * on Dokploy's network leads anywhere but its own containers (ours()),
+     * asked before the routes are written and again once they're in. When
+     * one doesn't, the routes from before go back. It holds a lock all
+     * along, and ends itself before its time is up, so a switch stopped in
+     * the panel (which doesn't stop the script in the container) still
+     * finishes, and whatever comes next waits for it.
      *
      * MODE=settle: after a switch that stopped without saying how it ended,
      * waits for it to end, and finishes one that never did (the machine
@@ -1327,9 +1347,11 @@ final class DokploySwitch
                 done
               done
               ok=0; failed=0
-              while read -r h p s a o r b; do
+              while read -r h p s a o r b w; do
                 [ -n "$h" ] || continue
                 if [ "$(date +%s)" -ge "$end" ]; then echo "$h$p wasn’t checked in time."; failed=1; continue; fi
+                # Its name is asked again with the routes in: Traefik sends the domain wherever it leads.
+                if ! ours "$a" "$w"; then echo "Another service on Dokploy’s network answers to $a too, so $h$p could reach it."; failed=1; continue; fi
                 stop=$(( $(date +%s) + 15 )); pass=''; t=''; d=''
                 while :; do
                   d=$(plain "$a" "$o" "$h" "$p" "$s")
@@ -1382,8 +1404,9 @@ final class DokploySwitch
             trap 'said; exit 5' TERM INT HUP
             # Each copy answers straight from here, no worse than the domain did, before anything changes.
             bad=''
-            while read -r h p s a o r b; do
+            while read -r h p s a o r b w; do
               [ -n "$h" ] || continue
+              if ! ours "$a" "$w"; then echo "Another service on Dokploy’s network answers to $a too, so $h$p could reach it."; bad=1; continue; fi
               c=$(direct "$h" "$p" "$s" "$a" "$o")
               if [ -z "$c" ]; then echo "$h$p didn’t answer from ServerOS’s copy."; bad=1
               elif ! fine "$c" "$b"; then echo "$h$p answered $c from ServerOS’s copy$(was "$b")."; bad=1; fi
