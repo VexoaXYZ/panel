@@ -288,10 +288,10 @@ final class DokployMove
                 // Its own port from a deploy that failed and was taken off is still its to use.
                 $port ??= Placement::freePort($machine, $template->port, $this->busyPorts);
                 $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
-                $job = $this->queue->deploy($machine, $user, $deployment->job());
+                $job = $this->queue->deploy($machine, $user, $deployment->job(), trigger: Imports::trigger($import));
                 $this->remember($machine, $service, $name, $port, (int) $template->port);
             } elseif ($service['kind'] === 'compose') {
-                $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env));
+                $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env), trigger: Imports::trigger($import));
             } else {
                 [$job, $branch] = $this->appJob($import, $user, $machine, $name, $service, $env);
                 if ($branch !== null) {
@@ -367,7 +367,7 @@ final class DokployMove
         $deployment = new TemplateDeployment($template, $machine, $data);
         $deployment->check();
 
-        return [$this->queue->deploy($machine, $user, $deployment->job()), $branch];
+        return [$this->queue->deploy($machine, $user, $deployment->job(), trigger: Imports::trigger($import)), $branch];
     }
 
     /**

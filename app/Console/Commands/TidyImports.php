@@ -91,8 +91,10 @@ class TidyImports extends Command
 
     /**
      * The deploy that went out for an item whose worker stopped before
-     * noting it: its service's, on its machine, made since the item last
-     * changed. Noted now, so its word settles the item like any other.
+     * noting it: its service's, on its machine, sent by this import's move,
+     * since the item last changed. Someone's own deploy of a service with
+     * that name isn't it: a failed one would be taken off with its data.
+     * Noted now, so its word settles the item like any other.
      */
     private function unnoted(ImportItem $item): ?DaemonJob
     {
@@ -101,6 +103,7 @@ class TidyImports extends Command
             return null;
         }
         $job = DaemonJob::query()->where('machine_id', $machine)->where('kind', 'deploy')->where('service', $item->service)
+            ->where('trigger', Imports::trigger($item->import_id))
             ->where('created_at', '>=', $item->updated_at)
             ->whereNotIn('id', ImportItem::query()->whereNotNull('daemon_job_id')->select('daemon_job_id'))
             ->oldest()->first();

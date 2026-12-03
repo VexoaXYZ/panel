@@ -542,6 +542,33 @@ test('a moved database’s host and port are pointed at it, but not a URL’s sc
         ]);
 });
 
+test('a service stuck moving isn’t settled from someone’s own deploy of a service with its name', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $web = $import->items()->where('service', 'web')->sole();
+    expect(DaemonJob::query()->findOrFail($web->daemon_job_id)->trigger)->toBe("import:{$import->id}");
+
+    // web's deploy never went out; then someone deployed a web of their own on the machine, which failed.
+    DaemonJob::query()->whereKey($web->daemon_job_id)->delete();
+    ImportItem::query()->whereKey($web->id)->update(['daemon_job_id' => null, 'updated_at' => now()->subMinutes(20)]);
+    $colleague = User::factory()->create();
+    $theirs = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $colleague->id, 'kind' => 'deploy', 'service' => 'web',
+        'command' => ['job' => ['type' => 'deploy', 'service' => 'web']], 'state' => 'failed', 'finished_at' => now(),
+        'error' => ['message' => 'health check failed'], 'created_at' => now()->subMinutes(10),
+    ]);
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:web1', 'name' => 'serveros-web-1', 'details' => ['compose_project' => 'serveros-web']]]]])->save();
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect($web->fresh())->daemon_job_id->toBeNull()
+        ->state->toBe(ImportItem::FAILED)
+        ->error->toBe('Its deploy didn’t start. Move it again.')
+        ->and(DaemonJob::query()->where('kind', 'service_remove')->exists())->toBeFalse()
+        ->and($theirs->fresh()->state)->toBe('failed');
+});
+
 test('a Compose file that publishes ports or names its containers says so, and one with nothing to take out is sent as it was', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);

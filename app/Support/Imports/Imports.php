@@ -31,6 +31,16 @@ final class Imports
     /** How long a read may say it's reading before it counts as stopped. */
     public const READ_MINUTES = 10;
 
+    /**
+     * What a deploy an import's move sends is marked with (daemon_jobs.trigger,
+     * 16 characters), so it's told apart from anyone's own deploy of a
+     * service with the same name.
+     */
+    public static function trigger(Import|int $import): string
+    {
+        return 'import:'.($import instanceof Import ? $import->id : $import);
+    }
+
     /** Whether the workspace has a read underway: one at a time, since each can be large. */
     public static function reading(Workspace $workspace): bool
     {
