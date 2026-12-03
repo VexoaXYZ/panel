@@ -490,6 +490,53 @@ test('a load that finds itself in another container says nothing changed', funct
     'MySQL and MariaDB' => [['ERROR 1242 (21000) at line 1: Subquery returns more than 1 row', 'The copy stopped: the load ended with exit code 1.']],
 ]);
 
+test('a cancelled copy counts as copying until its script has stopped itself, then fails saying the data may be partial', function (array $ended) {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    $data = app(DokployData::class);
+    $data->start($import, $workspace->owner);
+    $copy = copyJobOf('postgres:pg');
+
+    // The machine's word: the client in the container was stopped, the script maybe not.
+    $job = DaemonJob::query()->findOrFail($copy);
+    $job->forceFill(['finished_at' => now(), 'result' => null] + $ended)->save();
+    $data->jobFinished($job);
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copying',
+        'note' => 'ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.']);
+
+    // It isn't started again, and imports:tidy leaves it, while the script may still run.
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->travel(50)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $data->start($import->fresh(), $workspace->owner);
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(collect(dokployCopyJobsSent())->where('service', 'docker:pg1')->all())->toBe([])
+        ->and(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('copying');
+
+    // Past its deadline, it's over.
+    $this->travel(15)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('failed')
+        ->and(Imports::moves($import)['postgres:pg']['data']['note'])->toEndWith("\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again.");
+    $data->start($import->fresh(), $workspace->owner);
+    expect(collect(dokployCopyJobsSent())->where('type', 'service_exec')->pluck('service')->all())->toBe(['docker:pg1']);
+})->with([
+    'cancelled' => [['state' => 'cancelled', 'error' => ['phase' => 'cancelled', 'message' => 'command cancelled']]],
+    'the daemon restarted' => [['state' => 'failed', 'error' => ['phase' => 'interrupted', 'message' => 'the daemon restarted while this job was running']]],
+]);
+
+test('a copy that fails before it runs isn’t taken as still running', function () {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    $data = app(DokployData::class);
+    $data->start($import, $workspace->owner);
+    $job = DaemonJob::query()->findOrFail(copyJobOf('postgres:pg'));
+    $job->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['phase' => 'exec', 'message' => 'No such container: pg1']])->save();
+    $data->jobFinished($job);
+
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed',
+        'note' => "No such container: pg1\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."]);
+});
+
 test('a MySQL database whose name would break out of its quotes isn’t copied', function () {
     [$workspace, , $import] = dokployCopyImport();
     $snapshot = $import->snapshot;

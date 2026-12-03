@@ -176,6 +176,13 @@ final class DokployData
             return;
         }
 
+        if (self::lingering($job)) {
+            // Still copying, as far as anyone can tell: imports:tidy settles it once the script's time is up.
+            ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->whereIn('data_state', self::BUSY)
+                ->update(['data_note' => __('ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.')]);
+
+            return;
+        }
         $output = ServiceView::output($job);
         // Only the script's own exit code of 0: a job that reports none didn't copy.
         $copied = $job->state === 'succeeded' && ($job->result['exit_code'] ?? null) === 0;
@@ -310,9 +317,10 @@ final class DokployData
     /**
      * Whether an item said to be adopting or copying isn't: its job is gone,
      * over without the item hearing, or the machine stopped reporting on it
-     * for longer than it may run. A job the panel stopped waiting for may
-     * still run on the machine, so it counts only once its time is up: the
-     * script stops itself by then.
+     * for longer than it may run. A copy whose script may still run on the
+     * machine (lingering) counts only once its time is up, since the script
+     * stops itself by then. Until that, it's copying: it can't be copied
+     * again, and whatever waits for copies to finish waits for it.
      */
     private static function stale(ImportItem $item): bool
     {
@@ -328,7 +336,26 @@ final class DokployData
             return self::unheard($job);
         }
 
-        return $job->state !== 'cancelled' || ($job->updated_at?->lt(now()->subSeconds(self::TIMEOUT + 60)) ?? true);
+        return ! self::lingering($job);
+    }
+
+    /**
+     * Whether a job is over but what it started may still run on the
+     * machine. Stopping a copy, or the daemon restarting under it, ends only
+     * the `docker exec` client: the script in Dokploy's container goes on
+     * until it stops itself, by its deadline. Only an exit code says the
+     * script ended. An adopt that was stopped may still go through.
+     */
+    private static function lingering(DaemonJob $job): bool
+    {
+        if ($job->isActive()) {
+            return false;
+        }
+        $unsure = $job->kind === 'service_exec'
+            ? ! is_int($job->result['exit_code'] ?? null) && ($job->state === 'cancelled' || ($job->error['phase'] ?? null) === 'interrupted')
+            : $job->state === 'cancelled';
+
+        return $unsure && ($job->updated_at?->gte(now()->subSeconds(self::TIMEOUT + 60)) ?? false);
     }
 
     /** A job still said to run that the machine hasn't said a word about for longer than it may run. */

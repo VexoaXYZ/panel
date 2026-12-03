@@ -5220,6 +5220,7 @@
     "ServerOS restarts it when the window starts, and ends maintenance early once it’s back.": "窗口开始时由 ServerOS 重启，并在恢复后提前结束维护。",
     "ServerOS sets PORT to it. Listen on it, on 0.0.0.0.": "ServerOS 会将 PORT 设为该值。请在 0.0.0.0 上监听此端口。",
     "ServerOS status": "ServerOS 状态",
+    "ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.": "ServerOS 已不再等待这次复制，但它可能仍在 Dokploy 的容器中运行。在它自行停止之前（一小时内），都算作正在复制。",
     "ServerOS takes off every key it added and drops requests that are waiting. Keys added by hand stay.": "ServerOS 会移除所有由其添加的密钥，并取消所有待处理的申请。手动添加的密钥会保留。",
     "ServerOS turned it back on.": "ServerOS 已将其重新开机。",
     "ServerOS will not put it on a reverse proxy. It listens on this machine at :address. Point your tunnel or proxy there.": "ServerOS 不会将其接入反向代理。它在这台机器的 :address 上监听。请将你的隧道或代理指向该地址。",

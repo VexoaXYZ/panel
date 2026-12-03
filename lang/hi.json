@@ -5220,6 +5220,7 @@
     "ServerOS restarts it when the window starts, and ends maintenance early once it’s back.": "विंडो शुरू होने पर ServerOS इसे रीस्टार्ट करता है, और वापस आते ही मेंटेनेंस जल्दी खत्म कर देता है।",
     "ServerOS sets PORT to it. Listen on it, on 0.0.0.0.": "ServerOS PORT को इसी पर सेट करता है। इसी पर, 0.0.0.0 पर सुनें।",
     "ServerOS status": "ServerOS स्टेटस",
+    "ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.": "ServerOS ने कॉपी का इंतज़ार करना बंद कर दिया, लेकिन यह अब भी Dokploy के कंटेनर में चल रही हो सकती है। जब तक यह खुद नहीं रुकती, एक घंटे के भीतर, इसे कॉपी होते हुए माना जाता है।",
     "ServerOS takes off every key it added and drops requests that are waiting. Keys added by hand stay.": "ServerOS अपनी जोड़ी हर की हटा देता है और इंतज़ार कर रहे अनुरोध रद्द कर देता है। हाथ से जोड़ी गई की बनी रहती हैं।",
     "ServerOS turned it back on.": "ServerOS ने इसे फिर से चालू कर दिया।",
     "ServerOS will not put it on a reverse proxy. It listens on this machine at :address. Point your tunnel or proxy there.": "ServerOS इसे रिवर्स प्रॉक्सी पर नहीं रखेगा। यह इस मशीन पर :address पर सुनता है। अपने टनल या प्रॉक्सी को वहीं भेजें।",
