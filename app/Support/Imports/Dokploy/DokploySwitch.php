@@ -1307,7 +1307,12 @@ final class DokploySwitch
             flock 9
             # Its time starts once it has the lock: a switch stopped before has ended by then, by itself.
             end=$(( $(date +%s) + ${LIMIT:-60} ))
-            put_back() { if [ -f "$PREV" ]; then mv -f "$PREV" "$FILE"; else rm -f "$FILE"; fi; rm -f "$FILE.tmp" "$PENDING"; }
+            # The routes from before are kept in $PREV (empty when there were none) before $PENDING marks a switch
+            # partway, and taken away only after the mark: a mark with no $PREV beside it was put back already.
+            put_back() {
+              if [ -s "$PREV" ]; then mv -f "$PREV" "$FILE"; elif [ -f "$PREV" ]; then rm -f "$FILE"; fi
+              rm -f "$FILE.tmp" "$PREV" "$PENDING"
+            }
             said() { if [ -f "$FILE" ]; then echo '@live prev'; else echo '@live none'; fi; }
             mine() { [ -f "$FILE" ] && printf '%s\n' "$ROUTES" | cmp -s - "$FILE"; }
             # Waits for Traefik to take each route, then asks each domain through it until it answers as its copy does.
@@ -1349,7 +1354,7 @@ final class DokploySwitch
             }
             finish() {
               trap - TERM INT HUP
-              rm -f "$PREV" "$PENDING"
+              rm -f "$PENDING" "$PREV"
               echo '@live new'
               if [ "$ok" = 1 ]; then echo 'Switched 1 domain to ServerOS.'; else echo "Switched $ok domains to ServerOS."; fi
               exit 0
@@ -1387,8 +1392,10 @@ final class DokploySwitch
             EOF
             if [ -n "$bad" ]; then said; echo 'Nothing changed: the domains are where they were.'; exit 4; fi
 
+            # The routes from before are kept first, then the mark: stopped in between, nothing is marked, so nothing is put back.
+            if [ -f "$FILE" ]; then cp -f "$FILE" "$PREV.tmp"; else : > "$PREV.tmp"; fi && mv -f "$PREV.tmp" "$PREV" \
+              || { rm -f "$PREV.tmp"; echo 'ServerOS couldn’t keep the routes from before.'; said; exit 4; }
             : > "$PENDING"
-            if [ -f "$FILE" ]; then cp -f "$FILE" "$PREV"; else rm -f "$PREV"; fi
             trap 'put_back; said; exit 5' TERM INT HUP
             if ! printf '%s\n' "$ROUTES" > "$FILE.tmp" || ! mv -f "$FILE.tmp" "$FILE"; then echo 'ServerOS couldn’t write its routes in Traefik’s folder.'; undo; fi
             if verify; then finish; fi
@@ -1402,7 +1409,7 @@ final class DokploySwitch
         return <<<'SH'
             exec 9>"$LOCK"
             flock 9
-            rm -f "$FILE" "$FILE.tmp" "$PREV" "$PENDING"
+            rm -f "$FILE" "$FILE.tmp" "$PREV" "$PREV.tmp" "$PENDING"
             echo '@live none'
             echo 'Dokploy serves every domain again.'
             SH;
