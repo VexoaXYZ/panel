@@ -587,6 +587,8 @@
     ":from runs :os and :to runs :other. A whole machine moves only to one with the same OS release and architecture.": ":from 运行 :os，:to 运行 :other。整台机器只能迁移到操作系统版本和架构都相同的机器上。",
     ":from to :to": ":from 至 :to",
     ":from to :to of :total": "第 :from 至 :to 条，共 :total 条",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host 从 ServerOS 的副本返回了 :code，因此没有切换任何内容。",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host 现在返回 :before，而 ServerOS 的副本返回了 :code，因此没有切换任何内容。",
     ":host couldn’t be reached. Check the OTLP address.": ":host couldn’t be reached. Check the OTLP address.",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts 没有从 ServerOS 的副本响应，因此没有切换任何内容。",

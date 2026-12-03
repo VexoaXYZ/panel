@@ -587,6 +587,8 @@
     ":from runs :os and :to runs :other. A whole machine moves only to one with the same OS release and architecture.": "Auf :from läuft :os und auf :to :other. Eine ganze Maschine zieht nur auf eine mit derselben Betriebssystemversion und Architektur um.",
     ":from to :to": "von :from auf :to",
     ":from to :to of :total": ":from bis :to von :total",
+    ":host answered :code from ServerOS’s copy, so nothing switched.": ":host hat von der Kopie auf ServerOS mit :code geantwortet, daher wurde nichts umgestellt.",
+    ":host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.": ":host antwortet jetzt mit :before und hat von der Kopie auf ServerOS mit :code geantwortet, daher wurde nichts umgestellt.",
     ":host couldn’t be reached. Check the OTLP address.": ":host couldn’t be reached. Check the OTLP address.",
     ":host/status/": ":host/status/",
     ":hosts didn’t answer from ServerOS’s copy, so nothing switched.": ":hosts hat von der Kopie auf ServerOS nicht geantwortet, daher wurde nichts umgestellt.",

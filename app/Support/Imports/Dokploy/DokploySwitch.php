@@ -652,8 +652,9 @@ final class DokploySwitch
         $targets = $this->targets($import, $machine);
         $checks = array_sum(array_map(fn (array $t) => count($t['domains']), $targets));
         try {
-            // Nothing changes yet: Traefik's routes are read, and each copy asked straight from its container.
-            $this->exec($import, $user, $machine, 'checking', self::checkCommand(), ['PROBES' => self::probes($import, $targets, 'check'), 'LIMIT' => (string) (30 + $checks * 20)], 60 + $checks * 20);
+            // Nothing changes yet: Traefik's routes are read, each copy asked straight from its container (up to
+            // 15 seconds), and each domain through Traefik as it's served now (up to 8 more).
+            $this->exec($import, $user, $machine, 'checking', self::checkCommand(), ['PROBES' => self::probes($import, $targets, 'check'), 'LIMIT' => (string) (30 + $checks * 30)], 60 + $checks * 30);
         } catch (RuntimeException $e) {
             // Nothing was written, so Dokploy still serves every domain; Switch domains can run again.
             $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
@@ -707,7 +708,7 @@ final class DokploySwitch
                 ...self::files($import),
                 'MODE' => 'switch',
                 'ROUTES' => self::routes($import, $decided['targets'], $run),
-                'PROBES' => self::probes($import, $decided['targets'], $run),
+                'PROBES' => self::probes($import, $decided['targets'], $run, $decided['before']),
                 'LIMIT' => (string) (60 + $checks * 35),
             ], 90 + $checks * 35);
         } catch (RuntimeException $e) {
@@ -721,16 +722,18 @@ final class DokploySwitch
      * What the check found, and so what switches: apps whose routes in
      * Traefik have more on them than Dokploy's own, whose host has another
      * route, or whose name on Dokploy's network another service answers to
-     * as well, stay on Dokploy; a copy that didn't answer fails the switch.
+     * as well, stay on Dokploy; a copy that didn't answer, or answered worse
+     * than the domain does now (worse()), fails the switch.
      *
      * @param  list<string>  $output
-     * @return array{targets: list<Target>, held: array<string, string>, failures: list<string>}
+     * @return array{targets: list<Target>, held: array<string, string>, failures: list<string>, before: array<string, string>}
      */
     private function decide(Import $import, Machine $machine, array $output): array
     {
         $routers = [];
         $dns = [];
         $direct = [];
+        $served = [];
         foreach ($output as $line) {
             $parts = explode(' ', $line, 3);
             if (in_array($parts[0], ['@routers', '@tcp'], true) && isset($parts[1])) {
@@ -742,6 +745,8 @@ final class DokploySwitch
                 $dns[$parts[1]][] = $parts[2];
             } elseif ($parts[0] === '@direct' && preg_match('/^@direct (\S+) (\d+) (\S+) (\S+) (\d{3}|none)$/', $line, $m) === 1) {
                 $direct["{$m[1]}:{$m[2]} {$m[3]}{$m[4]}"] = $m[5];
+            } elseif ($parts[0] === '@before' && preg_match('/^@before (\S+) (\S+) (\d{3}|none)$/', $line, $m) === 1) {
+                $served["{$m[1]} {$m[2]}"] = $m[3];
             }
         }
 
@@ -783,8 +788,15 @@ final class DokploySwitch
         $silent = [];
         foreach ($candidates as $target) {
             foreach ($target['domains'] as $route) {
-                if (($direct["{$route['alias']}:{$route['port']} {$route['host']}{$route['path']}"] ?? 'none') === 'none') {
-                    $silent[] = $route['host'].($route['path'] === '/' ? '' : $route['path']);
+                $domain = $route['host'].($route['path'] === '/' ? '' : $route['path']);
+                $code = $direct["{$route['alias']}:{$route['port']} {$route['host']}{$route['path']}"] ?? 'none';
+                $was = $served["{$route['host']} {$route['path']}"] ?? 'none';
+                if ($code === 'none') {
+                    $silent[] = $domain;
+                } elseif (self::worse($code, $was)) {
+                    $failures[] = (int) $was >= 100 && (int) $was < 400
+                        ? __(':host answers :before now, and answered :code from ServerOS’s copy, so nothing switched.', ['host' => $domain, 'before' => $was, 'code' => $code])
+                        : __(':host answered :code from ServerOS’s copy, so nothing switched.', ['host' => $domain, 'code' => $code]);
                 }
             }
         }
@@ -792,7 +804,18 @@ final class DokploySwitch
             $failures[] = __(':hosts didn’t answer from ServerOS’s copy, so nothing switched.', ['hosts' => implode(', ', array_unique($silent))]);
         }
 
-        return ['targets' => array_values($candidates), 'held' => $held, 'failures' => array_values(array_unique($failures))];
+        return ['targets' => array_values($candidates), 'held' => $held, 'failures' => array_values(array_unique($failures)), 'before' => $served];
+    }
+
+    /**
+     * Whether a copy's answer is worse than what the domain answers now,
+     * through Traefik: a server error (5xx) always is, and so is an error
+     * (4xx) where the domain answers without one now. The scripts' fine()
+     * is the same rule.
+     */
+    private static function worse(string $code, string $before): bool
+    {
+        return (int) $code >= 500 || ((int) $code >= 400 && (int) $before >= 100 && (int) $before < 400);
     }
 
     /**
@@ -1161,20 +1184,22 @@ final class DokploySwitch
 
     /**
      * One line for each domain, for the scripts: its host, path, scheme, the
-     * copy's name on Dokploy's network and port, and its routers' name, in
-     * the order routes() numbers them. Hosts and paths are plain (host()),
-     * so none has a space.
+     * copy's name on Dokploy's network and port, its routers' name, in the
+     * order routes() numbers them, and what it answered through Traefik
+     * before the switch (- when not known yet). Hosts and paths are plain
+     * (host()), so none has a space.
      *
      * @param  list<Target>  $targets
+     * @param  array<string, string>  $before  by "host path", as the check said
      */
-    private static function probes(Import $import, array $targets, string $run): string
+    private static function probes(Import $import, array $targets, string $run, array $before = []): string
     {
         $lines = [];
         $n = 0;
         foreach ($targets as $target) {
             foreach ($target['domains'] as $domain) {
                 $n++;
-                $lines[] = implode(' ', [$domain['host'], $domain['path'], $domain['https'] ? 'https' : 'http', $domain['alias'], $domain['port'], "serveros-import-{$import->id}-{$run}-{$n}"]);
+                $lines[] = implode(' ', [$domain['host'], $domain['path'], $domain['https'] ? 'https' : 'http', $domain['alias'], $domain['port'], "serveros-import-{$import->id}-{$run}-{$n}", $before["{$domain['host']} {$domain['path']}"] ?? '-']);
             }
         }
 
@@ -1203,6 +1228,15 @@ final class DokploySwitch
           PH=$1 PP=$2 PO=$o timeout 8 nc -w 5 127.0.0.1 443 -e sh -c 'exec 3<&0; printf "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ServerOS-switch-check\r\nConnection: close\r\n\r\n" "$PP" "$PH" | ssl_client -I -s 3 -n "$PH" 2>/dev/null | head -n 1 > "$PO"' </dev/null >/dev/null 2>&1
           code < "$o"; rm -f "$o"
         }
+        # Whether the copy's answer $1 is one to switch to, given what the domain answered through Traefik before ($2):
+        # never a server error, and no error at all where it answered without one. DokploySwitch::worse() is the same rule.
+        fine() {
+          case "$1" in [1-4][0-9][0-9]) ;; *) return 1 ;; esac
+          case "$2" in [1-3][0-9][0-9]) case "$1" in [1-3][0-9][0-9]) ;; *) return 1 ;; esac ;; esac
+          return 0
+        }
+        # What the domain answered before the switch, for a note.
+        was() { case "$1" in [0-9][0-9][0-9]) printf ', and %s before the switch' "$1" ;; esac; }
         # The copy's answer, asked again for up to 15 seconds while it has none.
         direct() {
           stop=$(( $(date +%s) + 15 )); c=''
@@ -1218,8 +1252,8 @@ final class DokploySwitch
 
     /**
      * Reads Traefik's routes for each host and the copies' names on
-     * Dokploy's network, and asks each copy straight from Traefik's
-     * container. Changes nothing.
+     * Dokploy's network, asks each copy straight from Traefik's container,
+     * and each domain through Traefik as it's served now. Changes nothing.
      */
     public static function checkCommand(): string
     {
@@ -1234,10 +1268,12 @@ final class DokploySwitch
               [ -n "$ips" ] || echo "@dns $a none"
               for ip in $ips; do echo "@dns $a $ip $(nslookup "$ip" 2>/dev/null </dev/null | sed -n 's/.*name = //p' | head -n 1)"; done
             done
-            while read -r h p s a o r; do
+            while read -r h p s a o r b; do
               [ -n "$h" ] || continue
               c=$(direct "$h" "$p" "$s" "$a" "$o")
               echo "@direct $a $o $h $p ${c:-none}"
+              if [ "$s" = https ]; then t=$(secure "$h" "$p"); else t=$(plain 127.0.0.1 80 "$h" "$p" http); fi
+              echo "@before $h $p ${t:-none}"
             done <<EOF
             $PROBES
             EOF
@@ -1249,7 +1285,9 @@ final class DokploySwitch
      * MODE=switch: asks each copy straight from Traefik's container, writes
      * the routes (keeping the ones from before), waits for Traefik to take
      * them, then asks each domain through Traefik until it answers as its
-     * copy does. When one doesn't, the routes from before go back. It holds
+     * copy does. A copy answering worse than the domain did before the
+     * switch (fine()) counts as not answering. When one doesn't, the routes
+     * from before go back. It holds
      * a lock all along, and ends itself before its time is up, so a switch
      * stopped in the panel (which doesn't stop the script in the container)
      * still finishes, and whatever comes next waits for it.
@@ -1284,7 +1322,7 @@ final class DokploySwitch
                 done
               done
               ok=0; failed=0
-              while read -r h p s a o r; do
+              while read -r h p s a o r b; do
                 [ -n "$h" ] || continue
                 if [ "$(date +%s)" -ge "$end" ]; then echo "$h$p wasn’t checked in time."; failed=1; continue; fi
                 stop=$(( $(date +%s) + 15 )); pass=''; t=''; d=''
@@ -1296,13 +1334,14 @@ final class DokploySwitch
                     "$d") pass=1 ;;
                     [123]??) case "$d" in [123]??) pass=1 ;; esac ;;
                   esac
+                  fine "$d" "$b" || pass=''
                   [ -z "$pass" ] || break
                   [ "$(date +%s)" -lt "$stop" ] && [ "$(date +%s)" -lt "$end" ] || break
                   sleep 1
                 done
                 if [ -n "$pass" ]; then echo "$h$p answers from ServerOS ($t)."; ok=$((ok + 1))
                 elif [ -z "$t" ]; then echo "$h$p didn’t answer through Traefik."; failed=1
-                else echo "$h$p answered ${t} through Traefik, and ${d:-nothing} from ServerOS’s copy."; failed=1; fi
+                else echo "$h$p answered ${t} through Traefik, and ${d:-nothing} from ServerOS’s copy$(was "$b")."; failed=1; fi
               done <<EOF
             $PROBES
             EOF
@@ -1336,11 +1375,13 @@ final class DokploySwitch
             # A switch before that never finished leaves routes nobody checked: they go first.
             [ ! -f "$PENDING" ] || put_back
             trap 'said; exit 5' TERM INT HUP
-            # Each copy answers straight from here before anything changes.
+            # Each copy answers straight from here, no worse than the domain did, before anything changes.
             bad=''
-            while read -r h p s a o r; do
+            while read -r h p s a o r b; do
               [ -n "$h" ] || continue
-              [ -n "$(direct "$h" "$p" "$s" "$a" "$o")" ] || { echo "$h$p didn’t answer from ServerOS’s copy."; bad=1; }
+              c=$(direct "$h" "$p" "$s" "$a" "$o")
+              if [ -z "$c" ]; then echo "$h$p didn’t answer from ServerOS’s copy."; bad=1
+              elif ! fine "$c" "$b"; then echo "$h$p answered $c from ServerOS’s copy$(was "$b")."; bad=1; fi
             done <<EOF
             $PROBES
             EOF

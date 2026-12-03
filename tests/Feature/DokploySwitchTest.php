@@ -103,7 +103,7 @@ function finishSwitchJob(string $id, string $state, array $result = [], array $l
 function dokployCheckSays(Import $import, ?Closure $edit = null): array
 {
     $import = $import->fresh();
-    $said = ['routers' => [], 'dns' => [], 'direct' => []];
+    $said = ['routers' => [], 'dns' => [], 'direct' => [], 'before' => []];
     $n = 0;
     foreach (app(DokploySwitch::class)->targets($import, $import->machine) as $target) {
         $app = (string) $target['item']->service;
@@ -118,6 +118,7 @@ function dokployCheckSays(Import $import, ?Closure $edit = null): array
             $own = str_starts_with($route['alias'], 'serveros-') ? "serveros-{$app}-web-1" : "serveros-{$app}-abcdef1";
             $said['dns'][$route['alias']] = ["10.0.1.{$n} {$own}.dokploy-network"];
             $said['direct']["{$route['alias']} {$route['port']} {$route['host']} {$route['path']}"] = '200';
+            $said['before']["{$route['host']} {$route['path']}"] = '200';
         }
     }
     $said = $edit === null ? $said : $edit($said);
@@ -134,6 +135,9 @@ function dokployCheckSays(Import $import, ?Closure $edit = null): array
     }
     foreach ($said['direct'] as $probe => $code) {
         $lines[] = "@direct {$probe} {$code}";
+    }
+    foreach ($said['before'] as $probe => $code) {
+        $lines[] = "@before {$probe} {$code}";
     }
     $lines[] = 'Checked Traefik’s routes and each copy.';
 
@@ -197,9 +201,10 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
     // Then Traefik's routes are read and each copy asked straight from its container: nothing is written yet.
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
     $check = collect(dokploySwitchJobsSent())->last();
-    expect($check)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => DokploySwitch::checkCommand(), 'timeout_secs' => 100])
+    // Two domains, up to 15 seconds each from the copy and 8 more through Traefik, and room to spare.
+    expect($check)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => DokploySwitch::checkCommand(), 'timeout_secs' => 120])
         ->and($check['env'])->not->toHaveKey('ROUTES')
-        ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2")
+        ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1 -\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2 -")
         ->and($import->fresh()->switch_adopted)->toBeTrue();
 
     // Then the routes go in, from inside Traefik's container.
@@ -216,7 +221,9 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
         ]);
     // Named afresh for this switch.
     $name = explode(' ', explode("\n", $exec['env']['PROBES'])[0])[5];
-    expect($name)->toMatch("/^serveros-import-{$import->id}-[a-z0-9]{6}-1$/");
+    expect($name)->toMatch("/^serveros-import-{$import->id}-[a-z0-9]{6}-1$/")
+        // With what each domain answered through Traefik before, which its copy mustn't answer worse than.
+        ->and(explode(' ', explode("\n", $exec['env']['PROBES'])[0])[6])->toBe('200');
     $base = substr($name, 0, -2);
     $routes = Yaml::parse($exec['env']['ROUTES'])['http'];
     expect($routes)->not->toHaveKey('middlewares')
@@ -881,8 +888,9 @@ test('a copy that doesn’t answer straight from Traefik fails the switch before
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
     finishSwitchCheck($import, function (array $said) use ($import) {
         $said['direct']["serveros-{$import->id}-edge-web 80 edge.example.com /"] = 'none';
-        // Any answer counts, a 401 or a 404 too.
+        // Any answer no worse than the domain's now counts: a 401 where it answers 401 through Traefik too.
         $said['direct']['storefront 3000 shop.example.com /'] = '401';
+        $said['before']['shop.example.com /'] = '401';
 
         return $said;
     });
@@ -891,6 +899,34 @@ test('a copy that doesn’t answer straight from Traefik fails the switch before
         ->switch_note->toBe('edge.example.com didn’t answer from ServerOS’s copy, so nothing switched.')
         ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
 });
+
+test('a copy answering a server error, or an error where the domain answers without one now, fails the switch before any route is written', function (string $before, string $direct, ?string $why) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) use ($before, $direct) {
+        $said['before']['shop.example.com /'] = $before;
+        $said['direct']['storefront 3000 shop.example.com /'] = $direct;
+
+        return $said;
+    });
+
+    if ($why === null) {
+        expect($import->fresh()->switch_state)->toBe('switching')
+            ->and(explode("\n", collect(dokploySwitchJobsSent())->last()['env']['PROBES'])[0])->toEndWith(" {$before}");
+    } else {
+        expect($import->fresh())->switch_state->toBe('failed')->switch_note->toBe($why)
+            ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+    }
+})->with([
+    'a 500' => ['200', '500', 'shop.example.com answers 200 now, and answered 500 from ServerOS’s copy, so nothing switched.'],
+    'a 500 where Dokploy’s didn’t answer' => ['none', '500', 'shop.example.com answered 500 from ServerOS’s copy, so nothing switched.'],
+    'a 503 where Dokploy’s answers 502 too' => ['502', '503', 'shop.example.com answered 503 from ServerOS’s copy, so nothing switched.'],
+    'a 404 where Dokploy’s answers 200' => ['200', '404', 'shop.example.com answers 200 now, and answered 404 from ServerOS’s copy, so nothing switched.'],
+    'a 404 where Dokploy’s answers 404 too' => ['404', '404', null],
+    'a redirect where Dokploy’s answers 200' => ['200', '302', null],
+    'a 200 where Dokploy’s answers 500' => ['500', '200', null],
+]);
 
 test('a copy not on Dokploy’s network fails the switch, and so does Traefik’s API being off', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
@@ -1106,6 +1142,12 @@ function runSwitchScript(string $script, array $env, array $answers = [], array 
     return ['code' => $code, 'out' => implode("\n", $out), 'dir' => $dir, 'took' => (int) file_get_contents("{$dir}/clock") - 1000];
 }
 
+/** The two domains the scripts are run for, with what each answered through Traefik before the switch. */
+function switchProbes(string $before = '-'): string
+{
+    return "shop.example.com / http storefront 3000 serveros-import-7-abc-1 {$before}\nedge.example.com /api https serveros-7-edge-web 80 serveros-import-7-abc-2 {$before}";
+}
+
 /** Both domains answering, straight from their copies and through Traefik. */
 function switchAnswers(string $direct = 'HTTP/1.1 200 OK', string $routed = 'HTTP/1.1 200 OK'): array
 {
@@ -1129,8 +1171,8 @@ test('a switch asks each copy before writing anything, and one that doesn’t an
     exec('rm -rf '.escapeshellarg($run['dir']));
 });
 
-test('each domain must answer through Traefik as its copy does, whatever the status', function (string $direct, string $routed, bool $switched) {
-    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers($direct, $routed));
+test('each domain must answer through Traefik as its copy does, and no worse than it did before', function (string $direct, string $routed, string $before, bool $switched) {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['PROBES' => switchProbes($before)], switchAnswers($direct, $routed));
 
     expect($run['code'])->toBe($switched ? 0 : 4)
         ->and($run['out'])->toContain($switched ? '@live new' : '@live none')
@@ -1144,14 +1186,33 @@ test('each domain must answer through Traefik as its copy does, whatever the sta
     }
     exec('rm -rf '.escapeshellarg($run['dir']));
 })->with([
-    'both 200' => ['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK', true],
-    'both 404' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', true],
-    'both 401' => ['HTTP/1.1 401 Unauthorized', 'HTTP/1.1 401 Unauthorized', true],
-    'both 500' => ['HTTP/1.1 500 Internal Server Error', 'HTTP/1.1 500 Internal Server Error', true],
-    'a redirect, then the page' => ['HTTP/1.1 302 Found', 'HTTP/1.1 200 OK', true],
-    'Traefik’s own 502' => ['HTTP/1.1 200 OK', 'HTTP/1.1 502 Bad Gateway', false],
-    'Traefik’s own 404, from no route' => ['HTTP/1.1 200 OK', 'HTTP/1.1 404 Not Found', false],
-    'nothing through Traefik' => ['HTTP/1.1 200 OK', '', false],
+    'both 200' => ['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK', '200', true],
+    'both 404, as before' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', '404', true],
+    'both 401, as before' => ['HTTP/1.1 401 Unauthorized', 'HTTP/1.1 401 Unauthorized', '401', true],
+    'both 404, where it answered 200 before' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', '200', false],
+    'both 404, not known before' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', '-', true],
+    'both 500' => ['HTTP/1.1 500 Internal Server Error', 'HTTP/1.1 500 Internal Server Error', '200', false],
+    'both 503, as before' => ['HTTP/1.1 503 Service Unavailable', 'HTTP/1.1 503 Service Unavailable', '503', false],
+    'both 500, not known before' => ['HTTP/1.1 500 Internal Server Error', 'HTTP/1.1 500 Internal Server Error', '-', false],
+    'both 200, where it answered 500 before' => ['HTTP/1.1 200 OK', 'HTTP/1.1 200 OK', '500', true],
+    'a redirect, then the page' => ['HTTP/1.1 302 Found', 'HTTP/1.1 200 OK', '200', true],
+    'Traefik’s own 502' => ['HTTP/1.1 200 OK', 'HTTP/1.1 502 Bad Gateway', '200', false],
+    'Traefik’s own 404, from no route' => ['HTTP/1.1 200 OK', 'HTTP/1.1 404 Not Found', '200', false],
+    'nothing through Traefik' => ['HTTP/1.1 200 OK', '', '200', false],
+]);
+
+test('a copy answering worse than its domain did is found before anything is written', function (string $direct, string $before, string $said) {
+    $run = runSwitchScript(DokploySwitch::switchCommand(), ['PROBES' => switchProbes($before)], [...switchAnswers(), 'storefront 3000 shop.example.com' => $direct], ['serveros-import-7.yml' => "before\n"]);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain($said)->toContain('@live prev')->toContain('Nothing changed: the domains are where they were.')
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("before\n")
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe(["{$run['dir']}/dyn/serveros-import-7.yml"])
+        ->and(file_get_contents("{$run['dir']}/calls"))->not->toContain('127.0.0.1');
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'a server error' => ['HTTP/1.1 500 Internal Server Error', '-', 'shop.example.com/ answered 500 from ServerOS’s copy.'],
+    'an error where it answered 200' => ['HTTP/1.1 404 Not Found', '200', 'shop.example.com/ answered 404 from ServerOS’s copy, and 200 before the switch.'],
 ]);
 
 test('a switch that fails puts back the routes from before', function () {
@@ -1237,14 +1298,15 @@ test('a switch back waits for a switch still running in Traefik’s container', 
     exec('rm -rf '.escapeshellarg($dir));
 });
 
-test('the check reads Traefik’s routes and each copy’s name, and counts any answer from a copy', function () {
-    $run = runSwitchScript(DokploySwitch::checkCommand(), ['PROBES' => 'shop.example.com / https storefront 3000 serveros-import-7-check-1'], ['storefront 3000 shop.example.com' => 'HTTP/1.1 404 Not Found']);
+test('the check reads Traefik’s routes and each copy’s name, asks each copy, and each domain as it’s served now', function () {
+    $run = runSwitchScript(DokploySwitch::checkCommand(), ['PROBES' => 'shop.example.com / https storefront 3000 serveros-import-7-check-1 -'], ['storefront 3000 shop.example.com' => 'HTTP/1.1 404 Not Found', 'tls shop.example.com' => 'HTTP/1.1 200 OK']);
 
     expect($run['code'])->toBe(0)->and(explode("\n", $run['out']))->toBe([
         '@routers shop.example.com []',
         '@tcp shop.example.com []',
         '@dns storefront 10.0.1.9 serveros-storefront-abcdef1.dokploy-network',
         '@direct storefront 3000 shop.example.com / 404',
+        '@before shop.example.com / 200',
         'Checked Traefik’s routes and each copy.',
     ]);
     exec('rm -rf '.escapeshellarg($run['dir']));
