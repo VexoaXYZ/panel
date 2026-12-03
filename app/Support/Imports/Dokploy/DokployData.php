@@ -177,8 +177,8 @@ final class DokployData
         }
 
         $output = ServiceView::output($job);
-        $code = $job->result['exit_code'] ?? null;
-        $copied = $job->state === 'succeeded' && (int) $code === 0;
+        // Only the script's own exit code of 0: a job that reports none didn't copy.
+        $copied = $job->state === 'succeeded' && ($job->result['exit_code'] ?? null) === 0;
         $note = $copied ? self::checked($item, $output) : self::why($item, $job, $output);
         $won = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->where('data_state', 'copying')
             ->update(['data_state' => $copied ? 'copied' : 'failed', 'data_note' => mb_substr($note, 0, 1000), 'updated_at' => now()] + ($copied ? ['data_at' => now()] : []));
@@ -356,7 +356,7 @@ final class DokployData
             $job = $item->data_job_id === null ? null : DaemonJob::query()->find($item->data_job_id);
             if ($job !== null && self::unheard($job)) {
                 $won = ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->whereIn('data_state', self::BUSY)
-                    ->update(['data_state' => 'failed', 'data_note' => __(':machine stopped reporting on the copy. Copy the data again.', ['machine' => $item->import->machine->name ?? '']), 'updated_at' => now()]);
+                    ->update(['data_state' => 'failed', 'data_note' => self::partly(__(':machine stopped reporting on the copy.', ['machine' => $item->import->machine->name ?? '']), $item), 'updated_at' => now()]);
                 if ($won === 1) {
                     $this->release($item->refresh(), $job->user ?? $item->import->user, $item->import->machine);
                 }
@@ -420,7 +420,9 @@ final class DokployData
     }
 
     /**
-     * Why a copy didn't work, from how its script stopped.
+     * Why a copy didn't work, from how its script stopped. Unless it
+     * stopped before emptying anything, it says ServerOS's copy may now be
+     * empty or partial: the load isn't one transaction.
      *
      * @param  list<string>  $output
      */
@@ -428,8 +430,9 @@ final class DokployData
     {
         $code = $job->result['exit_code'] ?? null;
         $name = (string) $item->service;
-        if ($job->state === 'succeeded') {
-            switch ((int) $code) {
+        $elsewhere = __('Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.', ['name' => $name]);
+        if ($job->state === 'succeeded' && is_int($code)) {
+            switch ($code) {
                 case 3:
                     $from = null;
                     foreach ($output as $i => $line) {
@@ -437,19 +440,71 @@ final class DokployData
                             $from = $i;
                         }
                     }
-
-                    return implode("\n", array_slice($output, $from ?? -12, 24));
+                    if ($from !== null) {
+                        return self::partly(implode("\n", array_slice($output, $from, 24)), $item);
+                    }
+                    break;
                 case 4:
-                    return __('Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.', ['name' => $name]);
+                    return $elsewhere;
                 case 5:
                     return __('An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.');
                 case 124:
-                    return __('The copy took longer than an hour and stopped itself.');
+                    return self::partly(__('The copy took longer than an hour and stopped itself.'), $item);
+            }
+        }
+        $said = self::said($output);
+        foreach ($said as $line) {
+            // The session that loads it found it's somewhere else, and stopped before emptying anything:
+            // Postgres raises this, and MySQL's check is the first line it runs.
+            if (str_contains($line, 'isn’t in ServerOS’s container, so nothing changed.') || str_starts_with($line, 'ERROR 1242 (21000) at line 1:')) {
+                return $elsewhere;
             }
         }
 
-        return is_string($job->error['message'] ?? null) ? $job->error['message']
-            : (implode("\n", array_slice($output, -6)) ?: __('The copy stopped (exit code :code).', ['code' => (string) $code]));
+        return self::partly(is_string($job->error['message'] ?? null) ? $job->error['message']
+            : (implode("\n", $said) ?: (is_int($code) ? __('The copy stopped (exit code :code).', ['code' => (string) $code]) : __('The copy stopped without an exit code.'))), $item);
+    }
+
+    /** A failure's note, then that ServerOS's copy may be part loaded, within the note's length. */
+    private static function partly(string $why, ImportItem $item): string
+    {
+        $tail = __('ServerOS’s :name may now be empty or hold only part of the data. Copy the data again.', ['name' => (string) $item->service]);
+
+        return mb_substr($why, 0, 999 - mb_strlen($tail))."\n".$tail;
+    }
+
+    /**
+     * What a copy's output says went wrong: the script's own lines and the
+     * clients' errors, never the rows they quote. Postgres puts the row it
+     * failed on in CONTEXT and DETAIL lines, and the statement in LINE and
+     * QUERY ones, so those go, and a value quoted in an error is blanked.
+     *
+     * @param  list<string>  $output
+     * @return list<string>
+     */
+    private static function said(array $output): array
+    {
+        $said = [];
+        foreach ($output as $line) {
+            $line = trim($line);
+            if (preg_match('/^(The copy (ran out|stopped)|An earlier copy |ServerOS couldn’t tell |The database on port \d+ isn’t )/u', $line) === 1) {
+                $said[] = $line;
+
+                continue;
+            }
+            if (preg_match('/\b(ERROR|FATAL|PANIC)\b|\berror\b|\bFailed:/i', $line) !== 1
+                || preg_match('/^(\S+:\d+:\s+)?(CONTEXT|DETAIL|HINT|LINE \d+|QUERY|STATEMENT|WHERE):/', $line) === 1) {
+                continue;
+            }
+            $line = (string) preg_replace(
+                ["/'(?:[^'\\\\]|\\\\.|'')*'/", '/: "(?:[^"]|"")*"$/', '/dup key: \{.*\}/'],
+                ["'…'", ': "…"', 'dup key: { … }'],
+                $line,
+            );
+            $said[] = mb_substr($line, 0, 300);
+        }
+
+        return array_slice($said, -6);
     }
 
     /**
@@ -616,7 +671,7 @@ final class DokployData
             select set_config('serveros.copy_target', :'serveros_copy_target', false);
             do $$ begin
               if btrim(pg_read_file('/etc/hostname'), E' \r\n') is distinct from current_setting('serveros.copy_target') then
-                raise exception 'This database isn''t in ServerOS''s container, so nothing changed.';
+                raise exception 'This database isn’t in ServerOS’s container, so nothing changed.';
               end if;
             end $$;
             do $$ declare s text; begin

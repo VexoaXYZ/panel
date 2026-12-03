@@ -140,7 +140,7 @@ test('copying adopts Dokploy’s database container, copies into the ServerOS on
     // A copy whose rows don't match fails, saying which, and lets go too.
     finishCopyJob(copyJobOf('mysql:my'), 'succeeded');
     finishCopyJob(copyJobOf('mysql:my'), 'succeeded', ['exit_code' => 3], ['serveros-copy other analytics', 'The row counts differ. In Dokploy’s dump:', 'posts 2', 'In ServerOS:', 'posts 1']);
-    expect(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => "The row counts differ. In Dokploy’s dump:\nposts 2\nIn ServerOS:\nposts 1"])
+    expect(Imports::moves($import)['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => "The row counts differ. In Dokploy’s dump:\nposts 2\nIn ServerOS:\nposts 1\nServerOS’s blog-db may now be empty or hold only part of the data. Copy the data again."])
         ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:my1']);
 
     expect(ActivityLine::sentence(Activity::query()->where('action', 'import.copy')->sole()))->toContain("{$owner->name} started copying the databases’ data from https://dokploy.example.com");
@@ -354,7 +354,7 @@ test('a copy stuck adopting or copying is settled from its job, or failed once i
     expect($moves['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => 'Rows match in 2 tables.'])
         ->and($moves['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => 'The copy didn’t start. Copy the data again.'])
         ->and($moves['mariadb:gone']['data']['state'])->toBe('copying')
-        ->and($moves['redis:rd']['data'])->toMatchArray(['state' => 'failed', 'note' => 'old-box stopped reporting on the copy. Copy the data again.'])
+        ->and($moves['redis:rd']['data'])->toMatchArray(['state' => 'failed', 'note' => "old-box stopped reporting on the copy.\nServerOS’s cache may now be empty or hold only part of the data. Copy the data again."])
         ->and(dokployCopyJobsSent())->toBe([['type' => 'unadopt', 'service' => 'docker:pg1']]);
 });
 
@@ -429,7 +429,65 @@ test('how a copy stopped is said plainly', function (int $code, string $note) {
 })->with([
     'not ServerOS’s container' => [4, 'Nothing changed: the database on shop-db’s port isn’t ServerOS’s shop-db, so ServerOS didn’t empty it. Check shop-db is running, then copy the data again.'],
     'an earlier copy still running' => [5, 'An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.'],
-    'out of time' => [124, 'The copy took longer than an hour and stopped itself.'],
+    'out of time' => [124, "The copy took longer than an hour and stopped itself.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+    'stopped part way' => [1, "The copy stopped (exit code 1).\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+]);
+
+test('a copy is copied only on an exit code of 0', function (array $result, string $note) {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    app(DokployData::class)->start($import, $workspace->owner);
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', $result, ['serveros-copy rows 3']);
+
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => $note]);
+})->with([
+    'none' => [[], "The copy stopped without an exit code.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+    'null' => [['exit_code' => null], "The copy stopped without an exit code.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+    'a string' => [['exit_code' => '0'], "The copy stopped without an exit code.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+]);
+
+test('a failed copy’s note keeps the errors, not the rows a client quotes', function () {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    app(DokployData::class)->start($import, $workspace->owner);
+    // Clients stopping on a row they won't take, as psql 17 and the others print it.
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 1], [
+        'serveros-copy other analytics',
+        'psql:<stdin>:4182: ERROR:  missing data for column "card"',
+        "CONTEXT:  COPY users, line 3: \"3\tjane@example.com\t4111111111111111\"",
+        'psql:<stdin>:4186: ERROR:  value too long for type character varying(5)',
+        'CONTEXT:  COPY users, line 1, column email: "jane@example.com"',
+        'psql:<stdin>:4188: ERROR:  invalid input syntax for type integer: "jane@example.com"',
+        'psql:<stdin>:4190: ERROR:  duplicate key value violates unique constraint "users_email_key"',
+        'DETAIL:  Key (email)=(jane@example.com) already exists.',
+        'LINE 1: insert into users values (3, \'jane@example.com\', \'secret\');',
+        "3\tjane@example.com\tsecret",
+        'ERROR 1062 (23000) at line 52: Duplicate entry \'jane@example.com\' for key \'users.email\'',
+        '2026-12-03T05:00:00.000+0000	Failed: shop.users: error restoring from archive: E11000 duplicate key error collection: shop.users index: email_1 dup key: { email: "jane@example.com" }',
+        'The copy stopped: the load ended with exit code 3.',
+    ]);
+
+    $note = Imports::moves($import)['postgres:pg']['data']['note'];
+    // The last six such lines.
+    expect($note)->toBe(implode("\n", [
+        'psql:<stdin>:4186: ERROR:  value too long for type character varying(5)',
+        'psql:<stdin>:4188: ERROR:  invalid input syntax for type integer: "…"',
+        'psql:<stdin>:4190: ERROR:  duplicate key value violates unique constraint "users_email_key"',
+        'ERROR 1062 (23000) at line 52: Duplicate entry \'…\' for key \'…\'',
+        '2026-12-03T05:00:00.000+0000	Failed: shop.users: error restoring from archive: E11000 duplicate key error collection: shop.users index: email_1 dup key: { … }',
+        'The copy stopped: the load ended with exit code 3.',
+        'ServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again.',
+    ]))->not->toContain('jane@example.com')->not->toContain('4111');
+});
+
+test('a load that finds itself in another container says nothing changed', function (array $output) {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    app(DokployData::class)->start($import, $workspace->owner);
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 1], $output);
+
+    expect(Imports::moves($import)['postgres:pg']['data']['note'])
+        ->toBe('Nothing changed: the database on shop-db’s port isn’t ServerOS’s shop-db, so ServerOS didn’t empty it. Check shop-db is running, then copy the data again.');
+})->with([
+    'Postgres' => [['psql:<stdin>:3: ERROR:  This database isn’t in ServerOS’s container, so nothing changed.', 'CONTEXT:  PL/pgSQL function inline_code_block line 3 at RAISE', 'The copy stopped: the load ended with exit code 3.']],
+    'MySQL and MariaDB' => [['ERROR 1242 (21000) at line 1: Subquery returns more than 1 row', 'The copy stopped: the load ended with exit code 1.']],
 ]);
 
 test('a MySQL database whose name would break out of its quotes isn’t copied', function () {
