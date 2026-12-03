@@ -154,14 +154,15 @@ final class DokploySwitch
         $stale = $this->stale($import);
         // And one switched back already, whose apps didn't all leave Dokploy's network.
         $from = ['switched', 'failed', ...($this->joinedStill($import) ? ['reverted'] : [])];
-        if ((! in_array($import->switch_state, $from, true) && ! $stale) || ! $this->claim($import, false, $from, 'reverting', $stale)) {
+        $was = $import->switch_state;
+        if ((! in_array($was, $from, true) && ! $stale) || ! $this->claim($import, false, $from, 'reverting', $stale)) {
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
         try {
             $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), self::files($import), 120);
         } catch (RuntimeException $e) {
-            // Nothing ran, so domains that were on ServerOS still are.
-            $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
+            // Nothing ran, so domains that were on ServerOS still are, and ones switched back already stay so.
+            $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : ($was === 'reverted' ? 'reverted' : 'failed'), 'switch_note' => $e->getMessage()])->save();
 
             throw $e;
         }
