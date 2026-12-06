@@ -486,6 +486,7 @@
     ":machine isn’t in this workspace any more, so nothing more is sent to it.": ":machine ya no está en este espacio de trabajo, así que no se le envía nada más.",
     ":machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.": ":machine ya no está en este espacio de trabajo, así que las apps siguen en la red de Dokploy.",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine ya no está en este espacio de trabajo. Elige otra máquina a la que moverlo.",
+    ":machine never said how its deploy ended": ":machine nunca dijo cómo terminó su despliegue",
     ":machine over SFTP": ":machine por SFTP",
     ":machine runs an app of its own called :app, which copies would replace.": ":machine ejecuta una app propia llamada :app, que las copias reemplazarían.",
     ":machine runs copies of another machine’s app called :app, which these would replace.": ":machine ejecuta copias de una app de otra máquina llamada :app, que estas reemplazarían.",

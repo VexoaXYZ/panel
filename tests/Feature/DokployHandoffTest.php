@@ -2600,6 +2600,58 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertNotFound();
 });
 
+test('an app getting back on Dokploy’s network whose deploy’s word never came is settled by the watchdog, so Hand back tries it again', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffJoined($import, $machine);
+    handoffVerifying($workspace, $import);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $items = ImportItem::query()->get()->keyBy('service');
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and($items->map->handoff_state->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => null]);
+
+    // The storefront's deploy worked, but its word never reached the handoff; the edge's is still on its way.
+    DaemonJob::query()->whereKey($items['storefront']->handoff_job_id)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => null, 'edge' => 'rejoining', 'admin' => null])
+        ->and(Imports::present($import->fresh())['handoff'])->toMatchArray(['rejoin' => false, 'rejoining' => true]);
+
+    // The machine never says how the edge's ended, and its time is up: it's not back, and Hand back offers it again.
+    DaemonJob::query()->whereKey($items['edge']->handoff_job_id)->update(['updated_at' => now()->subHours(2)]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => null, 'edge' => 'unjoined', 'admin' => null])
+        ->and($import->fresh()->handoff_note)->toBe("Dokploy’s Traefik has ports 80 and 443 again.\nedge isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: old-box never said how its deploy ended. Hand back again to try again.")
+        ->and(Imports::present($import->fresh())['handoff'])->toMatchArray(['rejoin' => true, 'rejoining' => false]);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('summary.handoff.rejoin', true));
+
+    // Its word, coming late, changes nothing, and says nothing more.
+    finishHandoffJob($items['edge']->handoff_job_id, 'failed');
+    expect(ImportItem::query()->where('service', 'edge')->sole()->handoff_state)->toBe('unjoined')
+        ->and(substr_count((string) $import->fresh()->handoff_note, 'edge isn’t back'))->toBe(1);
+
+    // Hand back sends it again.
+    $sent = count(dokployHandoffJobsSent());
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect(collect(dokployHandoffJobsSent())->slice($sent)->pluck('service')->all())->toBe(['edge'])
+        ->and(ImportItem::query()->where('service', 'edge')->sole()->handoff_state)->toBe('rejoining');
+});
+
+test('an app getting back on Dokploy’s network with no deploy linked is settled once it’s been quiet as long as a stuck handoff', function () {
+    [, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'restored', 'handoff_note' => 'Dokploy’s Traefik has ports 80 and 443 again.'])->save();
+    ImportItem::query()->where('service', 'edge')->update(['handoff_state' => 'rejoining', 'handoff_job_id' => null]);
+
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(ImportItem::query()->where('service', 'edge')->sole()->handoff_state)->toBe('rejoining');
+
+    ImportItem::query()->where('service', 'edge')->update(['updated_at' => now()->subMinutes(6)]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(ImportItem::query()->where('service', 'edge')->sole()->handoff_state)->toBe('unjoined')
+        ->and(Imports::present($import->fresh())['handoff']['rejoin'])->toBeTrue();
+});
+
 test('the dashboard’s address on an IPv6 machine is in brackets wherever it’s a link', function () {
     [, $machine, $import] = dokployHandoffImport();
     $machine->forceFill(['ip_address' => '2a02:c207:2356:6801::1'])->save();

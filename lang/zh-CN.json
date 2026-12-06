@@ -486,6 +486,7 @@
     ":machine isn’t in this workspace any more, so nothing more is sent to it.": ":machine 已不在此工作区中，因此不会再向它发送任何内容。",
     ":machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.": ":machine 已不在此工作区中，因此这些应用仍留在 Dokploy 的网络上。",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine 已不在此工作区中。请选择另一台要移动到的机器。",
+    ":machine never said how its deploy ended": ":machine 一直没有说明它的部署结果",
     ":machine over SFTP": ":machine（通过 SFTP）",
     ":machine runs an app of its own called :app, which copies would replace.": ":machine 运行着自己的名为 :app 的应用，副本会替换掉它。",
     ":machine runs copies of another machine’s app called :app, which these would replace.": ":machine 运行着另一台机器上名为 :app 的应用的副本，这些副本会替换掉它们。",

@@ -815,7 +815,7 @@ final class DokployHandoff
                 $this->machine($import);
                 $job = $this->queue->deploy($machine, $user, [...$target['rejoin'], 'domains' => [], 'https' => false]);
             } catch (RuntimeException $e) {
-                $this->unjoinedStill($import, $item, $e->getMessage());
+                $this->unjoinedStill($import, $item, null, $e->getMessage());
 
                 continue;
             }
@@ -840,15 +840,48 @@ final class DokployHandoff
             return;
         }
         if ((clone $done)->exists()) {
-            $this->unjoinedStill($item->import, $item, self::why($job));
+            $this->unjoinedStill($item->import, $item, $job->id, self::why($job));
         }
     }
 
+    /**
+     * Settles an app a hand back is putting back on Dokploy's network whose
+     * deploy's word the panel missed: as its job says when it's over, and as
+     * not back when the machine never said (quiet past its time, or lost),
+     * so Hand back tries it again. Unlinked or gone, once it's been quiet as
+     * long as a stuck handoff.
+     */
+    private function rejoinStuck(ImportItem $item): bool
+    {
+        $import = $item->import;
+        $job = $item->handoff_job_id === null ? null : DaemonJob::query()->find($item->handoff_job_id);
+        if ($job !== null && ! $job->isActive()) {
+            $this->rejoined($item, $job);
+
+            return true;
+        }
+        $waits = $job !== null
+            ? ! $job->isStale() && ! $this->lost($import, $job)
+            : $item->updated_at !== null && $item->updated_at->gt(now()->subMinutes(5));
+        if ($waits) {
+            return false;
+        }
+        $this->unjoinedStill($import, $item, $item->handoff_job_id, self::t(':machine never said how its deploy ended', ['machine' => (string) $import->machine?->name]));
+
+        return true;
+    }
+
     /** Says on the import that an app isn't back on Dokploy's network, so Traefik can't reach it: Hand back tries again. */
-    private function unjoinedStill(Import $import, ImportItem $item, string $why): void
+    private function unjoinedStill(Import $import, ImportItem $item, ?string $job, string $why): void
     {
         $note = self::t(':app isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: :why Hand back again to try again.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.']);
-        ImportItem::query()->whereKey($item->id)->where('handoff_state', 'rejoining')->update(['handoff_state' => 'unjoined', 'handoff_job_id' => null, 'handoff_note' => mb_substr($note, 0, 1000)]);
+        // Only while it still waits on that job: one settled meanwhile says nothing more.
+        $unjoined = ImportItem::query()->whereKey($item->id)->where('handoff_state', 'rejoining')
+            ->where(fn ($q) => $job === null ? $q->whereNull('handoff_job_id') : $q->where('handoff_job_id', $job))
+            ->update(['handoff_state' => 'unjoined', 'handoff_job_id' => null, 'handoff_note' => mb_substr($note, 0, 1000)]);
+        if ($unjoined !== 1) {
+            return;
+        }
         $import->refresh();
         Import::query()->whereKey($import->id)->update(['handoff_note' => trim(($import->handoff_note ?? '')."\n".$note), 'updated_at' => now()]);
         $import->refresh();
@@ -873,8 +906,9 @@ final class DokployHandoff
      * is handed back by itself. A machine that went quiet can't be sent the
      * restore, so it waits for it, and goes out as soon as it's back. A hand
      * back that didn't finish (its job failed, or never reached the machine)
-     * is tried again, less often each time. And each step's container that's
-     * done is removed.
+     * is tried again, less often each time. An app a hand back puts back on
+     * Dokploy's network whose deploy's word didn't come is settled, so Hand
+     * back offers it again. And each step's container that's done is removed.
      *
      * Only while the panel runs: with the panel down, nothing hands back.
      * With handing over turned off, only handoffs that may have stopped
@@ -894,6 +928,13 @@ final class DokployHandoff
             ->with('machine', 'user')->get();
         foreach ($imports as $import) {
             $acted += $this->watchOne($import) ? 1 : 0;
+        }
+        // Apps a hand back is putting back on Dokploy's network whose deploy's word didn't come: settled, so Hand back offers
+        // again the ones that didn't make it. Turned off too, as a hand back's rejoin still runs then.
+        $rejoining = ImportItem::query()->where('handoff_state', 'rejoining')
+            ->whereHas('import', fn ($q) => $q->where('handoff_state', 'restored'))->with('import.machine')->get();
+        foreach ($rejoining as $item) {
+            $acted += $this->rejoinStuck($item) ? 1 : 0;
         }
         // Any machine a handoff ran on may have a step's container left: one that ran while the machine was offline, say.
         $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')
