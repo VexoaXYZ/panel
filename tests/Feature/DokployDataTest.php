@@ -381,6 +381,29 @@ test('nothing is copied on a machine moved to another workspace, or one that’s
         ->and(ImportItem::query()->whereNotNull('data_state')->count())->toBe(0);
 });
 
+test('a copy doesn’t start once its adopt is over on a machine moved to another workspace, and what it adopted is let go of', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    app(DokployData::class)->start($import, $workspace->owner);
+    $pg = DaemonJob::query()->findOrFail(copyJobOf('postgres:pg'));
+    $my = DaemonJob::query()->findOrFail(copyJobOf('mysql:my'));
+    $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
+    $moved = 'old-box isn’t in this workspace any more. Choose another machine to move it to.';
+
+    // The machine's word on Postgres's adopt.
+    finishCopyJob($pg->id, 'succeeded');
+    // MySQL's adopt finished without word reaching it, and imports:tidy settles it.
+    $my->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    ImportItem::query()->where('key', 'mysql:my')->update(['updated_at' => now()->subMinutes(20)]);
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    $moves = Imports::moves($import);
+    expect($moves['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => $moved])
+        ->and($moves['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => $moved])
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('service_exec')
+        // Letting go only undoes ServerOS's own adopt.
+        ->and(collect(dokployCopyJobsSent())->where('type', 'unadopt')->pluck('service')->all())->toBe(['docker:pg1', 'docker:my1']);
+});
+
 test('an agent copies data only with a key that may run commands', function () {
     [$workspace, , $import] = dokployCopyImport();
 

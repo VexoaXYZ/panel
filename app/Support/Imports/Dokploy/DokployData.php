@@ -222,6 +222,9 @@ final class DokployData
      */
     private function copy(ImportItem $item, User $user, Machine $machine, string $source, array $service): void
     {
+        // Checked again here, since an adopt's word or imports:tidy starts it too: the machine may have
+        // moved to another workspace while the adopt was on its way.
+        DokployMove::assertOwnMachine($item->import, $machine);
         $target = self::target($item, $machine);
         if ('docker:'.$target['id'] === $source) {
             throw new RuntimeException(__('ServerOS’s :name and Dokploy’s are the same container, so nothing was copied.', ['name' => (string) $item->service]));
@@ -326,6 +329,11 @@ final class DokployData
      * the container it adopted until the machine says it let go
      * (jobFinished), so imports:tidy asks again when the machine couldn't
      * be asked, or the unadopt failed there.
+     *
+     * It's asked even when the machine has moved to another workspace since:
+     * it only undoes ServerOS's own adopt and changes nothing about the
+     * data, and kept, Dokploy's database would stay a service the machine's
+     * new workspace could stop or remove with its data.
      */
     private function release(ImportItem $item, ?User $user, ?Machine $machine): void
     {
