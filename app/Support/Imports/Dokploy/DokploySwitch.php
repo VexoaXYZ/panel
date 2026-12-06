@@ -984,16 +984,19 @@ final class DokploySwitch
      */
     private function decide(Import $import, Machine $machine, array $output): array
     {
+        // Every router Traefik has, HTTP and TCP, or false when either list didn't come back whole.
         $routers = [];
+        $read = [];
         $dns = [];
         $direct = [];
         $served = [];
         foreach ($output as $line) {
             $parts = explode(' ', $line, 3);
-            if (in_array($parts[0], ['@routers', '@tcp'], true) && isset($parts[1])) {
-                $found = json_decode($parts[2] ?? '', true);
-                $routers[$parts[1]] = is_array($found) && is_array($routers[$parts[1]] ?? [])
-                    ? [...($routers[$parts[1]] ?? []), ...array_map(fn ($r) => is_array($r) ? [...$r, 'tcp' => $parts[0] === '@tcp'] : $r, $found)]
+            if (in_array($parts[0], ['@routers', '@tcp'], true)) {
+                $found = json_decode(substr($line, strlen($parts[0]) + 1), true);
+                $read[$parts[0]] = true;
+                $routers = is_array($found) && $routers !== false
+                    ? [...$routers, ...array_map(fn ($r) => is_array($r) ? [...$r, 'tcp' => $parts[0] === '@tcp'] : $r, $found)]
                     : false;
             } elseif ($parts[0] === '@dns' && isset($parts[1], $parts[2])) {
                 $dns[$parts[1]][] = $parts[2];
@@ -1002,6 +1005,9 @@ final class DokploySwitch
             } elseif ($parts[0] === '@before' && preg_match('/^@before (\S+) (\S+) (\d{3}|none)$/', $line, $m) === 1) {
                 $served["{$m[1]} {$m[2]}"] = $m[3];
             }
+        }
+        if (count($read) !== 2) {
+            $routers = false;
         }
 
         $services = self::services($import->snapshot ?? []);
@@ -1077,32 +1083,46 @@ final class DokploySwitch
      * Why Traefik shows an app should stay on Dokploy: a route for one of
      * its hosts that isn't Dokploy's plain one for a path that's switching
      * (another path, a rule or entry point of its own, a TCP route, or one
-     * that outranks ServerOS's), middlewares or certificate settings on
+     * that outranks ServerOS's), a route on its entry points that isn't
+     * tied to hosts (a path alone, a pattern, a negation) and so may take
+     * some of its requests, middlewares or certificate settings on
      * Dokploy's route that ServerOS's wouldn't have, or another service
      * answering to its name on Dokploy's network.
      *
      * @param  Target  $target
-     * @param  array<string, array<mixed>|false>  $routers
+     * @param  array<mixed>|false  $routers
      * @param  array<string, list<string>>  $dns
      * @param  array<string, array<string, array{key: string, route: Route}>>  $switching
      * @param  array<string, list<array{path: string, route: string}>>  $others  collects the routes that belong to nothing switching
      */
-    private function traefikHold(array $target, array $routers, array $dns, array $switching, array &$others): ?string
+    private function traefikHold(array $target, array|false $routers, array $dns, array $switching, array &$others): ?string
     {
         foreach ($target['domains'] as $route) {
             $host = $route['host'];
-            if (! isset($routers[$host]) || $routers[$host] === false) {
+            if ($routers === false) {
                 return self::say('Stays on Dokploy when the domains switch: ServerOS couldn’t read Traefik’s routes for :host.', ['host' => $host]);
             }
-            foreach ($routers[$host] as $router) {
+            foreach ($routers as $router) {
+                // A router with a warning still serves; only a disabled one doesn't.
                 if (! is_array($router) || ($router['provider'] ?? null) === 'internal' || str_starts_with((string) ($router['name'] ?? ''), 'serveros-import-')
-                    || ($router['status'] ?? 'enabled') !== 'enabled') {
+                    || ($router['status'] ?? 'enabled') === 'disabled') {
                     continue;
                 }
                 $rule = (string) ($router['rule'] ?? '');
                 $name = (string) ($router['name'] ?? '?');
-                if (! in_array($host, self::ruleHosts($rule), true)) {
+                $hosts = self::ruleHosts($rule);
+                if ($hosts !== null && ! in_array($host, $hosts, true)) {
                     continue;
+                }
+                if ($hosts === null) {
+                    // One on other entry points only (another port) never sees the domain's requests.
+                    $on = (array) ($router['using'] ?? $router['entryPoints'] ?? []);
+                    if ($on !== [] && array_intersect($on, ['web', 'websecure']) === []) {
+                        continue;
+                    }
+                    $others[$host][] = ['path' => '?', 'route' => $name];
+
+                    return self::say('Stays on Dokploy when the domains switch: Traefik’s route :route isn’t tied to a host, so it could take requests for :host.', ['host' => $host, 'route' => $name]);
                 }
                 $shape = preg_match('/^Host\(`([^`]+)`\)(?: && PathPrefix\(`([^`]+)`\))?$/', $rule, $m) === 1 && strtolower($m[1]) === $host;
                 $path = $shape ? ($m[2] ?? '/') : null;
@@ -1149,20 +1169,105 @@ final class DokploySwitch
     }
 
     /**
-     * The hosts a Traefik rule names in its Host() matchers.
+     * The only hosts a Traefik rule can match, lower case, or null when it
+     * may match others too: a branch held to no Host() or HostSNI() (a path
+     * alone, a header), a pattern (HostRegexp(), HostSNI(`*`)), a negation,
+     * or a rule this can't read. A host outside the list is one the router
+     * can't take; patterns aren't tried against it, so one always counts.
      *
-     * @return list<string>
+     * @return list<string>|null
      */
-    private static function ruleHosts(string $rule): array
+    private static function ruleHosts(string $rule): ?array
     {
-        preg_match_all('/Host\(([^)]*)\)/i', $rule, $matches);
-        $hosts = [];
-        foreach ($matches[1] as $args) {
-            preg_match_all('/`([^`]*)`/', $args, $names);
-            array_push($hosts, ...array_map('strtolower', $names[1]));
+        // Strings (in backticks, or double quotes without escapes), matcher names, parentheses, commas, &&, || and !.
+        $tokens = [];
+        $at = 0;
+        while (preg_match('/\G\s*(`[^`]*`|"[^"\\\\]*"|\w+|&&|\|\||[(),!])/', $rule, $m, 0, $at) === 1) {
+            $tokens[] = $m[1];
+            $at += strlen($m[0]);
+        }
+        if ($tokens === [] || trim(substr($rule, $at)) !== '') {
+            return null;
+        }
+
+        $i = 0;
+        $bad = false;
+        $hosts = self::ruleEither($tokens, $i, $bad);
+
+        return $bad || $i !== count($tokens) ? null : $hosts;
+    }
+
+    /**
+     * ruleHosts() for the part of a rule from token $i on: branches joined
+     * by ||, which is held to hosts only when each branch is. $bad is set
+     * when it isn't a rule.
+     *
+     * @param  list<string>  $tokens
+     * @return list<string>|null
+     */
+    private static function ruleEither(array $tokens, int &$i, bool &$bad): ?array
+    {
+        $hosts = self::ruleBoth($tokens, $i, $bad);
+        while (! $bad && ($tokens[$i] ?? '') === '||') {
+            $i++;
+            $part = self::ruleBoth($tokens, $i, $bad);
+            $hosts = $hosts === null || $part === null ? null : array_values(array_unique([...$hosts, ...$part]));
         }
 
         return $hosts;
+    }
+
+    /**
+     * ruleHosts() for matchers joined by && from token $i on: held to the
+     * hosts they share, so to any one of them that's held. A negated one
+     * (!) holds nothing.
+     *
+     * @param  list<string>  $tokens
+     * @return list<string>|null
+     */
+    private static function ruleBoth(array $tokens, int &$i, bool &$bad): ?array
+    {
+        $hosts = null;
+        while (true) {
+            $negated = false;
+            while (($tokens[$i] ?? '') === '!') {
+                $negated = true;
+                $i++;
+            }
+            $token = $tokens[$i++] ?? '';
+            $part = null;
+            if ($token === '(') {
+                $part = self::ruleEither($tokens, $i, $bad);
+                $bad = $bad || ($tokens[$i++] ?? '') !== ')';
+            } elseif (preg_match('/^\w+$/', $token) === 1) {
+                $bad = ($tokens[$i] ?? '') !== '(';
+                $i++;
+                $args = [];
+                while (! $bad) {
+                    $arg = $tokens[$i++] ?? '';
+                    $bad = ! in_array($arg[0] ?? '', ['`', '"'], true);
+                    $args[] = rtrim(strtolower(substr($arg, 1, -1)), '.');
+                    if (($tokens[$i] ?? '') !== ',') {
+                        break;
+                    }
+                    $i++;
+                }
+                $bad = $bad || ($tokens[$i++] ?? '') !== ')';
+                $part = match (strtolower($token)) {
+                    'host', 'hostheader' => $args,
+                    'hostsni' => in_array('*', $args, true) ? null : $args,
+                    default => null,
+                };
+            } else {
+                $bad = true;
+            }
+            $part = $negated ? null : $part;
+            $hosts = $hosts === null ? $part : ($part === null ? $hosts : array_values(array_intersect($hosts, $part)));
+            if ($bad || ($tokens[$i] ?? '') !== '&&') {
+                return $hosts;
+            }
+            $i++;
+        }
     }
 
     /**
@@ -1730,7 +1835,7 @@ final class DokploySwitch
         SH;
 
     /**
-     * Reads Traefik's routes for each host and the copies' names on
+     * Reads every route Traefik has and the copies' names on
      * Dokploy's network, asks each copy straight from Traefik's container,
      * and each domain through Traefik as it's served now. Changes nothing.
      */
@@ -1738,10 +1843,10 @@ final class DokploySwitch
     {
         return self::PROBE."\n".<<<'SH'
             if ! wget -q -O /dev/null "$api/version" </dev/null 2>/dev/null; then echo '@api none'; exit 0; fi
-            for h in $(printf '%s\n' "$PROBES" | awk '{print $1}' | sort -u); do
-              printf '@routers %s %s\n' "$h" "$(wget -q -O - "$api/http/routers?search=$h&per_page=10000" </dev/null 2>/dev/null | tr -d '\n')"
-              printf '@tcp %s %s\n' "$h" "$(wget -q -O - "$api/tcp/routers?search=$h&per_page=10000" </dev/null 2>/dev/null | tr -d '\n')"
-            done
+            # Every router, not just those whose rule names a host: a path alone or a pattern can take a domain's requests too.
+            # A space after each comma keeps it JSON, and keeps the daemon from reading "://host:…@" across fields as a password.
+            printf '@routers %s\n' "$(wget -q -O - "$api/http/routers?per_page=10000" </dev/null 2>/dev/null | tr -d '\n' | sed 's/,/, /g')"
+            printf '@tcp %s\n' "$(wget -q -O - "$api/tcp/routers?per_page=10000" </dev/null 2>/dev/null | tr -d '\n' | sed 's/,/, /g')"
             for a in $(printf '%s\n' "$PROBES" | awk '{print $4}' | sort -u); do
               ips=$(nslookup -type=a "$a." 2>/dev/null </dev/null | sed -n 's/^Address: \([0-9.]*\)$/\1/p')
               [ -n "$ips" ] || echo "@dns $a none"
