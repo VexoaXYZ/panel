@@ -114,7 +114,7 @@ final class DokployData
             }
             // Once apps that use it serve from ServerOS, its copy there holds data Dokploy's doesn't.
             if (($live = self::live($item, $machine, $import->snapshot)) !== []) {
-                $item->forceFill(['data_state' => 'skipped', 'data_note' => __('Not copied: :apps serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.', ['apps' => implode(', ', $live)])])->save();
+                $item->forceFill(['data_state' => 'skipped', 'data_note' => self::liveWhy($live)])->save();
 
                 continue;
             }
@@ -126,7 +126,9 @@ final class DokployData
             }
             try {
                 if (($source['details']['managed'] ?? null) === 'true') {
-                    $this->copy($item, $user, $machine, (string) $source['key'], $service);
+                    if (! $this->copy($item, $user, $machine, (string) $source['key'], $service)) {
+                        continue;
+                    }
                 } else {
                     $this->send($item, 'adopting', fn () => $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $source['key'], 'dry_run' => false], (string) $source['key']));
                 }
@@ -218,15 +220,23 @@ final class DokployData
 
     /**
      * Runs the copy in Dokploy's container, now ServerOS may, aimed at the
-     * ServerOS container the machine reports for the moved database.
+     * ServerOS container the machine reports for the moved database. False
+     * when it's skipped instead, since an app that uses the database serves
+     * from ServerOS with a domain now: what it adopted is let go of.
      *
      * @param  Service  $service
      */
-    private function copy(ImportItem $item, User $user, Machine $machine, string $source, array $service): void
+    private function copy(ImportItem $item, User $user, Machine $machine, string $source, array $service): bool
     {
         // Checked again here, since an adopt's word or imports:tidy starts it too: the machine may have
-        // moved to another workspace while the adopt was on its way.
+        // moved to another workspace, or an app been given a domain, while the adopt was on its way.
         DokployMove::assertOwnMachine($item->import, $machine);
+        if (($live = self::live($item, $machine, $item->import->snapshot ?? [])) !== []) {
+            $item->forceFill(['data_state' => 'skipped', 'data_note' => self::liveWhy($live)])->save();
+            $this->release($item, $user, $machine);
+
+            return false;
+        }
         $target = self::target($item, $machine);
         if ('docker:'.$target['id'] === $source) {
             throw new RuntimeException(__('ServerOS’s :name and Dokploy’s are the same container, so nothing was copied.', ['name' => (string) $item->service]));
@@ -240,6 +250,8 @@ final class DokployData
             'timeout_secs' => $timeout,
             'env' => (object) $env,
         ], $source, $timeout + 60));
+
+        return true;
     }
 
     /**
@@ -334,6 +346,12 @@ final class DokployData
         }
 
         return $live;
+    }
+
+    /** @param  list<string>  $live */
+    private static function liveWhy(array $live): string
+    {
+        return __('Not copied: :apps serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.', ['apps' => implode(', ', $live)]);
     }
 
     /**

@@ -367,6 +367,21 @@ test('a copy’s job goes to the machine only once the item links it, and one th
     expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => 'Daemon commands are not configured on this panel.']);
 });
 
+test('a copy whose adopt finishes once an app that uses the database serves from ServerOS with a domain isn’t run, and Dokploy’s container is let go of', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    app(DokployData::class)->start($import, $workspace->owner);
+    $adopt = copyJobOf('postgres:pg');
+    // Before the adopt finishes, web was deployed with a domain.
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'web',
+        'state' => 'succeeded', 'finished_at' => now(), 'created_at' => now()->addMinute(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'web', 'port' => 3000, 'domains' => ['shop.example.com']]]]);
+
+    finishCopyJob($adopt, 'succeeded');
+
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'skipped', 'note' => 'Not copied: web serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.'])
+        ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('service_exec')
+        ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:pg1']);
+});
+
 test('a copy whose job ended without word, or whose machine went quiet for longer than it may run, can be started again, but not one that may still run', function () {
     [$workspace, $machine, $import] = dokployCopyImport(managed: true);
     $job = fn (string $state, $at) => DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
