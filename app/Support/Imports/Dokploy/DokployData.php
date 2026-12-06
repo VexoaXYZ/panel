@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Projects\Placement;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 /**
@@ -127,9 +128,7 @@ final class DokployData
                 if (($source['details']['managed'] ?? null) === 'true') {
                     $this->copy($item, $user, $machine, (string) $source['key'], $service);
                 } else {
-                    $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $source['key'], 'dry_run' => false], (string) $source['key']);
-                    $item->forceFill(['data_state' => 'adopting', 'data_job_id' => $job->id, 'data_note' => null])->save();
-                    $this->settle($job);
+                    $this->send($item, 'adopting', fn () => $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $source['key'], 'dry_run' => false], (string) $source['key']));
                 }
                 $started++;
             } catch (RuntimeException $e) {
@@ -234,14 +233,38 @@ final class DokployData
         }
         $env = self::env($service, DaemonFacts::dockerBridge($machine->facts ?? []), $target['port'], $target['id']);
         $timeout = self::timeout();
-        $job = $this->queue->queue($machine, $user, 'service_exec', [
+        $this->send($item, 'copying', fn () => $this->queue->queue($machine, $user, 'service_exec', [
             'type' => 'service_exec',
             'service' => $source,
             'command' => self::command($service['kind'], $timeout),
             'timeout_secs' => $timeout,
             'env' => (object) $env,
-        ], $source, $timeout + 60);
-        $item->forceFill(['data_state' => 'copying', 'data_job_id' => $job->id, 'data_note' => null])->save();
+        ], $source, $timeout + 60));
+    }
+
+    /**
+     * Queues a copy's job and links it to the item in one transaction, and
+     * sends it to the machine only once both are saved: however the request
+     * ends after, the machine's word on it, or imports:tidy, finds the item.
+     * One the gateway refused never reached the machine, so it fails as it
+     * would have straight away.
+     *
+     * @param  callable(): DaemonJob  $queue
+     */
+    private function send(ImportItem $item, string $state, callable $queue): void
+    {
+        $job = DB::transaction(fn () => DaemonJobQueue::afterCommit(function () use ($item, $state, $queue) {
+            $job = $queue();
+            // Written straight to the row, so the item doesn't keep a link that rolled back.
+            ImportItem::query()->whereKey($item->id)->update(['data_state' => $state, 'data_job_id' => $job->id, 'data_note' => null, 'updated_at' => now()]);
+
+            return $job;
+        }));
+        $item->refresh();
+        $job->refresh();
+        if ($job->state === 'refused') {
+            throw new RuntimeException(is_string($job->error['message'] ?? null) ? $job->error['message'] : __('The copy didn’t start. Copy the data again.'));
+        }
         $this->settle($job);
     }
 
@@ -314,9 +337,9 @@ final class DokployData
     }
 
     /**
-     * A job that finished before the item knew it was its job: the machine
-     * reported it in the moment between queueing and saving, when nothing
-     * could find the item. Finished, it's handled now.
+     * A job already over by the time the request that sent it reads it
+     * again. Finished, it's handled now: only the first word counts, this
+     * or the machine's.
      */
     private function settle(DaemonJob $job): void
     {

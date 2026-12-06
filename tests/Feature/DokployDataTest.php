@@ -19,6 +19,7 @@ use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -303,6 +304,67 @@ test('an adopt the machine and settle() both report starts one copy', function (
     $data->jobFinished($adopt);
 
     expect(collect(dokployCopyJobsSent())->where('type', 'service_exec')->where('service', 'docker:pg1')->count())->toBe(1);
+});
+
+test('a request that ends right after a copy’s job is sent leaves the item tracking it, so the machine’s word and imports:tidy settle it and let go after', function () {
+    [$workspace, , $import] = dokployCopyImport();
+    // The gateway takes Postgres's adopt, then its copy, and each time the request ends before anything after it runs.
+    $sent = [];
+    $dies = ['adopt', 'service_exec'];
+    Http::fake(['127.0.0.1:8090/*' => function (GatewayRequest $request) use (&$sent, &$dies) {
+        $body = json_decode($request->body(), true);
+        $job = $body['command']['job'] ?? null;
+        if (str_ends_with($request->url(), '/commands') && is_array($job)) {
+            $sent[] = [$job['type'], $job['service'], $body['id']];
+            if ($job['service'] === 'docker:pg1' && in_array($job['type'], $dies, true)) {
+                $dies = array_values(array_diff($dies, [$job['type']]));
+                throw new Exception('The request ended.');
+            }
+        }
+
+        return Http::response(['queued' => true], 202);
+    }]);
+
+    expect(fn () => app(DokployData::class)->start($import, $workspace->owner))->toThrow(Exception::class, 'The request ended.');
+    [$type, $service, $adopt] = $sent[0];
+    expect([$type, $service])->toBe(['adopt', 'docker:pg1'])
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->sole())->data_state->toBe('adopting')->data_job_id->toBe($adopt);
+
+    // The machine's word on the adopt finds the item and starts the copy, whose request ends the same way.
+    expect(fn () => finishCopyJob($adopt, 'succeeded'))->toThrow(Exception::class, 'The request ended.');
+    [$type, , $copy] = $sent[1];
+    expect($type)->toBe('service_exec')
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->sole())->data_state->toBe('copying')->data_job_id->toBe($copy)->data_adopted->toBe('docker:pg1');
+
+    // The copy finished without word reaching the panel: imports:tidy settles it and lets go of Dokploy's container.
+    DaemonJob::query()->findOrFail($copy)->forceFill(['state' => 'succeeded', 'finished_at' => now(), 'result' => ['exit_code' => 0], 'log' => ['serveros-copy rows 2']])->save();
+    ImportItem::query()->where('key', 'postgres:pg')->update(['updated_at' => now()->subMinutes(20)]);
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('copied')
+        ->and(collect($sent)->last())->toMatchArray([0 => 'unadopt', 1 => 'docker:pg1']);
+});
+
+test('a copy’s job goes to the machine only once the item links it, and one the gateway turns away fails the copy', function () {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    // Saving Postgres's link fails once: nothing reaches the machine, so nothing runs untracked.
+    $failed = false;
+    DB::listen(function ($query) use (&$failed) {
+        if (! $failed && str_starts_with($query->sql, 'update "import_items" set "data_state"') && $query->bindings[0] === 'copying' && is_string($query->bindings[1] ?? null)) {
+            $failed = true;
+            throw new RuntimeException('The database went away.');
+        }
+    });
+    app(DokployData::class)->start($import, $workspace->owner);
+    expect($failed)->toBeTrue()
+        ->and(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => 'The database went away.'])
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_job_id'))->toBeNull()
+        ->and(DaemonJob::query()->where('kind', 'service_exec')->exists())->toBeFalse()
+        ->and(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1']);
+
+    // The job can't be sent: it never ran, so the copy fails saying why, and nothing is said to be partial.
+    config()->set('daemon.gateway_secret', '');
+    app(DokployData::class)->start($import->fresh(), $workspace->owner);
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'failed', 'note' => 'Daemon commands are not configured on this panel.']);
 });
 
 test('a copy whose job ended without word, or whose machine went quiet for longer than it may run, can be started again, but not one that may still run', function () {
