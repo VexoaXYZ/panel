@@ -919,6 +919,12 @@ final class DokploySwitch
 
             return;
         }
+        if (! self::owns($import, $machine)) {
+            // It moved to another workspace since the check went out: nothing is written there.
+            $this->end($import, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => self::movedAway($machine)], $job, 'checking');
+
+            return;
+        }
         if (in_array('@api none', $output, true)) {
             $this->end($import, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => __('Traefik’s API didn’t answer, so ServerOS can’t see the routes it would go ahead of. Turn its API on (api.insecure in Traefik’s settings), or leave the domains on Dokploy.')], $job, 'checking');
 
@@ -1181,8 +1187,9 @@ final class DokploySwitch
                     ], 2 * (int) ($job->command['job']['timeout_secs'] ?? 300) + 60);
 
                     return;
-                } catch (RuntimeException) {
+                } catch (RuntimeException $e) {
                     // The machine can't be asked now: what Traefik has is unknown.
+                    $note = trim(($note ?? '')."\n".$e->getMessage());
                 }
             }
             $import->items()->where('route_state', 'sent')->update(['routed' => true]);
@@ -1252,6 +1259,12 @@ final class DokploySwitch
     {
         $machine = $import->machine;
         if ($machine === null || $user === null) {
+            return;
+        }
+        if (! self::owns($import, $machine)) {
+            // Nothing is sent to another workspace's machine: Switch back takes them off once it's back in this one.
+            $import->forceFill(['switch_note' => trim(($import->switch_note ?? '')."\n".__(':machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.', ['machine' => $machine->name]))])->save();
+
             return;
         }
         foreach ($import->items()->whereNotNull('route_from')->whereNotNull('service')->orderBy('id')->get() as $item) {
@@ -1415,7 +1428,8 @@ final class DokploySwitch
     private function released(Import $import): void
     {
         $machine = $import->machine;
-        if ($machine === null) {
+        // Nothing is sent to a machine in another workspace: it's let go once it's back in this one.
+        if ($machine === null || ! self::owns($import, $machine)) {
             return;
         }
         $imports = Import::query()->where('machine_id', $machine->id);
@@ -1437,6 +1451,19 @@ final class DokploySwitch
             }
         }
         (clone $imports)->update(['switch_adopted' => false]);
+    }
+
+    /** Whether the machine is still the import's workspace's, as it is now in the database. */
+    private static function owns(Import $import, Machine $machine): bool
+    {
+        $now = Machine::query()->whereKey($machine->id)->value('workspace_id');
+
+        return $now !== null && (int) $now === (int) $import->workspace_id;
+    }
+
+    private static function movedAway(Machine $machine): string
+    {
+        return self::say(':machine isn’t in this workspace any more, so nothing more is sent to it.', ['machine' => $machine->name]);
     }
 
     /** Whether any import on the machine is switching, or has domains that are, or may be, switched. */
@@ -1519,6 +1546,10 @@ final class DokploySwitch
      */
     private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env, int $timeout): void
     {
+        // Run from the machine's word on an earlier step too, which may come after it moved to another workspace.
+        if (! self::owns($import, $machine)) {
+            throw new RuntimeException(self::movedAway($machine));
+        }
         $traefik = self::traefik($machine);
         if ($traefik === null) {
             throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine. Start it in Dokploy, and it serves every domain without ServerOS’s routes.', ['machine' => $machine->name]));
