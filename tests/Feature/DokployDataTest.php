@@ -504,6 +504,35 @@ test('an unadopt that fails on the machine is asked again by imports:tidy, and o
     expect($unadopts())->toBe(2);
 });
 
+test('an import isn’t discarded while a copy is under way or ServerOS still holds a Dokploy container it adopted', function (string $state, ?string $adopted) {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    $url = $workspace->url()."/imports/{$import->id}";
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => $state, 'data_adopted' => $adopted]);
+
+    $this->actingAs($workspace->owner)->delete($url)
+        ->assertSessionHasErrors(['import' => 'Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.']);
+    expect(Import::query()->whereKey($import->id)->exists())->toBeTrue()
+        ->and(ImportItem::query()->where('key', 'postgres:pg')->value('data_adopted'))->toBe($adopted);
+
+    // Once the copy is over and the machine said it let go, it goes.
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => null]);
+    $this->actingAs($workspace->owner)->delete($url)->assertRedirect($workspace->url().'/projects');
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse();
+})->with([
+    'adopting' => ['adopting', null],
+    'copying' => ['copying', 'docker:pg1'],
+    'copied, not let go of yet' => ['copied', 'docker:pg1'],
+]);
+
+test('an import whose machine is gone is discarded, with nothing left to let go of', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => 'docker:pg1']);
+    $machine->delete();
+
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertRedirect($workspace->url().'/projects');
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse();
+});
+
 test('the machine’s word on an unadopt lets go of the container and has the machine scanned again', function () {
     [$workspace, $machine, $import] = dokployCopyImport();
     ImportItem::query()->where('key', 'postgres:pg')->update(['data_state' => 'copied', 'data_adopted' => 'docker:pg1']);

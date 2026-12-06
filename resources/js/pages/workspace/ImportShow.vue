@@ -323,6 +323,13 @@ const discardBusy = ref(false);
 function discard(): void {
     router.delete(onWorkspace(importRoutes.destroy(importArgs.value)).url, {
         onStart: () => (discardBusy.value = true),
+        // Refused while a copy holds one of Dokploy's containers: it says so.
+        onError: (errors) => {
+            discarding.value = false;
+            toast.error(
+                Object.values(errors)[0] ?? trans('Couldn’t discard it.'),
+            );
+        },
         onFinish: () => (discardBusy.value = false),
     });
 }

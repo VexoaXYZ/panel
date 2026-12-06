@@ -219,6 +219,12 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // Its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay ServerOS's.
+        // Without its machine, there's nothing left to let go of.
+        if ($import->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
+            ->when($import->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
+            throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
+        }
 
         $import->delete();
         Activity::record($workspace, 'import.delete', $import->label);
