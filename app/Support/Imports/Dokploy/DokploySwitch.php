@@ -89,7 +89,11 @@ final class DokploySwitch
         if (in_array($import->switch_state, self::BUSY, true) && ! $stale) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
-        $targets = $this->targets($import, $machine);
+        $plan = $this->plan($import, $machine);
+        if ($plan['copy'] !== []) {
+            throw new RuntimeException($this->copyFirst($import, $plan['copy']));
+        }
+        $targets = $plan['targets'];
         if ($targets === []) {
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
@@ -380,17 +384,32 @@ final class DokploySwitch
      * services (on Dokploy's network, which it joins, that name leads to
      * Dokploy's service), or when its host also serves a path from
      * something that stays: an app switches with all its domains or none, so
-     * no domain of it is left writing to Dokploy's databases.
+     * no domain of it is left writing to Dokploy's databases. An app also
+     * waits while a moved database it may use has no copy of its data from
+     * right before (uncopied()): copy lists those, and waiting those apps,
+     * and nothing switches until they're copied.
      *
-     * @return array{targets: list<Target>, held: array<string, string>} held is by item key
+     * @return array{targets: list<Target>, held: array<string, string>, copy: list<string>, waiting: list<string>} held is by item key; copy is the databases to copy first, by their names on the machine; waiting is the apps that wait for them, by item key
      */
     public function plan(Import $import, Machine $machine): array
     {
-        $services = self::services($import->snapshot ?? []);
+        $snapshot = $import->snapshot ?? [];
+        $services = self::services($snapshot);
         $names = self::dokployNames($services);
+        $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
+        $databases = $items->filter(fn (ImportItem $item) => isset(DokployMove::DATABASES[explode(':', $item->key, 2)[0]]))->values()->all();
+        // The databases that apps whose domains are on ServerOS use: their copies there take the writes now.
+        $inUse = [];
+        foreach ($items->where('routed', true) as $item) {
+            foreach (self::databasesOf($snapshot, $item->key, $databases) as $database) {
+                $inUse[$database->id] = true;
+            }
+        }
         $candidates = [];
         $held = [];
-        foreach ($import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get() as $item) {
+        $copy = [];
+        $waiting = [];
+        foreach ($items as $item) {
             $service = $services[$item->key] ?? null;
             if ($service === null || ! in_array($service['kind'], ['application', 'compose'], true) || self::enabled($service['domains']) === []) {
                 continue;
@@ -401,20 +420,113 @@ final class DokploySwitch
                 continue;
             }
             $reached = self::reaches($service, $spec, $names);
-            $target = self::hold($service)
-                ?? ($reached === null ? null : self::say('Stays on Dokploy when the domains switch: :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service.', ['key' => $reached[0], 'name' => $reached[1]]))
-                ?? ($service['kind'] === 'compose'
-                    ? $this->composeTarget($import, $item, $service, $spec)
-                    : $this->appTarget($item, $service, $spec));
+            $why = self::hold($service)
+                ?? ($reached === null ? null : self::say('Stays on Dokploy when the domains switch: :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service.', ['key' => $reached[0], 'name' => $reached[1]]));
+            $uncopied = $why === null ? self::uncopied(self::databasesOf($snapshot, $item->key, $databases), $inUse) : [];
+            if ($uncopied !== []) {
+                $why = self::say('Stays on Dokploy until the data of :names is copied again. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', ['names' => implode(', ', $uncopied), 'minutes' => (string) self::copiedWithin()]);
+                array_push($copy, ...$uncopied);
+                $waiting[] = $item->key;
+            }
+            $target = $why ?? ($service['kind'] === 'compose'
+                ? $this->composeTarget($import, $item, $service, $spec)
+                : $this->appTarget($item, $service, $spec));
             if (is_string($target)) {
                 $held[$item->key] = $target;
-            } else {
+            } elseif ($target !== null) {
                 $candidates[$item->key] = $target;
             }
         }
         [$candidates, $held] = self::wholeHosts($services, $candidates, $held);
 
-        return ['targets' => array_values($candidates), 'held' => $held];
+        return ['targets' => array_values($candidates), 'held' => $held, 'copy' => array_values(array_unique($copy)), 'waiting' => $waiting];
+    }
+
+    /**
+     * The moved databases an app may use: those in its project in Dokploy,
+     * and any other its env names (an app can use another project's), in
+     * its own settings or the ones its project and environment share.
+     *
+     * @param  array<string, mixed>  $snapshot
+     * @param  array<int, ImportItem>  $databases  the moved ones
+     * @return list<ImportItem>
+     */
+    private static function databasesOf(array $snapshot, string $key, array $databases): array
+    {
+        $found = [];
+        foreach ((array) ($snapshot['projects'] ?? []) as $p => $project) {
+            foreach ((array) ($project['environments'] ?? []) as $environment) {
+                foreach ((array) ($environment['services'] ?? []) as $service) {
+                    $found["{$service['kind']}:{$service['id']}"] = [
+                        'project' => $p,
+                        'appName' => (string) $service['appName'],
+                        'env' => implode("\n", [(string) ($service['env'] ?? ''), (string) ($environment['env'] ?? ''), (string) ($project['env'] ?? '')]),
+                    ];
+                }
+            }
+        }
+        $app = $found[$key] ?? null;
+        if ($app === null) {
+            return [];
+        }
+
+        return array_values(array_filter($databases, function (ImportItem $database) use ($found, $app) {
+            $it = $found[$database->key] ?? null;
+
+            return $it !== null && ($it['project'] === $app['project'] || preg_match(self::hostPattern($it['appName']), $app['env']) === 1);
+        }));
+    }
+
+    /**
+     * Of an app's databases, the ones whose data isn't copied from right
+     * before, by their names on the machine. Dokploy's apps take writes
+     * until the switch, and the copy is all ServerOS's database has: it
+     * has to be copied, within the last imports.dokploy.switch_copied_within
+     * minutes, or the app would serve from an empty, partial or old
+     * database. Redis needs none (it starts empty: a cache), nor does a
+     * database that apps whose domains are on ServerOS use ($inUse), whose
+     * copy takes the writes already.
+     *
+     * @param  list<ImportItem>  $databases
+     * @param  array<int, true>  $inUse  by item id
+     * @return list<string>
+     */
+    private static function uncopied(array $databases, array $inUse): array
+    {
+        $since = now()->subMinutes(self::copiedWithin());
+        $uncopied = [];
+        foreach ($databases as $database) {
+            if (str_starts_with($database->key, 'redis:') || isset($inUse[$database->id])) {
+                continue;
+            }
+            if ($database->data_state !== 'copied' || $database->data_at === null || $database->data_at->lt($since)) {
+                $uncopied[] = (string) $database->service;
+            }
+        }
+
+        return $uncopied;
+    }
+
+    /**
+     * Why nothing switches while databases' data needs copying: copy it
+     * first. With domains on ServerOS, its databases take the writes, so
+     * copying waits for a switch back.
+     *
+     * @param  list<string>  $names
+     */
+    private function copyFirst(Import $import, array $names): string
+    {
+        $replace = ['names' => implode(', ', $names), 'minutes' => (string) self::copiedWithin()];
+
+        return $this->kept($import)
+            ? self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace)
+            : self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace);
+    }
+
+    /** How recent a database's copy has to be for its apps to switch, in minutes. */
+    public static function copiedWithin(): int
+    {
+        return max(1, (int) config('imports.dokploy.switch_copied_within', 30));
     }
 
     /**
@@ -889,7 +1001,8 @@ final class DokploySwitch
         }
         $snapshotHeld = $plan['held'];
         $held = [];
-        $failures = [];
+        // A copy that has run out of time since the switch began, or failed since, stops it as it would have at the start.
+        $failures = $plan['copy'] === [] ? [] : [$this->copyFirst($import, $plan['copy'])];
         $others = [];
         do {
             $before = count($candidates);

@@ -653,6 +653,117 @@ test('switching waits for a data copy stopped in the panel until its time is up,
     expect($import->fresh()->switch_state)->toBe('preparing');
 });
 
+/**
+ * A moved database of Dokploy's in the import's snapshot, in the shop's
+ * project or one of its own ($project), and its item.
+ *
+ * @param  array<string, mixed>  $data  the item's data_state and data_at
+ */
+function dokploySwitchMovedDatabase(Import $import, string $kind, string $name, string $appName, array $data = [], ?string $project = null): ImportItem
+{
+    $snapshot = $import->fresh()->snapshot;
+    $service = [...$snapshot['projects'][0]['environments'][0]['services'][0], 'kind' => $kind, 'id' => $name, 'name' => $name, 'appName' => $appName, 'env' => '', 'domains' => []];
+    if ($project === null) {
+        $snapshot['projects'][0]['environments'][0]['services'][] = $service;
+    } else {
+        $snapshot['projects'][] = ['id' => $project, 'name' => $project, 'env' => '', 'tags' => [], 'environments' => [['id' => "{$project}-env", 'name' => 'production', 'env' => '', 'services' => [$service]]]];
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    return ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => "{$kind}:{$name}", 'service' => $name, 'state' => ImportItem::DONE, ...$data]);
+}
+
+test('nothing switches until each moved database in the apps’ project has its data copied in the last 30 minutes, and each app’s row says which', function (array $data, bool $switches) {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', $data);
+    // A cache starts empty: it never needs copying.
+    dokploySwitchMovedDatabase($import, 'redis', 'shop-cache', 'shop-cache-2b2b2b');
+    $url = $workspace->url()."/imports/{$import->id}";
+
+    if ($switches) {
+        $this->actingAs($workspace->owner)->post("{$url}/switch")->assertSessionHasNoErrors();
+        expect($import->fresh()->switch_state)->toBe('preparing');
+
+        return;
+    }
+    $why = 'Stays on Dokploy until the data of shop-db is copied again. Dokploy’s apps take writes until the switch, so a copy counts for 30 minutes.';
+    $this->actingAs($workspace->owner)->get($url)->assertInertia(fn ($page) => $page
+        // Both still count, so Switch domains is there to say what to copy.
+        ->where('switchable', 2)
+        ->where('routes.application:store', ['held' => $why, 'live' => false])
+        ->where('routes.compose:edge', ['held' => $why, 'live' => false])
+        ->where('routes.application:admin', ['held' => 'Stays on Dokploy when the domains switch: it has basic auth there.', 'live' => false]));
+    $this->actingAs($workspace->owner)->post("{$url}/switch")
+        ->assertSessionHasErrors(['import' => 'Copy the data of shop-db first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for 30 minutes.']);
+    expect($import->fresh()->switch_state)->toBeNull()
+        ->and(dokploySwitchJobsSent())->toBe([]);
+})->with([
+    'never copied' => [[], false],
+    'a copy that failed, which may have left it empty or partial' => [['data_state' => 'failed', 'data_at' => now()->subMinutes(5)], false],
+    'not copied as apps served from it' => [['data_state' => 'skipped'], false],
+    'copied 31 minutes ago' => [['data_state' => 'copied', 'data_at' => now()->subMinutes(31)], false],
+    'copied 29 minutes ago' => [['data_state' => 'copied', 'data_at' => now()->subMinutes(29)], true],
+]);
+
+test('how recent a copy has to be is a setting', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    config()->set('imports.dokploy.switch_copied_within', 90);
+    dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', ['data_state' => 'copied', 'data_at' => now()->subMinutes(80)]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('preparing');
+});
+
+test('an app waits for a database of another project its env names in Dokploy, and only that app', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchMovedDatabase($import, 'mysql', 'shared-db', 'shared-db-9z9z9z', project: 'shared');
+    dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'env' => "DATABASE_URL=mysql://shop:secret@shared-db-9z9z9z:3306/shop\n"]);
+
+    $plan = app(DokploySwitch::class)->plan($import->fresh(), $import->machine);
+    expect(collect($plan['targets'])->pluck('item.service')->all())->toBe(['edge'])
+        ->and($plan['copy'])->toBe(['shared-db'])
+        ->and($plan['waiting'])->toBe(['application:store'])
+        ->and($plan['held']['application:store'])->toStartWith('Stays on Dokploy until the data of shared-db is copied again.');
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'Copy the data of shared-db first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for 30 minutes.']);
+});
+
+test('a copy that runs out of time while the apps join stops the switch at the check, before any route is written', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    // Only the storefront uses it: the edge could switch on its own.
+    $db = dokploySwitchMovedDatabase($import, 'mysql', 'shared-db', 'shared-db-9z9z9z', ['data_state' => 'copied', 'data_at' => now()->subMinutes(29)], project: 'shared');
+    dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'env' => "DATABASE_URL=mysql://shop:secret@shared-db-9z9z9z:3306/shop\n"]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+
+    $this->travel(2)->minutes();
+    $import->machine->forceFill(['last_seen_at' => now()])->save();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['dry_run' => false]);
+    finishSwitchCheck($import);
+
+    expect($import->fresh())->switch_state->toBe('failed')
+        ->switch_note->toBe('Copy the data of shared-db first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for 30 minutes.')
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'service_exec')->pluck('env.MODE')->filter()->all())->toBe([])
+        ->and($db->fresh()->data_state)->toBe('copied');
+});
+
+test('a database the apps whose domains are on ServerOS use counts as copied, as its copy takes the writes', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', ['data_state' => 'copied', 'data_at' => now()->subDay()]);
+    // The storefront serves from ServerOS, so the shop's database there takes its writes, and the edge can join it.
+    ImportItem::query()->where('service', 'storefront')->update(['routed' => true]);
+    $import->forceFill(['switch_state' => 'failed', 'switched_at' => now()->subHour()])->save();
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $import->machine)['copy'])->toBe([]);
+
+    // One no switched app uses waits for a copy, which needs the domains switched back first.
+    dokploySwitchMovedDatabase($import, 'mysql', 'shared-db', 'shared-db-9z9z9z', ['data_state' => 'copied', 'data_at' => now()->subDay()], project: 'shared');
+    dokploySwitchService($import, 'edge', fn (array $s) => [...$s, 'env' => "DB_HOST=shared-db-9z9z9z\n"]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'Copy the data of shared-db first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.']);
+});
+
 test('switching again marks each app afresh, whatever an earlier switch left on it', function () {
     [$workspace, , $import] = dokploySwitchImport();
     ImportItem::query()->update(['route_state' => 'joining', 'route_job_id' => (string) Str::uuid()]);
