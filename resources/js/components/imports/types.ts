@@ -28,6 +28,8 @@ export type ImportSummary = {
         stale: boolean;
         // Switched back, with apps still on Dokploy's network: Switch back again takes them off.
         joined: boolean;
+        // Apps leaving Dokploy's network after a switch back: the page looks again until they have, or one fails.
+        leaving: boolean;
     } | null;
     createdAt: string | null;
 };

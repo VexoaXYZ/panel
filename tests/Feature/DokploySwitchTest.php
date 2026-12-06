@@ -1592,6 +1592,9 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    // Both on their way off Dokploy's network: the page keeps looking until they're done.
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('summary.switch.leaving', true)->where('summary.switch.joined', false));
 
     $storefront = ImportItem::query()->where('service', 'storefront')->sole();
     DaemonJob::query()->findOrFail($storefront->route_job_id)->forceFill(['error' => ['message' => 'The image couldn’t be pulled.']])->save();
@@ -1602,7 +1605,7 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
         ->and($import->fresh()->switch_note)->toBe("Dokploy serves every domain again.\nstorefront is still on Dokploy’s network: The image couldn’t be pulled. Switch back again to take it off.")
         ->and(ImportItem::query()->whereNotNull('route_from')->pluck('service')->all())->toBe(['storefront']);
     $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
-        ->assertInertia(fn ($page) => $page->where('summary.switch.joined', true));
+        ->assertInertia(fn ($page) => $page->where('summary.switch.joined', true)->where('summary.switch.leaving', false));
 
     // Switch back runs again, from a switch back that's over: one that can't run leaves it switched back.
     $traefik = $import->machine->inventory;

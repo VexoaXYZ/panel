@@ -1499,9 +1499,14 @@ final class DokploySwitch
     /** Whether apps a switch joined to Dokploy's network are still on it, after a switch back, and none is leaving it now. */
     public function joinedStill(Import $import): bool
     {
-        return $import->switch_state === 'reverted' && $import->items()->whereNotNull('route_from')->exists()
-            && ! $import->items()->whereNotNull('route_from')->where('route_state', 'leaving')->get()
-                ->contains(fn (ImportItem $item) => ($job = DaemonJob::query()->find($item->route_job_id)) !== null && self::mayRun($job));
+        return $import->switch_state === 'reverted' && $import->items()->whereNotNull('route_from')->exists() && ! $this->leaving($import);
+    }
+
+    /** Whether an app is leaving Dokploy's network now: its deploy back to the network it had may still run. */
+    public function leaving(Import $import): bool
+    {
+        return $import->items()->whereNotNull('route_from')->where('route_state', 'leaving')->get()
+            ->contains(fn (ImportItem $item) => ($job = DaemonJob::query()->find($item->route_job_id)) !== null && self::mayRun($job));
     }
 
     /**

@@ -81,17 +81,21 @@ const SWITCHING = [
 const switchStuck = computed(() => !!props.summary.switch?.stale);
 // Switched back, with apps still on Dokploy's network: Switch back again takes them off.
 const switchJoined = computed(() => !!props.summary.switch?.joined);
+// Switched back, with apps leaving Dokploy's network now: one that fails shows, with Switch back, once it's over.
+const switchLeaving = computed(() => !!props.summary.switch?.leaving);
 const switching = computed(
     () =>
         SWITCHING.includes(props.summary.switch?.state ?? '') &&
         !switchStuck.value,
 );
 // A move queued or running (before any service is deploying, or between
-// runs), a switch, a service still deploying, or a database's data being copied.
+// runs), a switch, apps leaving Dokploy's network after a switch back, a
+// service still deploying, or a database's data being copied.
 const moving = computed(
     () =>
         props.summary.moving ||
         switching.value ||
+        switchLeaving.value ||
         Object.values(moves.value).some(
             (move) =>
                 move.state === 'deploying' ||
