@@ -5406,6 +5406,7 @@
     "ServerOS is open source. Bugs and questions go to its issues on GitHub.": "ServerOS ist Open Source. Bugs und Fragen gehören in die Issues auf GitHub.",
     "ServerOS is reading :name’s processes, ports, config files and disks, and writing this in plain English.": "ServerOS liest gerade die Prozesse, Ports, Konfigurationsdateien und Datenträger von :name und schreibt das hier in einfachen Worten auf.",
     "ServerOS is removing the last step’s container on :machine. Try again in a minute.": "ServerOS entfernt gerade den Container des letzten Schritts auf :machine. Versuche es in einer Minute erneut.",
+    "ServerOS is taking over Dokploy’s Traefik to ask it what it serves, and lets go of it after. Discard it once that’s done.": "ServerOS übernimmt gerade den Traefik von Dokploy, um ihn zu fragen, was er ausliefert, und gibt ihn danach wieder frei. Verwerfen Sie den Import, sobald das erledigt ist.",
     "ServerOS is up to date.": "ServerOS ist auf dem neuesten Stand.",
     "ServerOS is writing this from what’s running now": "ServerOS schreibt das gerade anhand dessen, was jetzt läuft",
     "ServerOS keeps variables for the apps it deploys. This container’s own are in its config.": "ServerOS verwaltet Variablen für die Apps, die es deployt. Die Variablen dieses Containers stehen in seiner Konfiguration.",

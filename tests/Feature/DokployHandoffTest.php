@@ -2875,3 +2875,130 @@ test('the TLS options sets in Dokploy’s file settings are read by name only, f
     expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers), tlsoptions: implode("\n", $found)))['problems'])
         ->toHaveCount(1)->each->toContain('uses Traefik’s default TLS options');
 });
+
+/** An import of only the app behind basic auth, which doesn't switch, on a machine whose Traefik ServerOS doesn't run yet. */
+function handoffBasicAuthOnly(Import $import, Machine $machine): void
+{
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['state' => ImportItem::FAILED]);
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'] = array_values(array_filter($snapshot['projects'][0]['environments'][0]['services'], fn ($s) => $s['name'] === 'admin'));
+    $import->forceFill(['snapshot' => $snapshot, 'switch_state' => null, 'switched_at' => null])->save();
+    handoffTraefikManaged($machine, false);
+}
+
+/** Traefik as the machine reports it: the gateway marks it so as soon as an adopt, or an unadopt, succeeds. */
+function handoffTraefikManaged(Machine $machine, bool $managed): void
+{
+    $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['restart_policy' => 'always', ...($managed ? ['managed' => 'true'] : [])]]]]])->save();
+}
+
+/** The machine's word that it let go of Traefik, as the gateway brings it. */
+function handoffUnadopted(Machine $machine, DaemonJob $job): void
+{
+    $job->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    handoffTraefikManaged($machine, false);
+    app(DokploySwitch::class)->jobFinished($job->fresh());
+}
+
+test('Traefik the handoff took over to ask it is let go of once the check fails, not while a switch still uses it, and the import isn’t discarded until it is', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffBasicAuthOnly($import, $machine);
+    // Another import's domains are switched on the same machine: its routes in Traefik still need it.
+    $switched = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy',
+        'source' => 'api', 'label' => 'https://other.example.com', 'status' => Import::READY, 'switch_state' => 'switched', 'switched_at' => now()]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    $adopt = DaemonJob::query()->where('kind', 'adopt')->sole();
+    handoffTraefikManaged($machine, true);
+    finishHandoffJob($adopt->id, 'succeeded');
+    expect($import->fresh()->switch_adopted)->toBeTrue()
+        ->and($import->fresh()->handoff_facts)->not->toHaveKey('adopt');
+
+    // Traefik serves domains no moved app has: the check fails, but the switch still needs Traefik, so it's kept.
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh()->handoff_state)->toBe('failed')
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->not->toContain('unadopt')
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'ServerOS hasn’t let go of Dokploy’s Traefik yet. It does once no domains on the machine are switched. Discard it after that.']);
+
+    // Switched back: imports:tidy lets it go, and it's held until the machine says it did.
+    $switched->forceFill(['switch_state' => 'reverted', 'switched_at' => null])->save();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1'])
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+    handoffUnadopted($machine, DaemonJob::query()->where('kind', 'unadopt')->sole());
+    expect($import->fresh()->switch_adopted)->toBeFalse();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertSessionHasNoErrors();
+    expect(Import::query()->find($import->id))->toBeNull();
+});
+
+test('with no switch on the machine, Traefik the handoff took over is let go of as soon as the check fails', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffBasicAuthOnly($import, $machine);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    handoffTraefikManaged($machine, true);
+    finishHandoffJob(DaemonJob::query()->where('kind', 'adopt')->sole()->id, 'succeeded');
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+
+    expect($import->fresh()->handoff_state)->toBe('failed')
+        ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1']);
+});
+
+test('a take-over of Traefik that finishes after the check was stopped lets Traefik go, rather than ask it', function (string $state) {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffBasicAuthOnly($import, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    $adopt = DaemonJob::query()->where('kind', 'adopt')->sole();
+    expect(app(DokployHandoff::class)->back($import->fresh(), $workspace->owner))->toBe('cancelled');
+
+    // It may still take: the import holds on until it's over.
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'ServerOS is taking over Dokploy’s Traefik to ask it what it serves, and lets go of it after. Discard it once that’s done.']);
+
+    if ($state === 'succeeded') {
+        handoffTraefikManaged($machine, true);
+    }
+    finishHandoffJob($adopt->id, $state);
+    $types = collect(dokployHandoffJobsSent())->pluck('type')->all();
+    expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_facts)->not->toHaveKey('adopt')
+        ->and($types)->not->toContain('service_exec')
+        ->and($import->fresh()->switch_adopted)->toBe($state === 'succeeded')
+        ->and($types)->toBe($state === 'succeeded' ? ['adopt', 'unadopt'] : ['adopt']);
+})->with(['took' => 'succeeded', 'didn’t take' => 'failed']);
+
+test('Traefik the handoff took over is let go of once a hand back gives it the ports again', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffBasicAuthOnly($import, $machine);
+    handoffTraefikManaged($machine, true);
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now(), 'switch_adopted' => true])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['deploy']);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1']);
+});
+
+test('a take-over of Traefik whose word never comes is settled by the watchdog, and let go of when the machine reports it took', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffBasicAuthOnly($import, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    app(DokployHandoff::class)->back($import->fresh(), $workspace->owner);
+
+    // Still on its way: left alone.
+    app(DokployHandoff::class)->watch();
+    expect($import->fresh()->handoff_facts)->toHaveKey('adopt');
+
+    // Quiet for hours, while the machine reports Traefik as ServerOS's.
+    $this->travel(3)->hours();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    handoffTraefikManaged($machine, true);
+    app(DokployHandoff::class)->watch();
+    expect($import->fresh()->handoff_facts)->not->toHaveKey('adopt')
+        ->and($import->fresh()->switch_adopted)->toBeTrue()
+        ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1']);
+});

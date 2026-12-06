@@ -5406,6 +5406,7 @@
     "ServerOS is open source. Bugs and questions go to its issues on GitHub.": "ServerOS 是开源项目。Bug 和问题请提交到 GitHub Issues。",
     "ServerOS is reading :name’s processes, ports, config files and disks, and writing this in plain English.": "ServerOS 正在读取 :name 的进程、端口、配置文件和磁盘信息，并用通俗易懂的语言编写这份文档。",
     "ServerOS is removing the last step’s container on :machine. Try again in a minute.": "ServerOS 正在删除 :machine 上上一步的容器。请一分钟后重试。",
+    "ServerOS is taking over Dokploy’s Traefik to ask it what it serves, and lets go of it after. Discard it once that’s done.": "ServerOS 正在接管 Dokploy 的 Traefik 以询问它提供哪些服务，之后会释放它。完成后再丢弃此导入。",
     "ServerOS is up to date.": "ServerOS 已是最新版本。",
     "ServerOS is writing this from what’s running now": "ServerOS 正在根据当前运行状态编写此文档",
     "ServerOS keeps variables for the apps it deploys. This container’s own are in its config.": "ServerOS 会保存其部署的应用的变量。此容器自身的变量在其配置中。",

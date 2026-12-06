@@ -519,7 +519,7 @@ final class DokployHandoff
         }
         // Only while the domains stay as they were checked: a switch back starting at the same moment wins or loses as a whole.
         $switched = fn ($q) => $switchable ? $q->where('switch_state', 'switched') : $q->where(fn ($q) => $q->whereNull('switch_state')->orWhereNotIn('switch_state', DokploySwitch::BUSY));
-        if (! $this->claim($import, ['failed', 'restored'], 'checking', $stale, none: true, also: $switched, set: ['handoff_facts' => json_encode(['restart' => $restart, 'dashboard' => []])])) {
+        if (! $this->claim($import, ['failed', 'restored'], 'checking', $stale, none: true, also: $switched, set: ['handoff_facts' => self::encodeFacts(['restart' => $restart, 'dashboard' => [], 'adopt' => self::facts($import)['adopt']])])) {
             throw new RuntimeException(__('It’s handing the ports over already, or the domains are switching. Wait for it to finish.'));
         }
         $import->items()->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
@@ -595,7 +595,7 @@ final class DokployHandoff
         }
         // A person trying again: the watchdog's tries start over too, should this one not finish.
         $facts = self::facts($import);
-        if (! $this->claim($import, $from, 'restoring', $takeover, set: ['handoff_facts' => json_encode(['restart' => $facts['restart'], 'dashboard' => $facts['dashboard']])])) {
+        if (! $this->claim($import, $from, 'restoring', $takeover, set: ['handoff_facts' => self::encodeFacts(['restart' => $facts['restart'], 'dashboard' => $facts['dashboard'], 'adopt' => $facts['adopt']])])) {
             throw new RuntimeException(__('It’s handing the ports over already. Wait for it to finish.'));
         }
         // Kept as failed, to try again; said here too, since nothing was sent.
@@ -650,6 +650,16 @@ final class DokployHandoff
         if (! in_array($job->kind, ['service_exec', 'deploy', 'adopt'], true)) {
             return;
         }
+        // The handoff's own take-over of Traefik, to ask it: one that took is let go of once the handoff no longer needs it.
+        if ($job->kind === 'adopt' && ! $job->isActive() && ($noted = $this->noted($job)) !== null) {
+            $this->tookOver($noted, $job);
+            // Stopped, or taken over by another try, while it ran: nothing asks Traefik with it, so it's let go of now.
+            if ($noted->handoff_job_id !== $job->id) {
+                $this->letGo($noted);
+
+                return;
+            }
+        }
         $import = Import::query()->where('handoff_job_id', $job->id)->first();
         if ($import === null) {
             return;
@@ -700,8 +710,8 @@ final class DokployHandoff
             }
             // Recorded before the stop is sent: from the moment it may run, Traefik may be stopped, however the panel fares.
             $attempt = self::attempt();
-            $facts = ['restart' => self::facts($import)['restart'], 'dashboard' => $served['dashboard']];
-            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt, 'handoff_facts' => json_encode($facts)])) {
+            $facts = ['restart' => self::facts($import)['restart'], 'dashboard' => $served['dashboard'], 'adopt' => self::facts($import)['adopt']];
+            if ($this->record($import, $job, 'checking', ['handoff_state' => 'freeing', 'handoff_job_id' => null, 'handed_at' => now(), 'handoff_attempt' => $attempt, 'handoff_facts' => self::encodeFacts($facts)])) {
                 $this->free($import, $user, self::fingerprint($answer), $attempt);
             }
 
@@ -760,7 +770,7 @@ final class DokployHandoff
             $recorded = DB::transaction(function () use ($import, $job, $ok, $note, $failed, $settled) {
                 $recorded = $this->record($import, $job, 'restoring', $ok
                     ? ['handoff_state' => 'restored', 'handed_at' => null, 'handoff_note' => $note ?? __('Dokploy’s Traefik has ports 80 and 443 again.')]
-                    : ['handoff_state' => 'failed', 'handoff_note' => self::failedNote($import, $failed, $settled), 'handoff_facts' => json_encode([...self::facts($import), 'settled' => $settled])]);
+                    : ['handoff_state' => 'failed', 'handoff_note' => self::failedNote($import, $failed, $settled), 'handoff_facts' => self::encodeFacts([...self::facts($import), 'settled' => $settled])]);
                 if ($recorded && $ok) {
                     $import->items()->update(['handoff_state' => null, 'handoff_job_id' => null]);
                 }
@@ -936,6 +946,19 @@ final class DokployHandoff
         foreach ($rejoining as $item) {
             $acted += $this->rejoinStuck($item) ? 1 : 0;
         }
+        // A take-over of Traefik, sent to ask it, whose word never came: settled, so one that took is let go of.
+        foreach (Import::query()->whereNotNull('handoff_facts->adopt')->whereNotNull('machine_id')->with('machine')->get() as $import) {
+            $adopt = self::facts($import)['adopt'];
+            $job = $adopt === null ? null : DaemonJob::query()->find($adopt);
+            if ($adopt === null || ($job !== null && $job->isActive() && ! $job->isStale())) {
+                continue;
+            }
+            $this->tookOver($import, $job);
+            if ($import->handoff_job_id !== $adopt || $import->handoff_state !== 'checking') {
+                $this->letGo($import);
+            }
+            $acted++;
+        }
         // Any machine a handoff ran on may have a step's container left: one that ran while the machine was offline, say.
         $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')
             ->when($off, fn ($q) => $q->whereNotNull('handed_at'))->select('machine_id'))->get();
@@ -1008,7 +1031,7 @@ final class DokployHandoff
         }
         $note = self::t('The hand back didn’t finish, so ServerOS is trying again by itself (:try of :tries).', ['try' => (string) ($tries + 1), 'tries' => (string) count(self::RETRY_AFTER)]);
         if (! $this->claim($import, [], 'restoring', true, also: fn ($q) => $q->whereNotNull('handed_at'),
-            set: ['handoff_note' => $note, 'handoff_facts' => json_encode([...$facts, 'restores' => $tries + 1, 'settled' => false])])) {
+            set: ['handoff_note' => $note, 'handoff_facts' => self::encodeFacts([...$facts, 'restores' => $tries + 1, 'settled' => false])])) {
             return false;
         }
         Activity::system($import->workspace_id, 'import.handoff_retry', $import->label, $machine);
@@ -1588,6 +1611,72 @@ final class DokployHandoff
         return Import::query()->whereKey($import->id)->where('handoff_state', 'restoring')->whereNull('handoff_job_id');
     }
 
+    /** The import that noted this take-over of Traefik as its own, if one did. */
+    private function noted(DaemonJob $job): ?Import
+    {
+        return Import::query()->where('machine_id', $job->machine_id)->whereNotNull('handoff_facts')->get()
+            ->first(fn (Import $import) => self::facts($import)['adopt'] === $job->id);
+    }
+
+    /**
+     * The take-over of Traefik the handoff sent to ask it is over. One that
+     * took is held as a switch's take-over is (switch_adopted): it means
+     * ServerOS took Traefik over for this import, to let it go once nothing
+     * on the machine is switched. The switch's release lets it go then
+     * (unadopt), keeps it held until the machine says it did, and
+     * imports:tidy asks again until it does; the import isn't discarded
+     * while it holds it. A take-over whose word never came ($job gone, or
+     * quiet past its time) took if the machine reports Traefik as
+     * ServerOS's.
+     */
+    private function tookOver(Import $import, ?DaemonJob $job): void
+    {
+        $took = $job !== null && ! $job->isActive()
+            ? $job->state === 'succeeded'
+            : $import->machine !== null && (DokploySwitch::traefik($import->machine)['details']['managed'] ?? null) === 'true';
+        Import::query()->whereKey($import->id)->update([
+            'handoff_facts' => self::encodeFacts([...(array) Import::query()->whereKey($import->id)->value('handoff_facts'), 'adopt' => null]),
+            ...($took ? ['switch_adopted' => true] : []),
+        ]);
+        $import->refresh();
+    }
+
+    /**
+     * Lets go of Traefik where the handoff took it over, now it no longer
+     * needs it: the check failed or was stopped, or the ports are back with
+     * Traefik. The switch's release does it, which waits while anything on
+     * the machine is switched (a switch still needs it then).
+     */
+    private function letGo(Import $import): void
+    {
+        if (Import::query()->whereKey($import->id)->value('switch_adopted') === true) {
+            rescue(fn () => app(DokploySwitch::class)->releaseStuck());
+        }
+    }
+
+    /**
+     * Why an import can't be discarded yet, or null: the take-over of
+     * Traefik its handoff sent to ask it may still take, and only the
+     * import knows to let go of it. Once that's over, the switch's
+     * guard (switch_adopted) has the last word.
+     */
+    public function unfinished(Import $import): ?string
+    {
+        $adopt = self::facts($import)['adopt'];
+        $machine = $import->machine;
+        if ($adopt === null || $machine === null || (int) $machine->workspace_id !== (int) $import->workspace_id) {
+            return null;
+        }
+        $job = DaemonJob::query()->find($adopt);
+        if ($job !== null && $job->isActive() && ! $job->isStale()) {
+            return __('ServerOS is taking over Dokploy’s Traefik to ask it what it serves, and lets go of it after. Discard it once that’s done.');
+        }
+        // Its word never came: settled now.
+        $this->tookOver($import, $job);
+
+        return null;
+    }
+
     /** Asks Traefik what it routes, taking it over first (which changes nothing about it) when ServerOS doesn't run it yet. */
     private function ask(Import $import, User $user, Machine $machine): void
     {
@@ -1595,6 +1684,8 @@ final class DokployHandoff
         if ($traefik !== null && ($traefik['details']['managed'] ?? null) !== 'true') {
             $attempt = $import->handoff_attempt;
             $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key']);
+            // Noted whatever happens to the check meanwhile: once it's sent it may take, and then it's let go of (tookOver()).
+            Import::query()->whereKey($import->id)->update(['handoff_facts' => self::encodeFacts([...(array) Import::query()->whereKey($import->id)->value('handoff_facts'), 'adopt' => $job->id])]);
             if ($this->link($import, 'checking', $attempt, $job)) {
                 $this->settle($job);
             }
@@ -2323,6 +2414,10 @@ final class DokployHandoff
                 ...($stale && in_array($state, ['freeing', 'routing', 'verifying', 'restoring'], true) && $import->handed_at === null ? ['handed_at' => now()] : []),
             ]);
         $import->refresh();
+        // A check stopped before anything changed: Traefik, if it took it over to ask it, is let go of.
+        if ($claimed === 1 && $to === 'restored') {
+            $this->letGo($import);
+        }
 
         return $claimed === 1;
     }
@@ -2339,6 +2434,9 @@ final class DokployHandoff
             ->where(fn ($q) => $job === null ? $q : $q->where('handoff_job_id', $job->id))
             ->update([...$set, 'updated_at' => now()]);
         $import->refresh();
+        if ($recorded === 1 && in_array($set['handoff_state'] ?? null, ['failed', 'restored'], true)) {
+            $this->letGo($import);
+        }
 
         return $recorded === 1;
     }
@@ -2444,9 +2542,10 @@ final class DokployHandoff
      * What the handoff noted when it began: how Traefik restarts, and
      * Dokploy's own page's domains. Then, once a hand back didn't finish,
      * how often the watchdog has tried again, and whether the last try said
-     * something serves the ports all the same.
+     * something serves the ports all the same. And the take-over of Traefik
+     * it sent to ask it, until that's over (tookOver()).
      *
-     * @return array{restart: string, dashboard: list<string>, restores: int, settled: bool}
+     * @return array{restart: string, dashboard: list<string>, restores: int, settled: bool, adopt: string|null}
      */
     private static function facts(Import $import): array
     {
@@ -2458,7 +2557,22 @@ final class DokployHandoff
             'dashboard' => array_values(array_filter((array) ($facts['dashboard'] ?? []), 'is_string')),
             'restores' => is_int($facts['restores'] ?? null) ? $facts['restores'] : 0,
             'settled' => ($facts['settled'] ?? false) === true,
+            'adopt' => is_string($facts['adopt'] ?? null) ? $facts['adopt'] : null,
         ];
+    }
+
+    /**
+     * Facts as they're written: a take-over of Traefik only while there's one.
+     *
+     * @param  array<string, mixed>  $facts
+     */
+    private static function encodeFacts(array $facts): string
+    {
+        if (($facts['adopt'] ?? null) === null) {
+            unset($facts['adopt']);
+        }
+
+        return (string) json_encode($facts);
     }
 
     /**

@@ -333,6 +333,10 @@ class ImportController extends Controller
                 ->when($locked->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
                 throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
             }
+            // A take-over of Traefik its handoff sent may still take: only the import knows to let go of it.
+            if ($locked !== null && ($why = app(DokployHandoff::class)->unfinished($locked)) !== null) {
+                throw ValidationException::withMessages(['import' => $why]);
+            }
             if ($locked !== null && ($why = DokploySwitch::unfinished($locked)) !== null) {
                 throw ValidationException::withMessages(['import' => $why]);
             }
