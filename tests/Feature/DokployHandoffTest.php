@@ -2190,6 +2190,45 @@ test('before handing over, the page says where Dokploy’s dashboard is, read at
         ->and($import->fresh()->handoff_note)->toEndWith("\nWhile ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.");
 });
 
+test('each way a handoff ends failed once Traefik may have stopped is handed back by the watchdog', function (string $path) {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $gateway = function (int $status) {
+        Http::swap(new Factory);
+        Http::fake(['127.0.0.1:8090/*' => Http::response($status === 202 ? ['queued' => true] : [], $status)]);
+    };
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    if ($path === 'stop not sent') {
+        // The gateway answers with an error: the stop may have reached the machine all the same.
+        $gateway(404);
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    } elseif ($path === 'machine gone after the stop') {
+        // The stop worked, and the machine dropped before the apps went out.
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+        $machine->forceFill(['disconnected_at' => now()])->save();
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+        $machine->forceFill(['disconnected_at' => null])->save();
+    } else {
+        // An app didn't take its domains, and the restore couldn't be sent, with the machine online.
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+        $gateway(404);
+        finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'failed');
+    }
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
+    $gateway(202);
+    $sent = count(dokployHandoffJobsSent());
+
+    // A minute on, with the machine reporting in: the restore goes out by itself.
+    $this->travel(61)->seconds();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    $restore = collect(dokployHandoffJobsSent())->last();
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and(count(dokployHandoffJobsSent()))->toBe($sent + 1)
+        ->and($restore['service'])->toBe("dokploy-handoff-{$import->id}")
+        ->and(composeInterpolated(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik');
+})->with(['stop not sent', 'machine gone after the stop', 'restore not sent']);
+
 test('handing over is off unless the panel turns it on: no button, no plan, no route, and no tool for agents', function () {
     // As a panel has it, with nothing set.
     expect(config('imports.dokploy.handoff'))->toBeFalse();
