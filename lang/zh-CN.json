@@ -3888,6 +3888,7 @@
     "Notes": "备注",
     "Nothing": "无",
     "Nothing ServerOS can see needs fixing on :name.": "ServerOS 未发现 :name 上有需要修复的问题。",
+    "Nothing changed in ServerOS’s :name: the load rolled back. Copy the data again.": "ServerOS 上的 :name 没有任何变化：加载已回滚。请重新复制数据。",
     "Nothing changed.": "未做任何更改。",
     "Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.": "没有任何更改：:name 端口上的数据库不是 ServerOS 的 :name，因此 ServerOS 没有清空它。请确认 :name 正在运行，然后重新复制数据。",
     "Nothing connected yet": "暂未连接任何集成",

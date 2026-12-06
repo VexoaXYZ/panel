@@ -3888,6 +3888,7 @@
     "Notes": "Hinweise",
     "Nothing": "Nichts",
     "Nothing ServerOS can see needs fixing on :name.": "ServerOS sieht auf :name nichts, das behoben werden muss.",
+    "Nothing changed in ServerOS’s :name: the load rolled back. Copy the data again.": "An :name von ServerOS hat sich nichts geändert: Das Laden wurde zurückgenommen. Kopieren Sie die Daten erneut.",
     "Nothing changed.": "Nichts geändert.",
     "Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.": "Nichts wurde geändert: Die Datenbank auf dem Port von :name ist nicht :name von ServerOS, daher hat ServerOS sie nicht geleert. Prüfen Sie, ob :name läuft, und kopieren Sie die Daten dann erneut.",
     "Nothing connected yet": "Noch nichts verbunden",

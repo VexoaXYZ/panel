@@ -510,6 +510,29 @@ test('a failed copy’s note keeps the errors, not the rows a client quotes', fu
     ]))->not->toContain('jane@example.com')->not->toContain('4111');
 });
 
+test('a failed Postgres copy whose load rolled back says nothing changed, and MySQL’s and MongoDB’s that the copy may be partial', function (string $key, string $tail) {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    $inventory = $workspace->machines()->first()->inventory;
+    $inventory['services'][2]['details'] = ['managed' => 'true'];
+    $workspace->machines()->first()->forceFill(['inventory' => $inventory])->save();
+    app(DokployData::class)->start($import, $workspace->owner);
+    finishCopyJob(copyJobOf($key), 'succeeded', ['exit_code' => 1], [
+        'psql:<stdin>:128: ERROR:  duplicate key value violates unique constraint "pg_largeobject_metadata_oid_index"',
+        'The load rolled back, so ServerOS’s copy is as it was.',
+        'The copy stopped: the load ended with exit code 3.',
+    ]);
+
+    expect(Imports::moves($import)[$key]['data'])->toMatchArray(['state' => 'failed', 'note' => implode("\n", [
+        'psql:<stdin>:128: ERROR:  duplicate key value violates unique constraint "pg_largeobject_metadata_oid_index"',
+        'The copy stopped: the load ended with exit code 3.',
+        $tail,
+    ])]);
+})->with([
+    'Postgres' => ['postgres:pg', 'Nothing changed in ServerOS’s shop-db: the load rolled back. Copy the data again.'],
+    // Only Postgres's load is one transaction: a line saying otherwise doesn't count for the others.
+    'MySQL' => ['mysql:my', 'ServerOS’s blog-db may now be empty or hold only part of the data. Copy the data again.'],
+]);
+
 test('a load that finds itself in another container says nothing changed', function (array $output) {
     [$workspace, , $import] = dokployCopyImport(managed: true);
     app(DokployData::class)->start($import, $workspace->owner);
@@ -642,8 +665,8 @@ function runCopyScript(string $kind, array $env, array $stubs, ?string $tmp = nu
     return $result;
 }
 
-/** @return array<string, string> stand-ins for psql and pg_dump: the dump, and ServerOS's copy saying where it is and what it holds */
-function postgresStubs(string $seen, string $target): array
+/** A dump as pg_dump 17 writes it, large objects and all, or cut off part way through a table's rows. */
+function postgresDump(bool $complete = true): string
 {
     $dump = <<<'SQL'
         SET statement_timeout = 0;
@@ -659,7 +682,36 @@ function postgresStubs(string $seen, string $target): array
         2
         3
         \.
+        SELECT pg_catalog.lo_create('16396');
+
+        --
+        -- Data for Name: 16396..16396; Type: BLOBS; Schema: -; Owner: -
+        --
+
+        BEGIN;
+
+        SELECT pg_catalog.lo_open('16396', 131072);
+        SELECT pg_catalog.lowrite(0, '\x61');
+        SELECT pg_catalog.lo_close(0);
+
+        COMMIT;
+
+        CREATE PUBLICATION shop_pub;
+
+        --
+        -- PostgreSQL database dump complete
+        --
+
+        \unrestrict abc123
         SQL;
+
+    return $complete ? $dump : rtrim(substr($dump, 0, (int) strpos($dump, "3\n\\.\nSELECT")));
+}
+
+/** @return array<string, string> stand-ins for psql and pg_dump: the dump, and ServerOS's copy saying where it is and what it holds */
+function postgresStubs(string $seen, string $target, ?string $dump = null, int $load = 0): array
+{
+    $dump ??= postgresDump();
 
     return [
         'pg_dump' => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
@@ -667,7 +719,7 @@ function postgresStubs(string $seen, string $target): array
             case "\$*" in
               *pg_read_file*) echo '{$seen}' ;;
               *"serveros-copy other"*) echo 'serveros-copy other analytics' ;;
-              *"-f -"*) cat > "\$STUB/loaded" ;;
+              *"-f -"*) cat > "\$STUB/loaded"; exit {$load} ;;
               *qt.sql*) printf '%s\\n' '{$target}' | tr '|' '\\n' ;;
               *q.sql*) echo generated ;;
             esac
@@ -693,6 +745,29 @@ test('the Postgres copy streams the dump into ServerOS’s copy, after checking 
         // Dokploy's database is read once, by the dump: its rows aren't counted.
         ->and(substr_count($run['calls'], '-h 127.0.0.1'))->toBe(2)
         ->and($run['calls'])->not->toMatch('/127\.0\.0\.1[^\n]*q\.sql/');
+});
+
+test('the Postgres copy loads in one transaction, which commits only a dump that says it’s complete', function () {
+    $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+    $loaded = (string) $run['loaded'];
+
+    expect($run['code'])->toBe(0, $run['out'])
+        ->and($run['calls'])->toContain('--single-transaction -q -o /dev/null -v serveros_copy_target=aaaaaaaaaaaa -f -')
+        // pg_dump's own BEGIN and COMMIT around large objects' data would commit the load part way.
+        ->and($loaded)->not->toMatch('/^(BEGIN|COMMIT);$/m')->toContain("SELECT pg_catalog.lowrite(0, '\\x61');")
+        ->and($loaded)->not->toContain('The dump stopped')->toEndWith("\\unrestrict abc123\n");
+
+    // pg_dump stopped part way through a table, or before it wrote anything: the load ends on an error, and rolls back.
+    foreach ([postgresDump(complete: false) => "2\n\\.\ndo $$ begin raise exception 'The dump stopped before it finished, so nothing changed.'; end $$;\n", '' => "do $$ begin raise exception 'The dump stopped before it finished, so nothing changed.'; end $$;\n"] as $dump => $end) {
+        $stubs = postgresStubs('aaaaaaaaaaaa', 'public.users 2', $dump, load: 3);
+        if ($dump === '') {
+            $stubs['pg_dump'] = 'exit 1';
+        }
+        $run = runCopyScript('postgres', postgresEnv(), $stubs);
+        expect($run['code'])->toBe(1)
+            ->and((string) $run['loaded'])->toEndWith($end)
+            ->and($run['out'])->toContain("The load rolled back, so ServerOS’s copy is as it was.\nThe copy stopped: the load ended with exit code 3.");
+    }
 });
 
 test('the Postgres copy changes nothing when ServerOS’s port leads to another container', function () {

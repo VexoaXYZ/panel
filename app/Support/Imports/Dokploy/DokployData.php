@@ -454,8 +454,9 @@ final class DokployData
 
     /**
      * Why a copy didn't work, from how its script stopped. Unless it
-     * stopped before emptying anything, it says ServerOS's copy may now be
-     * empty or partial: the load isn't one transaction.
+     * stopped before emptying anything, or its load rolled back (Postgres
+     * loads in one transaction), it says ServerOS's copy may now be empty
+     * or partial: MySQL's and MongoDB's loads can't be undone.
      *
      * @param  list<string>  $output
      */
@@ -463,6 +464,10 @@ final class DokployData
     {
         $code = $job->result['exit_code'] ?? null;
         $name = (string) $item->service;
+        // Only Postgres's load is one transaction.
+        $partly = str_starts_with($item->key, 'postgres:') && in_array(self::ROLLED_BACK, array_map('trim', $output), true)
+            ? fn (string $why) => self::unchanged($why, $item)
+            : fn (string $why) => self::partly($why, $item);
         $elsewhere = __('Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.', ['name' => $name]);
         if ($job->state === 'succeeded' && is_int($code)) {
             switch ($code) {
@@ -474,7 +479,7 @@ final class DokployData
                         }
                     }
                     if ($from !== null) {
-                        return self::partly(implode("\n", array_slice($output, $from, 24)), $item);
+                        return $partly(implode("\n", array_slice($output, $from, 24)));
                     }
                     break;
                 case 4:
@@ -482,7 +487,7 @@ final class DokployData
                 case 5:
                     return __('An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.');
                 case 124:
-                    return self::partly(__('The copy took longer than an hour and stopped itself.'), $item);
+                    return $partly(__('The copy took longer than an hour and stopped itself.'));
             }
         }
         $said = self::said($output);
@@ -494,15 +499,24 @@ final class DokployData
             }
         }
 
-        return self::partly(is_string($job->error['message'] ?? null) ? $job->error['message']
-            : (implode("\n", $said) ?: (is_int($code) ? __('The copy stopped (exit code :code).', ['code' => (string) $code]) : __('The copy stopped without an exit code.'))), $item);
+        return $partly(is_string($job->error['message'] ?? null) ? $job->error['message']
+            : (implode("\n", $said) ?: (is_int($code) ? __('The copy stopped (exit code :code).', ['code' => (string) $code]) : __('The copy stopped without an exit code.'))));
     }
 
     /** A failure's note, then that ServerOS's copy may be part loaded, within the note's length. */
     private static function partly(string $why, ImportItem $item): string
     {
-        $tail = __('ServerOS’s :name may now be empty or hold only part of the data. Copy the data again.', ['name' => (string) $item->service]);
+        return self::tail($why, __('ServerOS’s :name may now be empty or hold only part of the data. Copy the data again.', ['name' => (string) $item->service]));
+    }
 
+    /** A failure's note, then that ServerOS's copy is as it was: its load rolled back. */
+    private static function unchanged(string $why, ImportItem $item): string
+    {
+        return self::tail($why, __('Nothing changed in ServerOS’s :name: the load rolled back. Copy the data again.', ['name' => (string) $item->service]));
+    }
+
+    private static function tail(string $why, string $tail): string
+    {
         return mb_substr($why, 0, 999 - mb_strlen($tail))."\n".$tail;
     }
 
@@ -611,6 +625,11 @@ final class DokployData
      *   then empties the copy (so tables Dokploy no longer has don't stay
      *   behind), so neither can reach another database. It starts only once
      *   the dump has, so a dump that can't start changes nothing.
+     * - Postgres empties and loads it in one transaction, which commits only
+     *   once the dump has said it's complete: a load or dump that stops part
+     *   way rolls back, and ServerOS's copy is as it was. MySQL's and
+     *   MongoDB's can't be undone, so a failed copy there may leave it empty
+     *   or partial.
      * - Rows are counted as they pass, from the dump itself, so the numbers
      *   are the dump's own snapshot, and Dokploy's database is read once.
      *   They're then checked against ServerOS's copy, which takes no writes.
@@ -629,7 +648,7 @@ final class DokployData
         };
 
         return strtr(self::HEAD, ['{DEADLINE}' => (string) self::DEADLINE, '{STALE}' => (string) (self::DEADLINE + 60)])
-            ."\n".$body."\n".self::STREAMED."\n".self::CHECK;
+            ."\n".$body."\n".strtr(self::STREAMED, ['{ROLLED_BACK}' => self::ROLLED_BACK])."\n".self::CHECK;
     }
 
     private const HEAD = <<<'SH'
@@ -663,6 +682,8 @@ final class DokployData
     private const STREAMED = <<<'SH'
         for s in load dump count; do
           r=$(cat "$D/$s.rc" 2>/dev/null || echo 1)
+          # Postgres loads in one transaction, which a load that stopped rolls back.
+          if [ "$s" = load ] && [ "$r" != 0 ] && [ -n "${ATOMIC:-}" ]; then echo '{ROLLED_BACK}' >&2; fi
           case "$r" in
             0) ;;
             124|137|143) echo 'The copy ran out of time and stopped.' >&2; exit 124 ;;
@@ -685,6 +706,9 @@ final class DokployData
         echo "serveros-copy rows $(wc -l < "$D/dumped.txt" | tr -d ' ')"
         SH;
 
+    /** What a Postgres copy says when its load stopped: in one transaction, it rolled back. */
+    private const ROLLED_BACK = 'The load rolled back, so ServerOS’s copy is as it was.';
+
     /** What a copy says, and how it stops, when the other end isn't ServerOS's container. */
     private const ELSEWHERE = 'echo "The database on port $TARGET_PORT isn’t in ServerOS’s container, so nothing changed." >&2; exit 4';
 
@@ -694,6 +718,9 @@ final class DokployData
         // Warnings only: emptying the copy notes every table it drops.
         $target = 'PGOPTIONS=\'-c client_min_messages=warning\' PGPASSWORD="$TARGET_PASSWORD" $T psql -X -v ON_ERROR_STOP=1 -h "$TARGET_HOST" -p "$TARGET_PORT" -U "$TARGET_USER" -d "$TARGET_DB"';
 
+        // The load is one transaction. pg_dump wraps large objects' data in a BEGIN and COMMIT of its own,
+        // which would commit it part way, so those two lines go. The dump's last line says it's complete:
+        // a stream that ends without it (pg_dump stopped, or was stopped) ends on an error, which rolls back.
         return strtr(<<<'SH'
             deadline
             seen=$({TARGET} -tAc "select btrim(pg_read_file('/etc/hostname'), E' \r\n')")
@@ -716,13 +743,25 @@ final class DokployData
             SQL
             cat > "$D/count.awk" <<'AWK'
             NR == 1 { while ((getline l < pre) > 0) print l; close(pre) }
+            c != "" { print; if ($0 == "\\.") { print c " " n > out; c = "" } else n++; next }
+            /^-- Data for Name: .*; Type: BLOBS; / { lo = 1 }
+            lo == 1 && $0 == "BEGIN;" { lo = 2; next }
+            lo == 1 && $0 !~ /^(--.*)?$/ { lo = 0 }
+            lo == 2 && $0 == "COMMIT;" { lo = 0; next }
             { print }
-            c != "" { if ($0 == "\\.") { print c " " n > out; c = "" } else n++; next }
+            $0 == "-- PostgreSQL database dump complete" { done = 1; next }
+            $0 !~ /^(--.*|\\unrestrict .*)?$/ { done = 0 }
             /^COPY .* FROM stdin;$/ { c = substr($0, 6); sub(/ \(.*\) FROM stdin;$/, "", c); sub(/ FROM stdin;$/, "", c); n = 0 }
+            END {
+              if (done) exit
+              if (c != "") print "\\."
+              print "do $$ begin raise exception 'The dump stopped before it finished, so nothing changed.'; end $$;"
+            }
             AWK
+            ATOMIC=1
             { deadline; rc=0; PGPASSWORD="$SOURCE_PASSWORD" $T pg_dump -h 127.0.0.1 -U "$SOURCE_USER" -d "$SOURCE_DB" --no-owner --no-privileges || rc=$?; echo "$rc" > "$D/dump.rc"; } \
               | { rc=0; LC_ALL=C awk -v pre="$D/pre.sql" -v out="$D/dumped.raw" -f "$D/count.awk" || rc=$?; echo "$rc" > "$D/count.rc"; } \
-              | { deadline; rc=0; {TARGET} -q -o /dev/null -v serveros_copy_target="$TARGET_ID" -f - || rc=$?; echo "$rc" > "$D/load.rc"; }
+              | { deadline; rc=0; {TARGET} --single-transaction -q -o /dev/null -v serveros_copy_target="$TARGET_ID" -f - || rc=$?; echo "$rc" > "$D/load.rc"; }
             cat > "$D/q.sql" <<'SQL'
             select format('select %L || '' '' || count(*) from only %I.%I;', format('%I.%I', n.nspname, c.relname), n.nspname, c.relname)
             from pg_class c join pg_namespace n on n.oid = c.relnamespace

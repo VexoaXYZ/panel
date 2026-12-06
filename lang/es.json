@@ -3888,6 +3888,7 @@
     "Notes": "Notas",
     "Nothing": "Nada",
     "Nothing ServerOS can see needs fixing on :name.": "ServerOS no ve nada que arreglar en :name.",
+    "Nothing changed in ServerOS’s :name: the load rolled back. Copy the data again.": "No cambió nada en :name en ServerOS: la carga se deshizo. Copia los datos de nuevo.",
     "Nothing changed.": "No ha cambiado nada.",
     "Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.": "No cambió nada: la base de datos en el puerto de :name no es :name de ServerOS, así que ServerOS no la vació. Comprueba que :name se está ejecutando y vuelve a copiar los datos.",
     "Nothing connected yet": "Aún no hay nada conectado",

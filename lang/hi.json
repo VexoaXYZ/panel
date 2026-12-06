@@ -3888,6 +3888,7 @@
     "Notes": "नोट्स",
     "Nothing": "कुछ नहीं",
     "Nothing ServerOS can see needs fixing on :name.": "ServerOS को :name पर ठीक करने लायक कुछ नहीं दिखता।",
+    "Nothing changed in ServerOS’s :name: the load rolled back. Copy the data again.": "ServerOS के :name में कुछ नहीं बदला: लोड वापस ले लिया गया। डेटा फिर से कॉपी करें।",
     "Nothing changed.": "कुछ नहीं बदला।",
     "Nothing changed: the database on :name’s port isn’t ServerOS’s :name, so ServerOS didn’t empty it. Check :name is running, then copy the data again.": "कुछ नहीं बदला: :name के पोर्ट पर मौजूद डेटाबेस ServerOS का :name नहीं है, इसलिए ServerOS ने उसे खाली नहीं किया। जाँचें कि :name चल रहा है, फिर डेटा दोबारा कॉपी करें।",
     "Nothing connected yet": "अभी कुछ कनेक्ट नहीं है",
