@@ -1824,13 +1824,21 @@ final class DokploySwitch
             SH;
     }
 
-    /** Takes ServerOS's routes out, once a switch still running in Traefik's container has ended. */
+    /**
+     * Takes ServerOS's routes out, once a switch still running in Traefik's
+     * container has ended. It fails unless every file is gone: a route file
+     * left (a read-only folder, say) keeps its domains on ServerOS, and a
+     * mark left would have the next switch put the routes from before back.
+     */
     public static function revertCommand(): string
     {
         return <<<'SH'
             exec 9>"$LOCK"
             flock 9
             rm -f "$FILE" "$FILE.tmp" "$PREV" "$PREV.tmp" "$PENDING"
+            for f in "$FILE" "$FILE.tmp" "$PREV" "$PREV.tmp" "$PENDING"; do
+              if [ -e "$f" ] || [ -L "$f" ]; then echo "ServerOS couldn’t remove $f, so its routes may still be in Traefik. Switch back again once it can."; exit 1; fi
+            done
             echo '@live none'
             echo 'Dokploy serves every domain again.'
             SH;

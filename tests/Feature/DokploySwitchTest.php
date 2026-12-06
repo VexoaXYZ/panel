@@ -1821,6 +1821,41 @@ test('a switch back waits for a switch still running in Traefik’s container', 
     exec('rm -rf '.escapeshellarg($dir));
 });
 
+test('a switch back that can’t remove the route file fails, and keeps the domains switched with the apps on Dokploy’s network', function () {
+    // A read-only folder, say: rm says it removed nothing and gives up on each file.
+    $run = runSwitchScript(DokploySwitch::revertCommand(), [], files: ['serveros-import-7.yml' => "routes\n"], stubs: ['rm' => 'echo "rm: can’t remove: Permission denied" >&2; exit 1']);
+    expect($run['code'])->toBe(1)
+        ->and($run['out'])->not->toContain('@live none')
+        ->and($run['out'])->toContain('ServerOS couldn’t remove '.$run['dir'].'/dyn/serveros-import-7.yml, so its routes may still be in Traefik.')
+        ->and(file_exists($run['dir'].'/dyn/serveros-import-7.yml'))->toBeTrue();
+    exec('rm -rf '.escapeshellarg($run['dir']));
+
+    // With every file gone, it says so.
+    $done = runSwitchScript(DokploySwitch::revertCommand(), [], files: ['serveros-import-7.yml' => "routes\n", 'serveros-import-7.pending' => '']);
+    expect($done['code'])->toBe(0)->and($done['out'])->toBe("@live none\nDokploy serves every domain again.")
+        ->and(glob($done['dir'].'/dyn/*'))->toBe([]);
+    exec('rm -rf '.escapeshellarg($done['dir']));
+
+    // The panel hears it failed: nothing leaves Dokploy's network, and Traefik isn't let go.
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    $import->forceFill(['switch_adopted' => true])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => $run['code']], explode("\n", $run['out']));
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()->switch_adopted->toBeTrue()
+        ->and($import->fresh()->switch_note)->toContain('so its routes may still be in Traefik. Switch back again once it can.')
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2)
+        ->and(ImportItem::query()->whereNotNull('route_from')->count())->toBe(2);
+});
+
 test('the check reads Traefik’s routes and each copy’s name, asks each copy, and each domain as it’s served now', function () {
     $run = runSwitchScript(DokploySwitch::checkCommand(), ['PROBES' => 'shop.example.com / https storefront 3000 serveros-import-7-check-1 -'], ['storefront 3000 shop.example.com' => 'HTTP/1.1 404 Not Found', 'tls shop.example.com' => 'HTTP/1.1 200 OK']);
 
