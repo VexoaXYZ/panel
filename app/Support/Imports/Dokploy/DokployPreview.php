@@ -177,6 +177,11 @@ final class DokployPreview
         if ($kind === 'compose' && $service['composeType'] === 'stack') {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('A Swarm stack: it runs as Compose, without its deploy: settings.')];
         }
+        // A database here runs its engine's official image on Dokploy's tag; an image with more in it (pgvector,
+        // PostGIS) or from elsewhere may hold data that image can't load.
+        if (isset(DokployMove::DATABASES[$kind]) && $service['image'] !== null && DokployMove::officialTag($service) === null) {
+            $needs[] = $this->t('It runs :image, not the official :engine image ServerOS uses, so its data might not load here. Move it yourself, or use the official image in Dokploy and read it again.', ['image' => $service['image'], 'engine' => self::DATABASES[$kind]]);
+        }
         if ($kind === 'libsql') {
             $notes[] = ['tone' => 'warn', 'text' => $this->t('Runs from its image, since ServerOS has no LibSQL template.')];
         }

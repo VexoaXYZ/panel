@@ -2990,6 +2990,7 @@
     "It points to :value, not this machine. Change the record to:": "Er verweist auf :value, nicht auf diese Maschine. Ändern Sie den Eintrag auf:",
     "It reaches :what.": "Die Maschine greift auf :what zu.",
     "It replaces what’s in the editor as your draft, so you can look before anyone else sees it.": "Es ersetzt den Inhalt des Editors als Ihr Entwurf, sodass Sie es sich ansehen können, bevor andere es sehen.",
+    "It runs :image, not the official :engine image ServerOS uses, so its data might not load here. Move it yourself, or use the official image in Dokploy and read it again.": "Es läuft auf :image, nicht auf dem offiziellen :engine-Image, das ServerOS nutzt, daher lassen sich seine Daten hier vielleicht nicht laden. Zieh es selbst um oder nutze das offizielle Image in Dokploy und lies es erneut ein.",
     "It runs a prebuilt image. To build code, deploy the repository as a new app.": "Die App führt ein fertiges Image aus. Um Code zu bauen, deployen Sie das Repository als neue App.",
     "It runs commands on a real machine, so a password alone isn’t enough. Turn on two-factor for your account, then come back to unlock it.": "Sie führt Befehle auf einer echten Maschine aus, daher reicht ein Passwort allein nicht aus. Aktivieren Sie die Zwei-Faktor-Anmeldung für Ihr Konto und kehren Sie dann zum Entsperren hierher zurück.",
     "It runs when its trigger happens": "Er läuft, wenn sein Auslöser eintritt",

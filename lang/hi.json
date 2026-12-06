@@ -2990,6 +2990,7 @@
     "It points to :value, not this machine. Change the record to:": "यह :value पर पॉइंट करता है, इस मशीन पर नहीं। रिकॉर्ड बदलकर यह करें:",
     "It reaches :what.": "यह :what से जुड़ती है।",
     "It replaces what’s in the editor as your draft, so you can look before anyone else sees it.": "यह एडिटर में जो है उसे आपके ड्राफ़्ट के रूप में बदल देता है, ताकि किसी और के देखने से पहले आप इसे देख सकें।",
+    "It runs :image, not the official :engine image ServerOS uses, so its data might not load here. Move it yourself, or use the official image in Dokploy and read it again.": "यह :image पर चलता है, ServerOS वाली आधिकारिक :engine इमेज पर नहीं, इसलिए हो सकता है कि इसका डेटा यहाँ लोड न हो। इसे ख़ुद ले जाएँ, या Dokploy में आधिकारिक इमेज इस्तेमाल करें और इसे फिर से पढ़ें।",
     "It runs a prebuilt image. To build code, deploy the repository as a new app.": "यह पहले से बनी इमेज चलाता है। कोड बिल्ड करने के लिए रिपॉज़िटरी को नए ऐप के रूप में डिप्लॉय करें।",
     "It runs commands on a real machine, so a password alone isn’t enough. Turn on two-factor for your account, then come back to unlock it.": "यह असली मशीन पर कमांड चलाता है, इसलिए सिर्फ़ पासवर्ड काफ़ी नहीं है। अपने अकाउंट के लिए टू-फ़ैक्टर चालू करें, फिर इसे अनलॉक करने के लिए वापस आएँ।",
     "It runs when its trigger happens": "यह अपने ट्रिगर होने पर चलता है",

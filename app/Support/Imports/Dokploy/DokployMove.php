@@ -5,6 +5,7 @@ namespace App\Support\Imports\Dokploy;
 use App\Mcp\ToolError;
 use App\Mcp\Tools\Deploy\RefResolver;
 use App\Models\Activity;
+use App\Models\ContainerRegistry;
 use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
@@ -18,6 +19,7 @@ use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\DeployRequest;
 use App\Support\Deploys\EnvFile;
 use App\Support\Deploys\HostControl;
+use App\Support\Images\ImageReference;
 use App\Support\Imports\Imports;
 use App\Support\Projects\Placement;
 use App\Support\Projects\ProjectActions;
@@ -49,13 +51,13 @@ use Symfony\Component\Yaml\Yaml;
  */
 final class DokployMove
 {
-    /** Dokploy's databases, as ServerOS's templates, and the node kind they make. */
+    /** Dokploy's databases, as ServerOS's templates, the node kind they make, and the official image the template runs. */
     public const DATABASES = [
-        'postgres' => ['template' => 'postgres', 'kind' => 'database'],
-        'mysql' => ['template' => 'mysql', 'kind' => 'database'],
-        'mariadb' => ['template' => 'mariadb', 'kind' => 'database'],
-        'mongo' => ['template' => 'mongodb', 'kind' => 'database'],
-        'redis' => ['template' => 'redis', 'kind' => 'cache'],
+        'postgres' => ['template' => 'postgres', 'kind' => 'database', 'image' => 'library/postgres'],
+        'mysql' => ['template' => 'mysql', 'kind' => 'database', 'image' => 'library/mysql'],
+        'mariadb' => ['template' => 'mariadb', 'kind' => 'database', 'image' => 'library/mariadb'],
+        'mongo' => ['template' => 'mongodb', 'kind' => 'database', 'image' => 'library/mongo'],
+        'redis' => ['template' => 'redis', 'kind' => 'cache', 'image' => 'library/redis'],
     ];
 
     /** Builders that become Railpack here; Dockerfile stays itself. */
@@ -288,7 +290,8 @@ final class DokployMove
             if ($template !== null) {
                 // Its own port from a deploy that failed and was taken off is still its to use.
                 $port ??= Placement::freePort($machine, $template->port, $this->busyPorts);
-                $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service)]);
+                // On Dokploy's version of it, so its data loads; the preview waits on an image that isn't the official one.
+                $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service), 'tag' => self::officialTag($service)]);
                 $job = $this->queue->deploy($machine, $user, $deployment->job(), trigger: Imports::trigger($import));
                 $this->remember($machine, $service, $name, $port, (int) $template->port);
             } elseif ($service['kind'] === 'compose') {
@@ -574,6 +577,22 @@ final class DokployMove
                 }
             }
         }
+    }
+
+    /**
+     * The tag of a database's Dokploy image when it's its engine's official
+     * image (postgres:16, mysql:8.0, docker.io/library/mariadb:10.11), which
+     * ServerOS's template runs; null when it's another image, or Dokploy
+     * didn't say.
+     *
+     * @param  Service  $service
+     */
+    public static function officialTag(array $service): ?string
+    {
+        $official = self::DATABASES[$service['kind']]['image'] ?? null;
+        $image = $service['image'] === null ? null : ImageReference::parse($service['image']);
+
+        return $official !== null && $image !== null && $image->registry === ContainerRegistry::DOCKER_HUB && $image->repository === $official ? $image->tag : null;
     }
 
     /**

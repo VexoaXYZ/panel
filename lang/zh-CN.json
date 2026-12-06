@@ -2990,6 +2990,7 @@
     "It points to :value, not this machine. Change the record to:": "它指向 :value，而不是此机器。请将记录更改为：",
     "It reaches :what.": "它连接到 :what。",
     "It replaces what’s in the editor as your draft, so you can look before anyone else sees it.": "它会替换编辑器中的内容并存为你的草稿，在他人看到前你可以先预览效果。",
+    "It runs :image, not the official :engine image ServerOS uses, so its data might not load here. Move it yourself, or use the official image in Dokploy and read it again.": "它运行的是 :image，而不是 ServerOS 使用的官方 :engine 镜像，所以它的数据可能无法在这里加载。请自行迁移，或在 Dokploy 中改用官方镜像后重新读取。",
     "It runs a prebuilt image. To build code, deploy the repository as a new app.": "它运行的是预构建镜像。如需构建代码，请将该仓库部署为新应用。",
     "It runs commands on a real machine, so a password alone isn’t enough. Turn on two-factor for your account, then come back to unlock it.": "它会在真实机器上运行命令，因此仅有密码还不够。请先为账户开启双重验证，然后再回来解锁。",
     "It runs when its trigger happens": "触发条件满足时运行",

@@ -786,3 +786,60 @@ test('moving from the page may deploy Compose apps on every run, and a run that 
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web', 'edge'])
         ->and(Imports::moves($import)['compose:cmp_edge']['state'])->toBe(ImportItem::DEPLOYING);
 });
+
+/** The import with its database as $kind, on Dokploy's image $image. */
+function withDatabaseImage(Import $import, string $kind, string $image): Import
+{
+    $snapshot = $import->snapshot;
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['kind'] === 'postgres') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i] = [...$service, 'kind' => $kind, 'image' => $image];
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    return $import;
+}
+
+test('a database is made on Dokploy’s version of its engine’s official image', function (string $kind, string $image, string $runs, string $volume) {
+    [$workspace, $machine] = moveMachine();
+    $import = withDatabaseImage(movableImport($workspace, $machine), $kind, $image);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', "{$kind}:pg_shop");
+    expect($row['state'])->toBe('ready');
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    $compose = collect(movedDeploys())->firstWhere('service', 'shop-db')['files']['compose.yaml'];
+    expect($compose)->toContain("image: {$runs}\n")
+        ->toContain("- {$volume}\n");
+})->with([
+    'PostgreSQL' => ['postgres', 'postgres:16', 'postgres:16', 'data:/var/lib/postgresql/data'],
+    'PostgreSQL on Alpine' => ['postgres', 'postgres:15-alpine', 'postgres:15-alpine', 'data:/var/lib/postgresql/data'],
+    'PostgreSQL by its full name' => ['postgres', 'docker.io/library/postgres:14.11', 'postgres:14.11', 'data:/var/lib/postgresql/data'],
+    'PostgreSQL 18' => ['postgres', 'postgres:18', 'postgres:18', 'data:/var/lib/postgresql'],
+    'MySQL' => ['mysql', 'mysql:8.0', 'mysql:8.0', 'data:/var/lib/mysql'],
+    'MariaDB' => ['mariadb', 'mariadb:10.11', 'mariadb:10.11', 'data:/var/lib/mysql'],
+    'MongoDB' => ['mongo', 'mongo:7', 'mongo:7', 'data:/data/db'],
+    'Redis' => ['redis', 'redis:7', 'redis:7', 'data:/data'],
+]);
+
+test('a database on an image that isn’t its engine’s official one waits, names the image, and isn’t made', function (string $kind, string $image, string $engine) {
+    [$workspace, $machine] = moveMachine();
+    $import = withDatabaseImage(movableImport($workspace, $machine), $kind, $image);
+
+    $row = collect(Imports::preview($import)['rows'])->firstWhere('key', "{$kind}:pg_shop");
+    expect($row['state'])->toBe('input')
+        ->and($row['notes'][0])->toBe(['tone' => 'input', 'text' => "It runs {$image}, not the official {$engine} image ServerOS uses, so its data might not load here. Move it yourself, or use the official image in Dokploy and read it again."]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->not->toContain('shop-db')
+        ->and(Imports::moves($import))->not->toHaveKey("{$kind}:pg_shop");
+})->with([
+    'pgvector' => ['postgres', 'pgvector/pgvector:pg16', 'PostgreSQL'],
+    'PostGIS' => ['postgres', 'postgis/postgis:16-3.4', 'PostgreSQL'],
+    'Timescale' => ['postgres', 'timescale/timescaledb:latest-pg16', 'PostgreSQL'],
+    'a private registry' => ['postgres', 'registry.example.com/postgres:16', 'PostgreSQL'],
+    'pinned to a digest' => ['postgres', 'postgres:16@sha256:'.str_repeat('a', 64), 'PostgreSQL'],
+    'another engine' => ['mysql', 'mariadb:11', 'MySQL'],
+    'Bitnami' => ['redis', 'bitnami/redis:7.2', 'Redis'],
+]);
