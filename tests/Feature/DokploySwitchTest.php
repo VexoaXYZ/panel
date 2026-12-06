@@ -1669,6 +1669,28 @@ test('a copy whose name leads to another service on Dokploy’s network too isn�
     'once the routes are in' => [2, 'Switched back: Dokploy serves every domain again.'],
 ]);
 
+test('a copy whose name leads nowhere on Dokploy’s network isn’t switched to, and the switch says it isn’t there', function (int $after, string $said) {
+    // Docker's DNS answers with the copy, and from the $after-th question on, with nothing: the copy stopped, say.
+    $nslookup = <<<SH
+        for a; do q=\$a; done
+        case "\$q" in
+          *.) n=\$(( \$(cat "\$D/asked" 2>/dev/null || echo 0) + 1 )); echo \$n > "\$D/asked"
+              [ "\$n" -gt {$after} ] || printf 'Name:\t%s\nAddress: 10.0.1.9\n' "\${q%.}" ;;
+          *) printf '9.1.0.10.in-addr.arpa\tname = serveros-storefront-abcdef1.dokploy-network\n' ;;
+        esac
+        SH;
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(), stubs: ['nslookup' => $nslookup]);
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('storefront isn’t on Dokploy’s network, so Traefik can’t reach shop.example.com/.')->toContain("@live none\n{$said}")
+        ->not->toContain('Another service')
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+})->with([
+    'before anything is written' => [0, 'Nothing changed: the domains are where they were.'],
+    'once the routes are in' => [2, 'Switched back: Dokploy serves every domain again.'],
+]);
+
 test('a switch that fails puts back the routes from before', function () {
     $run = runSwitchScript(DokploySwitch::switchCommand(), [], switchAnswers(routed: 'HTTP/1.1 502 Bad Gateway'), ['serveros-import-7.yml' => "before\n"]);
 

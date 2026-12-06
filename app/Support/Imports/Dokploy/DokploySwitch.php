@@ -1631,15 +1631,23 @@ final class DokploySwitch
           case "$2" in [1-3][0-9][0-9]) case "$1" in [1-3][0-9][0-9]) ;; *) return 1 ;; esac ;; esac
           return 0
         }
-        # Whether name $1 leads only to containers on Dokploy's network whose names match $2 (grep -E), and to one at least:
-        # another service answering to it too would get some of the domain's requests.
+        # Whether name $1 leads only to containers on Dokploy's network whose names match $2 (grep -E): another service
+        # answering to it too would get some of the domain's requests. 2 when it leads nowhere: the copy isn't there.
         ours() {
           [ -n "$2" ] || return 1
           ips=$(nslookup -type=a "$1." 2>/dev/null </dev/null | sed -n 's/^Address: \([0-9.]*\)$/\1/p')
-          [ -n "$ips" ] || return 1
+          [ -n "$ips" ] || return 2
           for ip in $ips; do
             nslookup "$ip" 2>/dev/null </dev/null | sed -n 's/.*name = //p' | head -n 1 | grep -Eq -- "$2" || return 1
           done
+        }
+        # Says why name $1 isn't one to send domain $2 to, from what ours() returned ($3), and fails; or nothing.
+        notours() {
+          case "$3" in
+            0) return 1 ;;
+            2) echo "$1 isn’t on Dokploy’s network, so Traefik can’t reach $2." ;;
+            *) echo "Another service on Dokploy’s network answers to $1 too, so $2 could reach it." ;;
+          esac
         }
         # What the domain answered before the switch, for a note.
         was() { case "$1" in [0-9][0-9][0-9]) printf ', and %s before the switch' "$1" ;; esac; }
@@ -1739,7 +1747,8 @@ final class DokploySwitch
                 [ -n "$h" ] || continue
                 if [ "$(date +%s)" -ge "$end" ]; then echo "$h$p wasn’t checked in time."; failed=1; continue; fi
                 # Its name is asked again with the routes in: Traefik sends the domain wherever it leads.
-                if ! ours "$a" "$w"; then echo "Another service on Dokploy’s network answers to $a too, so $h$p could reach it."; failed=1; continue; fi
+                ours "$a" "$w"; dn=$?
+                if notours "$a" "$h$p" "$dn"; then failed=1; continue; fi
                 stop=$(( $(date +%s) + 15 )); pass=''; t=''; d=''
                 while :; do
                   d=$(plain "$a" "$o" "$h" "$p" "$s")
@@ -1794,7 +1803,8 @@ final class DokploySwitch
             bad=''
             while read -r h p s a o r b w; do
               [ -n "$h" ] || continue
-              if ! ours "$a" "$w"; then echo "Another service on Dokploy’s network answers to $a too, so $h$p could reach it."; bad=1; continue; fi
+              ours "$a" "$w"; dn=$?
+              if notours "$a" "$h$p" "$dn"; then bad=1; continue; fi
               c=$(direct "$h" "$p" "$s" "$a" "$o")
               if [ -z "$c" ]; then echo "$h$p didn’t answer from ServerOS’s copy."; bad=1
               elif ! fine "$c" "$b"; then echo "$h$p answered $c from ServerOS’s copy$(was "$b")."; bad=1; fi
