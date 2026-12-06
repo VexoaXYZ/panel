@@ -225,14 +225,24 @@ final class Imports
     }
 
     /**
+     * Whether a deploy was cancelled too recently to be sure it stopped: the
+     * panel may have stopped waiting while the machine kept going, so it's
+     * not taken off until its time is up.
+     */
+    public static function justCancelled(DaemonJob $job): bool
+    {
+        return $job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(DaemonJobQueue::DEPLOY_TIMEOUT_SECS + 60)) === true;
+    }
+
+    /**
      * A deploy an import started has finished: the service has moved, or it
      * failed and is taken back off its project and the machine, so Dokploy's
      * copy stays the only one and running the import again retries it.
      *
      * A deploy of the service sent since (a retry from the job page, once
      * this one was cancelled) carries the move on, and says how it went: one
-     * that worked has moved it, and nothing is taken off; one still going is
-     * waited for.
+     * that worked has moved it, and nothing is taken off; one still going, or
+     * cancelled too recently to be sure it stopped, is waited for.
      */
     public static function jobFinished(DaemonJob $job): void
     {
@@ -244,8 +254,8 @@ final class Imports
             $later = DaemonJob::query()->where('machine_id', $job->machine_id)->where('kind', 'deploy')->where('service', $job->service)
                 ->whereKeyNot($job->id)->where('created_at', '>=', $job->created_at)->latest()->get();
             $next = $later->firstWhere('state', 'succeeded') ?? $later->first(fn (DaemonJob $next) => $next->isActive()) ?? $later->first();
-            if ($next?->isActive()) {
-                // Its word settles it.
+            if ($next !== null && ($next->isActive() || self::justCancelled($next))) {
+                // Its word settles it, or, cancelled moments ago and maybe still running, a later tidy does.
                 $item->forceFill(['daemon_job_id' => $next->id])->save();
 
                 return;

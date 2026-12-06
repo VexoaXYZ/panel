@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
 use App\Support\Activity\ActivityLine;
+use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
@@ -549,6 +550,37 @@ test('a move’s deploy cancelled and retried from its job page is settled from 
         ->and(DaemonJob::query()->where('kind', 'service_remove')->pluck('service')->all())->toBe(['docker:store1']);
     DaemonJob::query()->where('kind', 'service_remove')->update(['state' => 'succeeded', 'finished_at' => now()]);
     expect(Imports::pinned($import->fresh())['application:app_store'] ?? null)->toBe('storefront');
+});
+
+test('a move’s retry cancelled moments ago isn’t taken off until its time is up, since it may still be running', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $item = $import->items()->where('service', 'storefront')->sole();
+    // storefront's deploy was cancelled long ago and retried from its job page, and the retry was just cancelled too.
+    $cancelled = DaemonJob::query()->findOrFail($item->daemon_job_id);
+    $cancelled->forceFill(['state' => 'cancelled', 'finished_at' => now()->subHour(), 'created_at' => now()->subHours(2), 'updated_at' => now()->subHour()])->save();
+    $id = $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$machine->id}/jobs/{$cancelled->id}/retry")->assertAccepted()->json('jobId');
+    $retry = DaemonJob::query()->findOrFail($id);
+    $retry->forceFill(['state' => 'cancelled', 'finished_at' => now(), 'error' => ['phase' => 'panel', 'stopped' => true, 'message' => DaemonJob::STOPPED_WAITING]])->save();
+    $machine->forceFill(['inventory' => ['services' => [
+        ['key' => 'docker:store1', 'name' => 'serveros-storefront-1', 'details' => ['compose_project' => 'serveros-storefront']],
+    ]]])->save();
+    ImportItem::query()->whereKey($item->id)->update(['updated_at' => now()->subMinutes(20)]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect($item->fresh())->state->toBe(ImportItem::DEPLOYING)->daemon_job_id->toBe($retry->id)
+        ->and(DaemonJob::query()->where('kind', 'service_remove')->exists())->toBeFalse()
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->toContain('storefront');
+
+    // Once its time is up, it's settled as failed and taken off like any deploy of the move that failed.
+    $this->travel(DaemonJobQueue::DEPLOY_TIMEOUT_SECS + 120)->seconds();
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect($item->fresh())->state->toBe(ImportItem::FAILED)->daemon_job_id->toBe($retry->id)
+        ->and(DaemonJob::query()->where('kind', 'service_remove')->pluck('service')->all())->toBe(['docker:store1'])
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('storefront');
 });
 
 test('a deploy whose worker stopped before noting it is settled from it, and trying it again keeps its name', function () {

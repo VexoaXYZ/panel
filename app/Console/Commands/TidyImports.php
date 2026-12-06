@@ -6,7 +6,6 @@ use App\Jobs\ReadImport;
 use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
-use App\Support\DaemonJobQueue;
 use App\Support\Imports\Imports;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Builder;
@@ -70,8 +69,7 @@ class TidyImports extends Command
             ->where('updated_at', '<', now()->subMinutes(Imports::READ_MINUTES))->with('job', 'node', 'import')->get();
         foreach ($items as $item) {
             $job = $item->job ?? $this->unnoted($item);
-            if ($job !== null && (($job->isActive() && ! $job->isStale())
-                || ($job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(DaemonJobQueue::DEPLOY_TIMEOUT_SECS + 60))))) {
+            if ($job !== null && (($job->isActive() && ! $job->isStale()) || Imports::justCancelled($job))) {
                 continue;
             }
             if ($job !== null) {
