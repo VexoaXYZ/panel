@@ -269,6 +269,11 @@ final class DokploySwitch
 
             return;
         }
+        if ($job->kind === 'unadopt') {
+            $this->unadopted($job);
+
+            return;
+        }
         if (! in_array($job->kind, ['adopt', 'service_exec'], true)) {
             return;
         }
@@ -1423,7 +1428,9 @@ final class DokploySwitch
     /**
      * Lets Dokploy's Traefik go once nothing on its machine is switched, when
      * a switch adopted it: adopted, it could be stopped or removed from the
-     * panel, which is Dokploy's to do.
+     * panel, which is Dokploy's to do. The imports keep switch_adopted until
+     * the machine says it let go (unadopted()), so imports:tidy asks again
+     * when the machine couldn't be asked, or the unadopt failed there.
      */
     private function released(Import $import): void
     {
@@ -1439,18 +1446,45 @@ final class DokploySwitch
         $traefik = self::traefik($machine);
         $user = $import->user ?? $import->workspace->owner;
         if ($traefik === null || $user === null) {
-            // Not running, so not reported: the next switch back lets it go.
+            // Not running, so not reported: imports:tidy lets it go once it is.
             return;
         }
-        if (($traefik['details']['managed'] ?? null) === 'true') {
-            try {
-                $this->queue->queue($machine, $user, 'unadopt', ['type' => 'unadopt', 'service' => (string) $traefik['key']], (string) $traefik['key']);
-            } catch (RuntimeException) {
-                // The machine can't take it now: the next switch back tries again.
-                return;
-            }
+        if (($traefik['details']['managed'] ?? null) !== 'true') {
+            // Let go already, or a new container Dokploy started since.
+            (clone $imports)->update(['switch_adopted' => false]);
+
+            return;
         }
-        (clone $imports)->update(['switch_adopted' => false]);
+        $key = (string) $traefik['key'];
+        $last = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'unadopt')->where('service', $key)->orderByDesc('created_at')->first();
+        // One on its way is waited for. One that failed is asked again, but not every few minutes.
+        if ($last !== null && ($last->isActive() ? self::mayRun($last)
+            : $last->state !== 'succeeded' && ($last->updated_at?->gt(now()->subMinutes(30)) ?? false))) {
+            return;
+        }
+        try {
+            $this->queue->queue($machine, $user, 'unadopt', ['type' => 'unadopt', 'service' => $key], $key);
+        } catch (RuntimeException) {
+            // The machine can't take it now: imports:tidy asks again.
+        }
+    }
+
+    /** The machine's word on letting go of Traefik: only once it says so is nothing left to let go. */
+    private function unadopted(DaemonJob $job): void
+    {
+        $machine = $job->machine;
+        if ($job->state !== 'succeeded' || $job->service === null || $job->service !== (self::traefik($machine)['key'] ?? null)) {
+            return;
+        }
+        Import::query()->where('machine_id', $machine->id)->where('switch_adopted', true)->update(['switch_adopted' => false]);
+    }
+
+    /** Lets go of Traefik where a switch adopted it and the machine hasn't said it let go yet (imports:tidy). */
+    public function releaseStuck(): void
+    {
+        foreach (Import::query()->where('switch_adopted', true)->whereNotNull('machine_id')->with('machine')->get() as $import) {
+            $this->released($import);
+        }
     }
 
     /** Whether the machine is still the import's workspace's, as it is now in the database. */
