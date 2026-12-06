@@ -385,6 +385,7 @@
     ":covered of :total machines are covered.": ":total 台机器中有 :covered 台已配置备份。",
     ":cpu% CPU and :memory in total": "合计 :cpu% CPU 和 :memory",
     ":database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.": ":database 现在使用端口 :port，而此应用迁移时 env 中仍是 :old。请在那里修改，然后重新部署此应用。",
+    ":database moved after this app, so its env still names Dokploy’s :old. Point it at :address and deploy the app again.": ":database 在此应用之后才迁移，所以它的 env 仍指向 Dokploy 的 :old。请改为 :address，然后重新部署此应用。",
     ":date: no checks": ":date：无检查",
     ":date: no data": ":date：无数据",
     ":displayName is hidden from the lists. It still runs as before.": ":displayName 已从列表中隐藏。它仍会照常运行。",

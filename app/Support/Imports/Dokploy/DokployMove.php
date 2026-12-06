@@ -48,6 +48,7 @@ use Symfony\Component\Yaml\Yaml;
  *
  * @phpstan-import-type Snapshot from DokploySnapshot
  * @phpstan-import-type Service from DokploySnapshot
+ * @phpstan-import-type Row from DokployPreview
  */
 final class DokployMove
 {
@@ -63,8 +64,11 @@ final class DokployMove
     /** Builders that become Railpack here; Dockerfile stays itself. */
     private const RAILPACK = ['nixpacks', 'heroku_buildpacks', 'paketo_buildpacks', 'static', 'railpack'];
 
-    /** @var array<string, array{host: string, port: int, default: int}> a moved database's Dokploy appName => where apps reach it now */
+    /** @var array<string, array{host: string, port: int, default: int}> a database's Dokploy appName => where apps reach it here, moved or moving in this run */
     private array $moved = [];
+
+    /** @var array<string, int> a database moving in this run, by key => the port it takes */
+    private array $planned = [];
 
     /** @var list<int> ports Dokploy's services publish on the machine, which its running copies still hold */
     private array $dokployPorts = [];
@@ -105,74 +109,72 @@ final class DokployMove
         $rows = collect((new DokployPreview($snapshot, $import->workspace, $machine, Imports::own($import), Imports::pinned($import)))->build()['rows'])->keyBy('key');
         $items = $import->items()->with('job')->get()->keyBy('key');
         $this->ports($snapshot, $machine);
+        // Where every database is, or will be, before any app's settings are made: an app can use a database in a
+        // project read after its own.
+        $this->plan($snapshot, $machine, $rows, $items);
         $started = 0;
         $more = false;
         $touched = [];
 
+        $services = [];
         foreach ($snapshot['projects'] as $source) {
             $project = $this->project($import, $user, $source, $items);
             $touched[$project->id] = $project;
             foreach ($source['environments'] as $environment) {
                 $this->environment($import, $project, $environment, $items);
-            }
-            // Databases first, so the apps after them can be pointed at where they are now.
-            $services = [];
-            foreach ($source['environments'] as $environment) {
                 foreach ($environment['services'] as $service) {
-                    $services[] = [$environment, $service];
+                    $services[] = [$source, $project, $environment, $service];
                 }
             }
-            usort($services, fn (array $a, array $b) => (int) ! isset(self::DATABASES[$a[1]['kind']]) <=> (int) ! isset(self::DATABASES[$b[1]['kind']]));
+        }
+        // Every project's databases first, so an app never goes out before the database it's pointed at.
+        usort($services, fn (array $a, array $b) => (int) ! isset(self::DATABASES[$a[3]['kind']]) <=> (int) ! isset(self::DATABASES[$b[3]['kind']]));
 
-            foreach ($services as [$environment, $service]) {
-                $key = "{$service['kind']}:{$service['id']}";
-                $row = $rows[$key] ?? null;
-                $item = $items[$key] ?? null;
-                if ($row !== null && isset(self::DATABASES[$service['kind']]) && $item?->state !== ImportItem::FAILED && $item?->service !== null) {
-                    $this->remember($machine, $service, $item->service);
-                }
-                if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
-                    continue;
-                }
-                if ($service['kind'] === 'compose' && ! $compose) {
-                    $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
-                        'project_id' => $project->id,
-                        'service' => $row['target'],
-                        'state' => ImportItem::FAILED,
-                        'error' => __('Moving a Compose app takes a connection allowed to run commands. Move it from the import page.'),
-                    ]);
-
-                    continue;
-                }
-                if ($until !== null && microtime(true) >= $until) {
-                    $more = true;
-                    break 2;
-                }
-                // A database tried again keeps the port the apps moved with it were given, unless that port was the trouble.
-                $kept = $item?->job?->command['job']['port'] ?? null;
-                $kept = is_int($kept) && $item?->job !== null && ! self::portFailed($item->job) && ! in_array($kept, $this->dokployPorts, true) ? $kept : null;
-                $before = $item?->job?->command['job']['port'] ?? null;
-                $target = $this->environment($import, $project, $environment, $items);
-                $item = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
+        foreach ($services as [$source, $project, $environment, $service]) {
+            $key = "{$service['kind']}:{$service['id']}";
+            $row = $rows[$key] ?? null;
+            $item = $items[$key] ?? null;
+            if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
+                continue;
+            }
+            if ($service['kind'] === 'compose' && ! $compose) {
+                $items[$key] = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
                     'project_id' => $project->id,
-                    'environment_id' => $target->id,
                     'service' => $row['target'],
-                    'state' => ImportItem::DEPLOYING,
-                    'error' => null,
-                    'daemon_job_id' => null,
+                    'state' => ImportItem::FAILED,
+                    'error' => __('Moving a Compose app takes a connection allowed to run commands. Move it from the import page.'),
                 ]);
-                try {
-                    $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, $kept);
-                    $started++;
-                    $now = $this->moved[$service['appName']]['port'] ?? null;
-                    if (isset(self::DATABASES[$service['kind']]) && is_int($before) && is_int($now) && $now !== $before) {
-                        $this->repointed($snapshot, $items, $service, $before, $now);
-                    }
-                } catch (ValidationException $e) {
-                    $item->forceFill(['state' => ImportItem::FAILED, 'error' => collect($e->errors())->flatten()->first() ?? $e->getMessage()])->save();
-                } catch (RuntimeException|ToolError $e) {
-                    $item->forceFill(['state' => ImportItem::FAILED, 'error' => $e->getMessage()])->save();
+
+                continue;
+            }
+            if ($until !== null && microtime(true) >= $until) {
+                $more = true;
+                break;
+            }
+            $before = $item?->job?->command['job']['port'] ?? null;
+            $target = $this->environment($import, $project, $environment, $items);
+            $item = ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], [
+                'project_id' => $project->id,
+                'environment_id' => $target->id,
+                'service' => $row['target'],
+                'state' => ImportItem::DEPLOYING,
+                'error' => null,
+                'daemon_job_id' => null,
+            ]);
+            try {
+                $this->deploy($import, $user, $machine, $project, $target, $source, $environment, $service, $item, $this->planned[$key] ?? null);
+                $started++;
+                if (isset(self::DATABASES[$service['kind']])) {
+                    $this->movedAfter($snapshot, $items, $service, is_int($before) ? $before : null);
                 }
+            } catch (ValidationException $e) {
+                $item->forceFill(['state' => ImportItem::FAILED, 'error' => collect($e->errors())->flatten()->first() ?? $e->getMessage()])->save();
+            } catch (RuntimeException|ToolError $e) {
+                $item->forceFill(['state' => ImportItem::FAILED, 'error' => $e->getMessage()])->save();
+            }
+            if ($item->state === ImportItem::FAILED && isset(self::DATABASES[$service['kind']])) {
+                // Nothing went out, so the apps after it keep Dokploy's name for it, and say so once it moves.
+                unset($this->moved[$service['appName']]);
             }
         }
 
@@ -293,7 +295,7 @@ final class DokployMove
                 // On Dokploy's version of it, so its data loads; the preview waits on an image that isn't the official one.
                 $deployment = new TemplateDeployment($template, $machine, ['service' => $name, 'port' => $port, 'env' => self::credentials($service), 'tag' => self::officialTag($service)]);
                 $job = $this->queue->deploy($machine, $user, $deployment->job(), trigger: Imports::trigger($import));
-                $this->remember($machine, $service, $name, $port, (int) $template->port);
+                $this->remember($machine, $service, $port, $template->port);
             } elseif ($service['kind'] === 'compose') {
                 $job = $this->queue->deploy($machine, $user, $this->composeJob($name, $service, $env), trigger: Imports::trigger($import));
             } else {
@@ -454,8 +456,8 @@ final class DokployMove
 
     /**
      * A service's env as Dokploy gives it to the service: its own, with
-     * `${{project.X}}` and `${{environment.X}}` filled in, and the databases
-     * already moved pointed at where they are now.
+     * `${{project.X}}` and `${{environment.X}}` filled in, and every database
+     * moving or moved pointed at where it is here.
      *
      * @param  array<string, mixed>  $project
      * @param  array<string, mixed>  $environment
@@ -464,11 +466,7 @@ final class DokployMove
      */
     private function env(array $project, array $environment, array $service): array
     {
-        $shared = ['project' => EnvFile::parse((string) $project['env'])['variables'], 'environment' => EnvFile::parse((string) $environment['env'])['variables']];
-        $raw = [];
-        foreach (EnvFile::parse($service['env'])['variables'] as $key => $value) {
-            $raw[$key] = (string) preg_replace_callback('/\$\{\{\s*(project|environment)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/', fn (array $m) => (string) ($shared[$m[1]][$m[2]] ?? ''), (string) $value);
-        }
+        $raw = $this->resolved($project, $environment, $service);
         $env = [];
         foreach ($raw as $key => $value) {
             foreach ($this->moved as $from => $to) {
@@ -493,8 +491,28 @@ final class DokployMove
     }
 
     /**
-     * A value with a moved database's Dokploy hostname pointed at where it is
-     * now: the host alone, or host and port, wherever it's a host. Not a URL's
+     * A service's own env, with `${{project.X}}` and `${{environment.X}}`
+     * filled in from its project's and environment's.
+     *
+     * @param  array<string, mixed>  $project
+     * @param  array<string, mixed>  $environment
+     * @param  Service  $service
+     * @return array<string, string>
+     */
+    private function resolved(array $project, array $environment, array $service): array
+    {
+        $shared = ['project' => EnvFile::parse((string) $project['env'])['variables'], 'environment' => EnvFile::parse((string) $environment['env'])['variables']];
+        $raw = [];
+        foreach (EnvFile::parse($service['env'])['variables'] as $key => $value) {
+            $raw[$key] = (string) preg_replace_callback('/\$\{\{\s*(project|environment)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/', fn (array $m) => (string) ($shared[$m[1]][$m[2]] ?? ''), (string) $value);
+        }
+
+        return $raw;
+    }
+
+    /**
+     * A value with a database's Dokploy hostname pointed at where it is here:
+     * the host alone, or host and port, wherever it's a host. Not a URL's
      * scheme (postgres://) or its user (postgres:secret@), which can share
      * the name of an app called "postgres".
      *
@@ -502,12 +520,9 @@ final class DokployMove
      */
     private static function pointAt(string $value, string $from, array $to): string
     {
-        $name = preg_quote($from, '/');
-        $notScheme = '(?!:\/\/)';
-        $notUser = '(?![^@\s\/?#]*@)';
-        $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.':'.$to['default'].'(?![0-9])'.$notUser.'/', $to['host'].':'.$to['port'], $value);
+        $value = (string) preg_replace('/(?<![A-Za-z0-9_.-])'.preg_quote($from, '/').':'.$to['default'].'(?![0-9])(?![^@\s\/?#]*@)/', $to['host'].':'.$to['port'], $value);
 
-        return (string) preg_replace('/(?<![A-Za-z0-9_.-])'.$name.'(?![A-Za-z0-9_.-])'.$notScheme.$notUser.'/', $to['host'], $value);
+        return (string) preg_replace(self::host($from), $to['host'], $value);
     }
 
     /**
@@ -553,30 +568,101 @@ final class DokployMove
     }
 
     /**
-     * A database tried again on another port: the apps that moved with it
-     * still have the old one in their env, so each says so.
+     * Where each database apps can be pointed at is, before any app moves:
+     * one moving or moved already, where it went, and one this run moves,
+     * the port it will take.
+     *
+     * @param  Snapshot  $snapshot
+     * @param  Collection<array-key, Row>  $rows
+     * @param  Collection<string, ImportItem>  $items
+     */
+    private function plan(array $snapshot, Machine $machine, Collection $rows, Collection $items): void
+    {
+        $this->moved = [];
+        $this->planned = [];
+        foreach ($snapshot['projects'] as $project) {
+            foreach ($project['environments'] as $environment) {
+                foreach ($environment['services'] as $service) {
+                    $key = "{$service['kind']}:{$service['id']}";
+                    $row = $rows[$key] ?? null;
+                    $item = $items[$key] ?? null;
+                    $template = isset(self::DATABASES[$service['kind']]) ? $this->catalog->find(self::DATABASES[$service['kind']]['template']) : null;
+                    if ($row === null || $template === null) {
+                        continue;
+                    }
+                    if ($item?->state !== ImportItem::FAILED && $item?->service !== null) {
+                        $port = Placement::latestDeploy($machine, $item->service)?->command['job']['port'] ?? null;
+                        $this->remember($machine, $service, is_int($port) ? $port : $template->port, $template->port);
+
+                        continue;
+                    }
+                    if ($row['state'] !== DokployPreview::READY) {
+                        continue;
+                    }
+                    // Tried again, it keeps the port the apps moved with it were given, unless that port was the trouble.
+                    $kept = $item?->job?->command['job']['port'] ?? null;
+                    $kept = is_int($kept) && $item?->job !== null && ! self::portFailed($item->job) && ! in_array($kept, $this->dokployPorts, true) ? $kept : null;
+                    $port = $kept ?? Placement::freePort($machine, $template->port, [...$this->busyPorts, ...array_values($this->planned)]);
+                    $this->planned[$key] = $port;
+                    $this->remember($machine, $service, $port, $template->port);
+                }
+            }
+        }
+    }
+
+    /**
+     * A database that moved after apps that use it: an app moved before it
+     * still has Dokploy's name for it, and one moved with it on another port
+     * still has that port, so each says what to change.
      *
      * @param  Snapshot  $snapshot
      * @param  Collection<string, ImportItem>  $items
      * @param  Service  $database
+     * @param  int|null  $from  the port it had when it last went out
      */
-    private function repointed(array $snapshot, Collection $items, array $database, int $from, int $to): void
+    private function movedAfter(array $snapshot, Collection $items, array $database, ?int $from): void
     {
-        $name = '/(?<![A-Za-z0-9_.-])'.preg_quote($database['appName'], '/').'(?![A-Za-z0-9_.-])/';
+        $to = $this->moved[$database['appName']] ?? null;
+        if ($to === null) {
+            return;
+        }
+        $name = (string) ($items["{$database['kind']}:{$database['id']}"]->service ?? $database['name']);
         foreach ($snapshot['projects'] as $project) {
             foreach ($project['environments'] as $environment) {
                 foreach ($environment['services'] as $service) {
                     $item = $items["{$service['kind']}:{$service['id']}"] ?? null;
                     if (isset(self::DATABASES[$service['kind']]) || ! in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)
-                        || preg_match($name, $service['env']) !== 1) {
+                        || ! self::names(implode("\n", $this->resolved($project, $environment, $service)), $database['appName'])) {
                         continue;
                     }
-                    $item->forceFill(['error' => __(':database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.', [
-                        'database' => (string) ($items["{$database['kind']}:{$database['id']}"]->service ?? $database['name']), 'port' => (string) $to, 'old' => (string) $from,
-                    ])])->save();
+                    $sent = $item->job?->command['job']['env'] ?? null;
+                    if (! is_array($sent) || self::names(implode("\n", array_map('strval', $sent)), $database['appName'])) {
+                        $error = __(':database moved after this app, so its env still names Dokploy’s :old. Point it at :address and deploy the app again.', [
+                            'database' => $name, 'old' => $database['appName'], 'address' => "{$to['host']}:{$to['port']}",
+                        ]);
+                    } elseif ($from !== null && $from !== $to['port']) {
+                        $error = __(':database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.', [
+                            'database' => $name, 'port' => (string) $to['port'], 'old' => (string) $from,
+                        ]);
+                    } else {
+                        continue;
+                    }
+                    $item->forceFill(['error' => $error])->save();
                 }
             }
         }
+    }
+
+    /** Whether $text names a database's Dokploy hostname as a host. */
+    private static function names(string $text, string $host): bool
+    {
+        return preg_match(self::host($host), $text) === 1;
+    }
+
+    /** A Dokploy hostname where it's a host: not inside a longer name, a URL's scheme (postgres://), or its user (postgres:secret@). */
+    private static function host(string $name): string
+    {
+        return '/(?<![A-Za-z0-9_.-])'.preg_quote($name, '/').'(?![A-Za-z0-9_.-])(?!:\/\/)(?![^@\s\/?#]*@)/';
     }
 
     /**
@@ -596,15 +682,12 @@ final class DokployMove
     }
 
     /**
-     * Notes where a database is now, for the apps moved after it.
+     * Notes where a database is, for the apps pointed at it.
      *
      * @param  Service  $service
      */
-    private function remember(Machine $machine, array $service, string $name, ?int $port = null, ?int $default = null): void
+    private function remember(Machine $machine, array $service, int $port, int $default): void
     {
-        $template = $this->catalog->find(self::DATABASES[$service['kind']]['template']);
-        $default ??= (int) ($template->port ?? 0);
-        $port ??= (int) (Placement::latestDeploy($machine, $name)?->command['job']['port'] ?? $default);
         $this->moved[$service['appName']] = ['host' => DaemonFacts::dockerBridge($machine->facts ?? []), 'port' => $port, 'default' => $default];
     }
 

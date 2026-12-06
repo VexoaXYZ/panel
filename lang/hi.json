@@ -385,6 +385,7 @@
     ":covered of :total machines are covered.": ":total में से :covered मशीनें कवर हैं।",
     ":cpu% CPU and :memory in total": "कुल :cpu% CPU और :memory",
     ":database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.": ":database अब पोर्ट :port पर है, जबकि यह ऐप अपने env में :old के साथ आया था। उसे वहाँ बदलें और ऐप को फिर से डिप्लॉय करें।",
+    ":database moved after this app, so its env still names Dokploy’s :old. Point it at :address and deploy the app again.": ":database इस ऐप के बाद आया, इसलिए इसके env में अब भी Dokploy का :old है। इसे :address पर करें और ऐप को फिर से डिप्लॉय करें।",
     ":date: no checks": ":date: कोई जाँच नहीं",
     ":date: no data": ":date: कोई डेटा नहीं",
     ":displayName is hidden from the lists. It still runs as before.": ":displayName सूचियों से छिपा दिया गया है। यह पहले की तरह चलता रहेगा।",

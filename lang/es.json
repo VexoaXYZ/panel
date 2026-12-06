@@ -385,6 +385,7 @@
     ":covered of :total machines are covered.": ":covered de :total máquinas tienen copia.",
     ":cpu% CPU and :memory in total": ":cpu% de CPU y :memory en total",
     ":database is on port :port now, after this app moved with :old in its env. Change it there and deploy the app again.": ":database está ahora en el puerto :port, después de que esta app se moviera con :old en su env. Cámbialo ahí y vuelve a desplegar la app.",
+    ":database moved after this app, so its env still names Dokploy’s :old. Point it at :address and deploy the app again.": ":database se movió después de esta app, así que su env todavía nombra :old de Dokploy. Apúntala a :address y vuelve a desplegar la app.",
     ":date: no checks": ":date: sin comprobaciones",
     ":date: no data": ":date: sin datos",
     ":displayName is hidden from the lists. It still runs as before.": ":displayName está oculto en las listas. Sigue funcionando como antes.",

@@ -17,6 +17,7 @@ use App\Support\Activity\ActivityLine;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
+use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -785,6 +786,95 @@ test('moving from the page may deploy Compose apps on every run, and a run that 
     app(DokployMove::class)->run($import->fresh(), $workspace->owner, compose: true);
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web', 'edge'])
         ->and(Imports::moves($import)['compose:cmp_edge']['state'])->toBe(ImportItem::DEPLOYING);
+});
+
+/** The import with its database in a second project, read after the app's that uses it. */
+function withDatabaseInLaterProject(Import $import): Import
+{
+    $snapshot = $import->snapshot;
+    $services = $snapshot['projects'][0]['environments'][0]['services'];
+    $database = collect($services)->firstWhere('kind', 'postgres');
+    $snapshot['projects'][0]['environments'][0]['services'] = array_values(array_filter($services, fn (array $service) => $service['kind'] !== 'postgres'));
+    $snapshot['projects'][] = ['id' => 'prj_data', 'name' => 'Data', 'env' => '', 'tags' => [],
+        'environments' => [['id' => 'env_data', 'name' => 'production', 'env' => '', 'services' => [$database]]]];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    return $import;
+}
+
+test('an app is pointed at a database in a project read after its own, and the database goes out first', function () {
+    [$workspace, $machine] = moveMachine();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'other-db',
+        'state' => 'succeeded', 'command' => ['job' => ['type' => 'deploy', 'service' => 'other-db', 'port' => 5432]]]);
+    $import = withDatabaseInLaterProject(movableImport($workspace, $machine));
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $deploys = collect(movedDeploys())->keyBy('service');
+    expect($deploys->keys()->all())->toBe(['shop-db', 'storefront', 'edge', 'web'])
+        ->and($deploys['shop-db']['port'])->toBe(5433)
+        ->and($deploys['storefront']['env'])->toMatchArray([
+            'DATABASE_URL' => 'postgres://shop:pg-secret@172.17.0.1:5433/shop',
+            'DB_HOST' => '172.17.0.1',
+        ])
+        ->and(Project::query()->where('name', 'Data')->sole()->nodes()->pluck('name')->all())->toBe(['shop-db']);
+});
+
+test('an app moved before its database says its env still names Dokploy’s once the database moves', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    // The database waits on a Dokploy server that isn't joined yet.
+    $snapshot = $import->snapshot;
+    $snapshot['servers'] = [['id' => 'srv_db', 'name' => 'db-box', 'ip' => '198.51.100.9']];
+    foreach ($snapshot['projects'][0]['environments'][0]['services'] as $i => $service) {
+        if ($service['kind'] === 'postgres') {
+            $snapshot['projects'][0]['environments'][0]['services'][$i]['server'] = 'srv_db';
+        }
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['storefront', 'edge', 'web'])
+        ->and(collect(movedDeploys())->firstWhere('service', 'storefront')['env']['DB_HOST'])->toBe('shop-db-k2j8x1');
+    $store = DaemonJob::query()->findOrFail($import->items()->where('service', 'storefront')->value('daemon_job_id'));
+    $store->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Imports::jobFinished($store);
+
+    // Its server is joined now, so it moves on the next run.
+    Machine::factory()->for($workspace)->create(['name' => 'db-box', 'ip_address' => '198.51.100.9']);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $moves = Imports::moves($import);
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db'])
+        ->and($moves['application:app_store'])->toMatchArray(['state' => ImportItem::DONE,
+            'error' => 'shop-db moved after this app, so its env still names Dokploy’s shop-db-k2j8x1. Point it at 172.17.0.1:5432 and deploy the app again.'])
+        // An app that doesn't use it says nothing.
+        ->and($moves['application:app_www']['error'])->toBeNull();
+});
+
+test('a database whose deploy doesn’t go out leaves the apps after it on Dokploy’s name, and they say so once it moves', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    // The gateway turns down the database's deploy, so it never goes out.
+    Http::swap(new HttpFactory);
+    Http::fake([
+        '127.0.0.1:8090/*' => fn (GatewayRequest $request) => str_contains($request->body(), '"service":"shop-db"')
+            ? Http::response(['error' => 'busy'], 500) : Http::response(['queued' => true], 202),
+        'api.github.com/*' => Http::response(['sha' => MOVE_COMMIT]),
+    ]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect(Imports::moves($import)['postgres:pg_shop']['state'])->toBe(ImportItem::FAILED)
+        ->and(collect(movedDeploys())->firstWhere('service', 'storefront')['env']['DB_HOST'])->toBe('shop-db-k2j8x1');
+
+    Http::swap(new HttpFactory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202), 'api.github.com/*' => Http::response(['sha' => MOVE_COMMIT])]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    $port = collect(movedDeploys())->firstWhere('service', 'shop-db')['port'] ?? null;
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db'])
+        ->and(Imports::moves($import)['application:app_store']['error'])
+        ->toBe("shop-db moved after this app, so its env still names Dokploy’s shop-db-k2j8x1. Point it at 172.17.0.1:{$port} and deploy the app again.");
 });
 
 /** The import with its database as $kind, on Dokploy's image $image. */
