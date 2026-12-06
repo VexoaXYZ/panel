@@ -35,6 +35,8 @@ function dokploySwitchImport(bool $traefikManaged = false, ?Closure $gateway = n
 {
     if ($on) {
         config()->set('imports.dokploy.switch', true);
+        // Some of these copy data on purpose, to see the switch hold it off.
+        config()->set('imports.dokploy.copy', true);
     }
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');

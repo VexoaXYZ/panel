@@ -476,7 +476,7 @@ final class DokployData
     {
         $job = $item->data_job_id === null ? null : DaemonJob::query()->find($item->data_job_id);
 
-        return $job?->state === 'cancelled' && ! ($job->updated_at?->lt(now()->subSeconds(self::TIMEOUT + 60)) ?? true);
+        return $job?->state === 'cancelled' && ! ($job->updated_at?->lt(now()->subSeconds(self::timeout() + 60)) ?? true);
     }
 
     /**
