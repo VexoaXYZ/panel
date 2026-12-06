@@ -596,7 +596,7 @@ final class DokployData
     /**
      * The copy, as a shell script run in Dokploy's container:
      *
-     * - One at a time per container (a lock in /tmp), each in its own
+     * - One at a time per container (a lock in /tmp, or TMPDIR), each in its own
      *   folder. Every client runs under `timeout` with what's left of the
      *   script's own deadline, since stopping the job only stops the client
      *   that started it, not the script.
@@ -645,7 +645,7 @@ final class DokployData
           T=
           if command -v timeout >/dev/null 2>&1; then T="timeout -k 10 $left"; fi
         }
-        L=/tmp/serveros-import-copy.lock
+        L="${TMPDIR:-/tmp}/serveros-import-copy.lock"
         if ! mkdir "$L" 2>/dev/null; then
           since=$(cat "$L/since" 2>/dev/null || echo 0)
           if [ $((now - since)) -lt {STALE} ]; then echo 'An earlier copy from this database is still running.' >&2; exit 5; fi
@@ -655,7 +655,7 @@ final class DokployData
         D=
         trap 'rm -rf "$L" ${D:+"$D"}' EXIT
         echo "$now" > "$L/since"
-        D=$(mktemp -d /tmp/serveros-import-copy.XXXXXX)
+        D=$(mktemp -d "${TMPDIR:-/tmp}/serveros-import-copy.XXXXXX")
         : > "$D/dumped.raw"
         SH;
 

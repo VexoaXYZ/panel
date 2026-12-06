@@ -618,18 +618,21 @@ test('MySQL’s copy keeps events', function () {
  *
  * @param  array<string, string>  $env
  * @param  array<string, string>  $stubs  client name => shell script body
+ * @param  string|null  $tmp  the script's TMPDIR, where its lock goes: its own, unless given, so tests running at once don't share one
  * @return array{code: int, out: string, calls: string, loaded: string|null}
  */
-function runCopyScript(string $kind, array $env, array $stubs): array
+function runCopyScript(string $kind, array $env, array $stubs, ?string $tmp = null): array
 {
     $dir = sys_get_temp_dir().'/copy-test-'.Str::random(8);
     mkdir("{$dir}/bin", 0700, true);
+    $tmp ??= "{$dir}/tmp";
+    is_dir($tmp) || mkdir($tmp, 0700, true);
     foreach ($stubs as $name => $body) {
         file_put_contents("{$dir}/bin/{$name}", "#!/bin/sh\necho \"{$name} \$*\" >> \"\$STUB/calls\"\n{$body}\n");
         chmod("{$dir}/bin/{$name}", 0755);
     }
     file_put_contents("{$dir}/script.sh", DokployData::command($kind));
-    $env = ['PATH' => "{$dir}/bin:".getenv('PATH'), 'STUB' => $dir, 'TARGET_HOST' => '172.17.0.1', 'TARGET_PORT' => '5433', 'TARGET_ID' => 'aaaaaaaaaaaa'] + $env;
+    $env = ['PATH' => "{$dir}/bin:".getenv('PATH'), 'STUB' => $dir, 'TMPDIR' => $tmp, 'TARGET_HOST' => '172.17.0.1', 'TARGET_PORT' => '5433', 'TARGET_ID' => 'aaaaaaaaaaaa'] + $env;
     $process = proc_open(['sh', "{$dir}/script.sh"], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
     $out = stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
     $code = proc_close($process);
@@ -709,22 +712,24 @@ test('the Postgres copy fails, saying which, when ServerOS’s copy doesn’t ho
 });
 
 test('a copy refuses while an earlier one from the same container still runs, and takes over a lock older than any copy', function () {
-    $lock = '/tmp/serveros-import-copy.lock';
-    exec('rm -rf '.$lock);
-    mkdir($lock);
+    // The container's temp folder, this test's own.
+    $tmp = sys_get_temp_dir().'/copy-lock-'.Str::random(8);
+    $lock = "{$tmp}/serveros-import-copy.lock";
+    mkdir($lock, 0700, true);
     file_put_contents("{$lock}/since", (string) time());
     try {
-        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'), $tmp);
         expect($run['code'])->toBe(5)
             ->and($run['calls'])->toBe('')
             ->and(is_dir($lock))->toBeTrue();
 
         file_put_contents("{$lock}/since", (string) (time() - 3600));
-        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'), $tmp);
         expect($run['code'])->toBe(0, $run['out'])
-            ->and(is_dir($lock))->toBeFalse();
+            ->and(is_dir($lock))->toBeFalse()
+            ->and(glob("{$tmp}/*"))->toBe([]);
     } finally {
-        exec('rm -rf '.$lock);
+        exec('rm -rf '.escapeshellarg($tmp));
     }
 });
 
