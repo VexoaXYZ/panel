@@ -11,5 +11,10 @@ return [
         // to a day. The daemon stops a command after an hour today, so more
         // than 3600 needs a daemon that allows longer commands.
         'copy_timeout' => (int) env('IMPORTS_DOKPLOY_COPY_TIMEOUT', 3600),
+
+        // Switch domains on a Dokploy import: a preview, off unless
+        // IMPORTS_DOKPLOY_SWITCH is set. Off, its route, API endpoint, MCP
+        // tool and buttons aren't there.
+        'switch' => (bool) env('IMPORTS_DOKPLOY_SWITCH', false),
     ],
 ];

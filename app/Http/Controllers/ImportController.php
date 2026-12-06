@@ -91,10 +91,12 @@ class ImportController extends Controller
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
             'canCopyData' => DokployData::enabled(),
+            // Whether Switch domains is on here: off, the page has no buttons for it.
+            'switches' => DokploySwitch::on(),
             // Moved apps whose domains Switch domains would send to ServerOS.
-            'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
+            'switchable' => fn () => ! DokploySwitch::on() || $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
             // Each moved app that stays on Dokploy when the domains switch, and why, or whose domains are on ServerOS.
-            'routes' => fn () => $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
+            'routes' => fn () => ! DokploySwitch::on() || $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -227,6 +229,7 @@ class ImportController extends Controller
     #[Audited]
     public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
     {
+        abort_unless(DokploySwitch::on(), 404);
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
         // It runs on the machine, which takes what managing machines does.
