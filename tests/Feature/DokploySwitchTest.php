@@ -104,14 +104,16 @@ function finishSwitchJob(string $id, string $state, array $result = [], array $l
 /**
  * What the check says on a machine where Traefik has Dokploy's own routes
  * for each domain, each copy's name leads to its own containers only, and
- * each copy answers 200. $edit changes any of it first.
+ * each copy answers 200. $edit changes any of it first. The HTTP routers
+ * are kept by host here and listed together, as Traefik lists them; TCP
+ * routers go in 'tcp'.
  *
  * @return list<string>
  */
 function dokployCheckSays(Import $import, ?Closure $edit = null): array
 {
     $import = $import->fresh();
-    $said = ['routers' => [], 'dns' => [], 'direct' => [], 'before' => []];
+    $said = ['routers' => [], 'tcp' => [], 'dns' => [], 'direct' => [], 'before' => []];
     $n = 0;
     foreach (app(DokploySwitch::class)->targets($import, $import->machine) as $target) {
         $app = (string) $target['item']->service;
@@ -132,10 +134,8 @@ function dokployCheckSays(Import $import, ?Closure $edit = null): array
     $said = $edit === null ? $said : $edit($said);
 
     $lines = [];
-    foreach ($said['routers'] as $host => $routers) {
-        $lines[] = "@routers {$host} ".json_encode($routers);
-        $lines[] = "@tcp {$host} []";
-    }
+    $lines[] = '@routers '.json_encode(array_merge(...array_values($said['routers'])));
+    $lines[] = '@tcp '.json_encode($said['tcp']);
     foreach ($said['dns'] as $alias => $answers) {
         foreach ($answers as $answer) {
             $lines[] = "@dns {$alias} {$answer}";
@@ -1186,12 +1186,87 @@ test('Traefik’s own routes for an app can keep it on Dokploy, and the rest swi
 
         return $said;
     }, 'Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com (beta@docker).'],
+    'a protected path whose route has a warning, which still serves' => [function (array $said) {
+        $said['routers']['shop.example.com'][] = ['name' => 'admin@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/admin`)', 'priority' => 46, 'entryPoints' => ['websecure'], 'middlewares' => ['auth@file'], 'status' => 'warning'];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com (admin@file).'],
+    'a TCP route for its name' => [function (array $said) {
+        $said['tcp'][] = ['name' => 'passthrough@file', 'provider' => 'file', 'rule' => 'HostSNI(`shop.example.com`)', 'entryPoints' => ['websecure'], 'status' => 'enabled', 'tls' => ['passthrough' => true]];
+
+        return $said;
+    }, 'Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com (passthrough@file).'],
     'another service with its name on Dokploy’s network' => [function (array $said) {
         $said['dns']['storefront'][] = '10.0.1.19 storefront.1.x8k2.dokploy-network';
 
         return $said;
     }, 'Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to storefront too.'],
 ]);
+
+test('a route Traefik has that isn’t held to hosts keeps every domain on Dokploy, as it could protect a path of any of them', function (string $kind, array $router) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+    finishSwitchCheck($import, function (array $said) use ($kind, $router) {
+        if ($kind === 'tcp') {
+            $said['tcp'][] = $router;
+        } else {
+            $said['routers']['other'][] = $router;
+        }
+
+        return $said;
+    });
+
+    $why = fn (string $host) => "Stays on Dokploy when the domains switch: Traefik’s route {$router['name']} isn’t tied to a host, so it could take requests for {$host}.";
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh())->switch_state->toBe('failed')->switch_note->toBe('Every app stays on Dokploy. Each one’s row says why.')
+        ->and(ImportItem::query()->where('key', 'application:store')->sole())->route_state->toBe('held')->route_note->toBe($why('shop.example.com'))
+        ->and(ImportItem::query()->where('key', 'compose:edge')->sole())->route_state->toBe('held')->route_note->toBe($why('edge.example.com'));
+})->with([
+    'a pattern guarding a path with basic auth' => ['http', ['name' => 'admin-wild@file', 'provider' => 'file', 'rule' => 'HostRegexp(`^.+\.example\.com$`) && PathPrefix(`/admin`)', 'priority' => 60, 'entryPoints' => ['web', 'websecure'], 'middlewares' => ['admin-auth@file'], 'status' => 'enabled']],
+    'a path alone behind forward auth' => ['http', ['name' => 'admin@docker', 'provider' => 'docker', 'rule' => 'PathPrefix(`/admin`)', 'priority' => 20, 'entryPoints' => ['websecure'], 'middlewares' => ['sso@docker'], 'status' => 'enabled']],
+    'a path on every entry point' => ['http', ['name' => 'hooks@file', 'provider' => 'file', 'rule' => 'PathPrefix(`/hooks`)', 'priority' => 20, 'status' => 'enabled']],
+    'a host or a path' => ['http', ['name' => 'either@file', 'provider' => 'file', 'rule' => 'Host(`blog.example.com`) || PathPrefix(`/admin`)', 'priority' => 50, 'entryPoints' => ['web'], 'status' => 'enabled']],
+    'any host but one' => ['http', ['name' => 'not@file', 'provider' => 'file', 'rule' => '!Host(`blog.example.com`) && PathPrefix(`/admin`)', 'priority' => 50, 'entryPoints' => ['web'], 'status' => 'enabled']],
+    'a rule this can’t read' => ['http', ['name' => 'odd@file', 'provider' => 'file', 'rule' => 'Host(`blog.example.com`) && (PathPrefix(`/a`)', 'priority' => 50, 'entryPoints' => ['web'], 'status' => 'enabled']],
+    'a TCP route for any name on the HTTPS entry point' => ['tcp', ['name' => 'all-tls@file', 'provider' => 'file', 'rule' => 'HostSNI(`*`)', 'entryPoints' => ['websecure'], 'status' => 'enabled']],
+]);
+
+test('Dokploy’s usual routes for its own page and other domains, and routes held to other hosts or ports, let the domains switch', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, function (array $said) {
+        $said['routers']['other'] = [
+            // Traefik's own: its API and dashboard (api.insecure), and certificate challenges.
+            ['name' => 'api@internal', 'provider' => 'internal', 'rule' => 'PathPrefix(`/api`)', 'priority' => 9223372036854775806, 'entryPoints' => ['traefik'], 'status' => 'enabled'],
+            ['name' => 'dashboard@internal', 'provider' => 'internal', 'rule' => 'PathPrefix(`/`)', 'priority' => 9223372036854775805, 'entryPoints' => ['traefik'], 'middlewares' => ['dashboard_redirect@internal', 'dashboard_stripprefix@internal'], 'status' => 'enabled'],
+            ['name' => 'acme-http@internal', 'provider' => 'internal', 'rule' => 'PathPrefix(`/.well-known/acme-challenge/`)', 'priority' => 9223372036854775807, 'entryPoints' => ['web'], 'status' => 'enabled'],
+            // Dokploy's own page, with a domain.
+            ['name' => 'dokploy-router-app@file', 'provider' => 'file', 'rule' => 'Host(`dokploy.example.com`)', 'priority' => 28, 'entryPoints' => ['web'], 'middlewares' => ['redirect-to-https@file'], 'status' => 'enabled'],
+            ['name' => 'dokploy-router-app-secure@file', 'provider' => 'file', 'rule' => 'Host(`dokploy.example.com`)', 'priority' => 28, 'entryPoints' => ['websecure'], 'tls' => ['certResolver' => 'letsencrypt'], 'status' => 'enabled'],
+            // Other apps' domains, with their paths and middlewares, from files and from Compose labels.
+            ['name' => 'blog-web-x1y2z3-router-5@file', 'provider' => 'file', 'rule' => 'Host(`blog.example.com`) && PathPrefix(`/docs`)', 'priority' => 46, 'entryPoints' => ['web'], 'middlewares' => ['auth-blog-web-x1y2z3@file'], 'status' => 'enabled'],
+            ['name' => 'shop-other-1-web-router@docker', 'provider' => 'docker', 'rule' => 'Host(`other.example.com`)', 'priority' => 25, 'entryPoints' => ['web'], 'status' => 'enabled'],
+            // Held to another host however it's written.
+            ['name' => 'dash@file', 'provider' => 'file', 'rule' => 'Host(`traefik.example.com`) && (PathPrefix(`/api`) || PathPrefix(`/dashboard`))', 'priority' => 80, 'entryPoints' => ['websecure'], 'middlewares' => ['auth@file'], 'status' => 'enabled'],
+            ['name' => 'pair@file', 'provider' => 'file', 'rule' => '(Host(`a.example.com`) || Host("b.example.com")) && !PathPrefix(`/x`)', 'priority' => 70, 'entryPoints' => ['web'], 'status' => 'enabled'],
+            ['name' => 'narrowed@file', 'provider' => 'file', 'rule' => 'HostRegexp(`^.+$`) && Host(`c.example.com`)', 'priority' => 50, 'entryPoints' => ['web'], 'status' => 'enabled'],
+            // On another port, and off.
+            ['name' => 'metrics@file', 'provider' => 'file', 'rule' => 'PathPrefix(`/metrics`)', 'priority' => 20, 'entryPoints' => ['metrics'], 'status' => 'enabled'],
+            ['name' => 'old@file', 'provider' => 'file', 'rule' => 'PathPrefix(`/admin`)', 'priority' => 20, 'entryPoints' => ['websecure'], 'status' => 'disabled'],
+        ];
+        $said['tcp'] = [['name' => 'postgres@file', 'provider' => 'file', 'rule' => 'HostSNI(`*`)', 'entryPoints' => ['postgres'], 'status' => 'enabled']];
+
+        return $said;
+    });
+
+    $switch = collect(dokploySwitchJobsSent())->last();
+    expect($import->fresh()->switch_state)->toBe('switching')
+        ->and($switch['env']['ROUTES'])->toContain('shop.example.com')->toContain('edge.example.com')
+        ->and(ImportItem::query()->where('route_state', 'held')->count())->toBe(0);
+});
 
 test('an https domain whose route in Traefik serves a certificate Traefik keeps stays on Dokploy', function (?array $tls, ?string $why) {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
@@ -1641,7 +1716,8 @@ function runSwitchScript(string $script, array $env, array $answers = [], array 
             case "$url" in
               */api/version) echo '{"Version":"3.7"}' ;;
               */api/http/routers/*) [ -f "$D/loads" ] || exit 1; echo '{"status":"enabled"}' ;;
-              *routers\?search=*) echo '[]' ;;
+              */http/routers\?per_page=10000) echo '[{"name":"api@internal","rule":"PathPrefix(`/api`)"}]' ;;
+              */tcp/routers\?per_page=10000) echo '[]' ;;
               *) exit 1 ;;
             esac
             SH,
@@ -1952,12 +2028,12 @@ test('a switch back that can’t remove the route file fails, and keeps the doma
         ->and(ImportItem::query()->whereNotNull('route_from')->count())->toBe(2);
 });
 
-test('the check reads Traefik’s routes and each copy’s name, asks each copy, and each domain as it’s served now', function () {
+test('the check reads every route Traefik has and each copy’s name, asks each copy, and each domain as it’s served now', function () {
     $run = runSwitchScript(DokploySwitch::checkCommand(), ['PROBES' => 'shop.example.com / https storefront 3000 serveros-import-7-check-1 -'], ['storefront 3000 shop.example.com' => 'HTTP/1.1 404 Not Found', 'tls shop.example.com' => 'HTTP/1.1 200 OK']);
 
     expect($run['code'])->toBe(0)->and(explode("\n", $run['out']))->toBe([
-        '@routers shop.example.com []',
-        '@tcp shop.example.com []',
+        '@routers [{"name":"api@internal", "rule":"PathPrefix(`/api`)"}]',
+        '@tcp []',
         '@dns storefront 10.0.1.9 serveros-storefront-abcdef1.dokploy-network',
         '@direct storefront 3000 shop.example.com / 404',
         '@before shop.example.com / 200',

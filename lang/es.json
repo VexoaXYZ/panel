@@ -5682,6 +5682,7 @@
     "Stays on Dokploy when the domains switch: Traefik runs middlewares for :host (:names).": "Se queda en Dokploy al cambiar los dominios: Traefik aplica middlewares a :host (:names).",
     "Stays on Dokploy when the domains switch: Traefik serves :host with a certificate it keeps, which ServerOS’s route wouldn’t.": "Se queda en Dokploy al cambiar los dominios: Traefik sirve :host con un certificado que guarda él, y la ruta de ServerOS no lo haría.",
     "Stays on Dokploy when the domains switch: Traefik’s certificate settings for :host aren’t the ones Dokploy keeps.": "Se queda en Dokploy al cambiar los dominios: los ajustes de certificado de Traefik para :host no son los que guarda Dokploy.",
+    "Stays on Dokploy when the domains switch: Traefik’s route :route isn’t tied to a host, so it could take requests for :host.": "Se queda en Dokploy al cambiar los dominios: la ruta :route de Traefik no está ligada a un host, así que podría recibir solicitudes para :host.",
     "Stays on Dokploy when the domains switch: another service on Dokploy’s network answers to :name too.": "Se queda en Dokploy al cambiar los dominios: otro servicio de la red de Dokploy también responde a :name.",
     "Stays on Dokploy when the domains switch: it has basic auth there.": "Se queda en Dokploy al cambiar los dominios: ahí tiene basic auth.",
     "Stays on Dokploy when the domains switch: it has redirects there.": "Se queda en Dokploy al cambiar los dominios: ahí tiene redirecciones.",
