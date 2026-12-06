@@ -22,6 +22,7 @@ use RuntimeException;
 use Symfony\Component\HttpFoundation\IpUtils;
 use Symfony\Component\Yaml\Exception\ParseException;
 use Symfony\Component\Yaml\Yaml;
+use Throwable;
 
 /**
  * Hands ports 80 and 443 from Dokploy's Traefik to ServerOS's own proxy, once
@@ -1404,7 +1405,7 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart']), 'restore', host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], $this->reach($import, $machine)), 'restore', host: true));
         } catch (RuntimeException $e) {
             $machine = $import->machine;
             // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
@@ -1428,14 +1429,49 @@ final class DokployHandoff
     }
 
     /**
+     * The containers of each app the handoff took off Dokploy's network, and
+     * the names Traefik's routes reach them by there. Never in a restore's
+     * way: none, when they can't be worked out.
+     *
+     * @return list<array{labels: list<string>, alias: string}>
+     */
+    private function reach(Import $import, Machine $machine): array
+    {
+        $switched = $import->items()->whereNotNull('route_from')->whereNotNull('service')->pluck('id')->all();
+        if ($switched === []) {
+            return [];
+        }
+        try {
+            $reach = [];
+            foreach (app(DokploySwitch::class)->targets($import, $machine) as $target) {
+                if (in_array($target['item']->id, $switched, true) && ! $target['joined']) {
+                    array_push($reach, ...$target['reach']);
+                }
+            }
+
+            return $reach;
+        } catch (Throwable $e) {
+            report($e);
+
+            return [];
+        }
+    }
+
+    /**
      * Gives the ports back to Traefik, or leaves them with the machine's proxy
      * when Traefik can't take them: it's gone, or doesn't stay up. Either way
      * something serves the domains. The proxy is a service of the machine's
      * own, reached from the container through the machine's first process.
      * Done only once Traefik has the ports: it runs, the proxy doesn't,
      * nothing of the proxy's listens on 80 or 443, and both answer.
+     *
+     * The apps in $reach go back on Traefik's network first, under the names
+     * its routes use, so their domains answer as soon as it has the ports.
+     * The deploys that keep them there follow once it does.
+     *
+     * @param  list<array{labels: list<string>, alias: string}>  $reach
      */
-    public static function restoreCommand(string $unit, string $restart): string
+    public static function restoreCommand(string $unit, string $restart, array $reach = []): string
     {
         $host = 'nsenter -t 1 -m -u -i -n -p systemctl';
         $traefik = self::TRAEFIK;
@@ -1454,6 +1490,8 @@ final class DokployHandoff
 
         return implode("\n", [
             "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.'))."; ! {$host} is-active --quiet {$unit} || {$settled}; exit 1; }",
+            ...array_map(fn (array $app) => 'for c in $(docker ps -q'.implode('', array_map(fn (string $label) => ' --filter '.escapeshellarg("label={$label}"), $app['labels'])).'); do'
+                .' docker network connect --alias '.escapeshellarg($app['alias']).' '.DokploySwitch::NETWORK.' "$c" 2>/dev/null || true; done', $reach),
             "{$host} disable --now {$unit} 2>/dev/null || true",
             "if docker update --restart={$restart} {$traefik} && docker start {$traefik}; then",
             '  for i in $(seq 1 15); do',

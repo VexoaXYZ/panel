@@ -1067,7 +1067,8 @@ function stepMark(array $helper): string
     return $m[1] ?? '';
 }
 
-function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true, bool $active = false, bool $enables = true): array
+/** @param  list<array{labels: list<string>, alias: string}>  $reach */
+function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true, bool $active = false, bool $enables = true, array $reach = []): array
 {
     $dir = sys_get_temp_dir().'/restore-'.Str::random(8);
     mkdir("{$dir}/bin", 0777, true);
@@ -1078,6 +1079,8 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
             case "$1" in
               inspect) [ "$MODE" = gone ] && exit 1; [ "$2" = -f ] && { [ "$MODE" = down ] && echo false || echo true; }; exit 0;;
               start) [ "$MODE" = startfail ] && exit 1; exit 0;;
+              ps) echo c1; echo c2; exit 0;;
+              network) [ "$7" = c2 ] && exit 1; exit 0;;
             esac
             exit 0
             SH,
@@ -1104,7 +1107,7 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
     touch("{$dir}/calls");
     // As the machine's shell gets it: through the Compose file the step is deployed with.
     exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode).' UNIT='.($unit ? '1' : '0').' ACTIVE='.($active ? '1' : '0').' ENABLES='.($enables ? '1' : '0')
-        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart)))).' 2>&1', $out, $code);
+        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart, $reach)))).' 2>&1', $out, $code);
     $calls = array_values(array_filter(explode("\n", (string) file_get_contents("{$dir}/calls"))));
     exec('rm -rf '.escapeshellarg($dir));
 
@@ -1150,6 +1153,30 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
             'docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy']);
 });
 
+test('a hand back puts the switched apps’ containers back on Traefik’s network, under its routes’ names, before Traefik starts', function () {
+    $run = runRestoreScript('ok', reach: [
+        ['labels' => ['com.serveros.app=storefront'], 'alias' => 'storefront'],
+        ['labels' => ['com.docker.compose.project=serveros-edge', 'com.docker.compose.service=web'], 'alias' => 'serveros-7-edge-web'],
+    ]);
+
+    // One already on it, or gone meanwhile (c2 here), doesn't stop the rest, nor the ports going back.
+    expect($run['code'])->toBe(0)
+        ->and($run['output'])->toBe('')
+        ->and(array_slice($run['calls'], 0, 8))->toBe([
+            'docker inspect dokploy-traefik',
+            'docker ps -q --filter label=com.serveros.app=storefront',
+            'docker network connect --alias storefront dokploy-network c1',
+            'docker network connect --alias storefront dokploy-network c2',
+            'docker ps -q --filter label=com.docker.compose.project=serveros-edge --filter label=com.docker.compose.service=web',
+            'docker network connect --alias serveros-7-edge-web dokploy-network c1',
+            'docker network connect --alias serveros-7-edge-web dokploy-network c2',
+            'nsenter -t 1 -m -u -i -n -p systemctl disable --now caddy',
+        ])
+        ->and($run['calls'])->toContain('docker start dokploy-traefik');
+
+    // Traefik's container gone: nothing is put on its network.
+    expect(runRestoreScript('gone', reach: [['labels' => ['com.serveros.app=storefront'], 'alias' => 'storefront']])['calls'])->not->toContain('docker ps -q --filter label=com.serveros.app=storefront');
+});
 test('a hand back that didn’t finish says last whether something serves the ports all the same', function () {
     $settled = "\nserveros-handoff: settled";
 
@@ -2484,9 +2511,16 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect($import->fresh()->handoff_state)->toBe('handed');
 
-    // Handed back: once Traefik has the ports, each goes back on Dokploy's network, under the name its route there uses,
-    // and without its domains, which Traefik serves again.
+    // Handed back: before Traefik starts, the restore puts each app's running containers back on its network, under the
+    // names its routes use, so the switched domains answer as soon as it has the ports, not once the deploys below are done.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $restore = composeInterpolated(Yaml::parse(collect(dokployHandoffJobsSent())->last()['files']['compose.yaml'])['services']['handoff']['command'][2]);
+    $storefront = "for c in $(docker ps -q --filter 'label=com.serveros.app=storefront'); do docker network connect --alias 'storefront' dokploy-network \"\$c\" 2>/dev/null || true; done";
+    $edgeWeb = "for c in $(docker ps -q --filter 'label=com.docker.compose.project=serveros-edge' --filter 'label=com.docker.compose.service=web'); do docker network connect --alias 'serveros-{$import->id}-edge-web' dokploy-network \"\$c\" 2>/dev/null || true; done";
+    expect($restore)->toContain($storefront)->toContain($edgeWeb)
+        ->and(strpos($restore, $edgeWeb))->toBeLessThan(strpos($restore, 'docker start dokploy-traefik'));
+    // Then, once Traefik has the ports, each is deployed on Dokploy's network, under the name its route there uses, and
+    // without its domains, which Traefik serves again.
     $sent = count(dokployHandoffJobsSent());
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $back = collect(dokployHandoffJobsSent())->slice($sent)->keyBy('service');

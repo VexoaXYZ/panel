@@ -38,7 +38,8 @@ use Symfony\Component\Yaml\Yaml;
  *
  * @phpstan-type Route array{host: string, path: string, port: int, https: bool, alias: string, tls: array<string, string>|null}
  * @phpstan-type From array{network?: string|null, services?: array<string, list<mixed>>, top?: list<mixed>}
- * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string, from: From}
+ * @phpstan-type Reach array{labels: list<string>, alias: string}
+ * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string, from: From, reach: list<Reach>}
  */
 final class DokploySwitch
 {
@@ -885,6 +886,8 @@ final class DokploySwitch
             'own' => '^serveros-'.self::ere($alias).'-[0-9a-f]{7,12}(-b)?\.'.self::ere(self::NETWORK).'\.?$',
             // Docker's bridge when it had none set.
             'from' => ['network' => is_string($spec['network'] ?? null) ? $spec['network'] : null],
+            // Its containers, by the daemon's label, and the name its routes use on Dokploy's network.
+            'reach' => [['labels' => ['com.serveros.app='.$alias], 'alias' => $alias]],
         ];
     }
 
@@ -907,6 +910,7 @@ final class DokploySwitch
         }
         $domains = [];
         $joined = true;
+        $reach = [];
         $original = $compose;
         // Each service's networks as they were, and Dokploy's network at the top, as a list of the one value or none.
         $from = ['services' => [], 'top' => is_array($original['networks'] ?? null) && array_key_exists(self::NETWORK, $original['networks']) ? [$original['networks'][self::NETWORK]] : []];
@@ -927,6 +931,7 @@ final class DokploySwitch
                 continue;
             }
             $joined = false;
+            $reach[$web] = ['labels' => ['com.docker.compose.project=serveros-'.$item->service, 'com.docker.compose.service='.$web], 'alias' => $alias];
             $from['services'][$web] ??= is_array($original) && array_key_exists('networks', $original['services'][$web]) ? [$original['services'][$web]['networks']] : [];
             $aliases = array_values(array_unique([...(array) ($own[self::NETWORK]['aliases'] ?? []), $alias]));
             $compose['services'][$web]['networks'] = [...$own, self::NETWORK => [...(is_array($own[self::NETWORK] ?? null) ? $own[self::NETWORK] : []), 'aliases' => $aliases]];
@@ -945,6 +950,8 @@ final class DokploySwitch
             // Compose names the stack's containers serveros-<app>-<service>-<n>.
             'own' => '^serveros-'.self::ere((string) $item->service).'-[a-z0-9_.-]+-[0-9]+\.'.self::ere(self::NETWORK).'\.?$',
             'from' => $from,
+            // Each service with a domain that isn't on Dokploy's network, by Compose's labels, and its name there.
+            'reach' => array_values($reach),
         ];
     }
 
