@@ -140,7 +140,7 @@ test('moving makes the projects and deploys each ready service next to Dokploy, 
     expect($store['repo'])->toBe('https://github.com/acme/storefront.git')
         ->and($store['commit'])->toBe(MOVE_COMMIT)
         ->and($store['build']['method'])->toBe('railpack')
-        ->and($store['volumes'])->toBe([['name' => 'uploads', 'path' => '/app/uploads']])
+        ->and($store['volumes'])->toBe([['name' => 'app-uploads', 'path' => '/app/uploads']])
         ->and($store['env'])->toMatchArray([
             'DATABASE_URL' => 'postgres://shop:pg-secret@172.17.0.1:'.$deploys['shop-db']['port'].'/shop',
             'DB_HOST' => '172.17.0.1',
@@ -749,7 +749,45 @@ test('an app’s bind mounts and files are said not to come along, and its volum
         ]);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
-    expect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->toBe([['name' => 'nginx', 'path' => '/var/cache/nginx']]);
+    expect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->toBe([['name' => 'var-cache-nginx', 'path' => '/var/cache/nginx']]);
+});
+
+test('an app’s volumes at folders with the same name get names of their own, the same each time it moves', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $long = '/srv/'.str_repeat('very-long-folder/', 5).'cache';
+    $mounts = fn (array $paths) => array_map(fn (string $path) => ['type' => 'volume', 'name' => 'web-'.md5($path), 'hostPath' => null, 'filePath' => null, 'content' => null, 'mountPath' => $path], $paths);
+    $withMounts = function (array $paths) use ($import, $mounts) {
+        $snapshot = $import->fresh()->snapshot;
+        foreach ($snapshot['projects'][0]['environments'][1]['services'] as $i => $service) {
+            if ($service['name'] === 'web') {
+                $snapshot['projects'][0]['environments'][1]['services'][$i]['mounts'] = $mounts($paths);
+            }
+        }
+        $import->forceFill(['snapshot' => $snapshot])->save();
+    };
+    $withMounts(['/app/cache', '/var/cache', '/App/Cache', '/app-cache', $long]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    expect(Imports::moves($import)['application:app_www'])->toMatchArray(['state' => ImportItem::DEPLOYING, 'error' => null]);
+    $first = collect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->pluck('name', 'path')->all();
+    expect(array_slice($first, 0, 2))->toBe(['/app/cache' => 'app-cache', '/var/cache' => 'var-cache'])
+        ->and(array_unique($first))->toHaveCount(5)
+        ->and(collect($first)->every(fn (string $name) => preg_match('/^[a-z0-9][a-z0-9_.-]{0,62}$/', $name) === 1))->toBeTrue()
+        ->and($first['/App/Cache'])->toStartWith('app-cache-')
+        ->and($first['/app-cache'])->toStartWith('app-cache-');
+
+    // It fails, and Dokploy gains another volume and lists them in another order: each keeps its name when it moves again.
+    $job = DaemonJob::query()->findOrFail($import->items()->where('service', 'web')->sole()->daemon_job_id);
+    $job->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    Imports::jobFinished($job);
+    $withMounts(['/srv/cache', $long, '/app-cache', '/App/Cache', '/var/cache', '/app/cache']);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $again = collect(collect(movedDeploys())->firstWhere('service', 'web')['volumes'])->pluck('name', 'path')->all();
+    expect(array_intersect_key($again, $first))->toEqual($first)
+        ->and($again['/srv/cache'])->toBe('srv-cache');
 });
 
 test('the preview says a moved app shares what’s outside the machine with Dokploy’s copy', function () {

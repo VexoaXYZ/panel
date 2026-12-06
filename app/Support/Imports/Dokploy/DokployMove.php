@@ -724,12 +724,31 @@ final class DokployMove
         $volumes = [];
         foreach ($service['mounts'] as $mount) {
             if ($mount['type'] === 'volume') {
-                $name = trim((string) preg_replace('/[^a-z0-9_.-]+/', '-', strtolower(basename($mount['mountPath']) ?: 'data')), '-.');
-                $volumes[] = ['name' => substr($name === '' ? 'data' : $name, 0, 63), 'path' => $mount['mountPath']];
+                $volumes[] = ['name' => self::volumeName($mount['mountPath']), 'path' => $mount['mountPath']];
             }
         }
 
         return $volumes;
+    }
+
+    /**
+     * A volume's name, from its whole path in the container (/app/cache is
+     * app-cache, beside /var/cache's var-cache): two mounts of one service
+     * never share a path, so they never share a name, and moving it again
+     * lands on the same volume whatever else changed in Dokploy. A path its
+     * name wouldn't read back to (capitals, dashes, too long) gets a few
+     * characters of its hash too.
+     */
+    private static function volumeName(string $path): string
+    {
+        $path = trim($path, '/');
+        $name = str_replace('/', '-', $path);
+        if (strlen($name) <= 63 && preg_match('#^[a-z0-9][a-z0-9_.]*(/[a-z0-9_.]+)*$#', $path) === 1) {
+            return $name;
+        }
+        $slug = trim(substr(trim((string) preg_replace('/[^a-z0-9_.]+/', '-', strtolower($path)), '-._'), 0, 56), '-._');
+
+        return ($slug === '' ? '' : $slug.'-').substr(sha1($path), 0, 6);
     }
 
     /** @param  array<string, string>  $env */
