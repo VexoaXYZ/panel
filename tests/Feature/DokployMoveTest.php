@@ -510,6 +510,47 @@ test('a service stuck moving is settled from its deploy', function () {
         ->and(Project::query()->sole()->nodes()->pluck('name')->all())->not->toContain('edge');
 });
 
+test('a move’s deploy cancelled and retried from its job page is settled from the retry, which is never taken off', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move");
+    $items = $import->items()->whereNotNull('daemon_job_id')->get()->keyBy('service');
+    // web's and storefront's deploys were cancelled long ago, and each retried from its job page.
+    $retried = function (string $service) use ($items, $workspace, $machine): DaemonJob {
+        $cancelled = DaemonJob::query()->findOrFail($items[$service]->daemon_job_id);
+        $cancelled->forceFill(['state' => 'cancelled', 'finished_at' => now()->subHour(), 'created_at' => now()->subHours(2), 'updated_at' => now()->subHour()])->save();
+        $id = $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$machine->id}/jobs/{$cancelled->id}/retry")->assertAccepted()->json('jobId');
+
+        return DaemonJob::query()->findOrFail($id);
+    };
+    $web = $retried('web');
+    $store = $retried('storefront');
+    expect($web->trigger)->toBeNull();
+    // web's retry worked; its word found no item, since the item follows the cancelled deploy. storefront's is still going.
+    $web->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    Imports::jobFinished($web);
+    $machine->forceFill(['inventory' => ['services' => [
+        ['key' => 'docker:web1', 'name' => 'serveros-web-1', 'details' => ['compose_project' => 'serveros-web']],
+        ['key' => 'docker:store1', 'name' => 'serveros-storefront-1', 'details' => ['compose_project' => 'serveros-storefront']],
+    ]]])->save();
+    ImportItem::query()->whereIn('id', $items->pluck('id'))->update(['updated_at' => now()->subMinutes(20)]);
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+
+    expect($items['web']->fresh())->state->toBe(ImportItem::DONE)->daemon_job_id->toBe($web->id)
+        ->and($items['storefront']->fresh())->state->toBe(ImportItem::DEPLOYING)->daemon_job_id->toBe($store->id)
+        ->and(DaemonJob::query()->where('kind', 'service_remove')->exists())->toBeFalse()
+        ->and(Project::query()->sole()->nodes()->pluck('name')->all())->toContain('web', 'storefront');
+
+    // storefront's retry fails too: it's taken off like any deploy of the move that failed, and Move tries it again under its name.
+    $store->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['message' => 'build failed']])->save();
+    Imports::jobFinished($store);
+    expect($items['storefront']->fresh())->state->toBe(ImportItem::FAILED)->error->toBe('build failed')
+        ->and(DaemonJob::query()->where('kind', 'service_remove')->pluck('service')->all())->toBe(['docker:store1']);
+    DaemonJob::query()->where('kind', 'service_remove')->update(['state' => 'succeeded', 'finished_at' => now()]);
+    expect(Imports::pinned($import->fresh())['application:app_store'] ?? null)->toBe('storefront');
+});
+
 test('a deploy whose worker stopped before noting it is settled from it, and trying it again keeps its name', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);

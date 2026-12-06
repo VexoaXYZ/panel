@@ -78,7 +78,9 @@ class TidyImports extends Command
                 // As if its word had come: done, or failed and taken off the machine.
                 Imports::jobFinished($job);
             }
-            if ($item->fresh()?->state === ImportItem::DEPLOYING) {
+            $fresh = $item->fresh();
+            // Unless a later deploy of the service carries it on (a retry from its job page): that deploy's word settles it.
+            if ($fresh?->state === ImportItem::DEPLOYING && ($job === null || $fresh->daemon_job_id === $job->id)) {
                 $item->node?->delete();
                 $item->forceFill(['state' => ImportItem::FAILED, 'project_node_id' => null,
                     'error' => is_string($line = __('Its deploy didn’t start. Move it again.')) ? $line : 'Its deploy didn’t start. Move it again.'])->save();

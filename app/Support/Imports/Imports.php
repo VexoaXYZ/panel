@@ -228,6 +228,11 @@ final class Imports
      * A deploy an import started has finished: the service has moved, or it
      * failed and is taken back off its project and the machine, so Dokploy's
      * copy stays the only one and running the import again retries it.
+     *
+     * A deploy of the service sent since (a retry from the job page, once
+     * this one was cancelled) carries the move on, and says how it went: one
+     * that worked has moved it, and nothing is taken off; one still going is
+     * waited for.
      */
     public static function jobFinished(DaemonJob $job): void
     {
@@ -235,15 +240,28 @@ final class Imports
         if ($item === null || $item->state !== ImportItem::DEPLOYING) {
             return;
         }
+        if ($job->state !== 'succeeded') {
+            $later = DaemonJob::query()->where('machine_id', $job->machine_id)->where('kind', 'deploy')->where('service', $job->service)
+                ->whereKeyNot($job->id)->where('created_at', '>=', $job->created_at)->latest()->get();
+            $next = $later->firstWhere('state', 'succeeded') ?? $later->first(fn (DaemonJob $next) => $next->isActive()) ?? $later->first();
+            if ($next?->isActive()) {
+                // Its word settles it.
+                $item->forceFill(['daemon_job_id' => $next->id])->save();
+
+                return;
+            }
+            $job = $next ?? $job;
+        }
         if ($job->state === 'succeeded') {
             // Its error was cleared when it went out: one given since (its database moved port) stays.
-            $item->forceFill(['state' => ImportItem::DONE])->save();
+            $item->forceFill(['state' => ImportItem::DONE, 'daemon_job_id' => $job->id])->save();
 
             return;
         }
 
         $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : __('The deploy didn’t finish.');
-        $item->forceFill(['state' => ImportItem::FAILED, 'error' => is_string($message) ? mb_substr($message, 0, 1000) : null])->save();
+        // Followed from the last deploy that went out, so trying it again keeps its name.
+        $item->forceFill(['state' => ImportItem::FAILED, 'daemon_job_id' => $job->id, 'error' => is_string($message) ? mb_substr($message, 0, 1000) : null])->save();
         $user = $job->user ?? $item->import->user ?? $item->import->workspace->owner;
         $node = $item->node;
         if ($node !== null && $user !== null) {
