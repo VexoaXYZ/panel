@@ -255,6 +255,23 @@ test('a staging copy gets its own database, the app without its domain, and the 
     expect($dbNetwork['expose'])->toBe([['port' => 5432, 'target' => '127.0.0.1:5432']]);
 });
 
+test('a staging copy of a database on another version than its template’s runs that version', function () {
+    [$workspace, $project, $web, $db, $stage, $base] = projectWithProduction();
+    // Made on PostgreSQL 16, as a database moved from Dokploy is.
+    $spec = (new TemplateDeployment(app(ServiceTemplateCatalog::class)->find('postgres'), $db, ['service' => 'shop-db', 'port' => 5432, 'tag' => '16-alpine']))->job();
+    foreach (DaemonJob::query()->where('machine_id', $db->id)->where('service', 'shop-db')->get() as $job) {
+        $job->forceFill(['command' => ['job' => [...$job->command['job'], 'files' => (array) $spec['files']]]])->save();
+    }
+
+    $this->actingAs($workspace->owner)->post($base."/projects/{$project->uid}/environments", [
+        'name' => 'Staging', 'source' => $project->production()->id, 'machines' => [$web->id => $stage->id, $db->id => $stage->id], 'copy_data' => true,
+    ])->assertRedirect()->assertSessionHasNoErrors();
+
+    $copy = collect(projectCommands())->last(fn ($c) => $c['job']['type'] === 'deploy' && $c['job']['service'] === 'shop-db-staging')['job'];
+    expect($copy['files']['compose.yaml'])->toContain('image: postgres:16-alpine')
+        ->not->toContain('postgres:17');
+});
+
 test('the copy is filled from production over the network, with the password kept out of the command', function () {
     [$workspace, $project, $web, $db, $stage, $base] = projectWithProduction();
     $this->actingAs($workspace->owner)->post($base."/projects/{$project->uid}/environments", [

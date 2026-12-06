@@ -256,8 +256,8 @@ class Environments
     private function copyResource(ProjectEnvironment $environment, ProjectNode $node, Machine $machine, string $suffix, bool $copyData, User $user): ProjectNode
     {
         $slug = $node->template;
+        $deploy = Deploys::lastDeploy($node->machine, $node->name);
         if ($slug === null) {
-            $deploy = Deploys::lastDeploy($node->machine, $node->name);
             $slug = $deploy !== null ? $this->connections->templateOf($deploy) : null;
         }
         $template = $slug !== null ? $this->catalog->find($slug) : null;
@@ -273,6 +273,8 @@ class Environments
             'service' => $name,
             'port' => Placement::freePort($machine, $template->port),
             'env' => [],
+            // The version it runs (one moved from Dokploy keeps Dokploy's), so its data loads into the copy.
+            'tag' => TemplateDeployment::tagOf($template, $deploy?->command['job'] ?? null),
         ]);
         $this->queue->deploy($machine, $user, $deployment->job());
 

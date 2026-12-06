@@ -10,6 +10,7 @@ use App\Support\Monitors\HostResolver;
 use App\Support\ServiceTemplates\RepositoryDetector;
 use App\Support\ServiceTemplates\ServiceTemplate;
 use App\Support\ServiceTemplates\ServiceTemplateCatalog;
+use App\Support\ServiceTemplates\TemplateDeployment;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response as Psr7Response;
@@ -110,6 +111,27 @@ test('a database template deploys its compose file with a generated password', f
 
     expect($response->json('generated.0.key'))->toBe('POSTGRES_PASSWORD')
         ->and($response->json('generated.0.value'))->toBe($job['env']['POSTGRES_PASSWORD']);
+});
+
+test('a database template runs another tag of its image when one is asked for, and is the same deploy as before without one', function () {
+    $template = app(ServiceTemplateCatalog::class)->find('postgres');
+    $machine = Machine::factory()->create();
+    $plain = new TemplateDeployment($template, $machine, ['service' => 'db']);
+    $tagged = new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '16-alpine']);
+    $sent = fn (TemplateDeployment $d) => json_decode(json_encode($d->job()), true);
+
+    expect($plain->commit())->toBe(sha1("postgres\n".json_encode($template->files)))
+        ->and($sent($plain)['files']['compose.yaml'])->toBe($template->files['compose.yaml'])
+        ->and($tagged->commit())->not->toBe($plain->commit())
+        ->and($sent($tagged)['files']['compose.yaml'])->toContain("image: postgres:16-alpine\n")->toContain("- data:/var/lib/postgresql/data\n")
+        // What a deploy ran on is read back from it, so a copy of it runs the same.
+        ->and(TemplateDeployment::tagOf($template, $sent($tagged)))->toBe('16-alpine')
+        ->and(TemplateDeployment::tagOf($template, $sent($plain)))->toBeNull()
+        // PostgreSQL 18 keeps its data a folder up.
+        ->and($sent(new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '18']))['files']['compose.yaml'])
+        ->toContain("image: postgres:18\n")->toContain("- data:/var/lib/postgresql\n")->not->toContain('/var/lib/postgresql/data')
+        // Not a tag Docker takes.
+        ->and($sent(new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '16 && rm']))['files']['compose.yaml'])->toBe($template->files['compose.yaml']);
 });
 
 test('Stalwart 1 keeps its config and publishes the domain as its public URL', function () {

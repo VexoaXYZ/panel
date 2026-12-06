@@ -197,8 +197,63 @@ final class TemplateDeployment
         if (is_string($php) && in_array($php, RepositoryDetector::PHP_VERSIONS, true)) {
             $files = array_map(fn (string $file) => (string) preg_replace('#serversideup/php:\d+\.\d+-#', "serversideup/php:{$php}-", $file), $files);
         }
+        if (($tag = $this->tag()) !== null && isset($files['compose.yaml'])) {
+            $files['compose.yaml'] = self::retag($this->template, $files['compose.yaml'], $tag);
+        }
 
         return $this->withoutStalwartPublicUrl($files);
+    }
+
+    /** A tag as Docker takes one. */
+    public const TAG = '/^[\w][\w.-]{0,127}$/';
+
+    /** A Compose file's image line: what it says before the tag, and the tag. */
+    private const IMAGE_LINE = '/^(\s*image:\s*[^\s:"\']+):([^\s"\']+)\s*$/m';
+
+    /**
+     * Another tag of a Compose template's own image, asked for by `tag`
+     * (postgres:16 where the template runs postgres:17): for a database made
+     * to match one whose data comes in.
+     */
+    private function tag(): ?string
+    {
+        $tag = $this->input['tag'] ?? null;
+
+        return ! $this->template->isApp() && ! $this->template->isImage() && is_string($tag) && preg_match(self::TAG, $tag) === 1 ? $tag : null;
+    }
+
+    /**
+     * The file with its first image on $tag. PostgreSQL 18 and later keep
+     * their data under /var/lib/postgresql, so that's what its volume holds
+     * there: on the old path the data would stay in the container.
+     */
+    private static function retag(ServiceTemplate $template, string $file, string $tag): string
+    {
+        $file = (string) preg_replace(self::IMAGE_LINE, '${1}:'.$tag, $file, 1);
+        $major = preg_match('/^\d+/', $tag, $m) === 1 ? (int) $m[0] : null;
+        if ($template->slug === 'postgres' && ($major === null || $major >= 18)) {
+            $file = str_replace(':/var/lib/postgresql/data', ':/var/lib/postgresql', $file);
+        }
+
+        return $file;
+    }
+
+    /**
+     * The tag a deploy of a Compose template ran its image on, when it isn't
+     * the template's own, so a copy of a database made from it keeps its
+     * version.
+     *
+     * @param  array<string, mixed>|null  $job
+     */
+    public static function tagOf(ServiceTemplate $template, ?array $job): ?string
+    {
+        $files = $job['files'] ?? null;
+        $deployed = is_array($files) && is_string($files['compose.yaml'] ?? null) ? $files['compose.yaml'] : null;
+        if ($deployed === null || preg_match(self::IMAGE_LINE, $deployed, $ran) !== 1 || preg_match(self::IMAGE_LINE, $template->files['compose.yaml'] ?? '', $own) !== 1) {
+            return null;
+        }
+
+        return $ran[1] === $own[1] && $ran[2] !== $own[2] && preg_match(self::TAG, $ran[2]) === 1 ? $ran[2] : null;
     }
 
     /**
@@ -254,7 +309,10 @@ final class TemplateDeployment
             return BuildSettings::imageCommit($this->image());
         }
 
-        return sha1($this->template->slug."\n".json_encode($this->template->files));
+        // Another tag is another commit. Without one it's what it always was, so an earlier deploy doesn't look changed.
+        $tag = $this->tag();
+
+        return sha1($this->template->slug."\n".json_encode($this->template->files).($tag === null ? '' : "\n".$tag));
     }
 
     public function image(): string
