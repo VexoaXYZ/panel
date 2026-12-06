@@ -335,6 +335,28 @@ test('a copy whose job ended without word, or whose machine went quiet for longe
     expect($sent())->toBe(['docker:pg1']);
 });
 
+test('of two requests that read the same stuck copy, only the first reclaims it', function () {
+    [$workspace, , $import] = dokployCopyImport(managed: true);
+    // Claimed by a request that never queued its job.
+    ImportItem::query()->whereIn('key', ['postgres:pg', 'mysql:my'])->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()->subMinutes(10)]);
+    $item = ImportItem::query()->where('key', 'postgres:pg')->sole();
+
+    // Another request reclaims it after this one has read it, stuck, and before this one claims it.
+    $raced = false;
+    ImportItem::retrieved(function (ImportItem $read) use (&$raced, $item) {
+        if (! $raced && $read->id === $item->id) {
+            $raced = true;
+            ImportItem::query()->whereKey($item->id)->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
+        }
+    });
+    app(DokployData::class)->start($import->fresh(), $workspace->owner);
+
+    // The other request's claim stands, for its own job: this one queued none for it. MySQL's, which no one
+    // else claimed, it reclaims.
+    expect(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1'])
+        ->and(ImportItem::query()->whereKey($item->id)->sole())->data_state->toBe('copying')->data_job_id->toBeNull();
+});
+
 test('Copy data says so when nothing started, and the MCP tool is marked destructive', function () {
     [$workspace, , $import] = dokployCopyImport();
     ImportItem::query()->whereIn('key', ['postgres:pg', 'mysql:my', 'mariadb:gone'])->update(['state' => ImportItem::FAILED]);

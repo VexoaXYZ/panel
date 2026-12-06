@@ -89,13 +89,16 @@ final class DokployData
             }
             // Claimed in one statement, so two copies started at once can't both run. One
             // whose job is over without word reaching the item (stopped, or the machine
-            // went quiet) can be claimed again; one whose job may still run can't.
+            // went quiet) can be claimed again; one whose job may still run can't. Only
+            // as it was read: a claim renews updated_at, so of two that read it, one wins.
             $stale = self::stale($item);
             $claimed = ImportItem::query()->whereKey($item->id)
                 ->where(function ($q) use ($item, $stale) {
                     $q->whereNull('data_state')->orWhereNotIn('data_state', self::BUSY);
                     if ($stale) {
-                        $q->orWhere(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id));
+                        $q->orWhere(fn ($q) => $q
+                            ->where(fn ($q) => $item->data_job_id === null ? $q->whereNull('data_job_id') : $q->where('data_job_id', $item->data_job_id))
+                            ->where(fn ($q) => $item->updated_at === null ? $q->whereNull('updated_at') : $q->where('updated_at', $item->updated_at)));
                     }
                 })
                 ->update(['data_state' => 'copying', 'data_job_id' => null, 'updated_at' => now()]);
