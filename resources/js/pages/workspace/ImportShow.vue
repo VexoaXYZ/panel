@@ -787,7 +787,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'Each moved database’s copy on ServerOS is emptied and filled with Dokploy’s data, then every table’s rows are checked. Anything written to those copies on ServerOS is lost. A database whose apps have a domain on ServerOS is skipped. Dokploy keeps taking writes, so copy again right before switching domains.',
+                                'Each moved database’s copy on ServerOS is emptied and filled with Dokploy’s data. Anything written to those copies on ServerOS is lost. A database whose apps have a domain on ServerOS is skipped. The rows are then checked against the dump, as it was when it was taken, not against Dokploy’s live database: Dokploy keeps taking writes, so copy again right before switching domains.',
                             )
                         }}
                     </DialogDescription>

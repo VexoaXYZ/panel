@@ -445,8 +445,10 @@ final class DokployData
     }
 
     /**
-     * What a copy that worked says: that the rows match, and what it didn't
-     * copy (Dokploy's other databases on the same server).
+     * What a copy that worked says: that the rows match the dump's, which is
+     * all it checks, since Dokploy's database keeps taking writes; how far
+     * the dump was one moment; and what it didn't copy (Dokploy's other
+     * databases on the same server).
      *
      * @param  list<string>  $output
      */
@@ -461,11 +463,20 @@ final class DokployData
                 $others[] = substr($line, strlen('serveros-copy other '));
             }
         }
-        $mongo = str_starts_with($item->key, 'mongo:');
+        [$kind] = explode(':', $item->key, 2);
         $note = match (true) {
             $tables === null => __('Copied.'),
-            $mongo => $tables === 1 ? __('Documents match in 1 collection.') : __('Documents match in :count collections.', ['count' => (string) $tables]),
+            $kind === 'mongo' => $tables === 1 ? __('Documents match in 1 collection.') : __('Documents match in :count collections.', ['count' => (string) $tables]),
             default => $tables === 1 ? __('Rows match in 1 table.') : __('Rows match in :count tables.', ['count' => (string) $tables]),
+        };
+        if ($tables !== null) {
+            $note .= ' '.__('Counts are from the dump: Dokploy keeps taking writes.');
+        }
+        // mysqldump's --single-transaction holds only InnoDB still, and mongodump runs without --oplog.
+        $note .= match ($kind) {
+            'mysql', 'mariadb' => ' '.__('Only InnoDB tables are dumped at a single moment.'),
+            'mongo' => ' '.__('Each collection is dumped at its own moment.'),
+            default => '',
         };
         if ($others !== []) {
             $note .= ' '.__('Not copied: :names, also on Dokploy’s server. Move them yourself if apps use them.', ['names' => implode(', ', $others)]);

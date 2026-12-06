@@ -158,7 +158,7 @@ test('copying adopts Dokploy’s database container, copies into the ServerOS on
         ->and(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('copying');
 
     finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 0], ['$ sh', 'serveros-copy other analytics', 'serveros-copy other logs', 'serveros-copy rows 3']);
-    $note = 'Rows match in 3 tables. Not copied: analytics, logs, also on Dokploy’s server. Move them yourself if apps use them.';
+    $note = 'Rows match in 3 tables. Counts are from the dump: Dokploy keeps taking writes. Not copied: analytics, logs, also on Dokploy’s server. Move them yourself if apps use them.';
     expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => $note])
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.data')->sole()))->toContain("copied the data of shop-db from Dokploy ({$note})")
         // Dokploy's container is let go of again, once the machine says so.
@@ -178,13 +178,28 @@ test('copying adopts Dokploy’s database container, copies into the ServerOS on
     expect(ActivityLine::sentence(Activity::query()->where('action', 'import.copy')->sole()))->toContain("{$owner->name} started copying the databases’ data from https://dokploy.example.com");
 });
 
+test('a copy’s note says its counts are the dump’s, and how far MySQL’s and MongoDB’s dumps are one moment', function (string $key, string $rows, string $note) {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'service_exec',
+        'service' => 'docker:x', 'state' => 'running', 'command' => ['timeout_secs' => 3660, 'job' => ['type' => 'service_exec', 'timeout_secs' => 3600]]]);
+    ImportItem::query()->updateOrCreate(['import_id' => $import->id, 'key' => $key], ['service' => 'db', 'state' => ImportItem::DONE, 'data_state' => 'copying', 'data_job_id' => $job->id]);
+    finishCopyJob($job->id, 'succeeded', ['exit_code' => 0], [$rows]);
+
+    expect(ImportItem::query()->where('key', $key)->sole())->data_state->toBe('copied')->data_note->toBe($note);
+})->with([
+    'Postgres' => ['postgres:pg', 'serveros-copy rows 4', 'Rows match in 4 tables. Counts are from the dump: Dokploy keeps taking writes.'],
+    'MySQL' => ['mysql:my', 'serveros-copy rows 4', 'Rows match in 4 tables. Counts are from the dump: Dokploy keeps taking writes. Only InnoDB tables are dumped at a single moment.'],
+    'MariaDB' => ['mariadb:gone', 'serveros-copy rows 1', 'Rows match in 1 table. Counts are from the dump: Dokploy keeps taking writes. Only InnoDB tables are dumped at a single moment.'],
+    'MongoDB' => ['mongo:mg', 'serveros-copy rows 2', 'Documents match in 2 collections. Counts are from the dump: Dokploy keeps taking writes. Each collection is dumped at its own moment.'],
+]);
+
 test('a container ServerOS already managed copies straight away, isn’t let go of after, and copying again replaces the data', function () {
     [$workspace, , $import] = dokployCopyImport(managed: true);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/data");
     expect(collect(dokployCopyJobsSent())->map(fn ($j) => [$j['type'], $j['service']])->all())->toBe([['service_exec', 'docker:pg1'], ['adopt', 'docker:my1']]);
     finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 0], ['serveros-copy rows 1']);
-    expect(Imports::moves($import)['postgres:pg']['data']['note'])->toBe('Rows match in 1 table.')
+    expect(Imports::moves($import)['postgres:pg']['data']['note'])->toBe('Rows match in 1 table. Counts are from the dump: Dokploy keeps taking writes.')
         ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('unadopt');
 
     // While one copy runs, another isn't started for it.
@@ -383,7 +398,7 @@ test('a copy stuck adopting or copying is settled from its job, or failed once i
     $this->artisan('imports:tidy')->assertSuccessful();
 
     $moves = Imports::moves($import);
-    expect($moves['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => 'Rows match in 2 tables.'])
+    expect($moves['postgres:pg']['data'])->toMatchArray(['state' => 'copied', 'note' => 'Rows match in 2 tables. Counts are from the dump: Dokploy keeps taking writes.'])
         ->and($moves['mysql:my']['data'])->toMatchArray(['state' => 'failed', 'note' => 'The copy didn’t start. Copy the data again.'])
         ->and($moves['mariadb:gone']['data']['state'])->toBe('copying')
         ->and($moves['redis:rd']['data'])->toMatchArray(['state' => 'failed', 'note' => "old-box stopped reporting on the copy.\nServerOS’s cache may now be empty or hold only part of the data. Copy the data again."])
