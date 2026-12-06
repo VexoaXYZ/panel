@@ -16,5 +16,12 @@ return [
         // IMPORTS_DOKPLOY_SWITCH is set. Off, its route, API endpoint, MCP
         // tool and buttons aren't there.
         'switch' => (bool) env('IMPORTS_DOKPLOY_SWITCH', false),
+
+        // How recent each moved database's copy has to be for the apps that
+        // use it to switch, in minutes. Dokploy's apps take writes until the
+        // switch, and what they write after the copy stays in Dokploy's
+        // database, so the copy has to be from right before: long enough to
+        // copy and then switch, short enough that little is written between.
+        'switch_copied_within' => (int) env('IMPORTS_DOKPLOY_SWITCH_COPIED_WITHIN', 30),
     ],
 ];
