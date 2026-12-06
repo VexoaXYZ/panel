@@ -17,6 +17,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\DeployRequest;
 use App\Support\Deploys\EnvFile;
+use App\Support\Deploys\HostControl;
 use App\Support\Imports\Imports;
 use App\Support\Projects\Placement;
 use App\Support\Projects\ProjectActions;
@@ -428,7 +429,8 @@ final class DokployMove
         }
         // Written again only when something came out: a round trip can change dates and empty lists.
         $file = $compose === $original ? $service['composeFile'] : Yaml::dump($compose, 8, 2);
-        if (str_contains($file, 'docker.sock') || preg_match('/^\s*privileged:\s*true/mi', $file) === 1) {
+        // Refused for everyone, not only connections without "Run commands": a file read from Dokploy is checked by a person first.
+        if (HostControl::inFiles([$file])) {
             throw new RuntimeException(__('Its Compose file can control the machine (the Docker socket or privileged), so deploy it yourself after checking it.'));
         }
 

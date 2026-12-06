@@ -691,6 +691,23 @@ test('a Compose app that mounts a folder above its own waits, since other apps k
     'another app’s files' => ["services:\n  db:\n    image: postgres:16\n    volumes:\n      - type: bind\n        source: ../files/../../storefront/files/x\n        target: /srv/x\n", '../files/../../storefront/files/x'],
 ]);
 
+test('a Compose app that can control the machine isn’t deployed, and says to check it first', function (string $file) {
+    [$workspace, $machine] = moveMachine();
+    $import = withCompose(movableImport($workspace, $machine), $file);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    $moves = Imports::moves($import);
+    expect($moves['compose:cmp_edge']['state'])->toBe(ImportItem::FAILED)
+        ->and($moves['compose:cmp_edge']['error'])->toBe('Its Compose file can control the machine (the Docker socket or privileged), so deploy it yourself after checking it.')
+        ->and(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'web']);
+})->with([
+    'privileged' => ["services:\n  agent:\n    image: alpine\n    privileged: true\n"],
+    'privileged, written as yes' => ["services:\n  agent:\n    image: alpine\n    privileged: 'yes'\n"],
+    'the Docker socket' => ["services:\n  agent:\n    image: docker:27-cli\n    environment:\n      DOCKER_HOST: unix:///var/run/docker.sock\n"],
+    'another runtime’s socket' => ["services:\n  agent:\n    image: alpine\n    environment:\n      CONTAINER_HOST: unix:///run/podman/podman.sock\n"],
+]);
+
 test('a Compose app with volumes and folders of its own moves, and says they start empty', function () {
     [$workspace, $machine] = moveMachine();
     // The daemon runs it from /var/lib/serveros/apps/edge/compose: ../files and ../../edge/… are edge's own, and last.
