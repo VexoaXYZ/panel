@@ -738,6 +738,16 @@ final class DokployData
               for s in select nspname from pg_namespace where nspname !~ '^pg_' and nspname <> 'information_schema' loop
                 execute format('drop schema %I cascade', s);
               end loop;
+              -- What the dump makes outside a schema, which dropping them leaves.
+              for s in select subname from pg_subscription where subdbid = (select oid from pg_database where datname = current_database()) loop
+                execute format('alter subscription %I disable', s);
+                execute format('alter subscription %I set (slot_name = none)', s);
+                execute format('drop subscription %I', s);
+              end loop;
+              for s in select pubname from pg_publication loop
+                execute format('drop publication %I', s);
+              end loop;
+              perform lo_unlink(oid) from pg_largeobject_metadata;
             end $$;
             create schema if not exists public;
             SQL

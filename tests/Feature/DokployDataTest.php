@@ -770,6 +770,16 @@ test('the Postgres copy loads in one transaction, which commits only a dump that
     }
 });
 
+test('the Postgres copy empties what lives outside a schema too: large objects, publications and subscriptions', function () {
+    $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'));
+    $loaded = (string) $run['loaded'];
+
+    expect($run['code'])->toBe(0, $run['out']);
+    foreach (["execute format('drop schema %I cascade', s);", "execute format('drop subscription %I', s);", "execute format('drop publication %I', s);", 'perform lo_unlink(oid) from pg_largeobject_metadata;'] as $emptied) {
+        expect(strpos($loaded, $emptied))->toBeInt()->toBeLessThan(strpos($loaded, 'COPY public.users'));
+    }
+});
+
 test('the Postgres copy changes nothing when ServerOS’s port leads to another container', function () {
     $run = runCopyScript('postgres', postgresEnv(), postgresStubs('dddddddddddd', 'public.users 2'));
 
