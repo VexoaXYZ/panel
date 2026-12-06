@@ -8,6 +8,7 @@ use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Models\Machine;
+use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
@@ -25,11 +26,15 @@ use Symfony\Component\Yaml\Yaml;
 /**
  * A machine running Dokploy's Traefik, and an import whose apps have moved:
  * an app with an https domain, a Compose app, and an app behind basic auth.
+ * Switch domains is turned on, unless $on is false.
  *
  * @return array{0: Workspace, 1: Machine, 2: Import}
  */
-function dokploySwitchImport(bool $traefikManaged = false, ?Closure $gateway = null): array
+function dokploySwitchImport(bool $traefikManaged = false, ?Closure $gateway = null, bool $on = true): array
 {
+    if ($on) {
+        config()->set('imports.dokploy.switch', true);
+    }
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
@@ -322,6 +327,37 @@ test('a switch whose Traefik goes away fails with the reason and can be tried ag
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
     expect($import->fresh()->switch_state)->toBe('checking');
+});
+
+test('switching is off unless it’s turned on: no route, API endpoint, tool or buttons', function () {
+    [$workspace, , $import] = dokploySwitchImport(on: false);
+    $owner = $workspace->owner;
+    expect(config('imports.dokploy.switch'))->toBeFalse();
+
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertNotFound();
+    $this->actingAs($owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switches', false)->where('switchable', 0)->where('routes', []));
+
+    $key = mcpKey($workspace);
+    expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->not->toContain('switch_import_domains')
+        ->and(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id])['error'])->toBeTrue();
+
+    $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
+    [, $api] = McpToken::issueKey($workspace, $owner, 'CI', Scopes::ALL, McpToken::API);
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch")->assertNotFound();
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson('/api/v1/tools/switch_import_domains', ['import' => $import->id])->assertNotFound();
+    expect(collect($this->withHeader('Authorization', "Bearer {$api}")->getJson('/api/v1/tools')->json('data'))->pluck('name'))->not->toContain('switch_import_domains')
+        ->and($this->getJson('/api/v1/openapi.json')->json('paths'))->not->toHaveKey('/imports/{import}/switch')
+        ->and(dokploySwitchJobsSent())->toBe([])
+        ->and($import->fresh()->switch_state)->toBeNull();
+
+    // Turned on, all of it is there.
+    config()->set('imports.dokploy.switch', true);
+    $this->actingAs($owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('switches', true)->where('switchable', 2));
+    expect($this->getJson('/api/v1/openapi.json')->json('paths'))->toHaveKey('/imports/{import}/switch');
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch")->assertOk();
+    expect($import->fresh()->switch_state)->toBe('preparing');
 });
 
 test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {

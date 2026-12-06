@@ -69,6 +69,12 @@ final class DokploySwitch
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
+    /** Whether Switch domains is on here at all (imports.dokploy.switch): off, its route, API endpoint, tool and buttons aren't there. */
+    public static function on(): bool
+    {
+        return (bool) config('imports.dokploy.switch');
+    }
+
     /**
      * Starts switching: apps not on Dokploy's network yet join it first, and
      * once they all have, Traefik's routes and the copies are checked, and

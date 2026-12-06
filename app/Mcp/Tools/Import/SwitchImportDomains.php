@@ -21,6 +21,11 @@ final class SwitchImportDomains extends Tool
         return 'switch_import_domains';
     }
 
+    public function enabled(): bool
+    {
+        return DokploySwitch::on();
+    }
+
     public function title(): string
     {
         return 'Switch an import’s domains to ServerOS';

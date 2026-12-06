@@ -37,6 +37,8 @@ const props = defineProps<{
     summary: ImportSummary;
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
+    // Whether Switch domains is on here: off, there are no buttons for it.
+    switches?: boolean;
     switchable?: number;
     // Moved apps that stay on Dokploy when the domains switch (and why), or whose domains are on ServerOS.
     routes?: Record<string, { held: string | null; live: boolean }>;
@@ -669,6 +671,7 @@ function discard(): void {
                     />
                     <DashButton
                         v-if="
+                            switches &&
                             switchable > 0 &&
                             summary.switch?.state !== 'switched'
                         "
@@ -680,6 +683,7 @@ function discard(): void {
                     />
                     <DashButton
                         v-if="
+                            switches &&
                             summary.switch &&
                             (switchStuck ||
                                 switchJoined ||
