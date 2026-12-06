@@ -46,6 +46,12 @@ final class DokployData
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
+    /** Whether Copy data is switched on here: off, its route, API endpoint, MCP tool and button aren't there. */
+    public static function enabled(): bool
+    {
+        return (bool) config('imports.dokploy.copy');
+    }
+
     /**
      * Starts copying every moved database's data that isn't copying already.
      * Returns how many it started.

@@ -38,6 +38,8 @@ const props = defineProps<{
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
     machines: { id: number; name: string }[];
+    // Copy data is switched on here.
+    canCopyData?: boolean;
 }>();
 
 const projectsUrl = computed(
@@ -488,9 +490,13 @@ function discard(): void {
             >
                 <p class="max-w-prose text-[13px]/5 text-fg-secondary">
                     {{
-                        $t(
-                            'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: Copy data brings their data over.',
-                        )
+                        canCopyData
+                            ? $t(
+                                  'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: Copy data brings their data over.',
+                              )
+                            : $t(
+                                  'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: their data moves in a later step.',
+                              )
                     }}
                 </p>
                 <div class="flex shrink-0 flex-wrap items-center gap-2">
@@ -529,7 +535,7 @@ function discard(): void {
                         @click="confirmingMove = true"
                     />
                     <DashButton
-                        v-if="movedDatabases > 0"
+                        v-if="canCopyData && movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
                         :disabled="moving"
@@ -767,7 +773,7 @@ function discard(): void {
         </template>
     </div>
 
-    <Dialog v-model:open="confirmingCopy">
+    <Dialog v-if="canCopyData" v-model:open="confirmingCopy">
         <DialogContent
             class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
         >
@@ -816,9 +822,13 @@ function discard(): void {
                         class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
                     >
                         {{
-                            $t(
-                                'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: copy their data once they’ve moved.',
-                            )
+                            canCopyData
+                                ? $t(
+                                      'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: copy their data once they’ve moved.',
+                                  )
+                                : $t(
+                                      'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: their data moves in a later step.',
+                                  )
                         }}
                     </DialogDescription>
                 </div>

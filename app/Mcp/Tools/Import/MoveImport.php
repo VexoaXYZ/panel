@@ -11,6 +11,7 @@ use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Models\Import;
 use App\Models\ImportItem;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Imports;
@@ -29,7 +30,7 @@ final class MoveImport extends Tool
 
     public function description(): string
     {
-        return 'Moves an import from Dokploy onto its machine, as Move on the import page does: makes its projects, environments and tags, and deploys every service get_import calls ready as a ServerOS app next to Dokploy, with its env but without its domains, so Dokploy keeps serving. Databases are made empty, with Dokploy’s credentials, and apps are pointed at them; copy_import_data copies their data once they’ve moved. Services that need something or can’t be imported are left, and so are Compose apps unless this connection may run commands, on this run and every run it queues. It runs in the background: follow each service’s state (deploying, done, failed and why) in get_import’s moves. Running it again tries only what failed or wasn’t ready. The import must be read and have a machine.';
+        return 'Moves an import from Dokploy onto its machine, as Move on the import page does: makes its projects, environments and tags, and deploys every service get_import calls ready as a ServerOS app next to Dokploy, with its env but without its domains, so Dokploy keeps serving. Databases are made empty, with Dokploy’s credentials, and apps are pointed at them; '.(DokployData::enabled() ? 'copy_import_data copies their data once they’ve moved.' : 'their data moves in a later step.').' Services that need something or can’t be imported are left, and so are Compose apps unless this connection may run commands, on this run and every run it queues. It runs in the background: follow each service’s state (deploying, done, failed and why) in get_import’s moves. Running it again tries only what failed or wasn’t ready. The import must be read and have a machine.';
     }
 
     public function inputSchema(): array

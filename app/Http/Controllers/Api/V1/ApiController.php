@@ -23,6 +23,8 @@ class ApiController extends Controller
     {
         $name = (string) $request->route()?->defaults['tool'];
         $tool = $this->tools->find($name) ?? abort(404);
+        // A tool switched off here has no endpoint.
+        abort_unless($tool->enabled(), 404);
 
         $body = $this->body($request);
         if ($body instanceof JsonResponse) {
@@ -48,13 +50,14 @@ class ApiController extends Controller
             'allowed' => $this->tools->denial($tool, $context) === null,
             'routes' => ($routes[$tool->name()] ?? collect())->map(fn ($r) => "{$r['method']} /v1/{$r['path']}")->values(),
             'inputSchema' => $tool->inputSchema(),
-        ], $this->tools->all()))], 200, [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        ], array_filter($this->tools->all(), fn ($tool) => $tool->enabled())))], 200, [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     }
 
     public function tool(Request $request, string $name): JsonResponse
     {
         $tool = $this->tools->find($name);
-        if ($tool === null) {
+        // One switched off here isn't there.
+        if ($tool === null || ! $tool->enabled()) {
             return $this->answer(ApiRunner::error(404, 'not_found', "There’s no tool called {$name}. GET /v1/tools lists them."));
         }
         $body = $this->body($request);

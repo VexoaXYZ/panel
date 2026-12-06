@@ -17,6 +17,11 @@ final class CopyImportData extends Tool
 {
     public function __construct(private readonly DokployData $data) {}
 
+    public function enabled(): bool
+    {
+        return DokployData::enabled();
+    }
+
     public function name(): string
     {
         return 'copy_import_data';

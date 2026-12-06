@@ -146,7 +146,8 @@ test('the OpenAPI spec describes every route, and needs no key', function () {
 
     $operations = collect($spec['paths'])->flatMap(fn (array $methods) => array_values($methods));
     expect($spec['openapi'])->toBe('3.1.0')
-        ->and($operations)->toHaveCount(count(ApiRoutes::all()))
+        // Less those of tools switched off here.
+        ->and($operations)->toHaveCount(collect(ApiRoutes::all())->filter(fn (array $route) => app(ToolRegistry::class)->find($route['tool'])?->enabled())->count())
         ->and($operations->pluck('operationId')->duplicates())->toBeEmpty()
         ->and($spec['paths']['/machines/{machine}/services/{service}/restart']['post']['x-scope'])->toBe(Scopes::WRITE)
         ->and(collect($spec['paths']['/machines']['get']['parameters'])->pluck('name'))->toContain('limit');

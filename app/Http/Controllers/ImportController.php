@@ -88,6 +88,7 @@ class ImportController extends Controller
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
+            'canCopyData' => DokployData::enabled(),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -190,6 +191,7 @@ class ImportController extends Controller
     #[Audited]
     public function copyData(Request $request, Workspace $workspace, Import $import, DokployData $data): RedirectResponse
     {
+        abort_unless(DokployData::enabled(), 404);
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
         // It runs in containers on the machine, which takes what managing machines does.

@@ -9,6 +9,7 @@ use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Models\Machine;
+use App\Models\McpToken;
 use App\Models\Project;
 use App\Models\User;
 use App\Models\Workspace;
@@ -20,6 +21,7 @@ use App\Support\Imports\Imports;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Inertia\Testing\AssertableInertia as Assert;
 
 /**
  * A machine running Dokploy's Postgres, MySQL and Redis containers, and an
@@ -28,8 +30,11 @@ use Illuminate\Support\Str;
  *
  * @return array{0: Workspace, 1: Machine, 2: Import}
  */
-function dokployCopyImport(bool $managed = false): array
+function dokployCopyImport(bool $managed = false, bool $copy = true): array
 {
+    if ($copy) {
+        config()->set('imports.dokploy.copy', true);
+    }
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
@@ -99,6 +104,33 @@ function copyJobOf(string $key): string
 {
     return (string) ImportItem::query()->where('key', $key)->value('data_job_id');
 }
+
+test('Copy data is off unless switched on: its route, API endpoint, MCP tool and button aren’t there', function () {
+    expect(config('imports.dokploy.copy'))->toBeFalse();
+    [$workspace, , $import] = dokployCopyImport(copy: false);
+    $owner = $workspace->owner;
+
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/data")->assertNotFound();
+    $this->actingAs($owner)->get($workspace->url()."/imports/{$import->id}")->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->where('canCopyData', false));
+
+    $key = mcpKey($workspace);
+    expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->not->toContain('copy_import_data')->toContain('move_import')
+        ->and(mcpCall($workspace, $key, 'copy_import_data', ['import' => $import->id, 'confirm' => 'old-box'])['text'])->toContain('That tool isn’t available here.');
+
+    [, $api] = McpToken::issueKey($workspace, $owner, 'CI', Scopes::ALL, McpToken::API);
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/data", ['confirm' => 'old-box'])->assertNotFound();
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson('/api/v1/tools/copy_import_data', ['import' => $import->id, 'confirm' => 'old-box'])->assertNotFound();
+    expect(collect($this->withHeader('Authorization', "Bearer {$api}")->getJson('/api/v1/tools')->assertOk()->json('data'))->pluck('name'))->not->toContain('copy_import_data')->toContain('move_import')
+        ->and(array_keys($this->getJson('/api/v1/openapi.json')->assertOk()->json('paths')))->not->toContain('/imports/{import}/data')
+        ->and(dokployCopyJobsSent())->toBe([])
+        ->and(ImportItem::query()->whereNotNull('data_state')->count())->toBe(0);
+
+    // Switched on, the page offers it and agents see the tool.
+    config()->set('imports.dokploy.copy', true);
+    $this->actingAs($owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn (Assert $page) => $page->where('canCopyData', true));
+    expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->toContain('copy_import_data');
+});
 
 test('copying adopts Dokploy’s database container, copies into the ServerOS one the machine reports, checks the rows and lets go after', function () {
     [$workspace, $machine, $import] = dokployCopyImport();
