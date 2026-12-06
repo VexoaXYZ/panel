@@ -175,6 +175,8 @@ final class DokployHandoff
         // Host ports given to Compose apps in this plan, so two don't get the same one.
         $reserved = [];
         foreach (self::services($import->snapshot ?? []) as $key => $service) {
+            // Only the domains Dokploy routes, as a switch takes them: a disabled one isn't served now, and stays so.
+            $service['domains'] = DokploySwitch::enabled($service['domains']);
             if ($service['domains'] === [] || ! in_array($service['kind'], ['application', 'compose'], true)) {
                 continue;
             }

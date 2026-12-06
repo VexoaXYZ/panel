@@ -801,7 +801,7 @@ final class DokploySwitch
      * @param  list<Domain>  $domains
      * @return list<Domain>
      */
-    private static function enabled(array $domains): array
+    public static function enabled(array $domains): array
     {
         return array_values(array_filter($domains, fn (array $d) => $d['enabled'] ?? true));
     }

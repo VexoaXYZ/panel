@@ -2567,3 +2567,27 @@ test('the dashboard’s address on an IPv6 machine is in brackets wherever it’
     $machine->forceFill(['ip_address' => ''])->save();
     expect($warning())->toBe('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://old-box:3000.');
 });
+
+test('a domain disabled in Dokploy stays off: the handoff gives it to no app, and an app with only those doesn’t count', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport([
+        // Never moved, and nothing to serve: Traefik doesn't route it.
+        ['kind' => 'application', 'applicationId' => 'legacy', 'environmentId' => 'env', 'name' => 'legacy', 'appName' => 'shop-legacy-1', 'sourceType' => 'docker', 'dockerImage' => 'nginx',
+            'domains' => [['host' => 'legacy.example.com', 'port' => 80, 'https' => true, 'enabled' => false]]],
+    ]);
+    // One of the storefront's, on another port, off in Dokploy, with no DNS record left.
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'][0]['domains'][] = ['host' => 'old.example.com', 'path' => '/', 'port' => 8080, 'https' => true, 'service' => null, 'enabled' => false];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    handoffDns(['old.example.com' => [], 'legacy.example.com' => []]);
+
+    $plan = app(DokployHandoff::class)->plan($import->fresh(), $machine);
+    expect($plan['problems'])->toBe([])
+        ->and(collect($plan['targets'])->pluck('domains', 'name')->all())->toBe(['storefront' => ['shop.example.com'], 'edge' => ['edge.example.com'], 'admin' => ['admin.example.com']]);
+
+    // Traefik serves only what's on (its routers have no disabled domain), so nothing it serves is unknown, and the storefront
+    // gets back only its domain that's on.
+    handoffStopped($workspace, $import);
+    $storefront = collect(dokployHandoffJobsSent())->where('service', 'storefront')->sole();
+    expect($import->fresh()->handoff_state)->toBe('routing')
+        ->and($storefront)->toMatchArray(['domains' => ['shop.example.com'], 'https' => true, 'port' => 3000]);
+});
