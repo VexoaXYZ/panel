@@ -1395,7 +1395,45 @@ test('switching back lets Dokploy’s Traefik go when a switch adopted it, once 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$other->id}/switch", ['back' => true])->assertSessionHasNoErrors();
     finishSwitchJob($other->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->values()->all())->toBe([['type' => 'unadopt', 'service' => 'docker:tr1']])
-        ->and($import->fresh()->switch_adopted)->toBeFalse();
+        // Until the machine says it let go.
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+    finishSwitchJob(DaemonJob::query()->where('kind', 'unadopt')->sole()->id, 'succeeded');
+    expect($import->fresh()->switch_adopted)->toBeFalse()
+        ->and($other->fresh()->switch_adopted)->toBeFalse();
+});
+
+test('an unadopt of Traefik that fails on the machine is asked again by imports:tidy, and only one that worked lets go', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'reverted', 'switch_adopted' => true])->save();
+    $unadopts = fn () => collect(dokploySwitchJobsSent())->where('type', 'unadopt')->count();
+
+    $this->artisan('imports:tidy')->assertSuccessful();
+    $first = DaemonJob::query()->where('kind', 'unadopt')->sole();
+    expect($first->service)->toBe('docker:tr1');
+    // On its way: not asked twice.
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(1);
+
+    // It failed on the machine: Traefik is still adopted, and the import still has to let it go.
+    finishSwitchJob($first->id, 'failed');
+    expect($import->fresh()->switch_adopted)->toBeTrue();
+
+    // Asked again, though not straight away.
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(1);
+    $this->travel(31)->minutes();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(2);
+
+    // An unadopt of another container on the machine, a database a copy adopted say, lets nothing go.
+    $db = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'unadopt', 'service' => 'docker:pg1', 'state' => 'succeeded']);
+    app(DokploySwitch::class)->jobFinished($db);
+    expect($import->fresh()->switch_adopted)->toBeTrue();
+
+    finishSwitchJob(DaemonJob::query()->where('kind', 'unadopt')->where('service', 'docker:tr1')->whereKeyNot($first->id)->sole()->id, 'succeeded');
+    expect($import->fresh()->switch_adopted)->toBeFalse();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect($unadopts())->toBe(2);
 });
 
 test('switching back puts each app the switch joined to Dokploy’s network back on the network it had', function (?string $network) {

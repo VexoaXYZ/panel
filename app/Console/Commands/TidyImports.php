@@ -29,6 +29,8 @@ class TidyImports extends Command
             $stopped++;
         }
         $settled = $this->settleStuck() + app(DokployData::class)->settleStuck();
+        // A Traefik a switch adopted, whose unadopt couldn't be sent or failed on the machine, is asked again.
+        app(DokploySwitch::class)->releaseStuck();
         // What an import read includes every app's secrets: it isn't kept longer than it takes to move. One a service has
         // moved from, or is still moving from, stays, as what ties the moved apps to where they came from, but what it read
         // goes after a month.
