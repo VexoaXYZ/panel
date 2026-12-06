@@ -1882,13 +1882,14 @@ final class DokployHandoff
     /**
      * What Traefik does for the moved apps' domains that ServerOS's proxy
      * wouldn't: certificates it doesn't get over ports 80 and 443 (a DNS
-     * challenge, a wildcard, or one Traefik was given), and middlewares on
-     * their routers other than the HTTPS redirect and the basic auth login
-     * that's carried over (forward auth or an IP allow list would leave the
-     * app open). A login is carried over only to the app it belongs to: a
-     * router sending its domains to one app with another app's login would
-     * leave the first open. And Dokploy's own page, if it has a domain: it
-     * goes offline with Traefik.
+     * challenge, a wildcard, or one Traefik was given), TLS options (client
+     * certificates, TLS versions, ciphers) other than Traefik's defaults,
+     * and middlewares on their routers other than the HTTPS redirect and the
+     * basic auth login that's carried over (forward auth or an IP allow list
+     * would leave the app open). A login is carried over only to the app it
+     * belongs to: a router sending its domains to one app with another app's
+     * login would leave the first open. And Dokploy's own page, if it has a
+     * domain: it goes offline with Traefik.
      *
      * @return array{problems: list<string>, dashboard: list<string>}|null null when the answer isn't all there
      */
@@ -1897,10 +1898,12 @@ final class DokployHandoff
         $sections = self::sections($output);
         $routers = isset($sections['http']) ? self::json($sections['http']) : null;
         $backends = isset($sections['services']) ? self::backends($sections['services']) : null;
-        if ($routers === null || $backends === null || ! isset($sections['resolvers'])) {
+        if ($routers === null || $backends === null || ! isset($sections['resolvers'], $sections['tlsoptions'])) {
             return null;
         }
         $resolvers = self::resolvers($sections['resolvers']);
+        // Traefik's default TLS options, changed in its file settings, apply to every router that names none.
+        $changedDefault = in_array('default', self::tlsOptions($sections['tlsoptions']), true);
         $owners = $this->owners($import);
         $appOf = $this->appOf($import, $backends);
         $machine = $import->machine;
@@ -1948,6 +1951,13 @@ final class DokployHandoff
             $tls = $router['tls'] ?? null;
             if (! is_array($tls)) {
                 continue;
+            }
+            // Client certificates, TLS versions and ciphers aren't something ServerOS's proxy takes over.
+            $options = is_string($tls['options'] ?? null) ? $tls['options'] : '';
+            if ($options !== '' && explode('@', $options)[0] !== 'default') {
+                $problems[] = self::t(':domains: the router :name uses the TLS options :options (client certificates, TLS versions or ciphers), which ServerOS’s proxy wouldn’t carry over, so the app could be reached without them. Take them off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'options' => $options]);
+            } elseif ($changedDefault) {
+                $problems[] = self::t(':domains: the router :name uses Traefik’s default TLS options, which its settings change (client certificates, TLS versions or ciphers). ServerOS’s proxy wouldn’t carry them over, so the app could be reached without them. Take them out of Traefik’s settings in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name]);
             }
             $wildcard = collect((array) ($tls['domains'] ?? []))->flatMap(fn ($d) => is_array($d) ? [$d['main'] ?? '', ...(array) ($d['sans'] ?? [])] : [])
                 ->contains(fn ($d) => is_string($d) && str_starts_with($d, '*.'));
@@ -2096,18 +2106,31 @@ final class DokployHandoff
     }
 
     /**
+     * The TLS options sets Traefik's file settings define, by name.
+     *
+     * @return list<string>
+     */
+    private static function tlsOptions(string $text): array
+    {
+        preg_match_all('/^\s*tlsoption\s+(\S+)\s*$/m', $text, $m);
+
+        return array_values(array_unique($m[1]));
+    }
+
+    /**
      * Traefik's answer, by part: "http:", "tcp:" and "udp:", each with its
-     * routers, "services:", where its HTTP routers send them, and
+     * routers, "services:", where its HTTP routers send them,
+     * "tlsoptions:", the TLS options its file settings define, and
      * "resolvers:", how it gets certificates.
      *
      * @return array<string, string>
      */
     private static function sections(string $output): array
     {
-        $parts = preg_split('/^(http|tcp|udp|services|resolvers):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
+        $parts = preg_split('/^(http|tcp|udp|services|tlsoptions|resolvers):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
         $sections = [];
         for ($i = 0; $i + 1 < count($parts); $i++) {
-            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services', 'resolvers'], true)) {
+            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services', 'tlsoptions', 'resolvers'], true)) {
                 $sections[$parts[$i]] = $parts[++$i];
             }
         }
@@ -2156,16 +2179,41 @@ final class DokployHandoff
 
     /**
      * Asks Traefik's API, in its container, for every router it has (HTTP,
-     * TCP and UDP), and where its HTTP routers send them; then its settings
-     * for how it gets certificates. Only the resolvers' names and challenge
-     * types: their settings (an email, a DNS provider's keys) aren't printed,
-     * and nor is acme.json, which holds the certificates' keys.
+     * TCP and UDP), and where its HTTP routers send them; then the names of
+     * the TLS options sets in Dokploy's file settings (the API doesn't say
+     * what a set does, and a changed "default" applies to every router that
+     * names none); then its settings for how it gets certificates. Only the
+     * resolvers' names and challenge types: their settings (an email, a DNS
+     * provider's keys) aren't printed, and nor is acme.json, which holds the
+     * certificates' keys.
      */
     public static function routersCommand(): string
     {
         return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services'])
+            .' && echo "tlsoptions:" && { find '.self::DYNAMIC.' -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" \) -exec awk \''.self::TLS_OPTIONS_AWK.'\' {} \; 2>/dev/null; true; }'
             .' && echo "resolvers:" && { awk \''.self::RESOLVERS_AWK.'\' /etc/traefik/traefik.yml 2>/dev/null; true; }';
     }
+
+    /** Dokploy's file settings for Traefik, in its container: its routes, middlewares, and any TLS options. */
+    private const DYNAMIC = '/etc/dokploy/traefik/dynamic';
+
+    /**
+     * Each TLS options set a settings file defines, as a line of its own,
+     * "tlsoption <name>": in YAML, each key under "options:" under the
+     * top-level "tls:"; in TOML, each [tls.options.<name>] table. Worked out
+     * on the machine, as the resolvers are, since the job's log keeps no
+     * line's leading spaces. Only the names: nothing a set holds.
+     */
+    private const TLS_OPTIONS_AWK = <<<'AWK'
+        FNR == 1 { tls = 0; opts = -1; ind = -1 }
+        /^[[:space:]]*\[/ { if (match($0, /^[[:space:]]*\[tls\.options\.[A-Za-z0-9_-]+/)) { n = substr($0, RSTART, RLENGTH); sub(/^.*\[tls\.options\./, "", n); print "tlsoption " n } next }
+        /^[[:space:]]*(#.*)?$/ { next }
+        { match($0, /^[[:space:]]*/); i = RLENGTH }
+        i == 0 { tls = ($0 ~ /^tls:[[:space:]]*(#.*)?$/); opts = -1; next }
+        tls && opts >= 0 && i <= opts { opts = -1 }
+        tls && opts < 0 && $0 ~ /^[[:space:]]*options:[[:space:]]*(#.*)?$/ { opts = i; ind = -1; next }
+        tls && opts >= 0 { if (ind < 0) ind = i; if (i == ind) { line = $0; gsub(/"/, "", line); if (match(line, /[A-Za-z0-9_.-]+:/)) print "tlsoption " substr(line, RSTART, RLENGTH - 1) } }
+        AWK;
 
     /**
      * Each resolver in Traefik's settings as a line of its own, "resolver

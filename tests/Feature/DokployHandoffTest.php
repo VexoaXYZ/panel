@@ -138,14 +138,15 @@ function finishHandoffJob(string $id, string $state, array $result = [], array $
 
 /**
  * Traefik's whole answer, as the check prints it: its HTTP routers, then TCP and UDP ones, then where its HTTP routers send them,
- * then its certificate resolvers (Dokploy's own, over HTTP, unless given).
+ * then the TLS options its file settings define (none unless given), then its certificate resolvers (Dokploy's own, over
+ * HTTP, unless given).
  */
-function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null, ?string $resolvers = null): string
+function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null, ?string $resolvers = null, string $tlsoptions = ''): string
 {
     $services ??= dokployServices();
     $resolvers ??= "resolver letsencrypt\nresolver letsencrypt http\n";
 
-    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\nresolvers:\n{$resolvers}";
+    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\ntlsoptions:\n{$tlsoptions}\nresolvers:\n{$resolvers}";
 }
 
 /**
@@ -733,7 +734,7 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
     $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
-        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'resolvers:', 'resolver letsencrypt', 'resolver letsencrypt http'], 'result' => ['exit_code' => 0]]]],
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'tlsoptions:', 'resolvers:', 'resolver letsencrypt', 'resolver letsencrypt http'], 'result' => ['exit_code' => 0]]]],
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
@@ -2810,4 +2811,67 @@ test('a router that sends its domains to one app with another app’s login stop
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$own]);
     expect($import->fresh()->handoff_state)->toBe('freeing');
+});
+
+test('TLS options ServerOS’s proxy wouldn’t carry over, such as client certificates, stop the handoff before anything changes', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $handoff = app(DokployHandoff::class);
+    $answer = function (array $tls, string $tlsoptions = '') {
+        $routers = json_decode(dokployRouters(), true);
+        $routers[2]['tls'] = $tls;
+
+        return traefikAnswer(json_encode($routers), tlsoptions: $tlsoptions);
+    };
+
+    // None, or Traefik's defaults as they come: ServerOS's proxy serves it as Traefik does.
+    expect($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt']))['problems'])->toBe([])
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt', 'options' => 'default']))['problems'])->toBe([])
+        // Other sets in the file settings that no moved router uses don't matter.
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt'], "tlsoption modern\n"))['problems'])->toBe([])
+        // A set of its own, such as one asking for client certificates.
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt', 'options' => 'mtls@file'], "tlsoption mtls\n"))['problems'])->toBe([
+            'shop.example.com: the router shop-storefront-1-router-websecure@file uses the TLS options mtls@file (client certificates, TLS versions or ciphers), which ServerOS’s proxy wouldn’t carry over, so the app could be reached without them. Take them off in Dokploy, then hand over again.',
+        ])
+        // Traefik's defaults, changed in its file settings.
+        ->and($handoff->traefikProblems($import, $answer(['certResolver' => 'letsencrypt'], "tlsoption default\n"))['problems'])->toBe([
+            'shop.example.com: the router shop-storefront-1-router-websecure@file uses Traefik’s default TLS options, which its settings change (client certificates, TLS versions or ciphers). ServerOS’s proxy wouldn’t carry them over, so the app could be reached without them. Take them out of Traefik’s settings in Dokploy, then hand over again.',
+        ])
+        // An answer without the TLS options sets isn't all of it.
+        ->and($handoff->traefikProblems($import, "http:\n".dokployRouters()."\ntcp:\n[]\nudp:\n[]\nservices:\n".dokployServices()."\nresolvers:\nresolver letsencrypt http\n"))->toBeNull();
+
+    // On the machine: Traefik isn't stopped.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$answer(['certResolver' => 'letsencrypt', 'options' => 'mtls@file'])]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toContain('uses the TLS options mtls@file')
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
+});
+
+test('the TLS options sets in Dokploy’s file settings are read by name only, from YAML and TOML', function () {
+    [, , $import] = dokployHandoffImport();
+    $dir = sys_get_temp_dir().'/tlsoptions-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    mkdir("{$dir}/dynamic/apps", 0777, true);
+    file_put_contents("{$dir}/dynamic/middlewares.yml", "http:\n  middlewares:\n    auth-shop-admin-1:\n      basicAuth:\n        users:\n          - boss:hash\n");
+    file_put_contents("{$dir}/dynamic/apps/tls.yml", "tls:\n  certificates:\n    - certFile: /certs/a.pem\n  options:\n    default:\n      minVersion: VersionTLS12\n    \"mtls\": # client certificates\n      clientAuth:\n        caFiles:\n          - /certs/ca.pem\n        clientAuthType: RequireAndVerifyClientCert\n  stores:\n    default: {}\n");
+    file_put_contents("{$dir}/dynamic/modern.toml", "[tls.options]\n  [tls.options.modern]\n  minVersion = \"VersionTLS13\"\n  [tls.options.modern.clientAuth]\n");
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\nprintf '[]' > /tmp/serveros-traefik.json\n");
+    chmod("{$dir}/bin/wget", 0755);
+    $command = str_replace('/etc/dokploy/traefik/dynamic', "{$dir}/dynamic", DokployHandoff::routersCommand());
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' sh -c '.escapeshellarg($command).' 2>&1', $out, $code);
+    exec('rm -rf '.escapeshellarg($dir));
+    $output = implode("\n", array_map('trim', $out));
+    $start = (int) strpos($output, 'tlsoptions:') + strlen('tlsoptions:');
+    $found = array_values(array_unique(array_filter(explode("\n", trim(substr($output, $start, (int) strpos($output, 'resolvers:') - $start))))));
+    sort($found);
+
+    // Each set's name, and nothing a set holds.
+    expect($code)->toBe(0)
+        ->and($found)->toBe(['tlsoption default', 'tlsoption modern', 'tlsoption mtls'])
+        ->and($output)->not->toContain('ca.pem')->not->toContain('boss:hash');
+    // As the job's log brings it back, Traefik's default set changed there stops the handoff.
+    $routers = json_decode(dokployRouters(), true);
+    $routers[2]['tls'] = ['certResolver' => 'letsencrypt'];
+    expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers), tlsoptions: implode("\n", $found)))['problems'])
+        ->toHaveCount(1)->each->toContain('uses Traefik’s default TLS options');
 });
