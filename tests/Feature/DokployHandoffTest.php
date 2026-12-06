@@ -13,6 +13,7 @@ use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppVersions;
+use App\Support\Deploys\HostControl;
 use App\Support\Domains\DomainResolver;
 use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySnapshot;
@@ -453,6 +454,35 @@ test('an agent hands the ports over, and back, and its key needs to change thing
         ->and($back['data']['import']['handoff']['state'])->toBe('restored');
     $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
     expect($back['error'])->toBeTrue()->and($back['text'])->toContain('nothing to hand back');
+});
+
+test('a handoff step can reach Docker on the machine, so it goes out only for whoever may run commands', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+
+    // Acting for a workflow run or a connection that can't run commands, even the handoff's own restore is refused, with nothing sent.
+    expect(fn () => HostControl::within(false, fn () => app(DokployHandoff::class)->back($import->fresh(), $workspace->owner)))
+        ->toThrow(RuntimeException::class, 'can reach Docker on the machine, which is root access');
+    expect(collect(dokployHandoffJobsSent())->all())->toBe([])
+        ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
+
+    // An agent's key that may run commands hands back: the restore is a helper HostControl sees, sent as the key allows.
+    $back = mcpCall($workspace, mcpKey($workspace), 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    $restore = collect(dokployHandoffJobsSent())->sole();
+    expect($back['error'])->toBeFalse()
+        ->and($restore['service'])->toBe("dokploy-handoff-{$import->id}")
+        ->and(HostControl::of($restore))->toBe(HostControl::DOCKER)
+        ->and($import->fresh()->handoff_state)->toBe('restoring');
+
+    // What follows the machine's word, through the daemon's gateway, is the panel's own work.
+    $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'result' => ['exit_code' => 0]]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+    expect($import->fresh())->handoff_state->toBe('restored');
+
+    // The handoff's flag doesn't get a step past a caller that can't control the machine either.
+    expect(fn () => HostControl::within(false, fn () => app(DaemonJobQueue::class)->deployHandoffStep($machine, $workspace->owner, $restore)))
+        ->toThrow(RuntimeException::class, 'can reach Docker on the machine, which is root access');
 });
 
 test('a hand back that fails after Traefik stopped can be tried again', function () {
