@@ -3526,6 +3526,7 @@
     "Moving": "移动中",
     "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "迁移 Compose 应用需要允许运行命令的连接。请在导入页面上迁移它。",
     "Moving started.": "已开始移动。",
+    "Moving stopped. :error": "移动已停止。:error",
     "Moving to :bareDomain…": "正在迁移到 :bareDomain…",
     "Multi-Status": "多状态",
     "Multiple Choices": "多种选择",

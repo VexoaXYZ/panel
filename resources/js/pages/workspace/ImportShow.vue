@@ -346,7 +346,18 @@ function discard(): void {
                 {{ summaryLine }}
             </p>
             <p
-                v-if="summary.status === 'ready' && summary.error"
+                v-if="
+                    summary.status === 'ready' &&
+                    summary.error &&
+                    summary.errorField === 'move'
+                "
+                class="max-w-prose text-[13px]/5 text-status-down"
+                data-test="import-move-error"
+            >
+                {{ $t('Moving stopped. :error', { error: summary.error }) }}
+            </p>
+            <p
+                v-else-if="summary.status === 'ready' && summary.error"
                 class="max-w-prose text-[13px]/5 text-status-down"
                 data-test="import-read-error"
             >

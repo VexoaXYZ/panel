@@ -3526,6 +3526,7 @@
     "Moving": "Wird verschoben",
     "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "Eine Compose-App umzuziehen braucht eine Verbindung, die Befehle ausführen darf. Zieh sie auf der Seite des Imports um.",
     "Moving started.": "Das Verschieben hat begonnen.",
+    "Moving stopped. :error": "Das Verschieben wurde angehalten. :error",
     "Moving to :bareDomain…": "Umzug nach :bareDomain…",
     "Multi-Status": "Multistatus",
     "Multiple Choices": "Mehrere Auswahlmöglichkeiten",

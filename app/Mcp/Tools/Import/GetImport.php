@@ -24,7 +24,7 @@ final class GetImport extends Tool
 
     public function description(): string
     {
-        return 'Shows an import from Dokploy: whether it’s still reading, why it failed (on a read one, error is why reading it again didn’t work, and the services are what it read before), or, once read, each Dokploy service with what it becomes in ServerOS (target is the app name) and its state: ready, input (it needs something first, said in its notes, like connecting GitHub or joining a server) or skip (it can’t be imported yet). Leave out import for the workspace’s recent imports. Env values and passwords are never shown.';
+        return 'Shows an import from Dokploy: whether it’s still reading, why it failed (on a read one, error is why reading it again didn’t work, and the services are what it read before; with errorField move, it’s why the last move stopped before it was through), or, once read, each Dokploy service with what it becomes in ServerOS (target is the app name) and its state: ready, input (it needs something first, said in its notes, like connecting GitHub or joining a server) or skip (it can’t be imported yet). Leave out import for the workspace’s recent imports. Env values and passwords are never shown.';
     }
 
     public function inputSchema(): array

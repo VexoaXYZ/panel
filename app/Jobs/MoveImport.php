@@ -54,6 +54,10 @@ class MoveImport implements ShouldQueue
         if (! $lock->get()) {
             return false;
         }
+        // Why the last move stopped is old news once another starts.
+        if ($import->error_field === Import::MOVE_FAILED) {
+            $import->forceFill(['error' => null, 'error_field' => null])->save();
+        }
         self::dispatch($import->id, $user->id, $compose, $lock->owner());
 
         return true;
@@ -80,6 +84,9 @@ class MoveImport implements ShouldQueue
             $more = $move->run($import, $user, microtime(true) + self::SECONDS, $this->compose)['more'];
         } catch (\RuntimeException $e) {
             Log::warning('Moving an import failed', ['import' => $import->id, 'error' => $e->getMessage()]);
+            // Kept on the import, so the page and get_import say why nothing (more) moved: the machine went offline, say.
+            Import::query()->whereKey($import->id)->where('status', Import::READY)
+                ->update(['error' => mb_substr($e->getMessage(), 0, 1000), 'error_field' => Import::MOVE_FAILED]);
         } finally {
             $lock->release();
         }

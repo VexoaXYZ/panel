@@ -3526,6 +3526,7 @@
     "Moving": "ले जाया जा रहा है",
     "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "Compose ऐप ले जाने के लिए ऐसा कनेक्शन चाहिए जिसे कमांड चलाने की अनुमति हो। इसे इम्पोर्ट पेज से ले जाएँ।",
     "Moving started.": "ले जाना शुरू हुआ।",
+    "Moving stopped. :error": "ले जाना रुक गया। :error",
     "Moving to :bareDomain…": ":bareDomain पर ले जाया जा रहा है…",
     "Multi-Status": "कई स्टेटस",
     "Multiple Choices": "कई विकल्प",

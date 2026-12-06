@@ -26,8 +26,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string $source api or file
  * @property string $label the address it was read from, or the file's name
  * @property string $status reading, ready or failed
- * @property string|null $error
- * @property string|null $error_field the form field to fix (url, api_key, file, passphrase)
+ * @property string|null $error why reading it failed, or (error_field move) why the last move stopped
+ * @property string|null $error_field the form field to fix (url, api_key, file, passphrase), or move
  * @property string|null $version the platform's version, when it said
  * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs, dropped once it's read
  * @property Snapshot|null $snapshot
@@ -48,6 +48,9 @@ class Import extends Model
     public const READY = 'ready';
 
     public const FAILED = 'failed';
+
+    /** error_field when error is why a move stopped before it was through, not why a read failed. */
+    public const MOVE_FAILED = 'move';
 
     protected $guarded = ['id'];
 

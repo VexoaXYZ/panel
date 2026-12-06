@@ -3526,6 +3526,7 @@
     "Moving": "Moviendo",
     "Moving a Compose app takes a connection allowed to run commands. Move it from the import page.": "Mover una app Compose requiere una conexión con permiso para ejecutar comandos. Muévela desde la página de la importación.",
     "Moving started.": "Se empezó a mover.",
+    "Moving stopped. :error": "Se dejó de mover. :error",
     "Moving to :bareDomain…": "Moviendo a :bareDomain…",
     "Multi-Status": "Multiestado",
     "Multiple Choices": "Múltiples opciones",

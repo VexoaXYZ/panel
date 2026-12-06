@@ -438,6 +438,36 @@ test('an offline machine gets no projects made', function () {
         ->and(Project::query()->count())->toBe(0);
 });
 
+test('a move that stops before anything goes out says why on the import, until the next move starts', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    Queue::fake();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+
+    // The machine goes offline before a worker picks the move up.
+    $machine->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    Queue::pushed(MoveImport::class)->sole()->handle(app(DokployMove::class));
+
+    $offline = 'old-box is offline, so it can’t take work right now. Check the machine is on and the ServerOS daemon is running.';
+    expect(Project::query()->count())->toBe(0)
+        ->and(Imports::present($import->fresh()))->toMatchArray(['status' => Import::READY, 'error' => $offline, 'errorField' => Import::MOVE_FAILED]);
+    $this->get($workspace->url()."/imports/{$import->id}")->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->where('summary.error', $offline)->where('summary.errorField', 'move'));
+    expect(mcpCall($workspace, mcpKey($workspace), 'get_import', ['import' => $import->id])['data']['import'])
+        ->toMatchArray(['error' => $offline, 'errorField' => 'move']);
+
+    // Moving again clears it.
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect($import->fresh())->error->toBeNull()->error_field->toBeNull();
+
+    // Why reading it again failed isn't a move's to clear.
+    Cache::lock("import-move:{$import->id}")->forceRelease();
+    $import->forceFill(['error' => 'Dokploy said that key isn’t valid.', 'error_field' => 'api_key'])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    expect($import->fresh())->error->toBe('Dokploy said that key isn’t valid.')->error_field->toBe('api_key');
+});
+
 test('a service stuck moving is settled from its deploy', function () {
     [$workspace, $machine] = moveMachine();
     $import = movableImport($workspace, $machine);
