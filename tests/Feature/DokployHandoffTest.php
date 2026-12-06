@@ -2780,3 +2780,34 @@ test('the page’s look every few seconds says while apps a hand back sent are g
     $items['edge']->forceFill(['handoff_state' => 'unjoined'])->save();
     $look(fn ($reload) => $reload->where('summary.handoff.rejoining', false)->where('summary.handoff.rejoin', true));
 });
+
+test('a router that sends its domains to one app with another app’s login stops the handoff, and an app with its own login still hands over', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $handoff = app(DokployHandoff::class);
+    $routers = json_decode(dokployRouters(), true);
+    // The admin's router with its own login: carried over with it.
+    $routers[3]['middlewares'] = ['auth-shop-admin-1@file'];
+    $own = traefikAnswer(json_encode($routers));
+    expect($handoff->traefikProblems($import, $own)['problems'])->toBe([]);
+
+    // The storefront, which has no login of its own, behind the admin's, and the Compose app too: each would be left open.
+    $routers[2]['middlewares'] = ['redirect-to-https@file', 'auth-shop-admin-1@file'];
+    $routers[4]['middlewares'] = ['auth-shop-admin-1@file'];
+    $shared = traefikAnswer(json_encode($routers));
+    expect($handoff->traefikProblems($import, $shared)['problems'])->toBe([
+        'shop.example.com: the router shop-storefront-1-router-websecure@file sends them to storefront with the login of admin. ServerOS’s proxy gives each app only its own login, so storefront would be left open. Give storefront a login of its own in Dokploy, then hand over again.',
+        'edge.example.com: the router shop-edge-1-web-router@docker sends them to edge with the login of admin. ServerOS’s proxy gives each app only its own login, so edge would be left open. Give edge a login of its own in Dokploy, then hand over again.',
+    ]);
+
+    // On the machine: Traefik isn't stopped, and no app is deployed.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$shared]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toContain('sends them to storefront with the login of admin')
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
+
+    // Each login on its own app's router only: it goes ahead.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [$own]);
+    expect($import->fresh()->handoff_state)->toBe('freeing');
+});

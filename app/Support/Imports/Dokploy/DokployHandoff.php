@@ -1796,12 +1796,9 @@ final class DokployHandoff
         if (! isset($sections['http'], $sections['tcp'], $sections['udp'], $sections['services'])) {
             return null;
         }
-        $backends = [];
-        foreach (self::json($sections['services']) ?? [['broken' => true]] as $service) {
-            if (isset($service['broken'])) {
-                return null;
-            }
-            $backends[(string) ($service['name'] ?? '')] = array_map(fn ($server) => is_array($server) ? (string) ($server['url'] ?? '') : '', (array) ($service['loadBalancer']['servers'] ?? []));
+        $backends = self::backends($sections['services']);
+        if ($backends === null) {
+            return null;
         }
         $routers = self::json($sections['http']);
         $others = $routers === null ? null : [];
@@ -1865,13 +1862,33 @@ final class DokployHandoff
     }
 
     /**
+     * Where each of Traefik's HTTP services sends its requests: its servers' addresses, by its name.
+     *
+     * @return array<string, list<string>>|null null when the answer isn't Traefik's
+     */
+    private static function backends(string $text): ?array
+    {
+        $backends = [];
+        foreach (self::json($text) ?? [['broken' => true]] as $service) {
+            if (isset($service['broken'])) {
+                return null;
+            }
+            $backends[(string) ($service['name'] ?? '')] = array_values(array_map(fn ($server) => is_array($server) ? (string) ($server['url'] ?? '') : '', (array) ($service['loadBalancer']['servers'] ?? [])));
+        }
+
+        return $backends;
+    }
+
+    /**
      * What Traefik does for the moved apps' domains that ServerOS's proxy
      * wouldn't: certificates it doesn't get over ports 80 and 443 (a DNS
      * challenge, a wildcard, or one Traefik was given), and middlewares on
      * their routers other than the HTTPS redirect and the basic auth login
      * that's carried over (forward auth or an IP allow list would leave the
-     * app open). And Dokploy's own page, if it has a domain: it goes offline
-     * with Traefik.
+     * app open). A login is carried over only to the app it belongs to: a
+     * router sending its domains to one app with another app's login would
+     * leave the first open. And Dokploy's own page, if it has a domain: it
+     * goes offline with Traefik.
      *
      * @return array{problems: list<string>, dashboard: list<string>}|null null when the answer isn't all there
      */
@@ -1879,16 +1896,20 @@ final class DokployHandoff
     {
         $sections = self::sections($output);
         $routers = isset($sections['http']) ? self::json($sections['http']) : null;
-        if ($routers === null || ! isset($sections['resolvers'])) {
+        $backends = isset($sections['services']) ? self::backends($sections['services']) : null;
+        if ($routers === null || $backends === null || ! isset($sections['resolvers'])) {
             return null;
         }
         $resolvers = self::resolvers($sections['resolvers']);
         $owners = $this->owners($import);
+        $appOf = $this->appOf($import, $backends);
         $machine = $import->machine;
-        // Each moved app's basic auth middleware is carried over as its login.
+        // Each moved app's basic auth middleware is carried over as its login, to that app alone.
         $logins = [];
+        $names = [];
         foreach ($machine === null ? [] : $this->plan($import, $machine)['targets'] as $target) {
             $logins[$target['appName']] = $target['auth'] !== null;
+            $names[$target['appName']] = $target['name'];
         }
         $problems = [];
         $dashboard = [];
@@ -1909,12 +1930,20 @@ final class DokployHandoff
                 continue;
             }
             $domains = implode(', ', $moved);
+            // The app Traefik sends them to: only its own login goes with it to ServerOS's proxy.
+            $app = $appOf($router);
             foreach ((array) ($router['middlewares'] ?? []) as $middleware) {
                 $short = explode('@', (string) $middleware)[0];
-                $login = preg_match('/^auth-(.+)$/', $short, $m) === 1 && ($logins[$m[1]] ?? false);
-                if ($short !== 'redirect-to-https' && ! $login) {
-                    $problems[] = self::t(':domains: the router :name uses :middleware, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => (string) $middleware]);
+                if ($short === 'redirect-to-https') {
+                    continue;
                 }
+                $owner = preg_match('/^auth-(.+)$/', $short, $m) === 1 && ($logins[$m[1]] ?? false) ? $m[1] : null;
+                if ($owner !== null && $owner === $app) {
+                    continue;
+                }
+                $problems[] = $owner !== null && $app !== null
+                    ? self::t(':domains: the router :name sends them to :app with the login of :other. ServerOS’s proxy gives each app only its own login, so :app would be left open. Give :app a login of its own in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'app' => $names[$app] ?? $app, 'other' => $names[$owner] ?? $owner])
+                    : self::t(':domains: the router :name uses :middleware, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => (string) $middleware]);
             }
             $tls = $router['tls'] ?? null;
             if (! is_array($tls)) {
