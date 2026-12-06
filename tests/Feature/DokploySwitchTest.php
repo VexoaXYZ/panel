@@ -1626,6 +1626,73 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
         ->assertSessionHasErrors(['import' => 'Its domains aren’t switched, so there’s nothing to switch back.']);
 });
 
+test('an import switched back isn’t discarded until ServerOS lets go of Traefik and its apps have left Dokploy’s network', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    $import->forceFill(['switch_adopted' => true])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    $discard = fn () => $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}");
+    $traefik = 'ServerOS hasn’t let go of Dokploy’s Traefik yet. It does once no domains on the machine are switched. Discard it after that.';
+    $network = 'Some apps are still on Dokploy’s network. Switch back to take them off, or wait while they leave it, then discard it.';
+
+    // Switched back, with the unadopt and both apps' deploys off Dokploy's network on their way.
+    expect($import->fresh()->switch_state)->toBe('reverted')
+        ->and(DokploySwitch::live($import->fresh()))->toBeFalse()
+        ->and(ImportItem::query()->where('route_state', 'leaving')->count())->toBe(2);
+    $discard()->assertSessionHasErrors(['import' => $traefik]);
+
+    // Let go: the apps are what's left.
+    finishSwitchJob(DaemonJob::query()->where('kind', 'unadopt')->sole()->id, 'succeeded');
+    expect($import->fresh()->switch_adopted)->toBeFalse();
+    $discard()->assertSessionHasErrors(['import' => $network]);
+
+    // One couldn't leave: Switch back takes it off.
+    finishSwitchJob(ImportItem::query()->where('service', 'storefront')->sole()->route_job_id, 'failed');
+    finishSwitchJob(ImportItem::query()->where('service', 'edge')->sole()->route_job_id, 'succeeded');
+    $discard()->assertSessionHasErrors(['import' => $network]);
+    expect(Import::query()->whereKey($import->id)->exists())->toBeTrue();
+
+    // Switched back again, it leaves, and the import goes.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    finishSwitchJob(ImportItem::query()->where('service', 'storefront')->sole()->route_job_id, 'succeeded');
+    $discard()->assertRedirect();
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse();
+});
+
+test('an import switched back is discarded while Traefik is held when there’s nothing left for it to do there', function (Closure $nothingLeft) {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'reverted', 'switch_adopted' => true])->save();
+    ImportItem::query()->where('service', 'storefront')->update(['route_from' => json_encode(['network' => 'serveros']), 'route_state' => 'failed']);
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'ServerOS hasn’t let go of Dokploy’s Traefik yet. It does once no domains on the machine are switched. Discard it after that.']);
+
+    $nothingLeft($workspace, $machine, $import);
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertRedirect();
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse();
+})->with([
+    // Nothing more is sent there, so nothing it holds can be let go of from here.
+    'its machine is in another workspace' => [fn (Workspace $workspace, Machine $machine) => $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save()],
+    'its machine is gone' => [fn (Workspace $workspace, Machine $machine) => $machine->delete()],
+]);
+
+test('an import switched back is discarded while another import on the machine holds Traefik too, which lets it go', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'reverted', 'switch_adopted' => true])->save();
+    // Switched, so Traefik stays held until it's switched back.
+    $other = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'other', 'status' => Import::READY, 'switch_state' => 'switched', 'switched_at' => now(), 'switch_adopted' => true]);
+
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertRedirect();
+    expect(Import::query()->whereKey($import->id)->exists())->toBeFalse()
+        ->and($other->fresh()->switch_adopted)->toBeTrue();
+});
+
 test('apps that were on Dokploy’s network before the switch stay there when it’s switched back', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);

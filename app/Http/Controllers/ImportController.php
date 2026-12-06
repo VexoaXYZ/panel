@@ -260,7 +260,8 @@ class ImportController extends Controller
         Gate::authorize('manageSettings', $workspace);
         // Checked under the row's lock, so a switch or a copy can't start in between. Its routes in Traefik can only be taken
         // out from here, and its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay
-        // ServerOS's. Without its machine, there's nothing left to let go of.
+        // ServerOS's. So is it what lets go of Traefik after a switch back, and takes the apps off Dokploy's network.
+        // Without its machine, there's nothing left to let go of.
         $discarded = DB::transaction(function () use ($import) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
             if ($locked !== null && DokploySwitch::live($locked)) {
@@ -269,6 +270,9 @@ class ImportController extends Controller
             if ($locked !== null && $locked->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
                 ->when($locked->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
                 throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
+            }
+            if ($locked !== null && ($why = DokploySwitch::unfinished($locked)) !== null) {
+                throw ValidationException::withMessages(['import' => $why]);
             }
             $locked?->delete();
 

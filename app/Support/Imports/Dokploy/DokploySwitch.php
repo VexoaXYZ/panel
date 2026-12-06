@@ -1510,6 +1510,30 @@ final class DokploySwitch
     }
 
     /**
+     * Why an import switched back can't be discarded yet, or null. Its record
+     * is what lets go of Dokploy's Traefik (imports:tidy asks again until the
+     * machine says it did, unless another import on the machine holds it too)
+     * and what Switch back takes each app off Dokploy's network with. Nothing
+     * is sent to a machine that's gone or in another workspace now, so there's
+     * nothing left to do there.
+     */
+    public static function unfinished(Import $import): ?string
+    {
+        $machine = $import->machine;
+        if ($machine === null || ! self::owns($import, $machine)) {
+            return null;
+        }
+        if ($import->switch_adopted && ! Import::query()->where('machine_id', $machine->id)->whereKeyNot($import->id)->where('switch_adopted', true)->exists()) {
+            return __('ServerOS hasn’t let go of Dokploy’s Traefik yet. It does once no domains on the machine are switched. Discard it after that.');
+        }
+        if ($import->items()->whereNotNull('route_from')->whereNotNull('service')->exists()) {
+            return __('Some apps are still on Dokploy’s network. Switch back to take them off, or wait while they leave it, then discard it.');
+        }
+
+        return null;
+    }
+
+    /**
      * Ends a switch that went no further. Only while the switch still waits
      * on $job, when there is one.
      *
