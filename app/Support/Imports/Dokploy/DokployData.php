@@ -861,14 +861,23 @@ final class DokployData
         // has its rows on one line (mysqldump) or one row a line (MariaDB 11), and a string never spans lines.
         // The load's first statement fails unless it's in ServerOS's container, which stops the client before
         // anything is dropped. A plain select into a variable, so it prints nothing: MariaDB's `do` drops the error.
+        // The dump has no --databases, so it doesn't make the database: it's made with the source's default
+        // character set and collation, which new tables and later migrations take.
         return strtr(<<<'SH'
             deadline
             seen=$({TARGET} -N -B -r -e 'select @@hostname')
             if [ "$seen" != "$TARGET_ID" ]; then {ELSEWHERE}; fi
             deadline
             {SOURCE} -N -B -r -e "select concat('serveros-copy other ', schema_name) from information_schema.schemata where schema_name not in ('mysql', 'information_schema', 'performance_schema', 'sys') and schema_name <> database() order by 1" "$SOURCE_DB"
+            deadline
+            defaults=$({SOURCE} -N -B -r -e "select concat(default_character_set_name, ' ', default_collation_name) from information_schema.schemata where schema_name = database()" "$SOURCE_DB")
+            cs=${defaults%% *}
+            co=${defaults#* }
+            case "$cs" in ''|*[!A-Za-z0-9_]*) cs= ;; esac
+            case "$co" in ''|*[!A-Za-z0-9_]*) co= ;; esac
+            if [ -z "$cs" ] || [ -z "$co" ] || [ "$defaults" != "$cs $co" ]; then echo 'ServerOS couldn’t tell the character set of Dokploy’s database, so the copy stopped.' >&2; exit 1; fi
             printf '%s\n' "select (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> '$TARGET_ID') into @serveros_check;" > "$D/pre.sql"
-            printf 'drop database if exists `%s`;\ncreate database `%s`;\nuse `%s`;\n' "$TARGET_DB" "$TARGET_DB" "$TARGET_DB" >> "$D/pre.sql"
+            printf 'drop database if exists `%s`;\ncreate database `%s` character set %s collate %s;\nuse `%s`;\n' "$TARGET_DB" "$TARGET_DB" "$cs" "$co" "$TARGET_DB" >> "$D/pre.sql"
             cat > "$D/count.awk" <<'AWK'
             NR == 1 { while ((getline l < pre) > 0) print l; close(pre) }
             { print }

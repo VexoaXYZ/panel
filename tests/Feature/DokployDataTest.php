@@ -1004,7 +1004,7 @@ test('a copy stops itself at its deadline', function () {
 });
 
 /** @return array<string, string> stand-ins for the MySQL clients, with the dump given */
-function mysqlStubs(string $dump, string $target, string $seen = 'aaaaaaaaaaaa', string $client = 'mysql', string $dumper = 'mysqldump'): array
+function mysqlStubs(string $dump, string $target, string $seen = 'aaaaaaaaaaaa', string $client = 'mysql', string $dumper = 'mysqldump', string $defaults = 'latin1 latin1_swedish_ci'): array
 {
     return [
         $dumper => 'cat <<\'DUMP\''."\n{$dump}\nDUMP",
@@ -1012,6 +1012,7 @@ function mysqlStubs(string $dump, string $target, string $seen = 'aaaaaaaaaaaa',
             case "\$*" in
               *"select @@hostname"*) echo {$seen}; exit ;;
               *"serveros-copy other"*) exit ;;
+              *default_character_set_name*) printf '%s\\n' '{$defaults}'; exit ;;
             esac
             in=\$(cat)
             case "\$in" in
@@ -1031,7 +1032,9 @@ test('the MySQL copy counts each table’s rows from the dump, one INSERT a tabl
     expect($run['code'])->toBe(0, $run['out'])
         ->and($run['out'])->toContain("serveros-copy rows 3\n")
         // The load checks where it is before it drops anything, with a select: MariaDB's `do` drops the error.
-        ->and((string) $run['loaded'])->toStartWith("select (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> 'aaaaaaaaaaaa') into @serveros_check;\ndrop database if exists `blog`;");
+        ->and((string) $run['loaded'])->toStartWith("select (select 1 from (select 1 union all select 2) serveros_check where @@hostname <> 'aaaaaaaaaaaa') into @serveros_check;\ndrop database if exists `blog`;")
+        // Made again with Dokploy's database's defaults, which the dump doesn't carry.
+        ->and((string) $run['loaded'])->toContain("\ncreate database `blog` character set latin1 collate latin1_swedish_ci;\nuse `blog`;\n");
 })->with([
     'mysqldump' => ["INSERT INTO `posts` VALUES (1,'a''b),(c'),(2,'x\\\\y\\'('),(3,NULL);"],
     'MariaDB 11' => ["INSERT INTO `posts` VALUES\n(1,'a''b),(c'),\n(2,'x\\\\y\\'('),\n(3,NULL);"],
@@ -1048,6 +1051,20 @@ test('the MySQL and MariaDB copies change nothing when ServerOS’s port leads t
 })->with([
     'MySQL' => ['mysql', 'mysql', 'mysqldump'],
     'MariaDB' => ['mariadb', 'mariadb', 'mariadb-dump'],
+]);
+
+test('the MySQL and MariaDB copies stop before emptying anything when they can’t tell the database’s character set', function (string $kind, string $client, string $dumper, string $defaults) {
+    $run = runCopyScript($kind, ['SOURCE_PASSWORD' => 'pw', 'SOURCE_DB' => 'blog', 'TARGET_PASSWORD' => 'pw', 'TARGET_DB' => 'blog'],
+        mysqlStubs("CREATE TABLE `posts` (\n  `id` int\n);", 'posts 0', 'aaaaaaaaaaaa', $client, $dumper, $defaults));
+
+    expect($run['code'])->toBe(1)
+        ->and($run['out'])->toContain('ServerOS couldn’t tell the character set of Dokploy’s database, so the copy stopped.')
+        ->and($run['loaded'])->toBeNull()
+        ->and($run['calls'])->not->toContain($dumper);
+})->with([
+    'MySQL, nothing' => ['mysql', 'mysql', 'mysqldump', ''],
+    'MariaDB, NULL' => ['mariadb', 'mariadb', 'mariadb-dump', 'NULL'],
+    'not a name' => ['mysql', 'mysql', 'mysqldump', 'utf8mb4 utf8mb4_bin; drop database mysql'],
 ]);
 
 test('the MongoDB copy changes nothing when ServerOS’s port leads to another container', function (string $when) {
