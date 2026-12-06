@@ -171,6 +171,7 @@
     ":app is rolled back.": ":app रोलबैक हो गया।",
     ":app is rolling back. Change its copies once that’s finished.": ":app रोलबैक हो रहा है। उसके पूरा होने के बाद इसकी कॉपी बदलें।",
     ":app isn’t running, so these wait until a deploy works.": ":app नहीं चल रहा, इसलिए ये तब तक रुकी रहेंगी जब तक कोई डिप्लॉय काम न करे।",
+    ":app may use :database, whose data is copying from Dokploy now. The copy would replace what a domain writes to it. Add the domain once the copy has finished.": ":app शायद :database का उपयोग करता है, जिसका डेटा अभी Dokploy से कॉपी हो रहा है। डोमेन से इसमें जो लिखा जाएगा, उसे कॉपी बदल देगी। कॉपी पूरी होने के बाद डोमेन जोड़ें।",
     ":app on :machine": ":machine पर :app",
     ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":machine पर :app, :entry पर चल रहे :app की कॉपी है, जो इसे अपडेट रखता है। इसे :entry पर बदलें, या उस ऐप के स्केलिंग टैब में इसे :machine से हटाएँ।",
     ":app runs as :copies on :count machines.": ":app, :count मशीनों पर :copies में चल रहा है।",

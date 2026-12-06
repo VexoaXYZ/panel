@@ -171,6 +171,7 @@
     ":app is rolled back.": ":app wurde zurückgerollt.",
     ":app is rolling back. Change its copies once that’s finished.": ":app wird zurückgerollt. Ändern Sie die Kopien, sobald das abgeschlossen ist.",
     ":app isn’t running, so these wait until a deploy works.": ":app läuft nicht, daher warten diese, bis ein Deployment klappt.",
+    ":app may use :database, whose data is copying from Dokploy now. The copy would replace what a domain writes to it. Add the domain once the copy has finished.": ":app nutzt möglicherweise :database, deren Daten gerade von Dokploy kopiert werden. Die Kopie würde ersetzen, was über eine Domain hineingeschrieben wird. Füge die Domain hinzu, sobald die Kopie fertig ist.",
     ":app on :machine": ":app auf :machine",
     ":app on :machine is a copy of :app on :entry, which keeps it in step. Change it on :entry, or take it off :machine on that app’s Scaling tab.": ":app auf :machine ist eine Kopie von :app auf :entry, das sie aktuell hält. Ändern Sie sie auf :entry, oder nehmen Sie sie im Tab „Skalierung“ dieser App von :machine.",
     ":app runs as :copies on :count machines.": ":app läuft als :copies auf :count Maschinen.",

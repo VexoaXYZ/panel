@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
 use App\Support\Activity\ActivityLine;
+use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Imports;
@@ -380,6 +381,30 @@ test('a copy whose adopt finishes once an app that uses the database serves from
     expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'skipped', 'note' => 'Not copied: web serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.'])
         ->and(collect(dokployCopyJobsSent())->pluck('type')->all())->not->toContain('service_exec')
         ->and(collect(dokployCopyJobsSent())->last())->toBe(['type' => 'unadopt', 'service' => 'docker:pg1']);
+});
+
+test('an app isn’t deployed with a domain while a database it may use is copying from Dokploy', function () {
+    [$workspace, $machine, $import] = dokployCopyImport();
+    $queue = app(DaemonJobQueue::class);
+    $deploy = fn (string $service, array $domains = []) => $queue->queue($machine, $workspace->owner, 'deploy', ['type' => 'deploy', 'service' => $service, 'port' => 3000, 'domains' => $domains], $service);
+    app(DokployData::class)->start($import, $workspace->owner);
+    $refusal = 'web may use shop-db, whose data is copying from Dokploy now. The copy would replace what a domain writes to it. Add the domain once the copy has finished.';
+
+    // Adopting, then copying: refused, and it never reaches the machine.
+    expect(fn () => $deploy('web', ['shop.example.com']))->toThrow(RuntimeException::class, $refusal);
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded');
+    expect(fn () => $deploy('web', ['shop.example.com']))->toThrow(RuntimeException::class, $refusal)
+        ->and(DaemonJob::query()->where('kind', 'deploy')->where('service', 'web')->where('state', 'refused')->count())->toBe(2)
+        ->and(collect(dokployCopyJobsSent())->where('type', 'deploy')->all())->toBe([]);
+
+    // Without a domain, or for a service of another machine, it deploys.
+    expect($deploy('web')->state)->toBe('queued')
+        ->and($queue->queue(Machine::factory()->for($workspace)->create(['uid' => (string) Str::uuid(), 'last_seen_at' => now()]), $workspace->owner, 'deploy', ['type' => 'deploy', 'service' => 'web', 'port' => 3000, 'domains' => ['shop.example.com']], 'web')->state)->toBe('queued');
+
+    // Once the copy has finished, so does it with a domain.
+    finishCopyJob(copyJobOf('postgres:pg'), 'succeeded', ['exit_code' => 0], ['serveros-copy rows 1']);
+    finishCopyJob(copyJobOf('mysql:my'), 'failed');
+    expect($deploy('web', ['shop.example.com'])->state)->toBe('queued');
 });
 
 test('a copy whose job ended without word, or whose machine went quiet for longer than it may run, can be started again, but not one that may still run', function () {

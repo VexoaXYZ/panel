@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Projects\Placement;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -310,14 +311,26 @@ final class DokployData
 
     /**
      * The moved apps that may use the database and serve from ServerOS with
-     * a domain: those of its project, and those of any project that moving
-     * pointed at it (DokployMove::uses). Their database there may hold
-     * writes Dokploy's doesn't.
+     * a domain. Their database there may hold writes Dokploy's doesn't.
      *
      * @param  array<string, mixed>  $snapshot
      * @return list<string>
      */
     private static function live(ImportItem $item, Machine $machine, array $snapshot): array
+    {
+        return array_values(self::users($item, $snapshot)
+            ->filter(fn (ImportItem $app) => array_filter((array) (Placement::latestDeploy($machine, (string) $app->service)?->command['job']['domains'] ?? [])) !== [])
+            ->map(fn (ImportItem $app) => (string) $app->service)->all());
+    }
+
+    /**
+     * The moved apps that may use the database: those of its project, and
+     * those of any project that moving pointed at it (DokployMove::uses).
+     *
+     * @param  array<string, mixed>  $snapshot
+     * @return Collection<int, ImportItem>
+     */
+    private static function users(ImportItem $item, array $snapshot): Collection
     {
         $appName = self::services($snapshot)[$item->key]['appName'] ?? null;
         // Each service with the project and environment its env is read with.
@@ -329,29 +342,49 @@ final class DokployData
                 }
             }
         }
-        $apps = ImportItem::query()->where('import_id', $item->import_id)->where('state', ImportItem::DONE)
-            ->whereNotNull('service')->whereKeyNot($item->id)->orderBy('id')->get();
-        $live = [];
-        foreach ($apps as $app) {
-            if (isset(DokployMove::DATABASES[explode(':', $app->key, 2)[0]])) {
-                continue;
-            }
-            $source = $found[$app->key] ?? null;
-            if ($app->project_id !== $item->project_id && ($source === null || $appName === null || ! DokployMove::uses($source[0], $source[1], $source[2], $appName))) {
-                continue;
-            }
-            if (array_filter((array) (Placement::latestDeploy($machine, (string) $app->service)?->command['job']['domains'] ?? [])) !== []) {
-                $live[] = (string) $app->service;
-            }
-        }
 
-        return $live;
+        return ImportItem::query()->where('import_id', $item->import_id)->where('state', ImportItem::DONE)
+            ->whereNotNull('service')->whereKeyNot($item->id)->orderBy('id')->get()
+            ->filter(function (ImportItem $app) use ($item, $found, $appName) {
+                if (isset(DokployMove::DATABASES[explode(':', $app->key, 2)[0]])) {
+                    return false;
+                }
+                $source = $found[$app->key] ?? null;
+
+                return $app->project_id === $item->project_id
+                    || ($source !== null && $appName !== null && DokployMove::uses($source[0], $source[1], $source[2], $appName));
+            })->values();
     }
 
     /** @param  list<string>  $live */
     private static function liveWhy(array $live): string
     {
         return __('Not copied: :apps serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.', ['apps' => implode(', ', $live)]);
+    }
+
+    /**
+     * Why a deploy would give a domain to a moved app while a database it
+     * may use is copying from Dokploy, or null: writes through the domain
+     * would land in ServerOS's copy, which the copy then replaces. Every
+     * job is asked as it's sent to the machine.
+     *
+     * @param  array<string, mixed>  $job
+     */
+    public static function refusal(Machine $machine, string $kind, array $job): ?string
+    {
+        $service = $job['service'] ?? null;
+        if ($kind !== 'deploy' || ! is_string($service) || array_filter((array) ($job['domains'] ?? [])) === []) {
+            return null;
+        }
+        $copying = ImportItem::query()->whereIn('data_state', self::BUSY)
+            ->whereHas('import', fn ($q) => $q->where('machine_id', $machine->id))->with('import')->orderBy('id')->get();
+        foreach ($copying as $database) {
+            if (! self::stale($database) && self::users($database, $database->import->snapshot ?? [])->contains(fn (ImportItem $app) => $app->service === $service)) {
+                return __(':app may use :database, whose data is copying from Dokploy now. The copy would replace what a domain writes to it. Add the domain once the copy has finished.', ['app' => $service, 'database' => (string) $database->service]);
+            }
+        }
+
+        return null;
     }
 
     /**

@@ -23,6 +23,7 @@ use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\HostControl;
 use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
 use Illuminate\Support\Facades\DB;
@@ -775,6 +776,10 @@ class DaemonJobQueue
         }
 
         try {
+            // Asked of every deploy however it's sent (queued, retried, or released after waiting), so none gives a domain to an app whose database is copying.
+            if (($refused = DokployData::refusal($machine, $record->kind, is_array($command['job'] ?? null) ? $command['job'] : [])) !== null) {
+                throw new RuntimeException($refused);
+            }
             $this->gateway->dispatch($machine, $record->id, $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command))));
         } catch (RuntimeException $e) {
             $record->forceFill([
