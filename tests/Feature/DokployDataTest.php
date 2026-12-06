@@ -242,6 +242,35 @@ test('a database whose apps serve from ServerOS with a domain isn’t copied ove
         ->and(dokployCopyJobsSent())->toBe([]);
 });
 
+test('a database an app of another project uses isn’t copied over once that app serves from ServerOS with a domain', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    // Moving pointed "storefront" at shop-db, since its env names it; "docs" names no database.
+    $store = DokploySnapshot::make([[
+        'project' => ['projectId' => 'prj2', 'name' => 'Store'],
+        'environments' => [['environmentId' => 'env2', 'name' => 'production', 'env' => 'DB=postgres://shop:pg-secret@shop-db-k2j8x1:5432/shop']],
+        'services' => [
+            ['kind' => 'application', 'applicationId' => 'store', 'environmentId' => 'env2', 'name' => 'storefront', 'appName' => 'store-b2', 'env' => 'DATABASE_URL=${{environment.DB}}'],
+            ['kind' => 'application', 'applicationId' => 'docs', 'environmentId' => 'env2', 'name' => 'docs', 'appName' => 'docs-c3', 'env' => 'SITE=docs'],
+        ],
+    ]]);
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][] = $store['projects'][0];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    $other = Project::query()->forceCreate(['workspace_id' => $workspace->id, 'uid' => Str::lower(Str::random(12)), 'name' => 'Store']);
+    foreach (['application:store' => 'storefront', 'application:docs' => 'docs'] as $key => $service) {
+        ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => $key, 'project_id' => $other->id, 'service' => $service, 'state' => ImportItem::DONE]);
+        // Both serve from ServerOS with a domain now.
+        DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => $service,
+            'state' => 'succeeded', 'finished_at' => now(), 'created_at' => now()->addMinute(), 'command' => ['job' => ['type' => 'deploy', 'service' => $service, 'port' => 3000, 'domains' => ["{$service}.example.com"]]]]);
+    }
+
+    app(DokployData::class)->start($import->fresh(), $workspace->owner);
+
+    expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'skipped', 'note' => 'Not copied: storefront serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.'])
+        // MySQL's isn't named by either app, so it copies.
+        ->and(collect(dokployCopyJobsSent())->pluck('service')->all())->toBe(['docker:my1']);
+});
+
 test('an older daemon is told to update before copying, and a copy already claimed isn’t started twice', function () {
     [$workspace, $machine, $import] = dokployCopyImport();
     $machine->forceFill(['daemon_version' => '0.1.1-pre.30'])->save();

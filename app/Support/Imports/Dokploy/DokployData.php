@@ -109,7 +109,7 @@ final class DokployData
                 continue;
             }
             // Once apps that use it serve from ServerOS, its copy there holds data Dokploy's doesn't.
-            if (($live = self::live($item, $machine)) !== []) {
+            if (($live = self::live($item, $machine, $import->snapshot)) !== []) {
                 $item->forceFill(['data_state' => 'skipped', 'data_note' => __('Not copied: :apps serve from ServerOS with a domain, so ServerOS’s copy may hold newer data than Dokploy’s. Copying would replace it.', ['apps' => implode(', ', $live)])])->save();
 
                 continue;
@@ -268,22 +268,39 @@ final class DokployData
     }
 
     /**
-     * The apps of the database's project that serve from ServerOS with a
-     * domain. Their database there may hold writes Dokploy's doesn't.
+     * The moved apps that may use the database and serve from ServerOS with
+     * a domain: those of its project, and those of any project that moving
+     * pointed at it (DokployMove::uses). Their database there may hold
+     * writes Dokploy's doesn't.
      *
+     * @param  array<string, mixed>  $snapshot
      * @return list<string>
      */
-    private static function live(ImportItem $item, Machine $machine): array
+    private static function live(ImportItem $item, Machine $machine, array $snapshot): array
     {
-        $apps = ImportItem::query()->where('import_id', $item->import_id)->where('project_id', $item->project_id)
-            ->where('state', ImportItem::DONE)->whereNotNull('service')->whereKeyNot($item->id)->pluck('service', 'key');
+        $appName = self::services($snapshot)[$item->key]['appName'] ?? null;
+        // Each service with the project and environment its env is read with.
+        $found = [];
+        foreach ((array) ($snapshot['projects'] ?? []) as $project) {
+            foreach ((array) ($project['environments'] ?? []) as $environment) {
+                foreach ((array) ($environment['services'] ?? []) as $service) {
+                    $found["{$service['kind']}:{$service['id']}"] = [$project, $environment, $service];
+                }
+            }
+        }
+        $apps = ImportItem::query()->where('import_id', $item->import_id)->where('state', ImportItem::DONE)
+            ->whereNotNull('service')->whereKeyNot($item->id)->orderBy('id')->get();
         $live = [];
-        foreach ($apps as $key => $app) {
-            if (isset(DokployMove::DATABASES[explode(':', (string) $key, 2)[0]])) {
+        foreach ($apps as $app) {
+            if (isset(DokployMove::DATABASES[explode(':', $app->key, 2)[0]])) {
                 continue;
             }
-            if (array_filter((array) (Placement::latestDeploy($machine, (string) $app)?->command['job']['domains'] ?? [])) !== []) {
-                $live[] = (string) $app;
+            $source = $found[$app->key] ?? null;
+            if ($app->project_id !== $item->project_id && ($source === null || $appName === null || ! DokployMove::uses($source[0], $source[1], $source[2], $appName))) {
+                continue;
+            }
+            if (array_filter((array) (Placement::latestDeploy($machine, (string) $app->service)?->command['job']['domains'] ?? [])) !== []) {
+                $live[] = (string) $app->service;
             }
         }
 

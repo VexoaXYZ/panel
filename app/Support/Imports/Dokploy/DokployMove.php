@@ -466,7 +466,7 @@ final class DokployMove
      */
     private function env(array $project, array $environment, array $service): array
     {
-        $raw = $this->resolved($project, $environment, $service);
+        $raw = self::resolved($project, $environment, $service);
         $env = [];
         foreach ($raw as $key => $value) {
             foreach ($this->moved as $from => $to) {
@@ -499,7 +499,7 @@ final class DokployMove
      * @param  Service  $service
      * @return array<string, string>
      */
-    private function resolved(array $project, array $environment, array $service): array
+    private static function resolved(array $project, array $environment, array $service): array
     {
         $shared = ['project' => EnvFile::parse((string) $project['env'])['variables'], 'environment' => EnvFile::parse((string) $environment['env'])['variables']];
         $raw = [];
@@ -632,7 +632,7 @@ final class DokployMove
                 foreach ($environment['services'] as $service) {
                     $item = $items["{$service['kind']}:{$service['id']}"] ?? null;
                     if (isset(self::DATABASES[$service['kind']]) || ! in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)
-                        || ! self::names(implode("\n", $this->resolved($project, $environment, $service)), $database['appName'])) {
+                        || ! self::uses($project, $environment, $service, $database['appName'])) {
                         continue;
                     }
                     $sent = $item->job?->command['job']['env'] ?? null;
@@ -651,6 +651,21 @@ final class DokployMove
                 }
             }
         }
+    }
+
+    /**
+     * Whether a service uses a database, by the rule that points it there:
+     * its env names the database's Dokploy hostname as a host, whichever
+     * project either is in. Moving points every such app at the database's
+     * ServerOS copy.
+     *
+     * @param  array<string, mixed>  $project  the service's Dokploy project
+     * @param  array<string, mixed>  $environment  the service's Dokploy environment
+     * @param  Service  $service
+     */
+    public static function uses(array $project, array $environment, array $service, string $appName): bool
+    {
+        return self::names(implode("\n", self::resolved($project, $environment, $service)), $appName);
     }
 
     /** Whether $text names a database's Dokploy hostname as a host. */
