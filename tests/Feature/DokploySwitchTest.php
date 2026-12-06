@@ -418,6 +418,64 @@ test('a machine that leaves the workspace while its apps join fails the switch, 
         ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['deploy', 'deploy']);
 });
 
+test('a check that finishes after its machine moves to another workspace writes no routes there', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+    $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
+
+    finishSwitchCheck($import);
+    expect($import->fresh())->switch_state->toBe('failed')->switch_note->toBe('old-box isn’t in this workspace any more, so nothing more is sent to it.')
+        ->and(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and(ImportItem::query()->whereIn('route_state', ['sent', 'held'])->exists())->toBeFalse();
+});
+
+test('a stopped switch whose machine moved to another workspace isn’t checked there, and counts as switched', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import);
+    $sent = count(dokploySwitchJobsSent());
+    $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'cancelled');
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()
+        ->and($import->fresh()->switch_note)->toContain('old-box isn’t in this workspace any more, so nothing more is sent to it.');
+
+    // Nor is it switched back from here.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasErrors('import');
+    expect(count(dokploySwitchJobsSent()))->toBe($sent);
+});
+
+test('a switch back that finishes after its machine moves to another workspace takes no app off Dokploy’s network there, nor lets Traefik go', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    $import->forceFill(['switch_adopted' => true])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+    $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        // The routes are out, as the machine said.
+        ->and($import->fresh())->switch_state->toBe('reverted')->switched_at->toBeNull()
+        ->and($import->fresh()->switch_note)->toBe("Dokploy serves every domain again.\nold-box isn’t in this workspace any more, so the apps stay on Dokploy’s network.")
+        ->and(ImportItem::query()->whereNotNull('route_from')->count())->toBe(2)
+        ->and($import->fresh()->switch_adopted)->toBeTrue();
+
+    // Nor does imports:tidy send anything there.
+    $this->travel(31)->minutes();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(count(dokploySwitchJobsSent()))->toBe($sent);
+});
+
 test('an agent switches domains only with a key that may run commands', function () {
     [$workspace, , $import] = dokploySwitchImport();
 

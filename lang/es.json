@@ -467,6 +467,8 @@
     ":machine is reporting again, but :app has the copies it needs: its copies there are stopped.": ":machine vuelve a informar, pero :app ya tiene las copias que necesita: se detienen sus copias allí.",
     ":machine is reporting again: starting its copies there again.": ":machine vuelve a informar: se inician de nuevo sus copias allí.",
     ":machine isn’t backed up": ":machine no tiene copia",
+    ":machine isn’t in this workspace any more, so nothing more is sent to it.": ":machine ya no está en este espacio de trabajo, así que no se le envía nada más.",
+    ":machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.": ":machine ya no está en este espacio de trabajo, así que las apps siguen en la red de Dokploy.",
     ":machine isn’t in this workspace any more. Choose another machine to move it to.": ":machine ya no está en este espacio de trabajo. Elige otra máquina a la que moverlo.",
     ":machine over SFTP": ":machine por SFTP",
     ":machine runs an app of its own called :app, which copies would replace.": ":machine ejecuta una app propia llamada :app, que las copias reemplazarían.",
