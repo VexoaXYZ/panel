@@ -1807,6 +1807,9 @@ final class DokploySwitch
         $imports = Import::query()->where('machine_id', $machine->id)
             ->where(fn ($q) => $q->whereNotNull('switched_at')->orWhereIn('switch_state', [...self::BUSY, 'switched']))->get();
         foreach ($imports as $import) {
+            // Once the machine's proxy has the ports (handed_at: Traefik stopped, or about to), Traefik's routes reach nothing, so
+            // its apps needn't stay on Dokploy's network, nor on releases that are: a hand back puts them back on it first.
+            $handedOver = $import->handed_at !== null;
             // Routed, or in routes being written now.
             $items = $import->items()->whereNotNull('service')->where(fn ($q) => $q->where('routed', true)->orWhere('route_state', 'sent'))->get()
                 ->filter(fn (ImportItem $item) => $item->routed || in_array($import->switch_state, self::WRITING, true));
@@ -1814,7 +1817,7 @@ final class DokploySwitch
             foreach ($items as $item) {
                 $app = (string) $item->service;
                 if ($kind === 'deploy' && $service === $app) {
-                    if (! self::keepsNetwork($import, $item, $job)) {
+                    if (! $handedOver && ! self::keepsNetwork($import, $item, $job)) {
                         return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
                     }
                     if (($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
@@ -1825,7 +1828,7 @@ final class DokploySwitch
                         return __(':app serves domains switched from Dokploy, and :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service. Change it, or switch the domains back on the import first.', ['app' => $app, 'key' => $reached[0], 'name' => $reached[1]]);
                     }
                 }
-                if ($kind === 'rollback' && $service === $app) {
+                if ($kind === 'rollback' && $service === $app && ! $handedOver) {
                     return __(':app serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.', ['app' => $app]);
                 }
                 if ($kind === 'service_remove' && collect(Placement::containers($machine, $app))->contains(fn (array $c) => ($c['key'] ?? null) === $service && ! AppReleases::retired($machine, $c))) {

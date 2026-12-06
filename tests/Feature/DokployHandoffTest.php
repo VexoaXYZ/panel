@@ -2455,7 +2455,8 @@ function handoffJoined(Import $import, Machine $machine): array
         $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $import->user_id, 'kind' => 'deploy', 'service' => $service,
             'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $target['rejoin']]]);
         DaemonJob::query()->whereKey($job->id)->update(['created_at' => now()->subMinute()]);
-        ImportItem::query()->whereKey($target['item']->id)->update(['route_from' => json_encode($target['from'])]);
+        // As a switch leaves them: routed, which is what keeps them on Dokploy's network while Traefik serves their domains.
+        ImportItem::query()->whereKey($target['item']->id)->update(['route_from' => json_encode($target['from']), 'routed' => true]);
         $joined[$service] = $target['rejoin'];
     }
 
