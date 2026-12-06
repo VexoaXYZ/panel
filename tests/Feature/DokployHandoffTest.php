@@ -2,6 +2,7 @@
 
 use App\Enums\Plan;
 use App\Enums\WorkspacePermission;
+use App\Http\Controllers\ImportController;
 use App\Mcp\Scopes;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -23,6 +24,8 @@ use App\Support\Imports\Imports;
 use App\Support\Workflows\WorkflowEngine;
 use App\Support\Workflows\WorkflowSteps;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Encryption\Encrypter;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
@@ -2394,4 +2397,37 @@ test('a domain that answers from ServerOS’s proxy with a server error gives th
 
     expect($import->fresh())->handoff_state->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toBe("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\nshop.example.com: a server error (5xx), so the app behind it isn’t answering");
+});
+
+test('the page’s look every few seconds reads nothing it read from Dokploy, and works out no plan', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    // Counts each read of what's stored encrypted, the import's snapshot among it.
+    $encrypter = new class((string) app('encrypter')->getKey(), (string) config('app.cipher')) extends Encrypter
+    {
+        public int $reads = 0;
+
+        public function decrypt($payload, $unserialize = true)
+        {
+            $this->reads++;
+
+            return parent::decrypt($payload, $unserialize);
+        }
+    };
+    Model::encryptUsing($encrypter);
+    $handoffProps = ['handable', 'handoffProblems', 'handoffWarnings', 'handoffMinutes'];
+
+    try {
+        $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(function ($page) use ($encrypter, $handoffProps) {
+            $page->where('polled', ImportController::POLLED)->hasAll($handoffProps);
+            // A look while something runs: the import, and each move. Nothing read from Dokploy is read, so neither plan runs.
+            $encrypter->reads = 0;
+            $page->reloadOnly(ImportController::POLLED, fn ($reload) => $reload->missingAll([...$handoffProps, 'switchable', 'routes', 'preview']));
+            expect($encrypter->reads)->toBe(0);
+            // Once a state changes, the page asks for those again, and they're worked out then.
+            $page->reloadOnly(['handoffProblems', 'switchable'], fn ($reload) => $reload->where('handoffProblems', []));
+            expect($encrypter->reads)->toBeGreaterThan(0);
+        });
+    } finally {
+        Model::encryptUsing(null);
+    }
 });

@@ -48,6 +48,8 @@ const props = defineProps<{
     handoffMinutes?: number;
     // Whether Hand over ports is turned on for this panel.
     handoffEnabled?: boolean;
+    // What a poll asks for again while something runs.
+    polled?: string[];
     machines: { id: number; name: string }[];
     // Copy data is switched on here.
     canCopyData?: boolean;
@@ -251,7 +253,7 @@ const movable = computed(
         ).length,
 );
 
-// Reading and moving run in the background: look again until they're done.
+// Reading and moving run in the background: look again until they're done. Only what changes as they run.
 let timer: ReturnType<typeof setTimeout> | null = null;
 function poll(): void {
     if (timer) clearTimeout(timer);
@@ -259,17 +261,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: [
-                    'summary',
-                    'preview',
-                    'moves',
-                    'switchable',
-                    'routes',
-                    'handable',
-                    'handoffProblems',
-                    'handoffWarnings',
-                    'handoffMinutes',
-                ],
+                only: props.polled ?? ['summary', 'moves'],
                 onFinish: poll,
             }),
         2500,
@@ -277,6 +269,34 @@ function poll(): void {
 }
 watch(() => [props.summary.status, moving.value], poll, { immediate: true });
 onBeforeUnmount(() => timer && clearTimeout(timer));
+
+// Worked out from what was read, which takes reading it again: asked for once a state they depend on changes.
+const PLANNED = [
+    'preview',
+    'switchable',
+    'routes',
+    'handable',
+    'handoffProblems',
+    'handoffWarnings',
+    'handoffMinutes',
+];
+const planKey = computed(() =>
+    JSON.stringify([
+        props.summary.status,
+        props.summary.machine,
+        props.summary.switch?.state,
+        props.summary.switch?.at,
+        props.summary.switch?.joined,
+        props.summary.handoff?.state,
+        props.summary.handoff?.at,
+        Object.entries(moves.value).map(([key, move]) => [
+            key,
+            move.state,
+            move.data?.state,
+        ]),
+    ]),
+);
+watch(planKey, () => router.reload({ only: PLANNED }));
 
 type Filter = 'all' | ImportRow['state'];
 const filter = ref<Filter>('all');

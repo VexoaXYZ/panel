@@ -33,6 +33,9 @@ use Inertia\Response;
  */
 class ImportController extends Controller
 {
+    /** The props the import page asks for every few seconds while something runs: cheap ones only. */
+    public const POLLED = ['summary', 'moves'];
+
     #[Audited]
     public function store(Request $request, Workspace $workspace): RedirectResponse
     {
@@ -129,6 +132,9 @@ class ImportController extends Controller
             'handoffMinutes' => fn () => $plan()['minutes'],
             // Whether Hand over ports is turned on for this panel. Off, Hand back stays while ServerOS's proxy may have the ports.
             'handoffEnabled' => DokployHandoff::enabled(),
+            // What the page asks for again while something runs: what changes as it runs, and none of what's worked out
+            // from what was read (each move, switch or handoff plan). Those come again when a state changes.
+            'polled' => self::POLLED,
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
