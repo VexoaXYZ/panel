@@ -6,6 +6,7 @@ use App\Models\Import;
 use App\Models\User;
 use App\Support\Imports\Dokploy\DokployMove;
 use Illuminate\Bus\Queueable;
+use Illuminate\Cache\Lock as CacheLock;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -61,6 +62,15 @@ class MoveImport implements ShouldQueue
         self::dispatch($import->id, $user->id, $compose, $lock->owner());
 
         return true;
+    }
+
+    /** Whether a move of the import is queued or running, before or between its services' deploys. */
+    public static function underway(Import $import): bool
+    {
+        $lock = self::lock($import->id, 0);
+
+        // Every cache store's lock can say whether anyone holds it, though the contract doesn't promise it.
+        return $lock instanceof CacheLock && $lock->isLocked();
     }
 
     public function handle(DokployMove $move): void

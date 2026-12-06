@@ -2,6 +2,7 @@
 
 namespace App\Support\Imports;
 
+use App\Jobs\MoveImport;
 use App\Jobs\ReadImport;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -97,7 +98,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, readAt: string|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -111,6 +112,8 @@ final class Imports
             'version' => $import->version,
             'machine' => $import->machine_id,
             'cleared' => self::cleared($import),
+            // A move queued or running, before any of its services is deploying: the page keeps looking until it's over.
+            'moving' => MoveImport::underway($import),
             'readAt' => $import->read_at?->toIso8601String(),
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

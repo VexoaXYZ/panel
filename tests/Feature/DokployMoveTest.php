@@ -370,6 +370,23 @@ test('a Move while the import is already moving, or queued to, is refused and sa
     Queue::assertPushed(MoveImport::class, 2);
 });
 
+test('an import says it’s moving from when its move is queued until its last run ends, so the page keeps looking', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $page = fn () => $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertOk();
+    expect(Imports::present($import)['moving'])->toBeFalse();
+
+    // Queued, with no worker on it yet: no service is deploying, but it's moving.
+    Queue::fake();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    $page()->assertInertia(fn (Assert $p) => $p->where('summary.moving', true)->where('moves', []));
+    expect(mcpCall($workspace, mcpKey($workspace), 'get_import', ['import' => $import->id])['data']['import']['moving'])->toBeTrue();
+
+    // Its run is over: its services' deploys say how it's going from here.
+    Queue::pushed(MoveImport::class)->sole()->handle(app(DokployMove::class));
+    $page()->assertInertia(fn (Assert $p) => $p->where('summary.moving', false)->where('moves.postgres:pg_shop.state', ImportItem::DEPLOYING));
+});
+
 test('a service tried again never takes the name another service of the import moved to', function () {
     [$workspace, $machine] = moveMachine();
     // Two databases that both become "db".

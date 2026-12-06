@@ -9,6 +9,7 @@ export type ImportSummary = {
     version: string | null;
     machine: number | null;
     cleared: boolean;
+    moving: boolean;
     readAt: string | null;
     createdAt: string | null;
 };

@@ -61,8 +61,12 @@ const importArgs = computed(() => ({
 }));
 
 const moves = computed(() => props.moves ?? {});
-const moving = computed(() =>
-    Object.values(moves.value).some((move) => move.state === 'deploying'),
+// A move queued or running (before any service is deploying, or between
+// runs), or a service still deploying.
+const moving = computed(
+    () =>
+        props.summary.moving ||
+        Object.values(moves.value).some((move) => move.state === 'deploying'),
 );
 // What Move would start: ready services not moving or moved already.
 const movable = computed(
@@ -242,17 +246,10 @@ function move(): void {
         {
             preserveScroll: true,
             onStart: () => (moveBusy.value = true),
+            // The page comes back saying it's moving, and looks again until it's over.
             onSuccess: () => {
                 confirmingMove.value = false;
                 toast.success(trans('Moving started.'));
-                setTimeout(
-                    () =>
-                        router.reload({
-                            only: ['moves'],
-                            onFinish: poll,
-                        }),
-                    1500,
-                );
             },
             onError: (errors) =>
                 toast.error(
@@ -471,7 +468,9 @@ function discard(): void {
                                       count: String(movable),
                                   })
                         "
-                        :disabled="!movable || !summary.machine"
+                        :disabled="
+                            !movable || !summary.machine || summary.moving
+                        "
                         data-test="move-import"
                         @click="confirmingMove = true"
                     />
