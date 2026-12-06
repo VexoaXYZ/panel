@@ -25,8 +25,9 @@ import ExtensionSlot from '@/components/ExtensionSlot.vue';
 import type { Component } from 'vue';
 import PickerMenu from '@/components/workspace/PickerMenu.vue';
 import type { PickerOption } from '@/components/workspace/PickerMenu.vue';
-import PlanLock from '@/components/workspace/PlanLock.vue';
 import SettingsRow from '@/components/workspace/SettingsRow.vue';
+import SingleSignOn from '@/components/workspace/SingleSignOn.vue';
+import type { Sso } from '@/components/workspace/sso';
 import VerifiedDomains from '@/components/workspace/VerifiedDomains.vue';
 import type { EmailDomains } from '@/components/workspace/VerifiedDomains.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
@@ -54,6 +55,7 @@ type Props = {
     withoutTwoFactor: { id: number; name: string; email: string }[];
     emailDomains: EmailDomains | null;
     googleSignIn: GoogleSignIn | null;
+    sso?: Sso | null;
 } & ManagePasskeysProps &
     ManageTwoFactorProps;
 
@@ -300,120 +302,110 @@ function onPassword(event: Event): void {
                 </p>
             </div>
 
-            <PlanLock
-                :locked="!google.available"
-                :feature="$t('Verified domains')"
-                plan="pro"
-                :description="
-                    $t(
-                        'Let your team in with their company Google accounts, and require Google sign-in.',
-                    )
-                "
-            >
-                <div class="flex flex-col gap-3">
-                    <div class="ds-tile ds-tile-rows flex flex-col">
-                        <div
-                            class="ds-tile-row flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-3.5"
-                        >
+            <div class="flex flex-col gap-3">
+                <div class="ds-tile ds-tile-rows flex flex-col">
+                    <div
+                        class="ds-tile-row flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-3.5"
+                    >
+                        <div class="flex min-w-0 flex-col gap-0.5">
+                            <span class="text-[13.5px]/5 font-medium">{{
+                                $t('Who can join')
+                            }}</span>
+                            <span class="text-[13px]/5 text-(--ds-text-muted)">
+                                {{
+                                    verifiedDomains.length
+                                        ? $t(
+                                              'For people who sign in with a Google account on a verified domain.',
+                                          )
+                                        : $t(
+                                              'Starts working once a domain is verified.',
+                                          )
+                                }}
+                            </span>
+                        </div>
+                        <div class="flex w-full flex-wrap gap-2 sm:w-auto">
+                            <div class="w-full sm:w-72">
+                                <PickerMenu
+                                    id="domain-join"
+                                    v-model="joinMode"
+                                    :options="joinOptions"
+                                    @update:model-value="saveJoin"
+                                />
+                            </div>
+                            <div
+                                v-if="joinMode !== 'off'"
+                                class="w-full sm:w-40"
+                            >
+                                <PickerMenu
+                                    id="domain-join-role"
+                                    v-model="joinRole"
+                                    :options="roleOptions"
+                                    @update:model-value="saveJoin"
+                                />
+                            </div>
+                        </div>
+                        <InputError
+                            class="w-full"
+                            :message="joinError ?? undefined"
+                        />
+                    </div>
+
+                    <div class="ds-tile-row flex flex-col gap-2 px-5 py-3.5">
+                        <div class="flex items-start justify-between gap-6">
                             <div class="flex min-w-0 flex-col gap-0.5">
                                 <span class="text-[13.5px]/5 font-medium">{{
-                                    $t('Who can join')
+                                    $t('Require Google sign-in')
                                 }}</span>
                                 <span
                                     class="text-[13px]/5 text-(--ds-text-muted)"
                                 >
                                     {{
-                                        verifiedDomains.length
-                                            ? $t(
-                                                  'For people who sign in with a Google account on a verified domain.',
-                                              )
-                                            : $t(
-                                                  'Starts working once a domain is verified.',
-                                              )
+                                        $t(
+                                            'Members get in only after signing in with Google on one of your domains. The owner can always get in.',
+                                        )
                                     }}
                                 </span>
                             </div>
-                            <div class="flex w-full flex-wrap gap-2 sm:w-auto">
-                                <div class="w-full sm:w-72">
-                                    <PickerMenu
-                                        id="domain-join"
-                                        v-model="joinMode"
-                                        :options="joinOptions"
-                                        @update:model-value="saveJoin"
-                                    />
-                                </div>
-                                <div
-                                    v-if="joinMode !== 'off'"
-                                    class="w-full sm:w-40"
-                                >
-                                    <PickerMenu
-                                        id="domain-join-role"
-                                        v-model="joinRole"
-                                        :options="roleOptions"
-                                        @update:model-value="saveJoin"
-                                    />
-                                </div>
-                            </div>
-                            <InputError
-                                class="w-full"
-                                :message="joinError ?? undefined"
-                            />
-                        </div>
-
-                        <div
-                            class="ds-tile-row flex flex-col gap-2 px-5 py-3.5"
-                        >
-                            <div class="flex items-start justify-between gap-6">
-                                <div class="flex min-w-0 flex-col gap-0.5">
-                                    <span class="text-[13.5px]/5 font-medium">{{
-                                        $t('Require Google sign-in')
-                                    }}</span>
-                                    <span
-                                        class="text-[13px]/5 text-(--ds-text-muted)"
-                                    >
-                                        {{
-                                            $t(
-                                                'Members get in only after signing in with Google on one of your domains. The owner can always get in.',
-                                            )
-                                        }}
-                                    </span>
-                                </div>
-                                <ToggleSwitch
-                                    v-model="requireGoogle"
-                                    :label="$t('Require Google sign-in')"
-                                    :disabled="
-                                        !requireGoogle &&
-                                        !verifiedDomains.length
-                                    "
-                                    @update:model-value="saveRequireGoogle"
-                                />
-                            </div>
-                            <p
-                                v-if="
-                                    !requireGoogle &&
-                                    verifiedDomains.length &&
-                                    !google.isOwner &&
-                                    !google.signedInWithDomain
+                            <ToggleSwitch
+                                v-model="requireGoogle"
+                                :label="$t('Require Google sign-in')"
+                                :disabled="
+                                    !requireGoogle && !verifiedDomains.length
                                 "
-                                class="text-[12.5px]/5 text-(--ds-text-faint)"
-                            >
-                                {{
-                                    $t(
-                                        'To turn it on, sign in with Google on :domains first, so you can still get in.',
-                                        {
-                                            domains: verifiedDomains.join(', '),
-                                        },
-                                    )
-                                }}
-                            </p>
-                            <InputError
-                                :message="requireGoogleError ?? undefined"
+                                @update:model-value="saveRequireGoogle"
                             />
                         </div>
+                        <p
+                            v-if="
+                                !requireGoogle &&
+                                verifiedDomains.length &&
+                                !google.isOwner &&
+                                !google.signedInWithDomain
+                            "
+                            class="text-[12.5px]/5 text-(--ds-text-faint)"
+                        >
+                            {{
+                                $t(
+                                    'To turn it on, sign in with Google on :domains first, so you can still get in.',
+                                    {
+                                        domains: verifiedDomains.join(', '),
+                                    },
+                                )
+                            }}
+                        </p>
+                        <InputError
+                            :message="requireGoogleError ?? undefined"
+                        />
                     </div>
                 </div>
-            </PlanLock>
+            </div>
         </section>
+
+        <SingleSignOn
+            v-if="sso"
+            :sso="sso"
+            :workspace-name="String(workspace.name)"
+        />
 
         <ExtensionSlot
             :parts="slotParts"

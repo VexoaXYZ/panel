@@ -14,6 +14,7 @@ use App\Models\WorkspaceCustomRole;
 use App\Support\Audit\AuditContext;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\ContainerNames;
+use App\Support\Deploys\HostControl;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\StatusPages\StatusReport;
 use Illuminate\Support\Collection;
@@ -194,12 +195,13 @@ final class McpContext
      */
     public function within(callable $work): mixed
     {
-        return AuditContext::within(array_filter([
+        // What it queues for machines is held to this connection's "Run commands" access (HostControl).
+        return HostControl::within($this->allows(Scopes::COMMANDS), fn () => AuditContext::within(array_filter([
             'via' => $this->via,
             'client' => $this->client(),
             'tool' => $this->tool,
             'call' => $this->callId,
-        ], fn ($value) => $value !== null), $work);
+        ], fn ($value) => $value !== null), $work));
     }
 
     public function waitForJob(DaemonJob $job, int $seconds): DaemonJob

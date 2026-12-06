@@ -199,7 +199,7 @@ class Posture
             return self::check('reboot', 'low', null);
         }
 
-        return self::check('reboot', 'low', ! $machine->reboot_required);
+        return self::check('reboot', 'low', ! $machine->needsReboot());
     }
 
     /**

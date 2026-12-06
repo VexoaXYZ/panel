@@ -4,6 +4,7 @@ namespace App\Actions\Fortify;
 
 use App\Concerns\PasswordValidationRules;
 use App\Models\User;
+use App\Support\Auth\WaysIn;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Laravel\Fortify\Contracts\ResetsUserPasswords;
@@ -19,17 +20,14 @@ class ResetUserPassword implements ResetsUserPasswords
             'password' => $this->passwordRules(),
         ])->validate();
 
-        DB::transaction(function () use ($user, $input) {
-            // Whoever signed up with an unconfirmed address may not own it,
-            // so the reset link (which does reach the owner) also drops any
-            // passkeys and two-factor set up before the address was confirmed.
-            if (! $user->hasVerifiedEmail()) {
-                $user->passkeys()->delete();
-                $user->forceFill([
-                    'two_factor_secret' => null,
-                    'two_factor_recovery_codes' => null,
-                    'two_factor_confirmed_at' => null,
-                ]);
+        // Whoever put the account on an address it never confirmed may not own it,
+        // so the reset link (which does reach the owner) also drops every way in
+        // set up before: passkeys, two-factor, connected accounts, SSO links and keys.
+        $unconfirmed = ! $user->hasVerifiedEmail();
+
+        DB::transaction(function () use ($user, $input, $unconfirmed) {
+            if ($unconfirmed) {
+                WaysIn::clear($user, 'password_reset');
             }
 
             $user->forceFill([

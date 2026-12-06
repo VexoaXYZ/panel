@@ -9,6 +9,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\BuildSettings;
 use App\Support\Deploys\DeployRequest;
 use App\Support\Deploys\EnvFile;
+use App\Support\Deploys\SettingNames;
 use App\Support\Projects\Placement;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -432,6 +433,8 @@ final class TemplateDeployment
         $parsed = EnvFile::parse((string) ($this->input['extra_env'] ?? ''));
         if ($parsed['errors'] !== []) {
             $errors['extra_env'] = (string) reset($parsed['errors']);
+        } elseif (($name = SettingNames::firstRefused(array_keys($parsed['variables']))) !== null) {
+            $errors['extra_env'] = SettingNames::reason($name);
         }
 
         return $parsed['variables'];

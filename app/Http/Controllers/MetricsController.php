@@ -32,6 +32,9 @@ class MetricsController extends Controller
         if ($workspace->roleOf($token->user) === null || $token->user->suspended_at !== null) {
             return $this->text(403, "# The token's owner is no longer a member of {$workspace->name}.\n");
         }
+        if (($why = $workspace->signInRefusal($token->user)) !== null) {
+            return $this->text(403, "# {$why}\n");
+        }
         if (! $workspace->isActive()) {
             return $this->text(402, "# {$workspace->name} has no plan, so its metrics are off.\n");
         }

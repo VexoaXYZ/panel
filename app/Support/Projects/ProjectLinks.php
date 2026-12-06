@@ -11,6 +11,7 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppDeploys;
 use RuntimeException;
 
 class ProjectLinks
@@ -95,12 +96,28 @@ class ProjectLinks
         }
     }
 
+    /**
+     * The port a project's database or service listens on, from its own
+     * deploy: an app's deploy under the same name never says, and a port
+     * the machine keeps for itself is never one.
+     */
     public function port(ProjectNode $resource): ?int
     {
-        $spec = Placement::latestDeploy($resource->machine, $resource->name)?->command['job'] ?? null;
+        $deploy = $resource->isApp()
+            ? Placement::latestDeploy($resource->machine, $resource->name)
+            : DaemonJob::query()
+                ->where('machine_id', $resource->machine_id)
+                ->where('kind', 'deploy')
+                ->where('service', $resource->name)
+                ->whereIn('state', ['queued', 'running', 'succeeded'])
+                ->latest()
+                ->limit(20)
+                ->get()
+                ->first(fn (DaemonJob $job) => ! AppDeploys::isApp($job->command['job'] ?? null));
+        $spec = $deploy?->command['job'] ?? null;
         $port = $spec['port'] ?? $spec['env']['PORT'] ?? null;
 
-        return is_numeric($port) ? (int) $port : null;
+        return is_numeric($port) && ProjectNetwork::offers((int) $port) ? (int) $port : null;
     }
 
     private function lastDeploy(ProjectNode $node): ?DaemonJob

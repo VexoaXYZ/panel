@@ -224,6 +224,19 @@ const actionUrl = computed(
     () => onWorkspace(machinesRoutes.services.action(serviceArgs.value)).url,
 );
 
+/** The Scaling tab of the app a copy belongs to, on its own machine. */
+function copyOfUrl(copyOf: { app: string; machineId: number }): string {
+    return `${
+        onWorkspace(
+            machinesRoutes.services.show({
+                workspace: props.workspace.slug,
+                machine: copyOf.machineId,
+                service: `app:${copyOf.app}`,
+            }),
+        ).url
+    }/scaling`;
+}
+
 function jobUrl(job: string): string {
     return onWorkspace(
         machinesRoutes.show(machineArgs.value, { query: { job } }),
@@ -353,7 +366,7 @@ const appTabs = computed<TabItem[]>(() =>
                   label: trans('Settings'),
                   icon: 'settings-fill',
               },
-              ...(deployState.value.canScale
+              ...(deployState.value.canScale && !deployState.value.copyOf
                   ? [
                         {
                             key: 'scaling' as const,
@@ -1621,6 +1634,36 @@ onBeforeUnmount(() => {
             />
         </div>
 
+        <div v-if="deployState?.copyOf" class="flex flex-col gap-3 px-6 pt-4">
+            <div
+                class="dash-card flex flex-wrap items-center gap-4 px-[18px] py-3.5"
+            >
+                <p class="min-w-0 grow text-[13px]/5 text-fg-primary">
+                    {{
+                        $t(
+                            'This is a copy of :app on :machine. That app scales it and keeps it in step.',
+                            {
+                                app: deployState.copyOf.app,
+                                machine: deployState.copyOf.machine,
+                            },
+                        )
+                    }}
+                </p>
+                <DashButton
+                    size="sm"
+                    variant="secondary"
+                    :href="copyOfUrl(deployState.copyOf)"
+                >
+                    {{
+                        $t('Open :app on :machine', {
+                            app: deployState.copyOf.app,
+                            machine: deployState.copyOf.machine,
+                        })
+                    }}
+                </DashButton>
+            </div>
+        </div>
+
         <div
             v-if="!managed || needsRepair"
             class="flex flex-col gap-3 px-6 pt-4"
@@ -1820,7 +1863,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-            v-else-if="tab === 'scaling' && deployState?.canScale"
+            v-else-if="
+                tab === 'scaling' &&
+                deployState?.canScale &&
+                !deployState.copyOf
+            "
             class="flex flex-col gap-3 px-6 py-4"
         >
             <AppScaling

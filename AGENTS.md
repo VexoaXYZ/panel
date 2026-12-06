@@ -49,5 +49,8 @@ CI runs all of them; run the ones your change touches before you push.
   also run on PostgreSQL and MySQL.
 - **Destructive artisan commands** (`migrate:fresh`, `db:wipe`) only against
   a throwaway database.
+- **Translations**: after adding a string to `lang/*.json`, run
+  `composer lang:sort`. If those files conflict in a merge, run
+  `composer lang:merge`; don't resolve them by hand.
 - Don't commit generated files: `resources/js/actions`, `resources/js/routes`
   and `resources/js/wayfinder` are written by Wayfinder at build time.

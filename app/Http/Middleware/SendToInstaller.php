@@ -13,7 +13,7 @@ class SendToInstaller
 {
     public function handle(Request $request, Closure $next): Response
     {
-        if (! Edition::selfHosted() || $request->is('up', 'api/internal/tls-check')) {
+        if (! Edition::selfHosted() || $request->is('up', 'api/internal/tls-check', 'panel-ca.crt')) {
             return $next($request);
         }
 

@@ -29,7 +29,7 @@ final class RunWorkflow extends Tool
     public function description(): string
     {
         return 'Runs a workflow now, by hand, like the Run button in its editor: whether or not it’s on, so it can be tried before it is. Its steps really happen (restarts, deploys, backups, commands, alerts, HTTP calls), so say what it will do and check with the person first. '
-            .'An event trigger pretends the event happened to what its filters name (or the first machine and service), with data.test true; a webhook trigger gets ref “refs/heads/main”. It must have no problems (get_workflow), the plan must include workflows, and a workflow runs at most '.Workflow::RUNS_PER_HOUR.' times an hour. A workflow with a command step needs a connection allowed to run commands. '
+            .'An event trigger pretends the event happened to what its filters name (or the first machine and service), with data.test true; a webhook trigger gets ref “refs/heads/main”. It must have no problems (get_workflow), the plan must include workflows, and a workflow runs at most '.Workflow::RUNS_PER_HOUR.' times an hour. A workflow with a command step needs a connection allowed to run commands, and without one its redeploy and promote steps fail for an app that can control Docker on its machine (its repository’s own Compose file, or the Docker socket). '
             .'Returns the run (id, state, each step’s state and message, the log). Steps that wait for a machine, a wait or a monitor check keep the run going after this answers: pass wait (seconds, up to 25) to wait for it to finish first, and follow it with get_workflow_run (and the jobs it lists with get_job).';
     }
 

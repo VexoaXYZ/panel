@@ -122,8 +122,9 @@ test('a domain verified by another workspace cannot be verified again', function
         ->and($other->emailDomains()->sole()->isVerified())->toBeTrue();
 });
 
-test('verified domains need Pro or Scale, and settings rights', function () {
-    $essential = Workspace::factory()->onPlan(Plan::Essential)->create();
+test('verified domains need a plan, and settings rights', function () {
+    config(['serveros.hard_paywall' => false]);
+    $essential = Workspace::factory()->trialExpired()->create();
     $this->actingAs($essential->owner)
         ->post(gtaHost($essential, '/settings/email-domains'), ['domain' => 'acme.com'])
         ->assertSessionHasErrors('domain');
@@ -230,16 +231,16 @@ test('joining as a custom role sits it on top of Viewer, on Scale', function () 
         ->and($workspace->customRoleOf($user)?->is($role))->toBeTrue();
 });
 
-test('the join role follows the plan: staff roles on Pro, custom roles on Scale', function () {
-    $essential = Workspace::factory()->onPlan(Plan::Essential)->create();
-    $this->actingAs($essential->owner)
-        ->put(gtaHost($essential, '/settings/domain-join'), ['mode' => 'auto', 'role' => 'admin'])
+test('the join role needs a plan, and is one of this workspace’s roles', function () {
+    config(['serveros.hard_paywall' => false]);
+    $lapsed = Workspace::factory()->trialExpired()->create();
+    $this->actingAs($lapsed->owner)
+        ->put(gtaHost($lapsed, '/settings/domain-join'), ['mode' => 'auto', 'role' => 'admin'])
         ->assertSessionHasErrors('mode');
 
-    $pro = Workspace::factory()->onPlan(Plan::Pro)->create();
-    $role = $pro->customRoles()->create(['name' => 'Ops', 'permissions' => []]);
+    $pro = Workspace::factory()->onPlan(Plan::Essential)->create();
     $this->actingAs($pro->owner)
-        ->put(gtaHost($pro, '/settings/domain-join'), ['mode' => 'auto', 'role' => "custom:{$role->id}"])
+        ->put(gtaHost($pro, '/settings/domain-join'), ['mode' => 'auto', 'role' => 'custom:999'])
         ->assertSessionHasErrors('role');
     $this->actingAs($pro->owner)
         ->put(gtaHost($pro, '/settings/domain-join'), ['mode' => 'auto', 'role' => 'owner'])
@@ -252,9 +253,9 @@ test('the join role follows the plan: staff roles on Pro, custom roles on Scale'
         ->and(Activity::query()->where('workspace_id', $pro->id)->where('action', 'sign_in.domain_join')->exists())->toBeTrue();
 });
 
-test('a workspace that left Pro stops letting people in by domain', function () {
+test('a workspace with no plan stops letting people in by domain', function () {
     $workspace = verifiedDomainFor();
-    $workspace->forceFill(['plan' => Plan::Essential])->save();
+    $workspace->forceFill(['plan' => null, 'trial_ends_at' => now()->subDay()])->save();
     googleReturns(googleAccount('ada@acme.com', 'acme.com'));
 
     $this->get('/auth/google/callback');
@@ -441,8 +442,10 @@ test('turning it on needs a verified domain, and a way in for whoever does it', 
         ->assertSessionHasErrors('domain');
 });
 
-test('turning it on needs Pro or Scale', function () {
-    $workspace = verifiedDomainFor(Plan::Essential, join: 'off');
+test('turning it on needs a plan', function () {
+    config(['serveros.hard_paywall' => false]);
+    $workspace = verifiedDomainFor(join: 'off');
+    $workspace->forceFill(['plan' => null, 'trial_ends_at' => now()->subDay()])->save();
 
     $this->actingAs($workspace->owner)
         ->put(gtaHost($workspace, '/settings/require-google'), ['require' => true])

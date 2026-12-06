@@ -344,7 +344,12 @@ test('an app built from its repository’s own Compose file only changes over a 
     expect($api->json('error'))->not->toBeNull()
         ->and(DaemonJob::query()->where('state', 'queued')->exists())->toBeFalse();
 
-    expect(mcpCall($workspace, $writeOnly, 'redeploy_app', ['machine' => 'web-1', 'app' => 'shop'])['error'])->toBeFalse();
+    // Sending it again as it was is refused too: that can bring back a stack that was removed.
+    $again = mcpCall($workspace, $writeOnly, 'redeploy_app', ['machine' => 'web-1', 'app' => 'shop']);
+    expect($again['error'])->toBeTrue()
+        ->and($again['text'])->toContain('Run commands')
+        ->and(DaemonJob::query()->where('state', 'queued')->exists())->toBeFalse();
+    expect(mcpCall($workspace, mcpKey($workspace), 'redeploy_app', ['machine' => 'web-1', 'app' => 'shop'])['error'])->toBeFalse();
     DaemonJob::query()->where('state', 'queued')->update(['state' => 'succeeded']);
 
     $allowed = mcpCall($workspace, mcpKey($workspace), 'deploy_new_version', ['machine' => 'web-1', 'app' => 'shop', 'repo' => $other, 'ref' => $theirs]);

@@ -45,8 +45,10 @@ const stats = computed(
             },
             {
                 label: trans('Restarts'),
-                value: summary.rebootRequired,
-                title: trans('Machines that need a restart to finish updating'),
+                value: summary.restartNeeded,
+                title: trans(
+                    'Machines that need a restart, of the machine or of some services, to finish updating',
+                ),
             },
             {
                 label: trans('Held'),

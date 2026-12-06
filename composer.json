@@ -81,6 +81,12 @@
         "lint:check": [
             "pint --parallel --test"
         ],
+        "lang:sort": [
+            "@php scripts/lang.php sort"
+        ],
+        "lang:merge": [
+            "@php scripts/lang.php merge"
+        ],
         "ci:check": [
             "Composer\\Config::disableProcessTimeout",
             "npm run check",

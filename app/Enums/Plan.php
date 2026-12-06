@@ -40,22 +40,22 @@ enum Plan: string
 
     public function hasStaffRoles(): bool
     {
-        return $this !== self::Essential;
+        return true;
     }
 
     public function hasCustomRoles(): bool
     {
-        return $this === self::Business;
+        return true;
     }
 
     public function hasSso(): bool
     {
-        return $this === self::Business;
+        return true;
     }
 
     public function hasScim(): bool
     {
-        return $this === self::Business;
+        return true;
     }
 
     public function hasCustomDomains(): bool
@@ -152,19 +152,17 @@ enum Plan: string
                 'Unlimited apps and sites',
                 'Deployments and backups',
                 'Monitoring and alerts',
+                'Single sign-on, SCIM and custom roles',
             ],
             self::Pro => [
                 'Everything in Essential',
                 'Workflows',
                 'Server and coding agents',
                 'Status pages for each machine',
-                'Staff roles',
             ],
             self::Business => [
                 'Everything in Pro',
                 'One status page for every machine',
-                'Custom roles',
-                'Single sign-on (SAML, OIDC)',
                 'Logs in your own database',
                 'SLA',
             ],

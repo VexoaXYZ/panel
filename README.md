@@ -42,15 +42,15 @@ This repo is the panel, the web app you and your team work in. Each server runs 
 
 ## Self-hosting
 
-You need a Linux server with Docker, ports 80, 443 and 8443 open, and a domain like `panel.example.com` with two A records pointing at the server: one for `panel.example.com` and one for `*.panel.example.com`.
+You need a Linux server with Docker, ports 80, 443 and 8443 open, and a domain like `panel.example.com` with an A record pointing at the server. No domain yet? Press Enter when it asks and the panel answers on a name made from the server's IP address; `serveros-panel domain panel.example.com` moves it to your own later.
 
 Then run this on the server:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/serveroshq/panel/main/docker/self-hosted/install.sh | sudo bash -s -- --domain=panel.example.com --email=you@example.com
+curl -fsSL https://serveros.com/panel.sh | sudo bash
 ```
 
-It installs Docker if it's missing, runs the official image (`ghcr.io/serveroshq/panel`) and prints a setup code. Open `https://panel.example.com`, enter it, and the installer walks you through email and your first account. `serveros-panel setup-code` shows the code again if you lose it.
+It asks for the domain and your email (or pass them: `sudo bash -s -- --domain=panel.example.com --email=you@example.com`), installs Docker if it's missing, runs the official image (`ghcr.io/serveroshq/panel`) and prints a setup code. Open `https://panel.example.com`, enter it, and the installer walks you through email and your first account. `serveros-panel setup-code` shows the code again if you lose it.
 
 Then connect your servers from Machines › Connect machine. Each one runs [serverosd](https://github.com/serveroshq/daemon), the open source daemon, which connects out to your panel on port 8443.
 
@@ -64,7 +64,7 @@ Then connect your servers from Machines › Connect machine. Each one runs [serv
 | Official image (`ghcr.io/serveroshq/panel`) | The panel plus `serveroshq/panel-ee`, off until you add a license key | AGPL-3.0, and panel-ee under its own terms |
 | [serveros.com](https://serveros.com)        | The panel, hosted for you                                             | A paid service                             |
 
-Without a key, the official image works exactly like the community edition. A license turns on single sign-on, SCIM, custom roles, your own domains and the other paid features, with nothing to reinstall. [LICENSING.md](.github/LICENSING.md) explains what that means for you. The daemon is [AGPL-3.0](https://github.com/serveroshq/daemon/blob/main/LICENSE) too.
+Without a key, the official image works exactly like the community edition. Single sign-on, SCIM and custom roles are free in both. A license turns on your own domains, your own log storage and one status page for all your machines, with nothing to reinstall. [LICENSING.md](.github/LICENSING.md) explains what that means for you. The daemon is [AGPL-3.0](https://github.com/serveroshq/daemon/blob/main/LICENSE) too.
 
 ## Development
 

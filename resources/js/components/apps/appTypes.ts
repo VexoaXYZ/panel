@@ -158,6 +158,8 @@ export type AppDeploy = {
     detectedPort: number | null;
     canDeployBuild: boolean;
     canScale: boolean;
+    /** Set on a copy of another machine's app, which that app's page scales. */
+    copyOf: { app: string; machineId: number; machine: string } | null;
     update: string | null;
     build: BuildSettings;
     deploying: DeployRow | null;

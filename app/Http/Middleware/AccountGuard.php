@@ -3,6 +3,8 @@
 namespace App\Http\Middleware;
 
 use App\Support\Admin\Impersonation;
+use App\Support\Audit\AuditContext;
+use App\Support\Auth\SessionCutoff;
 use App\Support\Extensions\Extensions;
 use Closure;
 use Illuminate\Http\Request;
@@ -65,6 +67,12 @@ class AccountGuard
             return $this->signOut($request, 'This account has been suspended. If you think that’s a mistake, email '.config('mail.support.address').'.');
         }
 
+        if ($user !== null && ! Impersonation::active($request) && SessionCutoff::ended($request, $user)) {
+            AuditContext::nothingChanged();
+
+            return $this->signOut($request, 'You were signed out everywhere. Sign in again.', 401);
+        }
+
         if (Impersonation::active($request) && Impersonation::impersonator($request) === null) {
             Impersonation::stop($request);
 
@@ -95,14 +103,15 @@ class AccountGuard
         return $next($request);
     }
 
-    private function signOut(Request $request, string $message): Response
+    private function signOut(Request $request, string $message, int $status = 403): Response
     {
-        Auth::guard('web')->logout();
+        // A session cut off after a sign-out everywhere leaves the account's newer sessions and remember cookies alone.
+        $status === 401 ? Auth::guard('web')->logoutCurrentDevice() : Auth::guard('web')->logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 
         return $request->expectsJson()
-            ? response()->json(['message' => $message], 403)
+            ? response()->json(['message' => $message], $status)
             : redirect()->to(rtrim((string) config('app.url'), '/').'/login')->with('status', $message);
     }
 }

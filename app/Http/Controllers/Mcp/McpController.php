@@ -30,6 +30,7 @@ class McpController extends Controller
             $user->suspended_at !== null => 'This account is suspended.',
             $workspace->roleOf($user) === null => "You’re no longer a member of {$workspace->name}.",
             ! $workspace->satisfiesTwoFactor($user) => "{$workspace->name} requires two-factor sign-in. Set up an authenticator app or a passkey in ServerOS first.",
+            ($why = $workspace->signInRefusal($user)) !== null => $why,
             default => null,
         };
         if ($refusal !== null) {

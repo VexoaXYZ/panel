@@ -44,6 +44,7 @@ type Scaling = {
         min: number;
         max: number;
         cpuTarget: number;
+        nodes: number[];
     };
     running: number;
     seen: number;
@@ -54,6 +55,19 @@ type Scaling = {
     cpu: number | null;
     max: number;
     events: ScalingEvent[];
+    here: number;
+    changing: boolean;
+    // Sent only once copies can run on other machines.
+    inProject?: boolean;
+    nodes?: {
+        id: number;
+        name: string;
+        usable: boolean;
+        reason: string | null;
+        copies: number;
+        state: string | null;
+        error: string | null;
+    }[];
 };
 
 const props = defineProps<{
@@ -83,6 +97,7 @@ const replicas = ref(2);
 const min = ref(1);
 const max = ref(4);
 const cpuTarget = ref(70);
+const nodes = ref<number[]>([]);
 const saving = ref(false);
 const errors = ref<Record<string, string>>({});
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -101,6 +116,7 @@ function fill(next: Scaling): void {
     min.value = next.setting.min;
     max.value = next.setting.max;
     cpuTarget.value = next.setting.cpuTarget;
+    nodes.value = [...next.setting.nodes];
 }
 
 async function load(refill = false): Promise<void> {
@@ -149,10 +165,20 @@ const modes = computed(() => [
     { value: 'auto' as Mode, label: trans('Automatic') },
 ]);
 
+const sameNodes = (a: number[], b: number[]) =>
+    a.length === b.length &&
+    [...a].sort().every((id, i) => id === [...b].sort()[i]);
+
 const dirty = computed(() => {
     const s = state.value?.setting;
     if (!s) return false;
     if (mode.value !== s.mode) return true;
+    if (
+        mode.value !== 'off' &&
+        state.value?.nodes &&
+        !sameNodes(nodes.value, s.nodes)
+    )
+        return true;
     if (mode.value === 'manual') return replicas.value !== s.replicas;
     if (mode.value === 'auto')
         return (
@@ -174,6 +200,8 @@ async function save(): Promise<void> {
     errors.value = {};
     try {
         const body: Record<string, unknown> = { mode: mode.value };
+        if (mode.value !== 'off' && state.value?.nodes)
+            body.nodes = nodes.value;
         if (mode.value === 'manual') body.replicas = replicas.value;
         if (mode.value === 'auto') {
             body.min = min.value;
@@ -222,13 +250,32 @@ function copies(n: number): string {
 const summary = computed(() => {
     const s = state.value;
     if (!s) return null;
-    const parts = [
-        trans(':app runs as :copies on :machine.', {
-            app: props.service,
-            copies: copies(s.running),
-            machine: props.machineName,
-        }),
-    ];
+    const elsewhere = (s.nodes ?? []).filter((n) => n.copies > 0);
+    // Whole sentences, so each language can order its words.
+    const where = (count: number, machine: string): string =>
+        count === 1
+            ? trans('1 copy runs on :machine.', { machine })
+            : trans(':count copies run on :machine.', {
+                  count: String(count),
+                  machine,
+              });
+    const parts = elsewhere.length
+        ? [
+              trans(':app runs as :copies on :count machines.', {
+                  app: props.service,
+                  copies: copies(s.running),
+                  count: String(elsewhere.length + 1),
+              }),
+              where(s.here, props.machineName),
+              ...elsewhere.map((n) => where(n.copies, n.name)),
+          ]
+        : [
+              trans(':app runs as :copies on :machine.', {
+                  app: props.service,
+                  copies: copies(s.running),
+                  machine: props.machineName,
+              }),
+          ];
     if (s.cpu !== null)
         parts.push(
             trans('Each uses :cpu% of its CPU.', { cpu: String(s.cpu) }),
@@ -337,6 +384,79 @@ function eventStatus(event: ScalingEvent): {
                             class="font-ui-mono text-[12.5px]"
                             :disabled="!canManage || saving || blocked"
                         />
+                    </div>
+                </SettingsRow>
+
+                <SettingsRow
+                    v-if="mode !== 'off' && state.nodes"
+                    :label="$t('Other machines')"
+                    :hint="
+                        !state.inProject
+                            ? $t(
+                                  'Copies on other machines share a project’s private network. Add the app to a project to use them.',
+                              )
+                            : state.nodes.length
+                              ? $t(
+                                    'Copies can also run on these machines of its project, which :machine’s proxy reaches over the private network. Its own machine keeps the domain.',
+                                    { machine: machineName },
+                                )
+                              : $t(
+                                    'The project has no other machine whose private network is up.',
+                                )
+                    "
+                    :error="errors.nodes"
+                    :stack="true"
+                >
+                    <div
+                        v-if="state.nodes.length"
+                        class="flex flex-col gap-1.5"
+                    >
+                        <p class="text-[12px]/[17px] text-fg-muted">
+                            {{
+                                $t(
+                                    'Copies don’t share files saved on their machine or sessions kept in memory. Keep uploads in object storage and sessions in a database or Redis.',
+                                )
+                            }}
+                        </p>
+                        <label
+                            v-for="node in state.nodes"
+                            :key="node.id"
+                            class="flex items-center gap-2 text-[12.5px]/[18px] text-fg-primary"
+                        >
+                            <input
+                                v-model="nodes"
+                                type="checkbox"
+                                :value="node.id"
+                                :disabled="
+                                    !canManage ||
+                                    saving ||
+                                    blocked ||
+                                    (!node.usable && !nodes.includes(node.id))
+                                "
+                            />
+                            <span>{{ node.name }}</span>
+                            <span class="text-fg-muted">{{
+                                node.copies
+                                    ? copies(node.copies)
+                                    : (node.reason ?? '')
+                            }}</span>
+                            <span
+                                v-if="node.state && node.state !== 'serving'"
+                                class="text-fg-muted"
+                                :class="{
+                                    'text-status-down': [
+                                        'failed',
+                                        'lost',
+                                    ].includes(node.state),
+                                }"
+                                :title="node.error ?? undefined"
+                                >{{
+                                    ['failed', 'lost'].includes(node.state)
+                                        ? $t('not serving')
+                                        : $t('changing')
+                                }}</span
+                            >
+                        </label>
                     </div>
                 </SettingsRow>
 

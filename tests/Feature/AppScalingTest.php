@@ -852,3 +852,59 @@ test('the scaling log reads in the reader’s language', function () {
         ->assertJsonPath('events.0.reason', __('Holding steady: :machine isn’t reporting.', ['machine' => 'web-1'], 'es'))
         ->assertJsonPath('events.0.reason', fn (string $reason) => $reason !== 'Holding steady: web-1 isn’t reporting.');
 });
+
+test('a deploy, or saving the settings again, starts the count of failed scale ups over', function (string $how) {
+    [$workspace, $machine, , $live] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 3, max: 6);
+    runningCopies($machine, 1);
+    // Three scale ups failed in the last few minutes.
+    foreach (range(1, 3) as $n) {
+        $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'scale', 'service' => 'shop', 'state' => 'failed',
+            'log' => [], 'error' => ['phase' => 'health', 'message' => 'the copy never answered'], 'finished_at' => now()->subMinutes(10 - $n),
+            'command' => ['job' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 3]]]);
+        AppScaling::record($machine, 'shop', 'up', 1, 3, 'Below the minimum of 3.', job: $job)->forceFill(['created_at' => now()->subMinutes(11 - $n)])->save();
+    }
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop')['reason']->english())
+        ->toBe('Below the minimum of 3. Holding steady: the last 3 scale-ups failed within 30 minutes. Check the failed jobs and the app’s logs.');
+
+    match ($how) {
+        'deployed again' => DaemonJob::query()->create([...$live->only(['machine_id', 'user_id', 'kind', 'service', 'state', 'log', 'result', 'command']),
+            'id' => (string) Str::uuid(), 'finished_at' => now()]),
+        'saved again' => AppScaling::record($machine, 'shop', 'manual', 1, 1, 'Auto-scaling is on: 3 to 6 copies, aiming for 60% CPU a copy.', user: $workspace->owner),
+    };
+    expect(app(Autoscaler::class)->decide($machine->fresh(), 'shop'))->toMatchArray(['action' => 'up', 'from' => 1, 'to' => 3]);
+})->with(['deployed again', 'saved again']);
+
+test('an app whose containers went without a removal has its scaling turned off, once its machine’s list is complete and late enough', function () {
+    [$workspace, $machine] = scaledApp();
+    autoscaleOn($machine, $workspace->owner, min: 2, max: 4);
+    $other = ['key' => 'docker:other0000001', 'name' => 'redis', 'kind' => 'container', 'manager' => 'docker', 'status' => 'running', 'ports' => [], 'origin' => 'found', 'details' => []];
+    $list = fn (bool $complete) => $machine->forceFill(['inventory' => ['scanned_at' => now()->getTimestamp(), 'complete' => $complete, 'listeners' => [], 'services' => [$other]], 'inventory_scanned_at' => now()])->save();
+
+    // A list that isn't complete, or comes just after a deploy, says nothing.
+    $list(false);
+    expect(Autoscaler::vanished($machine->fresh(), 'shop'))->toBeFalse();
+    $list(true);
+    $deploy = DaemonJob::query()->where('kind', 'deploy')->sole();
+    $deploy->forceFill(['finished_at' => now()->subMinute()])->save();
+    expect(Autoscaler::vanished($machine->fresh(), 'shop'))->toBeFalse();
+    $deploy->forceFill(['finished_at' => now()->subHour()])->save();
+
+    app(Autoscaler::class)->run();
+    expect(sentScaleJobs())->toBe([])
+        ->and($machine->fresh()->app_settings['shop'] ?? [])->not->toHaveKey('scaling')
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'reason']))
+        ->toBe(['action' => 'refused', 'reason' => 'Scaling was turned off: web-1 no longer runs any container of shop. Deploy it again to scale it.']);
+});
+
+test('one machine’s odd app settings never stop the autoscaler for the others', function () {
+    [$workspace, $first] = scaledApp();
+    $first->forceFill(['app_settings' => ['junk' => 'text', 'other' => ['scaling' => 'on']]])->save();
+    [$other, $second] = scaledApp();
+    autoscaleOn($second, $other->owner, min: 2, max: 4);
+
+    $done = app(Autoscaler::class)->run();
+
+    expect($done['up'])->toBe(1)
+        ->and(DaemonJob::query()->where('kind', 'scale')->where('machine_id', $second->id)->sole()->command['job']['replicas'])->toBe(2);
+});

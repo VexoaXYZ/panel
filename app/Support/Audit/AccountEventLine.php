@@ -43,6 +43,7 @@ final class AccountEventLine
             'social.connected' => ['Connected :provider', ['provider' => $provider($meta['provider'] ?? null)]],
             'social.disconnected' => ['Disconnected :provider', ['provider' => $provider($meta['provider'] ?? null)]],
             'sso.linked' => ['Linked your account to :connection at :workspace', ['connection' => $meta['connection'] ?? '', 'workspace' => $meta['workspace'] ?? '']],
+            'sign_in_methods.cleared' => ['Removed every sign-in method added before the email was confirmed', []],
             'sessions.signed_out' => match ($meta['scope'] ?? 'everywhere') {
                 'one' => ['Signed out :device', ['device' => $meta['device'] ?? __('a device')]],
                 'others' => ['Signed out every other device', []],
@@ -86,7 +87,7 @@ final class AccountEventLine
     public static function tone(AccountEvent $e): string
     {
         return match ($e->event) {
-            'signin.failed', 'signin.locked_out', 'two_factor.off', 'passkey.removed', 'social.disconnected' => 'warn',
+            'signin.failed', 'signin.locked_out', 'two_factor.off', 'passkey.removed', 'social.disconnected', 'sign_in_methods.cleared' => 'warn',
             'account.suspended', 'account.deleted' => 'bad',
             'two_factor.on', 'passkey.added', 'account.unsuspended' => 'good',
             default => 'neutral',

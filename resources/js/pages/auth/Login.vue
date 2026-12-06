@@ -24,6 +24,8 @@ import AuthDivider from '@/components/AuthDivider.vue';
 import ExtensionSlot from '@/components/ExtensionSlot.vue';
 import type { Component } from 'vue';
 import LastUsedPill from '@/components/LastUsedPill.vue';
+import ContinueWithSso from '@/components/ContinueWithSso.vue';
+import SsoSteer from '@/components/SsoSteer.vue';
 
 const slotParts = import.meta.glob<Component>(
     '../../../../vendor/serveroshq/*/resources/js/slots/auth/Login/**/*.vue',
@@ -99,6 +101,7 @@ function clear(field: 'email' | 'password'): void {
     >
         {{ error }}
     </div>
+    <SsoSteer />
     <ExtensionSlot name="auth/Login/notices" :parts="slotParts" />
 
     <div class="grid gap-2">
@@ -115,6 +118,7 @@ function clear(field: 'email' | 'password'): void {
             hide-separator
             :last-used="lastUsed === 'passkey'"
         />
+        <ContinueWithSso :last-used="lastUsed" />
         <ExtensionSlot
             :parts="slotParts"
             name="auth/Login/sign-in-options"

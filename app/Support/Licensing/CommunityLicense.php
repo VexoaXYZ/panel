@@ -23,7 +23,7 @@ final class CommunityLicense
             path: '/settings/license',
             group: 'workspace',
             component: 'workspace/settings/CommunityLicense',
-            keywords: 'serveros business license key community edition official image sso scim roles',
+            keywords: 'serveros business license key community edition official image domains log storage status page',
             visible: fn (Workspace $workspace, ?User $user) => self::shown() && $user?->can('manageSettings', $workspace) === true,
         ));
     }

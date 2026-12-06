@@ -1,0 +1,46 @@
+# Paths a maintainer always reads, whoever wrote or approved the change.
+# These run on people's machines, decide who may do what, or change how the
+# repository itself works. A line ending in / covers everything under it;
+# any other line is one file. Only the copy on main counts.
+
+# The repository, its build and its dependencies
+.github/
+LICENSE
+docker/
+scripts/
+composer.json
+composer.lock
+package.json
+package-lock.json
+
+# The database and configuration
+database/migrations/
+config/
+bootstrap/
+
+# Who may do what
+routes/
+app/Policies/
+app/Http/Middleware/
+app/Http/Controllers/Auth/
+app/Support/Auth/
+app/Support/Security/
+app/Support/Entitlements/
+app/Support/Licensing/
+app/Mcp/
+
+# What runs on machines
+app/Support/DaemonJobQueue.php
+app/Support/DaemonGatewayClient.php
+app/Support/DaemonCertificateAuthority.php
+app/Support/DaemonUpdates.php
+app/Http/Controllers/Api/
+app/Support/Deploys/
+app/Support/Imports/
+app/Support/Install/
+app/Support/Backups/
+app/Support/Databases/
+app/Support/Firewall.php
+app/Support/Updates/
+app/Jobs/
+app/Console/

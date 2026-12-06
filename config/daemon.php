@@ -56,6 +56,10 @@ return [
     // replicas on deploys). Unset until a daemon release carries it: no
     // machine is sent a scale job, and apps have no Scaling tab.
     'scaling_since' => env('DAEMON_SCALING_SINCE'),
+    // Running an app's copies for another machine's proxy, over a project
+    // network (elsewhere deploys, the upstreams and retire jobs). Unset
+    // until a daemon release carries it.
+    'multi_server_since' => env('DAEMON_MULTI_SERVER_SINCE'),
     'install_url' => env('DAEMON_INSTALL_URL', rtrim((string) env('APP_URL', ''), '/').'/install.sh'),
     'install_script' => null,
     'releases_url' => env('DAEMON_RELEASES_URL', 'https://releases.serveros.com'),
@@ -66,4 +70,8 @@ return [
     'local_node_port' => env('DAEMON_LOCAL_NODE_PORT'),
     'local_node_ports' => env('DAEMON_LOCAL_NODE_PORTS', ''),
     'panel_url' => env('DAEMON_PANEL_URL', rtrim((string) env('APP_URL', ''), '/')),
+    // The CA behind the panel's own HTTPS certificate, when machines can't
+    // check it against a public one (a home network, with Caddy's
+    // local_certs): the install command pins it (App\Support\PanelCa).
+    'panel_ca' => env('DAEMON_PANEL_CA'),
 ];

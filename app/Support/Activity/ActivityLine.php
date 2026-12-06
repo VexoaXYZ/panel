@@ -20,6 +20,10 @@ final class ActivityLine
             $out['after'] = $after === null ? null : $t($after);
             $out['tone'] = $tone;
         };
+        // An app's copies on other machines too, by name.
+        $elsewhere = fn (array $meta): string => is_array($meta['nodes'] ?? null) && $meta['nodes'] !== []
+            ? ', '.$t('also on :machines', ['machines' => implode(', ', array_map('strval', $meta['nodes']))])
+            : '';
 
         match ($a->action) {
             'service.deploy' => $set(($meta['retry'] ?? false) ? 'deployed again' : (($meta['no_cache'] ?? false) ? 'rebuilt from scratch' : 'deployed'), match (true) {
@@ -78,6 +82,7 @@ final class ActivityLine
                 (int) ($meta['volumes'] ?? 0) > 0 ? $t((int) $meta['volumes'] === 1 ? '1 volume' : ':count volumes', ['count' => (string) $meta['volumes']]) : null,
                 ($meta['build_cache'] ?? false) ? $t('the build cache') : null,
             ]))) ?: null, 'warn'),
+            'machine.restart_services' => $set($t('restarted :services on', ['services' => implode(', ', array_slice(array_map('strval', (array) ($meta['services'] ?? [])), 0, 6))]), null, 'warn'),
             'machine.firewall' => $set($t(($meta['action'] ?? null) === 'open' ? 'opened port :port on' : 'closed port :port on', ['port' => $meta['port'] ?? '']), null, ($meta['action'] ?? null) === 'open' ? 'warn' : 'neutral'),
             'machine.traffic' => $set(($meta['enabled'] ?? null) === true ? 'started counting site traffic on' : 'stopped counting site traffic on'),
             'machine.traffic_timing' => $set($t('added response times to :site’s access log on', ['site' => (string) ($meta['site'] ?? '')]), null, 'warn'),
@@ -338,6 +343,7 @@ final class ActivityLine
             'sso.identity_unlink' => $set('unlinked the SSO sign-in of', isset($meta['connection']) ? $t('from :name', ['name' => $meta['connection']]) : null, 'warn'),
             'sso.identities_reset' => $set('changed the identity provider or certificate behind', $t('so :count people with accounts of their own link again at their next sign-in', ['count' => (string) ($meta['count'] ?? 0)]), 'warn'),
             'sso.identity_link' => $set('linked their ServerOS account to', 'after signing in to it', 'good'),
+            'sso.account_reclaimed' => $set('took over an account that had never confirmed their email, by signing in to', null, 'warn'),
             'sso.logout_by_idp' => $set('was signed out by', 'after logging out there'),
             'sso.metadata_certificates_changed' => $set('has new signing certificates', 'from its metadata'),
             'sso.metadata_refresh_failed' => $set('couldn’t have its metadata read again', 'so the saved copy is kept', 'warn'),
@@ -374,8 +380,8 @@ final class ActivityLine
             },
             'app.schedules' => $set('changed the scheduled commands of'),
             'app.scaling' => match ($meta['mode'] ?? null) {
-                'manual' => $set('scaled', $t('to :count', ['count' => trans_choice(':count copy|:count copies', (int) ($meta['replicas'] ?? 1), ['count' => (int) ($meta['replicas'] ?? 1)])])),
-                'auto' => $set('turned on auto-scaling for', $t('(:min to :max copies, :target% CPU)', ['min' => (int) ($meta['min'] ?? 1), 'max' => (int) ($meta['max'] ?? 1), 'target' => (int) ($meta['cpu_target'] ?? 0)])),
+                'manual' => $set('scaled', $t('to :count', ['count' => trans_choice(':count copy|:count copies', (int) ($meta['replicas'] ?? 1), ['count' => (int) ($meta['replicas'] ?? 1)])]).$elsewhere($meta)),
+                'auto' => $set('turned on auto-scaling for', $t('(:min to :max copies, :target% CPU)', ['min' => (int) ($meta['min'] ?? 1), 'max' => (int) ($meta['max'] ?? 1), 'target' => (int) ($meta['cpu_target'] ?? 0)]).$elsewhere($meta)),
                 default => $set('turned off scaling for', null, 'warn'),
             },
             'app.schedule_skipped' => $set('didn’t run a scheduled command in', $t(':schedule: :reason', ['schedule' => (string) ($meta['schedule'] ?? ''), 'reason' => rtrim((string) ($meta['reason'] ?? ''), '.')]), 'warn'),
@@ -452,6 +458,7 @@ final class ActivityLine
             'scim.token_revoke' => $set('revoked the SCIM token', null, 'warn'),
             'scim.default_role' => $set(isset($meta['role']) ? $t('made people provisioned with SCIM join as :role', ['role' => $t($meta['role'])]) : 'changed the role for people provisioned with SCIM'),
             'scim.user_link' => $set('started managing', 'who was already a member'),
+            'scim.account_reclaimed' => $set('removed every sign-in method from', 'whose account had never confirmed its email', 'warn'),
             'scim.user_delete' => $set('stopped managing', null, 'warn'),
             'scim.email_kept' => $set('kept the sign-in email of', isset($meta['email'], $meta['sent']) ? $t('as :email; the identity provider now sends :sent', ['email' => $meta['email'], 'sent' => $meta['sent']]) : null, 'warn'),
             'scim.owner_kept' => $set('didn’t remove', 'because they own the workspace', 'warn'),

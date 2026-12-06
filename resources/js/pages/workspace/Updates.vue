@@ -115,7 +115,7 @@ const packageTests: Record<Filter, (p: UpdatesPackage) => boolean> = {
 const machineTests: Record<Filter, (m: UpdatesMachine) => boolean> = {
     all: () => true,
     security: (m) => m.security > 0,
-    restart: (m) => m.rebootRequired,
+    restart: (m) => m.rebootRequired || m.staleServices > 0,
     held: (m) => m.held.length > 0,
 };
 

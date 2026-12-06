@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Install ServerOS on your own server, with Docker:
 #
-#   curl -fsSL https://raw.githubusercontent.com/serveroshq/panel/main/docker/self-hosted/install.sh | sudo bash -s -- --domain=panel.example.com --email=you@example.com
+#   curl -fsSL https://serveros.com/panel.sh | sudo bash
+#
+# It asks for the domain and your email, or takes them as options:
+#
+#   curl -fsSL https://serveros.com/panel.sh | sudo bash -s -- --domain=panel.example.com --email=you@example.com
 #
 # or from a checkout: sudo bash docker/self-hosted/install.sh --domain=... --email=...
 #
@@ -12,27 +16,42 @@
 # paid features on. --image runs another, like a community edition you
 # built from source (docs/self-hosting.md, "Editions").
 #
-# The panel answers on the domain and each workspace on a subdomain of it,
-# so before you start point both at this server: an A (or AAAA) record for
-# panel.example.com and one for *.panel.example.com. Ports 80 and 443 (the
-# panel, with free Let's Encrypt certificates) and 8443 (where your
+# The panel answers on the domain, and each workspace at a path on it
+# (panel.example.com/acme), so before you start point one record at this
+# server: an A (or AAAA) record for panel.example.com. Ports 80 and 443
+# (the panel, with free Let's Encrypt certificates) and 8443 (where your
 # machines connect) must be open.
+#
+# No domain yet? Leave --domain out where nobody can be asked (a server
+# template's first boot, say), press Enter when it asks, or give the
+# server's IP address. The panel then answers on a name made from the
+# address, like 203-0-113-10.sslip.io, which always points at it. Move to
+# your own domain later with: serveros-panel domain panel.example.com
 #
 # Behind a Cloudflare Tunnel instead (--tunnel-token), ports 80 and 443
 # stay closed: cloudflared carries the panel's traffic and Cloudflare does
 # HTTPS. Machines still connect to the gateway directly, on a name of its
 # own that points at this server, DNS only (--gateway-host), port 8443.
 #
+# On a home network with no public domain (--local-certs), Caddy makes the
+# panel's certificates itself, and machines pin its CA as they connect.
+# Without --domain the panel answers on a name made from this server's
+# address on the network, like 192-168-1-20.sslip.io.
+#
 # Options:
-#   --domain=NAME      the panel's address (required)
-#   --email=ADDRESS    for Let's Encrypt's expiry notices (required, unless
-#                      behind a tunnel)
+#   --domain=NAME      the panel's address (without one, a name made from
+#                      the server's IP address)
+#   --email=ADDRESS    for Let's Encrypt's expiry notices (required with a
+#                      domain of your own, unless behind a tunnel or with
+#                      --local-certs)
 #   --tunnel-token=TOKEN
 #                      run behind this Cloudflare Tunnel (the token from the
 #                      tunnel's install command in Cloudflare, Networking > Tunnels)
 #   --gateway-host=NAME
 #                      where machines connect, behind a tunnel (like
 #                      gateway.example.com, DNS only, pointing here)
+#   --local-certs      a home network: Caddy's own certificates instead of
+#                      Let's Encrypt's
 #   --dir=PATH         where it lives (default /opt/serveros)
 #   --version=X.Y.Z    an image version instead of the latest
 #   --image=NAME       another image (default ghcr.io/serveroshq/panel,
@@ -56,6 +75,7 @@ VERSION="latest"
 IMAGE_GIVEN=0
 TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 GATEWAY_HOST="${SERVEROS_GATEWAY_HOST:-}"
+LOCAL_CERTS=0
 LOCAL=0
 CHECK=0
 
@@ -72,9 +92,10 @@ for arg in "$@"; do
         --image=*) IMAGE_NAME="${arg#--image=}"; IMAGE_GIVEN=1 ;;
         --tunnel-token=*) TUNNEL_TOKEN="${arg#--tunnel-token=}" ;;
         --gateway-host=*) GATEWAY_HOST="${arg#--gateway-host=}" ;;
+        --local-certs) LOCAL_CERTS=1 ;;
         --local) LOCAL=1 ;;
         --check) CHECK=1 ;;
-        -h|--help) sed -n '2,45p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,58p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown option $arg (see --help)" ;;
     esac
 done
@@ -182,7 +203,7 @@ fi
 ask() {
     # ask VAR "Question": from the terminal, even when piped from curl.
     local answer=""
-    if [ -r /dev/tty ]; then
+    if (: < /dev/tty) 2>/dev/null; then
         read -r -p "$2 " answer < /dev/tty || true
     fi
     printf -v "$1" '%s' "$answer"
@@ -195,18 +216,52 @@ if [ -f "$DIR/.env" ]; then
     EMAIL="${EMAIL:-$(existing ACME_EMAIL)}"
     TUNNEL_TOKEN="${TUNNEL_TOKEN:-$(existing CLOUDFLARE_TUNNEL_TOKEN)}"
     GATEWAY_HOST="${GATEWAY_HOST:-$(existing SERVEROS_GATEWAY_HOST)}"
+    [ -z "$(existing DAEMON_PANEL_CA)" ] || LOCAL_CERTS=1
 fi
 # The whole install command pasted: the token is its last word.
 TUNNEL_TOKEN="$(printf '%s' "$TUNNEL_TOKEN" | awk '{print $NF}')"
 TUNNEL=0
 [ -z "$TUNNEL_TOKEN" ] || TUNNEL=1
+[ "$TUNNEL" = 0 ] || [ "$LOCAL_CERTS" = 0 ] || fail "--local-certs is for a home network. Behind a tunnel, Cloudflare does HTTPS, so leave it out."
+
+# An IPv4 address, and the name sslip.io answers for one (or for an IPv6
+# address): 203.0.113.10 is 203-0-113-10.sslip.io.
+is_ipv4() { printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+ip_domain() { printf '%s.sslip.io' "$(printf '%s' "$1" | tr '.:' '--')"; }
+
+# This server's address on its own network: the one it reaches the default
+# route from, so not a Docker bridge's.
+lan_ip() {
+    local found
+    found="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)"
+    [ -n "$found" ] || found="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    printf '%s' "$found"
+}
 
 is_domain() { printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; }
 bare() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E -e 's#^https?://##' -e 's#/.*$##' -e 's#:[0-9]*$##'; }
 
 [ "$LOCAL" = 0 ] || [ -n "$DOMAIN" ] || DOMAIN=serveros.localhost
-[ -n "$DOMAIN" ] || ask DOMAIN "The panel's domain (like panel.example.com):"
+[ -n "$DOMAIN" ] || ask DOMAIN "The panel's domain (like panel.example.com), or press Enter to use this server's IP address for now:"
 DOMAIN="$(bare "$DOMAIN")"
+# No domain, or an IP address: a name made from the address, which needs no
+# DNS. Behind a tunnel the names are Cloudflare's, so that needs a domain.
+IP_DOMAIN=0
+[ "$LOCAL" = 0 ] || [ "$LOCAL_CERTS" = 0 ] || fail "--local is for trying it on this computer and --local-certs for a server on a home network. Use one of them."
+if [ "$LOCAL" = 0 ] && [ "$TUNNEL" = 0 ] && { [ -z "$DOMAIN" ] || is_ipv4 "$DOMAIN"; }; then
+    address="$DOMAIN"
+    if [ "$LOCAL_CERTS" = 1 ]; then
+        [ -n "$address" ] || address="$(lan_ip)"
+        [ -n "$address" ] || fail "couldn't find this server's address on your network. Give it with --domain=192.168.1.20"
+    fi
+    [ -n "$address" ] || address="$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    [ -n "$address" ] || address="$(curl -fsS6 --max-time 5 https://api6.ipify.org 2>/dev/null || true)"
+    [ -n "$address" ] || fail "couldn't find this server's public address. Give the panel a domain with --domain=panel.example.com"
+    DOMAIN="$(ip_domain "$address")"
+    IP_DOMAIN=1
+    say "No domain given: the panel will answer on $DOMAIN"
+fi
+case "$DOMAIN" in *.sslip.io) IP_DOMAIN=1 ;; esac
 is_domain "$DOMAIN" || fail "\"$DOMAIN\" isn't a domain name. Use --domain=panel.example.com"
 if [ "$LOCAL" = 1 ]; then
     [ "$TUNNEL" = 0 ] || fail "--local and --tunnel-token don't go together: a tunnel is for a server on the internet."
@@ -221,9 +276,11 @@ elif [ "$TUNNEL" = 1 ]; then
     GATEWAY_HOST="$(bare "$GATEWAY_HOST")"
     is_domain "$GATEWAY_HOST" || fail "give the gateway a name with --gateway-host=gateway.example.com"
     [ "$GATEWAY_HOST" != "$DOMAIN" ] || fail "machines can't connect through the tunnel, so the gateway needs a name of its own, not $DOMAIN (like gateway.example.com)."
-else
+elif [ "$LOCAL_CERTS" = 0 ]; then
     [ -n "$EMAIL" ] || ask EMAIL "Your email, for Let's Encrypt:"
-    printf '%s' "$EMAIL" | grep -q '@' || fail "give an email address with --email=you@example.com"
+    # On the server's own address there may be nobody to ask yet: the
+    # certificate needs no email, only its expiry notices do.
+    [ "$IP_DOMAIN" = 1 ] && [ -z "$EMAIL" ] || printf '%s' "$EMAIL" | grep -q '@' || fail "give an email address with --email=you@example.com"
 fi
 
 # Docker, with Compose.
@@ -252,12 +309,22 @@ if [ ! -f "$DIR/compose.yaml" ]; then
 fi
 
 # DNS: a warning only, since it may still be on its way.
-public_ip="$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+if [ "$LOCAL_CERTS" = 1 ]; then
+    # On a home network the names point at this server's own address.
+    public_ip="$(lan_ip)"
+else
+    public_ip="$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+fi
 check_dns() {
     local name="$1" found
     found="$(getent ahostsv4 "$name" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
     if [ -z "$found" ]; then
         warn "$name doesn't resolve yet. Add an A record pointing at ${public_ip:-this server}."
+    elif [ "$LOCAL_CERTS" = 1 ]; then
+        case " $(hostname -I 2>/dev/null || true) " in
+            *" $found "*) ;;
+            *) warn "$name points at $found, not this server." ;;
+        esac
     elif [ -n "$public_ip" ] && [ "$found" != "$public_ip" ]; then
         warn "$name points at $found, not this server ($public_ip)."
     fi
@@ -268,9 +335,10 @@ elif [ "$TUNNEL" = 1 ]; then
     # The panel's names come from the tunnel's routes (set up
     # below); the gateway's must point here without Cloudflare's proxy.
     check_dns "$GATEWAY_HOST"
+elif [ "$IP_DOMAIN" = 1 ]; then
+    : # Made from the server's address, so it already points here.
 else
     check_dns "$DOMAIN"
-    check_dns "serveros-check-$RANDOM.$DOMAIN"
 fi
 
 mkdir -p "$DIR"
@@ -349,6 +417,13 @@ if [ "$TUNNEL" = 1 ]; then
     set_env HTTPS_PORT 127.0.0.1:18443
     set_env CADDY_GLOBAL_OPTIONS local_certs
     set_env GATEWAY_PANEL_CA /gateway/panel-ca.crt
+fi
+if [ "$LOCAL_CERTS" = 1 ]; then
+    # A home network: Caddy makes the panel's certificates, the gateway
+    # checks the panel against its CA, and machines pin it (DAEMON_PANEL_CA).
+    set_env CADDY_GLOBAL_OPTIONS local_certs
+    set_env GATEWAY_PANEL_CA /gateway/panel-ca.crt
+    set_env DAEMON_PANEL_CA /gateway/panel-ca.crt
 fi
 if [ "$LOCAL" = 1 ]; then
     # Caddy makes the certificates itself, since Let's Encrypt can't reach
@@ -462,6 +537,20 @@ EOF
     exit 0
 fi
 
+# What to check afterwards, on the server's own address or a domain.
+if [ "$IP_DOMAIN" = 1 ]; then
+    direct_note="  $DOMAIN is made from this server's address, so it needs
+  no DNS. Make sure ports 80, 443 and 8443 are open to the internet.
+
+  To use your own domain, point an A record for it at this server, then
+  (best before you connect machines):
+
+      serveros-panel domain panel.example.com you@example.com"
+else
+    direct_note="  Make sure DNS has $DOMAIN pointing here, and that ports 80, 443 and
+  8443 are open to the internet."
+fi
+
 cat <<EOF
 
   ServerOS is running.
@@ -470,19 +559,23 @@ cat <<EOF
 
 $(if [ "$TUNNEL" = 1 ]; then cat <<TUNNEL_EOF
   In Cloudflare (Networking > Tunnels > your tunnel > Routes), add a
-  published application for each of these, with the service URL
+  published application for this name, with the service URL
   http://web:80:
 
       $DOMAIN
-      *.$DOMAIN
 
   Machines connect to $GATEWAY_HOST:8443 directly: give it an A record
   pointing at ${public_ip:-this server}, DNS only (grey cloud), and keep
   port 8443 open. Ports 80 and 443 can stay closed.
 TUNNEL_EOF
+elif [ "$LOCAL_CERTS" = 1 ]; then cat <<LOCAL_EOF
+  Make sure $DOMAIN points at this server on your network (an sslip.io
+  name already does), and that machines can reach ports 443 and 8443
+  here. Browsers warn about the panel's certificate until you trust its
+  CA: https://$DOMAIN/panel-ca.crt
+LOCAL_EOF
 else cat <<DIRECT_EOF
-  Make sure DNS has both $DOMAIN and *.$DOMAIN pointing here, and that
-  ports 80, 443 and 8443 are open to the internet.
+$direct_note
 DIRECT_EOF
 fi)
 

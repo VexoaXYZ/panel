@@ -398,7 +398,7 @@ class MachineSshAccessController extends Controller
     private static function keyColumns(array $key, string $email, string $login): array
     {
         return [
-            'public_key' => "{$key['type']} {$key['body']} ".($key['comment'] ?? $email),
+            'public_key' => "{$key['type']} {$key['body']} ".($key['comment'] ?? preg_replace('/[^\x21-\x7E]/', '', $email)),
             'key_type' => $key['type'],
             'fingerprint' => $key['fingerprint'],
             'key_comment' => $key['comment'],

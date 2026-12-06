@@ -97,6 +97,7 @@ test('a monitor is created, and its address is checked first', function () {
 });
 
 test('the plan sets how many monitors and how often they check', function () {
+    config(['serveros.hard_paywall' => false]);
     $workspace = monitorWorkspace(Plan::Essential);
 
     $this->actingAs($workspace->owner)->post(monitorsUrl($workspace), monitorPayload(['interval' => 60]))

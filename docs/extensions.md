@@ -6,7 +6,7 @@ The panel never refers to a package. Each one registers itself from its service 
 
 ## What a workspace may use
 
-Ask the workspace, never the plan: `$workspace->hasFeature(Feature::Sso)`, `$workspace->limitOf(Limit::Machines)`, `$workspace->isActive()`. `App\Support\Entitlements` answers from the plan on serveros.com (`SERVEROS_EDITION=cloud`) and from the edition on a self-hosted install (`SERVEROS_EDITION=self-hosted`).
+Ask the workspace, never the plan: `$workspace->hasFeature(Feature::CustomDomains)`, `$workspace->limitOf(Limit::Machines)`, `$workspace->isActive()`. `App\Support\Entitlements` answers from the plan on serveros.com (`SERVEROS_EDITION=cloud`) and from the edition on a self-hosted install (`SERVEROS_EDITION=self-hosted`).
 
 On a self-hosted install with panel-ee, a workspace's ServerOS Business license adds to the free edition: panel-ee puts its `LicenseEntitlements` in front of `SelfHostedEntitlements` (with `$app->extend`), adding the key's features and machine allowance. Keys are signed by serveros.com's license server and checked offline.
 
@@ -23,7 +23,7 @@ $this->app->make(Extensions::class)->routes(Extensions::WORKSPACE, function () {
 | Slot                     | Loaded                                                                              | You get                                                                                                                                                                    |
 | ------------------------ | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Extensions::WORKSPACE`  | Inside the workspace group in `routes/web.php` (`<dashboard host>/{workspace}/...`) | Its middleware (signed in, verified, can view the workspace, SSO, two-factor and so on) and the `{workspace}` binding. Name routes `workspace.*`.                          |
-| `Extensions::SIGN_IN`    | With the panel's own sign-in routes in `routes/web.php`                             | Every host, with the `web` middleware group, ahead of the docs, feedback and workspace hosts (panel-ee's `sso/*`).                                                         |
+| `Extensions::SIGN_IN`    | With the panel's own sign-in routes in `routes/web.php`                             | Every host, with the `web` middleware group, ahead of the docs, feedback and workspace hosts (the panel's own `sso/*` use it too).                                         |
 | `Extensions::WEB`        | At the end of `routes/web.php`                                                      | The main domain, with the `web` middleware group.                                                                                                                          |
 | `Extensions::API`        | At the end of `routes/api.php`                                                      | The `api` prefix and middleware group. Add `AuthenticateApiKey` yourself for the public API.                                                                               |
 | `Extensions::ADMIN`      | At the end of the admin group in `routes/web.php`                                   | Prefix `admin`, names `admin.*`, signed in, verified and `can:viewAdmin`.                                                                                                  |
@@ -281,7 +281,7 @@ Middleware goes into a slot that keeps its place in a list, in the order package
 
 | Slot                            | Runs                                                                                                                              |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `Extensions::WORKSPACE_SIGN_IN` | In the workspace group's sign-in checks, after the Google sign-in check and before two-factor (panel-ee's SSO requirement).       |
+| `Extensions::WORKSPACE_SIGN_IN` | In the workspace group's sign-in checks, after the Google sign-in check and before two-factor (the panel's SSO requirement).      |
 | `Extensions::WORKSPACE`         | In the workspace group's middleware, after two-factor and before the visit is recorded.                                           |
 | `Extensions::WEB`               | On every request with the `web` group, after `AccountGuard` (through `RunPackageWebMiddleware`, since that group is set earlier). |
 | `Extensions::WEB_END`           | On every request with the `web` group, last in it.                                                                                |
@@ -291,7 +291,7 @@ So the workspace group runs: signed in, verified, can view the workspace, Google
 
 ## Signing in and out
 
-Extend `App\Support\Extensions\SignInHooks` and override what you need, then `$extensions->addSignInHooks(new MySignInHooks)`. The panel asks every one: `signInRoutes()` (a package's sign-in routes, for the account's history), `refuseSocialSignIn()` (turn down Google or GitHub), `signedIn()`, `challenged()` (at the code prompt), `signingOut()` (where to send the browser after), `meetsTwoFactor()` (a session that meets a workspace's two-factor requirement your way) and `handoff()` / `receiveHandoff()` (what a session carries to a workspace's own domain). panel-ee's single sign-on uses all of them.
+Extend `App\Support\Extensions\SignInHooks` and override what you need, then `$extensions->addSignInHooks(new MySignInHooks)`. The panel asks every one: `signInRoutes()` (a package's sign-in routes, for the account's history), `refuseSocialSignIn()` (turn down Google or GitHub), `signedIn()`, `challenged()` (at the code prompt), `signingOut()` (where to send the browser after), `meetsTwoFactor()` (a session that meets a workspace's two-factor requirement your way), `refuseWorkspace()` (why a sign-in isn't enough for a workspace: asked with the request when an app is connected, and with none when a key or token is used, so say whether its owner could get in at all) and `handoff()` / `receiveHandoff()` (what a session carries to a workspace's own domain). The panel's single sign-on (`app/Sso`) uses all of them.
 
 ## Signing up
 

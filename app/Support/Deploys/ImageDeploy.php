@@ -154,6 +154,9 @@ final class ImageDeploy
             if ($value === null || preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $key) !== 1) {
                 throw ValidationException::withMessages([$field => __('Line :line should look like KEY=value.', ['line' => $number + 1])]);
             }
+            if (SettingNames::refused($key)) {
+                throw ValidationException::withMessages([$field => SettingNames::reason($key)]);
+            }
             $env[$key] = trim($value);
         }
 

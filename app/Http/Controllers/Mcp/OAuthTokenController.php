@@ -135,6 +135,9 @@ class OAuthTokenController extends Controller
 
                 return null;
             }
+            if ($token->workspace_id !== null && $token->workspace->signInRefusal($token->user) !== null) {
+                return null;
+            }
             $asked = self::scopes($token->audience, (string) $request->input('scope'));
             if ($asked === null) {
                 return null;

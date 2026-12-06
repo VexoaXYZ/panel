@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\Auth\SessionCutoff;
 use Carbon\CarbonImmutable;
 use Database\Factories\UserFactory;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
@@ -43,6 +44,7 @@ use Laravel\Fortify\TwoFactorAuthenticatable;
  * @property CarbonImmutable|null $suspended_at
  * @property string|null $suspended_reason
  * @property string|null $remember_token
+ * @property int|null $sessions_ended_at
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Membership $pivot
@@ -72,6 +74,7 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
             'is_admin' => 'boolean',
             'suspended_at' => 'datetime',
             'signup_source' => 'array',
+            'sessions_ended_at' => 'integer',
         ];
     }
 
@@ -123,6 +126,7 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     public function signOutEverywhere(): void
     {
         DB::table(config('session.table', 'sessions'))->where('user_id', $this->id)->delete();
-        $this->forceFill(['remember_token' => Str::random(60)])->saveQuietly();
+        // Session rows only exist with the database driver: the cutoff turns the rest away (see SessionCutoff).
+        $this->forceFill(['remember_token' => Str::random(60), 'sessions_ended_at' => SessionCutoff::now()])->saveQuietly();
     }
 }

@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Support\Admin\Impersonation;
 use App\Support\Auth\GoogleTeamAccess;
 use App\Support\Auth\PasskeySignIn;
+use App\Support\Auth\SessionCutoff;
 use App\Support\Extensions\Extensions;
 use App\Support\LastSignIn;
 use Illuminate\Auth\Events\CurrentDeviceLogout;
@@ -98,6 +99,7 @@ class RecordAccountEvents
     public function login(Login $event): void
     {
         $request = request();
+        SessionCutoff::stamp($request);
         $route = $request->route()?->getName();
         $method = self::signInMethod($route);
         if (! $event->user instanceof User) {

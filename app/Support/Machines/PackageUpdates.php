@@ -111,6 +111,11 @@ final class PackageUpdates
         if (array_key_exists('reboot_required', $result)) {
             $changes['reboot_required'] = (bool) $result['reboot_required'];
         }
+        // A report without `restarts` is from a daemon before it (or one rolled
+        // back): drop the kept list, so its own reboot answer counts again.
+        if (($restarts = StaleServices::fromResult($result)) !== null || array_key_exists('reboot_required', $result)) {
+            $changes['restarts'] = $restarts;
+        }
         if (is_array($result['held'] ?? null)) {
             $held = array_values(array_unique(array_map(fn (string $n) => mb_substr($n, 0, 200), array_filter($result['held'], 'is_string'))));
             sort($held);
@@ -233,13 +238,14 @@ final class PackageUpdates
         return $out;
     }
 
-    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>} */
+    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, restarts: array<string, mixed>|null, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>}>} */
     public static function snapshot(Machine $machine): array
     {
         return [
             'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
             'complete' => $machine->updates_complete,
-            'rebootRequired' => $machine->reboot_required,
+            'rebootRequired' => $machine->needsReboot(),
+            'restarts' => $machine->restarts,
             'held' => $machine->held_packages ?? [],
             'os' => self::osName($machine),
             'packages' => self::sorted(self::stored($machine)),

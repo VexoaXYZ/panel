@@ -30,6 +30,7 @@ function noPlanMachine(): array
 }
 
 test('without a plan, deploys and the console are refused but starting and stopping still work', function () {
+    config(['serveros.hard_paywall' => false]);
     [$workspace, $machine, $url] = noPlanMachine();
     $owner = $workspace->owner;
 

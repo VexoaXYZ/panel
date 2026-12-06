@@ -426,6 +426,9 @@ final class Extensions
         return $props;
     }
 
+    /** Set on a request whose error an extension answered itself. */
+    public const string RENDERED = 'extension_rendered_error';
+
     /** @param  Closure(Throwable, Request): (Response|null)  $render */
     public function addExceptionRenderer(Closure $render): void
     {
@@ -436,6 +439,9 @@ final class Extensions
     {
         foreach ($this->exceptionRenderers as $render) {
             if (($response = $render($e, $request)) !== null) {
+                // The extension's answer is the whole page: ErrorPage leaves it as it is.
+                $request->attributes->set(self::RENDERED, true);
+
                 return $response;
             }
         }

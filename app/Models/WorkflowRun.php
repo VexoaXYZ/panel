@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int|null $user_id
  * @property int|null $impersonation_session_id
  * @property string $state
+ * @property bool $host_control
  * @property array{kind: string, summary: string, data?: array<string, mixed>} $trigger
  * @property array{nodes: list<array<string, mixed>>, edges: list<array<string, mixed>>} $graph
  * @property array<string, array<string, mixed>> $steps
@@ -39,6 +40,7 @@ class WorkflowRun extends Model
     {
         return [
             'trigger' => 'array',
+            'host_control' => 'boolean',
             'graph' => WorkflowGraph::class,
             'steps' => 'array',
             'frontier' => 'array',

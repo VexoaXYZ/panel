@@ -5,6 +5,7 @@ namespace App\Support\Machines;
 use App\Models\Machine;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\DeployRequest;
+use App\Support\Deploys\HostControl;
 
 final class ServiceClones
 {
@@ -25,10 +26,7 @@ final class ServiceClones
     public static function controlsHost(array $service): bool
     {
         foreach (array_filter(explode(', ', (string) ($service['details']['mounts'] ?? ''))) as $mount) {
-            $source = explode(':', $mount, 2)[0];
-            $source = $source === '/' ? '/' : rtrim($source, '/');
-            if (preg_match('#(docker|containerd|podman)[^/]*\.sock$#', $source) === 1
-                || in_array($source, ['/', '/var', '/var/run', '/run', '/var/run/docker', '/run/docker', '/run/containerd'], true)) {
+            if (HostControl::inMount(explode(':', $mount, 2)[0])) {
                 return true;
             }
         }

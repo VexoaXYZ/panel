@@ -8,12 +8,16 @@ import {
     SolarFolderPlus as FolderPlus,
 } from '@/lib/solarIcons';
 import { computed, ref, watch } from 'vue';
+import CpuBar from '@/components/machines/CpuBar.vue';
 import {
+    bytes,
     passes,
+    processColumns,
     serviceColumns,
     statusGroup,
 } from '@/components/machines/serviceFormat';
 import type {
+    OtherProcesses,
     Service,
     ServiceFilter,
     ServiceStat,
@@ -52,8 +56,9 @@ const props = withDefaults(
         groups?: ServiceGroup[];
         canManage?: boolean;
         building?: BuildingService[];
+        other?: OtherProcesses | null;
     }>(),
-    { groups: () => [], canManage: false, building: () => [] },
+    { groups: () => [], canManage: false, building: () => [], other: null },
 );
 const page = usePage<{ workspace: { slug: string } }>();
 
@@ -180,6 +185,24 @@ function compare(
 }
 
 const needle = computed(() => search.value.trim().toLowerCase());
+
+const showOther = ref(false);
+const otherRows = computed(() =>
+    (props.other?.top ?? []).filter(
+        (group) =>
+            !needle.value ||
+            `${group.kernel ? trans('Kernel') : group.name} ${group.user}`
+                .toLowerCase()
+                .includes(needle.value),
+    ),
+);
+
+watch(
+    () => props.other === null,
+    (gone) => {
+        if (gone) showOther.value = false;
+    },
+);
 
 function matches(service: Service): boolean {
     return (
@@ -486,19 +509,46 @@ defineExpose({ startNew });
                         :key="option.value"
                         type="button"
                         class="cursor-pointer gap-1.5"
-                        :aria-pressed="filter === option.value"
-                        @click="filter = option.value"
+                        :aria-pressed="!showOther && filter === option.value"
+                        @click="
+                            filter = option.value;
+                            showOther = false;
+                        "
                     >
                         {{ option.label }}
                         <span
                             class="text-xs/4 tabular-nums"
                             :class="
-                                filter === option.value
+                                !showOther && filter === option.value
                                     ? 'text-(--ds-text-muted)'
                                     : 'text-(--ds-text-faint)'
                             "
                         >
                             {{ option.count }}
+                        </span>
+                    </button>
+                    <button
+                        v-if="other"
+                        type="button"
+                        class="cursor-pointer gap-1.5"
+                        :aria-pressed="showOther"
+                        :title="
+                            $t(
+                                'Not services: started from a login session, cron or the kernel',
+                            )
+                        "
+                        @click="showOther = true"
+                    >
+                        {{ $t('Other processes') }}
+                        <span
+                            class="text-xs/4 tabular-nums"
+                            :class="
+                                showOther
+                                    ? 'text-(--ds-text-muted)'
+                                    : 'text-(--ds-text-faint)'
+                            "
+                        >
+                            {{ other.top.length }}
                         </span>
                     </button>
                 </div>
@@ -512,16 +562,24 @@ defineExpose({ startNew });
                         class="size-3.5 shrink-0 text-(--ds-text-muted)"
                         :stroke-width="1.6"
                     />
-                    <span class="sr-only">{{ $t('Search services') }}</span>
+                    <span class="sr-only">{{
+                        showOther
+                            ? $t('Search processes')
+                            : $t('Search services')
+                    }}</span>
                     <input
                         v-model="search"
                         type="search"
-                        :placeholder="$t('Search services')"
+                        :placeholder="
+                            showOther
+                                ? $t('Search processes')
+                                : $t('Search services')
+                        "
                         class="h-full min-w-0 grow bg-transparent text-[13px]/4 text-(--ds-text) outline-none placeholder:text-(--ds-text-faint) [&::-webkit-search-cancel-button]:hidden"
                     />
                 </label>
 
-                <template v-if="canManage && selected.length">
+                <template v-if="!showOther && canManage && selected.length">
                     <button
                         v-if="selectedServices.some((s) => !s.hidden)"
                         type="button"
@@ -564,7 +622,7 @@ defineExpose({ startNew });
                 </template>
 
                 <button
-                    v-if="hiddenCount > 0"
+                    v-if="!showOther && hiddenCount > 0"
                     type="button"
                     class="ds-raised-button cursor-pointer text-[13px]!"
                     :aria-pressed="showHidden"
@@ -584,7 +642,7 @@ defineExpose({ startNew });
                 </button>
 
                 <button
-                    v-if="canManage"
+                    v-if="!showOther && canManage"
                     type="button"
                     class="ds-raised-button cursor-pointer text-[13px]!"
                     @click="startNew()"
@@ -596,7 +654,7 @@ defineExpose({ startNew });
                     {{ $t('New group') + ' ' }}
                 </button>
 
-                <DropdownMenu>
+                <DropdownMenu v-if="!showOther">
                     <DropdownMenuTrigger as-child>
                         <button
                             type="button"
@@ -633,6 +691,97 @@ defineExpose({ startNew });
         </div>
 
         <div
+            v-if="showOther && other"
+            class="ds-tile overflow-x-auto"
+            role="table"
+            :aria-label="$t('Other processes')"
+        >
+            <div
+                class="ds-tile-head hidden h-9.5 border-b border-(--ds-divider) px-4 text-xs/4 font-medium text-(--ds-text-muted) md:grid"
+                :class="processColumns"
+                role="row"
+            >
+                <span role="columnheader">{{ $t('Process') }}</span>
+                <span role="columnheader">{{ $t('User') }}</span>
+                <span role="columnheader">{{ $t('CPU') }}</span>
+                <span role="columnheader">{{ $t('Memory') }}</span>
+                <span role="columnheader">{{ $t('Processes') }}</span>
+            </div>
+
+            <div
+                v-for="group in otherRows"
+                :key="`${group.user}-${group.name}-${group.kernel}`"
+                class="border-b border-(--ds-divider) px-4 py-2.5 text-[13px]/4"
+                :class="processColumns"
+                role="row"
+            >
+                <span class="flex min-w-0 flex-col gap-0.5" role="cell">
+                    <span v-if="group.kernel" class="truncate font-medium">{{
+                        $t('Kernel')
+                    }}</span>
+                    <span
+                        v-else
+                        class="truncate font-ui-mono text-[12.5px]/4 font-medium"
+                        :title="group.name"
+                        >{{ group.name }}</span
+                    >
+                    <span
+                        class="truncate text-xs text-(--ds-text-muted) md:hidden"
+                        >{{ group.user }} · {{ bytes(group.memUsed) }}</span
+                    >
+                </span>
+                <span
+                    class="hidden truncate text-(--ds-text-secondary) md:block"
+                    role="cell"
+                    >{{ group.user || '—' }}</span
+                >
+                <span class="flex min-w-0 items-center gap-2" role="cell">
+                    <CpuBar
+                        :cpu="Math.round(group.cpu)"
+                        themed
+                        class="min-w-0 grow"
+                    />
+                </span>
+                <span class="hidden tabular-nums md:block" role="cell">{{
+                    group.kernel ? '—' : bytes(group.memUsed)
+                }}</span>
+                <span class="hidden tabular-nums md:block" role="cell">{{
+                    group.processes
+                }}</span>
+            </div>
+
+            <p
+                v-if="otherRows.length === 0"
+                class="border-b border-(--ds-divider) px-4 py-8 text-center text-[13px]/5 text-(--ds-text-muted)"
+            >
+                {{
+                    other.top.length
+                        ? $t('No processes match this search.')
+                        : $t(
+                              'Nothing outside your services is using much right now.',
+                          )
+                }}
+            </p>
+
+            <p
+                class="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5 text-xs/4 text-(--ds-text-muted)"
+            >
+                <span>{{
+                    $t(
+                        'Not services: started from a login session, cron or the kernel',
+                    )
+                }}</span>
+                <span class="ml-auto tabular-nums">{{
+                    $t(':cpu% CPU and :memory in total', {
+                        cpu: String(Math.round(other.cpu)),
+                        memory: bytes(other.memUsed),
+                    })
+                }}</span>
+            </p>
+        </div>
+
+        <div
+            v-else
             class="ds-tile overflow-x-auto"
             role="table"
             :aria-label="$t('Services')"

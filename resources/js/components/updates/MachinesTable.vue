@@ -116,6 +116,20 @@ defineEmits<{ open: [machine: UpdatesMachine] }>();
                         $t('Restart needed')
                     }}</span>
                 </template>
+                <template v-else-if="machine.staleServices">
+                    <RotateCw
+                        class="size-[13px] text-status-pending"
+                        :stroke-width="2.2"
+                        aria-hidden="true"
+                    />
+                    <span class="font-medium text-status-pending">{{
+                        machine.staleServices === 1
+                            ? $t('1 service to restart')
+                            : $t(':count services to restart', {
+                                  count: String(machine.staleServices),
+                              })
+                    }}</span>
+                </template>
                 <template v-else>
                     <span
                         class="size-1.5 shrink-0 rounded-full"

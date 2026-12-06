@@ -12,6 +12,8 @@ use App\Models\ProjectLink;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\HostControl;
 use App\Support\ServiceTemplates\ServiceTemplateCatalog;
 use App\Support\ServiceTemplates\TemplateDeployment;
 use Illuminate\Support\Collection;
@@ -90,6 +92,10 @@ class Environments
     public function remove(ProjectEnvironment $environment, bool $removeServices, User $user): void
     {
         $project = $environment->project;
+        // Its apps leave the project, and their copies on other machines go.
+        foreach ($environment->nodes()->with(['machine', 'project'])->get() as $node) {
+            app(AppNodes::class)->leftProject($node, $user);
+        }
         if (! $removeServices) {
             $environment->delete();
             $this->network->sync($project, $user);
@@ -166,8 +172,15 @@ class Environments
         })->all());
     }
 
-    /** @return array{deployed: array<string, DaemonJob>, blocked: array<string, string>} */
-    public function promote(ProjectEnvironment $from, ProjectEnvironment $to, User $user): array
+    /**
+     * Nobody reads what an unattended promote (a workflow step) is about to
+     * move, so into an app that runs its repository's own Compose file it
+     * takes only code that already runs that way from the same repository:
+     * a deploy that needed the access the target does.
+     *
+     * @return array{deployed: array<string, DaemonJob>, blocked: array<string, string>}
+     */
+    public function promote(ProjectEnvironment $from, ProjectEnvironment $to, User $user, bool $unattended = false): array
     {
         $ready = [];
         $blocked = [];
@@ -182,6 +195,7 @@ class Environments
                 $live === null => "{$target->name} hasn’t deployed yet.",
                 blank($sourceSpec['repo'] ?? null) => "{$copy->name} wasn’t deployed from code.",
                 Deploys::fromUpload((string) $sourceSpec['repo']) => "{$copy->name} runs uploaded code, which can’t be promoted.",
+                $unattended && HostControl::composeFromRepo($spec) && ! (HostControl::composeFromRepo($sourceSpec) && HostControl::sameRepo($sourceSpec['repo'], $spec['repo'])) => "{$target->name} runs its repository’s own Compose file, which can control Docker on the machine (root access), and {$copy->name} doesn’t run that repository’s Compose file. Promote it from the project’s page.",
                 default => null,
             };
             if ($reason === null && ($sourceSpec['commit'] ?? null) === ($spec['commit'] ?? null)) {

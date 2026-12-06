@@ -37,3 +37,37 @@ test('the plain-server steps keep the code out of the web server user’s hands'
         ->toContain('composer install --no-dev --optimize-autoloader --no-scripts')
         ->toContain('sudo -u www-data php artisan package:discover');
 });
+
+test('a self-hosted panel needs one DNS record, and nothing asks for a wildcard', function () {
+    $script = selfHostedFile('docker/self-hosted/install.sh');
+
+    expect($script)->not->toContain('*.$DOMAIN')
+        ->not->toContain('*.panel.example.com')
+        ->not->toContain('serveros-check-')
+        ->and(selfHostedFile('README.md'))->not->toContain('*.panel.example.com')
+        ->and(selfHostedFile('docs/self-hosting.md'))->toContain("there's no wildcard record to add");
+});
+
+test('without a domain the installer uses a name made from the server’s address', function () {
+    $script = selfHostedFile('docker/self-hosted/install.sh');
+    preg_match_all('/^(?:is_ipv4|ip_domain)\(\) .*$/m', $script, $functions);
+    expect($functions[0])->toHaveCount(2);
+
+    $run = fn (string $call): string => trim((string) shell_exec('bash -c '.escapeshellarg(implode("\n", $functions[0])."\n".$call)));
+
+    expect($run('ip_domain 203.0.113.10'))->toBe('203-0-113-10.sslip.io')
+        ->and($run('ip_domain 2a01:4f8:c17:b8f::2'))->toBe('2a01-4f8-c17-b8f--2.sslip.io')
+        ->and($run('is_ipv4 203.0.113.10 && echo yes'))->toBe('yes')
+        ->and($run('is_ipv4 panel.example.com || echo no'))->toBe('no')
+        ->and($script)->toContain('[ "$IP_DOMAIN" = 1 ] && [ -z "$EMAIL" ]')
+        ->toContain('serveros-panel domain panel.example.com');
+});
+
+test('the panel command moves an install to another domain', function () {
+    $panel = selfHostedFile('docker/self-hosted/serveros-panel');
+
+    expect($panel)->toContain('domain) domain "$@" ;;')
+        ->toContain('set_env SERVEROS_DOMAIN "$name"')
+        ->toContain('serveros-panel domain <name> [email]')
+        ->and(selfHostedFile('docs/self-hosting.md'))->toContain('serveros-panel domain panel.example.com you@example.com');
+});

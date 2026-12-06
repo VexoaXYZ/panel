@@ -16,7 +16,17 @@ Keep keys as whole sentences, so translators see the full thought.
 ## Adding the translations
 
 Add the English key with its translation to `lang/es.json`, `lang/de.json`,
-`lang/hi.json` and `lang/zh-CN.json` (alphabetical). Spanish uses "tú", like
+`lang/hi.json` and `lang/zh-CN.json`, anywhere in the file, then run
+`composer lang:sort`. The files are kept in one order so two pull requests
+that add strings rarely touch the same lines, and a test fails when a file is
+out of order.
+
+If a merge or rebase still conflicts in these files, run `composer lang:merge`
+while the conflict is open. It keeps both sides' strings, takes yours where
+the two disagree, and marks the files resolved. Check afterwards that a string
+`main` removed on purpose hasn't come back.
+
+Spanish uses "tú", like
 the panel's casual English. German uses "Sie", which German speakers expect
 from tools like this. Hindi uses "आप" and writes everyday tech words the way
 Indian developers say them (सर्वर, ऐप, डिप्लॉय), keeping product names, code
@@ -27,7 +37,7 @@ to start; have a native speaker check the pages people see most.
 
 Laravel's own messages (validation, passwords, sign-in) come from
 `laravel-lang`: `lang/{code}/*.php` and its keys in the JSON files. Update
-them with `php artisan lang:update`.
+them with `php artisan lang:update`, then run `composer lang:sort`.
 
 ## How the language is chosen
 

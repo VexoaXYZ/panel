@@ -78,6 +78,9 @@ final class AppEdits
             if (preg_match(EnvFile::NAME_PATTERN, (string) $name) !== 1) {
                 throw ValidationException::withMessages(['set' => "{$name} isn’t a setting name: use letters, digits and underscores, not starting with a digit."]);
             }
+            if (isset($set[$name]) && SettingNames::refused((string) $name)) {
+                throw ValidationException::withMessages(['set' => SettingNames::reason((string) $name)]);
+            }
             if (isset($managed[$name])) {
                 throw ValidationException::withMessages(['set' => "{$name} comes from the connection to {$managed[$name]}. Disconnect it to change it yourself."]);
             }

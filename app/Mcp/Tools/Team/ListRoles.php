@@ -7,7 +7,6 @@ use App\Enums\WorkspaceRole;
 use App\Mcp\McpContext;
 use App\Mcp\Tool;
 use App\Models\WorkspaceCustomRole;
-use App\Support\Edition;
 
 final class ListRoles extends Tool
 {
@@ -68,12 +67,11 @@ final class ListRoles extends Tool
 
         $notes = ['Everyone in a workspace can view everything in it; a role’s permissions are what it may change.'];
         if (! $hasStaff) {
-            $notes[] = 'Member and Viewer roles are on Pro and Scale. On this plan, people join as Admins.';
+            $notes[] = 'Member and Viewer roles need a plan. Choose one first.';
         }
         $notes[] = match (true) {
-            $hasCustom && Edition::selfHosted() => 'Custom roles replace the base role’s permissions. If the workspace’s license is removed, people with them become Viewers.',
-            $hasCustom => 'Custom roles replace the base role’s permissions. If the workspace leaves Scale, people with them become Viewers.',
-            default => (Edition::selfHosted() ? 'Custom roles need a ServerOS license (Settings › License).' : 'Custom roles are on Scale.').($customRoles === [] ? '' : ' The ones listed are kept, but not in use: people given them have Viewer access.'),
+            $hasCustom => 'Custom roles replace the base role’s permissions.',
+            default => 'Custom roles need a plan.'.($customRoles === [] ? '' : ' The ones listed are kept, but not in use: people given them have Viewer access.'),
         };
 
         $yours = $workspace->roleOf($context->user) ?? WorkspaceRole::Viewer;

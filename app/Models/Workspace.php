@@ -190,6 +190,21 @@ class Workspace extends Model
         return $id === null ? null : $this->customRoles()->whereKey($id)->first();
     }
 
+    /**
+     * Why a sign-in rule added to the panel (single sign-on, say) keeps this person out, or null. With a request it
+     * is about that session, as the dashboard asks it. Without one it is about a key or token used for them.
+     */
+    public function signInRefusal(User $user, ?Request $request = null): ?string
+    {
+        foreach (app(Extensions::class)->signInHooks() as $hooks) {
+            if (($why = $hooks->refuseWorkspace($this, $user, $request)) !== null) {
+                return $why;
+            }
+        }
+
+        return null;
+    }
+
     public function satisfiesTwoFactor(User $user, ?Request $request = null): bool
     {
         if (! $this->require_two_factor || $user->two_factor_confirmed_at !== null) {
@@ -551,7 +566,8 @@ class Workspace extends Model
 
         return [
             'plan' => $this->effectivePlan()?->value,
-            'planLabel' => $this->effectivePlan()?->label(),
+            // With no plan, whoever bills the workspace can still name what it's on.
+            'planLabel' => $this->effectivePlan()?->label() ?? ($billing['planLabel'] ?? null),
             'interval' => $this->billing_interval?->value,
             'subscriptionStatus' => $billing['subscriptionStatus'],
             'graceUntil' => $this->plan !== null ? $this->plan_grace_until?->toIso8601String() : null,

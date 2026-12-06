@@ -26,7 +26,7 @@ final class RetryJob extends Tool
 
     public function description(): string
     {
-        return 'Sends a deploy job again exactly as it was first sent (same code, settings and secrets), as a new job, like Retry on the machine page; the new version replaces what is running once it is healthy. Only deploys can be retried (for other jobs, do the action again, like restart_service). A deploy still queued or running can only be retried once it is stale (no news for longer than its timeout); it is then stopped first. A retry waits while another deploy of the same app is still going. '
+        return 'Sends a deploy job again exactly as it was first sent (same code, settings and secrets), as a new job, like Retry on the machine page; the new version replaces what is running once it is healthy. Only deploys can be retried (for other jobs, do the action again, like restart_service). A deploy still queued or running can only be retried once it is stale (no news for longer than its timeout); it is then stopped first. A retry waits while another deploy of the same app is still going. A deploy that can control Docker on its machine (an app that runs its repository’s own Compose file, a stack that mounts the Docker socket) needs a connection allowed to run commands. '
             .'Tell the person what will be deployed again and where before retrying. The machine must be online. Returns the new job: follow it with get_job (wait, up to 25 seconds, answers sooner if it finishes).';
     }
 

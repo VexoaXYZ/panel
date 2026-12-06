@@ -10,6 +10,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Health\JobAlerts;
+use App\Support\Machines\MachineName;
 use RuntimeException;
 
 class BackupRunner
@@ -53,7 +54,7 @@ class BackupRunner
 
         /** @var BackupDestination $destination */
         $destination = $machine->backupDestination;
-        $prefix = trim(($destination->settings['prefix'] ?? '').'/'.$machine->workspace->slug.'/'.$machine->name, '/');
+        $prefix = trim(($destination->settings['prefix'] ?? '').'/'.$machine->workspace->slug.'/'.MachineName::clean($machine->name), '/');
         $started = 0;
 
         foreach ($machine->backupableServices() as $service) {

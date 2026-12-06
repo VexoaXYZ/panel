@@ -23,6 +23,7 @@ use App\Support\Logs\LogSkipRules;
 use App\Support\Machines\CloudflareTunnel;
 use App\Support\Machines\MachineDataEraser;
 use App\Support\Machines\MachineMetadata;
+use App\Support\Machines\MachineName;
 use App\Support\Machines\MachinePolicies;
 use App\Support\StatusPages\StatusReport;
 use App\Support\Tags\Tags;
@@ -225,7 +226,7 @@ class MachineSettingsController extends Controller
         Gate::authorize('manageMachines', $workspace);
 
         $data = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
+            'name' => ['required', 'string', 'max:255', MachineName::rule()],
             'environment' => ['required', Rule::enum(MachineEnvironment::class)],
             'provider' => ['sometimes', 'nullable', 'string', 'max:60'],
             'region' => ['sometimes', 'nullable', 'string', 'max:60'],

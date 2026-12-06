@@ -563,6 +563,10 @@ if [ -n "${SERVEROS_AGENT_REPO:-}" ]; then
       fail "Couldn't clone $SERVEROS_AGENT_REPO at $SERVEROS_AGENT_BRANCH. If it's private, connect it with ServerOS's GitHub App, or set GH_TOKEN on the agent's service."
     }
   cd repo || fail "Couldn't open the checkout."
+  # A push from this container goes from a copy of the clone the run never touches.
+  if [ -n "${SERVEROS_AGENT_PR_BRANCH:-}" ] && [ -z "${SERVEROS_AGENT_HANDOFF:-}" ]; then
+    cp -a .git "$ctl/origin.git" || fail "Couldn't keep a copy of the clone to push from."
+  fi
 fi
 # A headless Chromium, when the container has one: the agent looks at what it
 # changed, and its screenshots go with the pull request.
@@ -618,8 +622,15 @@ fi
 run_agent() {
   env -u GIT_TOKEN -u SERVEROS_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u SERVEROS_AGENT_SCRIPT HOME="$work/home" PATH="$work/home/bin:$PATH" SERVEROS_SHOTS="$shots" IS_SANDBOX=1 $as_agent "$@"
 }
+# The checkout is the run's from here on, its git settings included (filters,
+# programs git starts), so git only ever works in it as the run's user and
+# without the tokens: never as root.
 safe_git() {
-  env -u GIT_TOKEN -u SERVEROS_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN GIT_CONFIG_NOSYSTEM=1 git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+  env -u GIT_TOKEN -u SERVEROS_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u SERVEROS_AGENT_SCRIPT GIT_CONFIG_NOSYSTEM=1 HOME="$work/home" $as_agent git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+# ServerOS's own git, for the copy of the clone only it can reach.
+own_git() {
+  GIT_CONFIG_NOSYSTEM=1 git --git-dir="$ctl/origin.git" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
 keyhelp() {
   if [ -n "${SERVEROS_AGENT_KEY_WITHHELD:-}" ]; then
@@ -729,7 +740,7 @@ if (used[0]) console.log(used[0][0]);
 {"\$schema":"https://opencode.ai/config.json","provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"${ollama%/}/v1"${ollama_key}},"models":{"${model#ollama/}":{}}}}}
 JSON
         # Readable by the agent's user; written by ServerOS, outside the checkout.
-        rm -rf "$work/home/.opencode.json" && cp "$ctl/opencode.json" "$work/home/.opencode.json" && chmod 444 "$work/home/.opencode.json"
+        run_agent sh -c 'rm -rf "$HOME/.opencode.json" && cat >"$HOME/.opencode.json" && chmod 444 "$HOME/.opencode.json"' <"$ctl/opencode.json"
         export OPENCODE_CONFIG="$work/home/.opencode.json"
         echo "Running OpenCode on $model, on this machine, for up to ${SERVEROS_AGENT_MINUTES:-20} minutes"
         ;;
@@ -754,6 +765,7 @@ if [ -n "${SERVEROS_AGENT_PR_BRANCH:-}" ]; then
   if [ -n "$(safe_git status --porcelain)" ]; then
     safe_git add -A && safe_git -c user.name="${SERVEROS_AGENT_AUTHOR_NAME:-ServerOS agent}" -c user.email="${SERVEROS_AGENT_AUTHOR_EMAIL:-__SERVEROS_AGENT_EMAIL__}" commit -q --no-verify -m "$SERVEROS_AGENT_TITLE" -m "Made by $agent_name ($model) in a ServerOS workflow: ${SERVEROS_AGENT_RUN:-a workflow run}." -m "Co-Authored-By: $coauthor" \
       || fail "Couldn't commit the agent's changes."
+    reap
   fi
   if [ -n "${SERVEROS_AGENT_CHECK:-}" ] && { [ -n "$(safe_git status --porcelain)" ] || [ "$(ahead)" -gt 0 ]; }; then
     echo "Checking: $SERVEROS_AGENT_CHECK"
@@ -771,11 +783,12 @@ if [ -n "${SERVEROS_AGENT_PR_BRANCH:-}" ]; then
     if [ -n "${SERVEROS_AGENT_HANDOFF:-}" ]; then
       command -v node >/dev/null 2>&1 || fail "Node isn't here to send the agent's change back to ServerOS."
       base=$(safe_git rev-parse "origin/$SERVEROS_AGENT_BRANCH^{commit}") || fail "Couldn't find $SERVEROS_AGENT_BRANCH in the checkout."
-      env -u GIT_TOKEN -u SERVEROS_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN node -e '
+      # Read as the run's user too: it is the run's checkout.
+      env -u GIT_TOKEN -u SERVEROS_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u SERVEROS_AGENT_SCRIPT HOME="$work/home" $as_agent node -e '
 const { execFileSync } = require("child_process");
 const zlib = require("zlib"), crypto = require("crypto");
 const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1" };
-const git = (...a) => execFileSync("git", ["--literal-pathspecs", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...a], { env, maxBuffer: 1 << 30 });
+const git = (...a) => execFileSync("git", ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...a], { env, maxBuffer: 1 << 30 });
 const [base, max, most] = process.argv.slice(1);
 const parts = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").toString("utf8").split("\0");
 const entry = (rev, path) => { const [meta] = git("ls-tree", "-z", rev, "--", path).toString("utf8").split("\t"); return meta.split(" "); };
@@ -795,10 +808,17 @@ console.log("::serveros-changes:: " + crypto.createHash("sha256").update(payload
 for (const line of lines) console.log("::serveros-change:: " + line);
 ' "$base" "__SERVEROS_AGENT_MAX_CHANGE__" "__SERVEROS_AGENT_MAX_FILES__" >"$ctl/changes.txt" 2>"$ctl/changes-err.txt" \
         || fail "Couldn't send the agent's change back: $(head -c 300 "$ctl/changes-err.txt")"
+      reap
       echo "::serveros-stat:: $stat"
     else
       [ -n "${GH_TOKEN:-}" ] || fail "The agent changed the code, but there's no GitHub token to push it with. Let ServerOS's GitHub App reach the repository, or set GH_TOKEN on the agent's service."
-      GIT_TOKEN="$GH_TOKEN" GIT_CONFIG_NOSYSTEM=1 git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c "credential.helper=$helper" push -q --no-verify "https://github.com/$SERVEROS_AGENT_REPO.git" "HEAD:refs/heads/$SERVEROS_AGENT_PR_BRANCH" \
+      # The run's commits come over as a bundle, and the push, which holds the
+      # token, goes from ServerOS's own copy of the clone.
+      safe_git bundle create - "origin/$SERVEROS_AGENT_BRANCH..HEAD" >"$ctl/change.bundle" 2>"$ctl/bundle-err.txt" \
+        && own_git fetch -q --no-tags "$ctl/change.bundle" "+HEAD:refs/heads/serveros-agent-change" 2>>"$ctl/bundle-err.txt" \
+        || fail "Couldn't read the agent's commits to push them. They have to start from $SERVEROS_AGENT_BRANCH as it was cloned."
+      reap
+      GIT_TOKEN="$GH_TOKEN" own_git -c credential.helper= -c "credential.helper=$helper" push -q --no-verify "https://github.com/$SERVEROS_AGENT_REPO.git" "refs/heads/serveros-agent-change:refs/heads/$SERVEROS_AGENT_PR_BRANCH" \
         || fail "Couldn't push $SERVEROS_AGENT_PR_BRANCH. The token may not be allowed to write to the repository."
       command -v node >/dev/null 2>&1 || fail "Pushed $SERVEROS_AGENT_PR_BRANCH, but Node isn't here to open the pull request."
       pr=$(GIT_TOKEN="${GH_TOKEN:-}" SERVEROS_AGENT_BODY="$ctl/out.txt" SERVEROS_AGENT_NAME="$agent_name" SERVEROS_AGENT_MODEL_USED="$model" SERVEROS_AGENT_CHECKED="${checked:-}" SERVEROS_AGENT_STAT="$stat" node -e '

@@ -120,14 +120,37 @@ final class SshAccess
             throw new RuntimeException('There’s no key to send yet.');
         }
 
+        if (! in_array($access->login, MachineSshAccess::LOGINS, true)) {
+            throw new RuntimeException('ServerOS doesn’t manage keys for that login.');
+        }
+
         $job = $this->queue->queue($machine, $actor, self::KIND, [
             'type' => self::KIND,
             'user' => $access->login,
             'action' => $action,
-            'public_key' => $access->public_key,
+            'public_key' => self::oneLine($access->public_key),
         ], null, self::TIMEOUT_SECS);
 
         $access->forceFill(['job_id' => $job->id])->save();
+    }
+
+    /**
+     * A key goes to a machine as the one line it is in authorized_keys: a
+     * stored key with a line break in it is sent as its type and body only.
+     *
+     * @throws RuntimeException
+     */
+    public static function oneLine(string $key): string
+    {
+        if (preg_match('/[\x00-\x1F\x7F]/', $key) !== 1) {
+            return $key;
+        }
+        $parsed = self::parseKey((string) strtok($key, "\r\n"));
+        if ($parsed === null) {
+            throw new RuntimeException('That key isn’t one ServerOS can send.');
+        }
+
+        return "{$parsed['type']} {$parsed['body']}";
     }
 
     /** What the machine said about an add or remove ServerOS sent. */

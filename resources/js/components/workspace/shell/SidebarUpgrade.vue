@@ -82,6 +82,15 @@ const card = computed(() => {
         };
     }
 
+    // No plan, but named: what the workspace is on covers this many machines, and a plan covers more.
+    if (plan && covers) {
+        return {
+            title: trans('Upgrade to connect more'),
+            description: covers,
+            href: upgrade.href,
+        };
+    }
+
     return {
         title: trans('Pick a plan'),
         description: trans('Keep your monitors and alerts running.'),

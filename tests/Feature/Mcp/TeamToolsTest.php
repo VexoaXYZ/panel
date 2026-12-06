@@ -77,9 +77,6 @@ test('a custom role that grants managing members can use the member tools', func
 
     expect($names)->toContain('invite_member', 'change_member_role', 'remove_member', 'cancel_invitation')
         ->not->toContain('update_workspace');
-
-    $workspace->forceFill(['plan' => Plan::Pro])->save();
-    expect(collect(mcpRequest($workspace, mcpKey($workspace, $sam), 'tools/list')->json('result.tools'))->pluck('name'))->not->toContain('invite_member');
 });
 
 test('list_members lists members by role, then invites, as the Members page does', function () {
@@ -140,8 +137,8 @@ test('list_members shows two-factor as the Members page does when the workspace 
         ->and($members['Bea'])->toMatchArray(['twoFactor' => true, 'needsTwoFactor' => false]);
 });
 
-test('list_members shows custom role names on Scale, and the base role off it', function () {
-    $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
+test('list_members shows custom role names on every plan', function () {
+    $workspace = Workspace::factory()->onPlan(Plan::Essential)->create();
     $role = $workspace->customRoles()->create(['name' => 'Billing manager', 'permissions' => ['manage-billing']]);
     teamToolsJoin($workspace, 'viewer', ['name' => 'Sam'], $role);
     WorkspaceInvitation::factory()->for($workspace)->create(['email' => 'kim@example.com', 'role' => 'viewer', 'custom_role_id' => $role->id]);
@@ -150,11 +147,6 @@ test('list_members shows custom role names on Scale, and the base role off it', 
     $sam = collect($data['members'])->firstWhere('name', 'Sam');
     expect($sam)->toMatchArray(['role' => 'viewer', 'roleLabel' => 'Billing manager', 'customRole' => ['id' => $role->id, 'name' => 'Billing manager']])
         ->and($data['invitations'][0])->toMatchArray(['roleLabel' => 'Billing manager', 'customRole' => ['id' => $role->id, 'name' => 'Billing manager']]);
-
-    $workspace->forceFill(['plan' => Plan::Pro])->save();
-    $data = mcpCall($workspace, mcpKey($workspace), 'list_members')['data'];
-    expect(collect($data['members'])->firstWhere('name', 'Sam'))->toMatchArray(['roleLabel' => 'Viewer', 'customRole' => null])
-        ->and($data['invitations'][0]['roleLabel'])->toBe('Viewer');
 });
 
 test('viewers can list members but may not change anything', function () {
@@ -176,7 +168,7 @@ test('viewers can list members but may not change anything', function () {
         ->and($workspace->invitations()->count())->toBe(0);
 });
 
-test('list_roles explains the built-in roles and what the plan offers', function () {
+test('list_roles explains the built-in roles, the same on every plan', function () {
     $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
     teamToolsJoin($workspace, 'admin');
     teamToolsJoin($workspace, 'viewer');
@@ -192,7 +184,7 @@ test('list_roles explains the built-in roles and what the plan offers', function
         ->and($roles['member']['permissions'])->toBe([['value' => 'manage-machines', 'label' => 'Connect and manage machines']])
         ->and($roles['viewer'])->toMatchArray(['description' => 'Read-only access.', 'permissions' => [], 'available' => true, 'members' => 2])
         ->and($data['hasStaffRoles'])->toBeTrue()
-        ->and($data['hasCustomRoles'])->toBeFalse()
+        ->and($data['hasCustomRoles'])->toBeTrue()
         ->and($data['customRoles'])->toBe([])
         ->and($data['you'])->toBe(['role' => 'owner', 'roleLabel' => 'Owner', 'canManageMembers' => true])
         ->and($data['permissions'])->toHaveCount(4);
@@ -201,14 +193,15 @@ test('list_roles explains the built-in roles and what the plan offers', function
     $data = mcpCall($essential, mcpKey($essential), 'list_roles')['data'];
     $roles = collect($data['roles'])->keyBy('value');
     expect($roles['admin']['available'])->toBeTrue()
-        ->and($roles['member']['available'])->toBeFalse()
-        ->and($roles['viewer']['available'])->toBeFalse()
-        ->and($data['hasStaffRoles'])->toBeFalse()
-        ->and(implode(' ', $data['notes']))->toContain('Member and Viewer roles are on Pro and Scale');
+        ->and($roles['member']['available'])->toBeTrue()
+        ->and($roles['viewer']['available'])->toBeTrue()
+        ->and($data['hasStaffRoles'])->toBeTrue()
+        ->and($data['hasCustomRoles'])->toBeTrue()
+        ->and(implode(' ', $data['notes']))->not->toContain('Pro and Scale');
 });
 
-test('list_roles lists the workspace’s own roles, and says when the plan no longer uses them', function () {
-    $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
+test('list_roles lists the workspace’s own roles', function () {
+    $workspace = Workspace::factory()->onPlan(Plan::Essential)->create();
     $ops = $workspace->customRoles()->create(['name' => 'Ops', 'description' => 'Runs the servers', 'permissions' => ['manage-machines', 'manage-settings']]);
     $workspace->customRoles()->create(['name' => 'Auditor', 'permissions' => []]);
     teamToolsJoin($workspace, 'viewer', custom: $ops);
@@ -223,13 +216,6 @@ test('list_roles lists the workspace’s own roles, and says when the plan no lo
         ->and(collect($custom['Ops']['permissions'])->pluck('value')->all())->toBe(['manage-settings', 'manage-machines'])
         ->and($custom['Auditor'])->toMatchArray(['permissions' => [], 'members' => 0])
         ->and(collect($data['roles'])->firstWhere('value', 'viewer')['members'])->toBe(1);
-
-    $workspace->forceFill(['plan' => Plan::Pro])->save();
-    $data = mcpCall($workspace, mcpKey($workspace), 'list_roles')['data'];
-    expect($data['hasCustomRoles'])->toBeFalse()
-        ->and(collect($data['customRoles'])->every(fn (array $r) => $r['inUse'] === false))->toBeTrue()
-        ->and(collect($data['roles'])->firstWhere('value', 'viewer')['members'])->toBe(3)
-        ->and(implode(' ', $data['notes']))->toContain('Custom roles are on Scale');
 });
 
 test('invite_member invites by email with a role, sends the email and records it', function () {
@@ -288,24 +274,16 @@ test('inviting the same email again refreshes the invite and sends it again', fu
     Notification::assertSentOnDemandTimes(WorkspaceInvitationSent::class, 2);
 });
 
-test('invite_member follows the plan’s role rules and refuses existing members', function () {
+test('invite_member gives every role on every plan and refuses existing members', function () {
     Notification::fake();
     $essential = Workspace::factory()->onPlan(Plan::Essential)->create();
     $key = mcpKey($essential);
 
-    expect(mcpCall($essential, $key, 'invite_member', ['email' => 'sam@example.com', 'role' => 'member'])['text'])
-        ->toContain('Member and Viewer roles are on Pro and Scale. Invite them as an Admin, or upgrade.')
-        ->and(mcpCall($essential, $key, 'invite_member', ['email' => 'sam@example.com', 'role' => 'viewer'])['error'])->toBeTrue()
-        ->and($essential->invitations()->count())->toBe(0);
-
-    expect(mcpCall($essential, $key, 'invite_member', ['email' => 'sam@example.com', 'role' => 'admin'])['error'])->toBeFalse()
-        ->and($essential->invitations()->sole()->role->value)->toBe('admin');
+    expect(mcpCall($essential, $key, 'invite_member', ['email' => 'sam@example.com', 'role' => 'member'])['error'])->toBeFalse()
+        ->and($essential->invitations()->sole()->role->value)->toBe('member');
 
     $result = mcpCall($essential, $key, 'invite_member', ['email' => strtoupper($essential->owner->email), 'role' => 'admin']);
     expect($result['text'])->toContain('They’re already in this workspace.');
-
-    $both = mcpCall($essential, $key, 'invite_member', ['email' => $essential->owner->email, 'role' => 'viewer'])['text'];
-    expect($both)->toContain('Member and Viewer roles')->toContain('already in this workspace');
 
     Notification::assertSentOnDemandTimes(WorkspaceInvitationSent::class, 1);
 });
@@ -325,9 +303,9 @@ test('invite_member checks its arguments', function () {
     Notification::assertNothingSent();
 });
 
-test('invite_member gives custom roles on Scale only, and only this workspace’s', function () {
+test('invite_member gives custom roles, and only this workspace’s', function () {
     Notification::fake();
-    $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
+    $workspace = Workspace::factory()->onPlan(Plan::Essential)->create();
     $role = $workspace->customRoles()->create(['name' => 'Billing manager', 'permissions' => ['manage-billing']]);
     $other = Workspace::factory()->onPlan(Plan::Business)->create();
     $theirs = $other->customRoles()->create(['name' => 'Theirs', 'permissions' => ['manage-machines']]);
@@ -344,11 +322,7 @@ test('invite_member gives custom roles on Scale only, and only this workspace’
         ->and(WorkspaceInvitation::query()->where('email', 'lee@example.com')->sole()->custom_role_id)->toBe($role->id);
 
     expect(mcpCall($workspace, $key, 'invite_member', ['email' => 'max@example.com', 'role' => "custom:{$theirs->id}"])['text'])->toContain('That role no longer exists')
-        ->and(mcpCall($workspace, $key, 'invite_member', ['email' => 'max@example.com', 'role' => 'Theirs'])['text'])->toContain('Pick a role');
-
-    $workspace->forceFill(['plan' => Plan::Pro])->save();
-    expect(mcpCall($workspace, $key, 'invite_member', ['email' => 'max@example.com', 'role' => "custom:{$role->id}"])['text'])->toContain('Custom roles are on Scale.')
-        ->and(mcpCall($workspace, $key, 'invite_member', ['email' => 'max@example.com', 'role' => 'Billing manager'])['text'])->toContain('Custom roles are on Scale.')
+        ->and(mcpCall($workspace, $key, 'invite_member', ['email' => 'max@example.com', 'role' => 'Theirs'])['text'])->toContain('Pick a role')
         ->and(WorkspaceInvitation::query()->where('email', 'max@example.com')->exists())->toBeFalse();
 });
 
@@ -448,11 +422,11 @@ test('change_member_role protects the owner and your own role', function () {
         ->and($workspace->roleOf($admin)->value)->toBe('admin');
 });
 
-test('change_member_role follows the plan and keeps to this workspace', function () {
+test('change_member_role gives every role on every plan and keeps to this workspace', function () {
     $essential = Workspace::factory()->onPlan(Plan::Essential)->create();
     $admin = teamToolsJoin($essential, 'admin');
-    expect(mcpCall($essential, mcpKey($essential), 'change_member_role', ['member' => $admin->email, 'role' => 'member'])['text'])->toContain('Member and Viewer roles are on Pro and Scale.')
-        ->and($essential->roleOf($admin)->value)->toBe('admin');
+    expect(mcpCall($essential, mcpKey($essential), 'change_member_role', ['member' => $admin->email, 'role' => 'member'])['error'])->toBeFalse()
+        ->and($essential->roleOf($admin)->value)->toBe('member');
 
     $workspace = Workspace::factory()->onPlan(Plan::Business)->create();
     $sam = teamToolsJoin($workspace, 'member', ['name' => 'Sam']);
@@ -475,9 +449,6 @@ test('change_member_role follows the plan and keeps to this workspace', function
         ->and(mcpCall($workspace, $key, 'change_member_role', ['member' => (string) $stranger->id, 'role' => 'viewer'])['text'])->toContain('No member')
         ->and(mcpCall($workspace, $key, 'change_member_role', ['member' => 'stranger@example.com', 'role' => 'viewer'])['text'])->toContain('No member')
         ->and($other->roleOf($stranger)->value)->toBe('admin');
-
-    $workspace->forceFill(['plan' => Plan::Pro])->save();
-    expect(mcpCall($workspace, $key, 'change_member_role', ['member' => $sam->email, 'role' => 'Billing manager'])['text'])->toContain('Custom roles are on Scale.');
 });
 
 test('change_member_role says when the person has only been invited, or names several people', function () {

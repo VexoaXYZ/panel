@@ -73,7 +73,7 @@ const upgradeLabel = computed(() => {
     if (billing.value.canAddMachine) return null;
     if (billing.value.selfHosted) return null;
 
-    return billing.value.plan === null
+    return billing.value.planLabel === null
         ? trans('Choose a plan')
         : trans('Upgrade to connect more');
 });

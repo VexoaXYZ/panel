@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { trans } from 'laravel-vue-i18n';
-import { Form, Head, Link, router, useForm } from '@inertiajs/vue3';
+import { Form, Head, router, useForm } from '@inertiajs/vue3';
 import {
     SolarMail as Mail,
     SolarShieldCheck as ShieldCheck,
@@ -17,10 +17,6 @@ import { Label } from '@/components/ui/label';
 import { SelectMenu } from '@/components/ui/select';
 import type { SelectMenuGroup, SelectMenuOption } from '@/components/ui/select';
 import { getInitials } from '@/composables/useInitials';
-import {
-    licenseSettingsPath,
-    useSelfHosted,
-} from '@/composables/useSelfHosted';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import invitationRoutes from '@/routes/workspace/invitations';
 import joinRequestRoutes from '@/routes/workspace/join-requests';
@@ -38,6 +34,8 @@ import ExtensionSlot from '@/components/ExtensionSlot.vue';
 import type { Component } from 'vue';
 import PickerMenu from '@/components/workspace/PickerMenu.vue';
 import type { PickerOption } from '@/components/workspace/PickerMenu.vue';
+import ScimProvisioning from '@/components/workspace/ScimProvisioning.vue';
+import type { ScimSettings } from '@/components/workspace/ScimProvisioning.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
 import Tile from '@/components/workspace/Tile.vue';
 
@@ -70,6 +68,7 @@ type Props = {
     requireTwoFactor: boolean;
     joinRequests: JoinRequest[];
     joinRole: string;
+    scim?: ScimSettings | null;
 };
 
 type JoinRequest = {
@@ -84,7 +83,6 @@ type JoinRequest = {
 defineOptions({ inheritAttrs: false });
 
 const props = defineProps<Props>();
-const selfHosted = useSelfHosted();
 
 const slug = computed(() => props.workspace.slug);
 
@@ -381,18 +379,6 @@ const selectClass =
                 </div>
                 <InputError :message="errors.email" />
                 <InputError :message="errors.role" />
-                <p
-                    v-if="!hasStaffRoles"
-                    class="text-xs/4 text-(--ds-text-faint)"
-                >
-                    {{
-                        ' ' +
-                        $t(
-                            'Member and Viewer roles are on Pro and Scale. On your plan, people join as Admins.',
-                        ) +
-                        ' '
-                    }}
-                </p>
             </Form>
         </Tile>
 
@@ -633,6 +619,13 @@ const selectClass =
             </ul>
         </Tile>
 
+        <ScimProvisioning
+            v-if="scim"
+            :workspace-name="workspace.name"
+            :scim="scim"
+            :role-options="joinRoleOptions"
+        />
+
         <ExtensionSlot
             :parts="slotParts"
             name="workspace/settings/Members/after-invitations"
@@ -651,12 +644,6 @@ const selectClass =
                         class="flex items-center gap-2 text-[13px]/5 font-medium"
                     >
                         {{ role.label }}
-                        <span
-                            v-if="role.staff && !hasStaffRoles"
-                            class="rounded-[4px] border border-(--ds-blue-border) bg-(--ds-blue-bg)/70 px-1.5 py-0.5 font-body text-[10px]/3 font-medium tracking-[0.08em] text-(--ds-blue-strong) uppercase"
-                        >
-                            {{ ' ' + $t('Pro') + ' ' }}
-                        </span>
                     </dt>
                     <dd class="text-[13px]/5 text-(--ds-text-muted)">
                         {{ role.description }}
@@ -673,49 +660,9 @@ const selectClass =
                             class="flex items-center gap-2 text-[13px]/5 font-medium"
                         >
                             {{ ' ' + $t('Your roles') }}
-                            <span
-                                v-if="!hasCustomRoles && !selfHosted"
-                                class="rounded-[4px] border border-(--ds-blue-border) bg-(--ds-blue-bg)/70 px-1.5 py-0.5 font-body text-[10px]/3 font-medium tracking-[0.08em] text-(--ds-blue-strong) uppercase"
-                                >{{ $t('Scale') }}</span
-                            >
                         </span>
-                        <span
-                            v-if="selfHosted"
-                            class="text-[13px]/5 text-(--ds-text-muted)"
-                        >
-                            {{
-                                $t(
-                                    'Pick exactly what a role can do. If the workspace’s license is removed, people with these roles become Viewers.',
-                                )
-                            }}
-                            <template v-if="!hasCustomRoles">
-                                {{
-                                    ' ' +
-                                    $t(
-                                        'Custom roles need a ServerOS license.',
-                                    ) +
-                                    ' '
-                                }}
-                                <Link
-                                    :href="licenseSettingsPath()"
-                                    class="underline underline-offset-2"
-                                    >{{
-                                        $t('Add one in Settings › License')
-                                    }}</Link
-                                >
-                            </template>
-                        </span>
-                        <span
-                            v-else
-                            class="text-[13px]/5 text-(--ds-text-muted)"
-                        >
-                            {{
-                                ' ' +
-                                $t(
-                                    'Pick exactly what a role can do. If the workspace leaves Scale, people with these roles become Viewers.',
-                                ) +
-                                ' '
-                            }}
+                        <span class="text-[13px]/5 text-(--ds-text-muted)">
+                            {{ $t('Pick exactly what a role can do.') }}
                         </span>
                     </div>
                     <AppButton

@@ -6,7 +6,6 @@ use App\Enums\WorkspacePermission;
 use App\Enums\WorkspaceRole;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
-use App\Support\Edition;
 
 final class RoleChoice
 {
@@ -21,7 +20,7 @@ final class RoleChoice
 
         if (preg_match('/^custom:(\d+)$/', $value, $m) === 1) {
             if (! $workspace->hasCustomRoles()) {
-                return Edition::selfHosted() ? 'Custom roles need a ServerOS license.' : 'Custom roles are on Scale.';
+                return 'Custom roles need a plan. Choose one first.';
             }
             $custom = $workspace->customRoles()->find((int) $m[1]);
 
@@ -33,7 +32,7 @@ final class RoleChoice
             return 'Pick a role.';
         }
         if ($role->isStaffRole() && ! $workspace->hasStaffRoles()) {
-            return 'Member and Viewer roles are on Pro and Scale.';
+            return 'Member and Viewer roles need a plan. Choose one first.';
         }
 
         return new self($role, null);

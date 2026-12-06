@@ -14,6 +14,7 @@
 #   serveros-panel updater              run an update asked for in Settings › General (cron, every minute)
 #   serveros-panel schedule             write the cron for nightly and updater, at the time chosen in Settings › General
 #   serveros-panel setup-code           the code the web installer asks for, until it's set up
+#   serveros-panel domain <name> [email]  move the panel to another domain (point its A record here first)
 #   serveros-panel artisan <command>    run an artisan command in the panel
 #   serveros-panel restart | stop | start
 set -euo pipefail
@@ -26,7 +27,7 @@ fail() { printf 'serveros-panel: %s\n' "$*" >&2; exit 1; }
 
 # Help works before anything is installed.
 case "${1:-}" in
-    help|-h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    help|-h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 [ -f "$DIR/compose.yaml" ] || fail "no install in $DIR (set SERVEROS_DIR if it's elsewhere)."
@@ -232,6 +233,30 @@ upgrade() {
     say "Upgraded to $(compose exec -T web cat /app/VERSION 2>/dev/null || image)."
 }
 
+domain() {
+    # Moves the panel to another name: the new one in .env, then a restart,
+    # which makes the gateway a certificate for it. The panel's own comes
+    # from Let's Encrypt the first time someone visits.
+    local name email="${2:-}" old found
+    name="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed -E -e 's#^https?://##' -e 's#/.*$##' -e 's#:[0-9]*$##')"
+    printf '%s' "$name" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+        || fail "give the new domain, like: serveros-panel domain panel.example.com"
+    [ -z "$email" ] || printf '%s' "$email" | grep -q '@' || fail "\"$email\" isn't an email address."
+    old="$(grep -E '^SERVEROS_DOMAIN=' .env | tail -n1 | cut -d= -f2- || true)"
+    [ "$name" != "$old" ] || [ -n "$email" ] || fail "the panel is already on $name."
+    if command -v getent >/dev/null 2>&1; then
+        found="$(getent ahosts "$name" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+        [ -n "$found" ] || fail "$name doesn't point anywhere yet. Add an A record for it with this server's address, then run this again."
+    fi
+    set_env SERVEROS_DOMAIN "$name"
+    [ -z "$email" ] || set_env ACME_EMAIL "$email"
+    say "Restarting on $name"
+    compose up -d --remove-orphans
+    wait_healthy
+    say "The panel is at https://$name now${old:+, not $old}."
+    printf '%s\n' "Everyone signs in again there. Machines connected before this used the old name: if one shows offline, connect it again from Machines > Connect machine."
+}
+
 command="${1:-status}"
 shift || true
 case "$command" in
@@ -245,6 +270,7 @@ case "$command" in
     updater) updater ;;
     schedule) schedule ;;
     setup-code) compose exec -T web php artisan install:code "$@" ;;
+    domain) domain "$@" ;;
     artisan) compose exec web php artisan "$@" ;;
     restart) compose restart ;;
     stop) compose stop ;;

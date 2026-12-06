@@ -5,6 +5,7 @@ namespace App\Support\ServiceTemplates;
 use App\Models\Machine;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\HostControl;
 use InvalidArgumentException;
 
 final readonly class ServiceTemplate
@@ -134,13 +135,8 @@ final readonly class ServiceTemplate
         if ($this->composeFromRepo()) {
             return true;
         }
-        foreach ([...$this->files, (string) $this->dockerfile] as $content) {
-            if (str_contains($content, 'docker.sock') || preg_match('/^\s*privileged:\s*true/mi', $content) === 1) {
-                return true;
-            }
-        }
 
-        return false;
+        return HostControl::inFiles([...$this->files, (string) $this->dockerfile]);
     }
 
     /** @return array<string, mixed> */

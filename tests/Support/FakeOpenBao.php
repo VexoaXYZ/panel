@@ -10,7 +10,11 @@ use Illuminate\Support\Facades\Http;
  * A small stand-in for OpenBao's HTTP API (/v1): health, AppRole login,
  * token lookup and revoke, and the mounts a token can see, so tests never
  * call a real OpenBao. It records every call with the token and namespace
- * it came with.
+ * it came with. Its failures are the ones a real OpenBao 2.x dev server
+ * gives: 404 "namespace not found" for a namespace it doesn't have, 403
+ * "permission denied" for a login at a path with no AppRole, 400 "invalid
+ * role or secret ID" for IDs it doesn't accept, 473 from sys/health on a
+ * performance standby unless perfstandbyok is asked for.
  */
 final class FakeOpenBao
 {
@@ -25,6 +29,23 @@ final class FakeOpenBao
     public bool $sealed = false;
 
     public bool $initialized = true;
+
+    public bool $performanceStandby = false;
+
+    /** When true, the TLS handshake fails the way curl does for a certificate it doesn't trust. */
+    public bool $untrusted = false;
+
+    /** @var list<string> the namespaces it has, besides the root one */
+    public array $namespaces = ['team-a'];
+
+    /** Where AppRole is turned on (auth/{path}), null when it isn't. */
+    public ?string $approle = 'approle';
+
+    /** How many more logins the secret ID allows, null for no limit. */
+    public ?int $secretIdUses = null;
+
+    /** A 400 OpenBao gives for the login instead of a token, like a CIDR the secret ID is bound to; '' for one with no body. */
+    public ?string $loginRefused = null;
 
     /** @var list<string> */
     public array $policies = ['default', 'serveros-read'];
@@ -73,12 +94,13 @@ final class FakeOpenBao
             'body' => is_array($body) ? $body : [],
         ];
         $known = in_array($token, [self::TOKEN, self::LOGIN_TOKEN], true);
+        $namespace = end($this->calls)['namespace'];
 
         return match (true) {
+            $this->untrusted => Http::failedConnection('cURL error 60: SSL certificate problem: self-signed certificate (see https://curl.haxx.se/libcurl/c/libcurl-errors.html)')($request),
             $method === 'GET' && $path === 'sys/health' => $this->health((string) ($url['query'] ?? '')),
-            $method === 'POST' && $path === 'auth/approle/login' => ($body['role_id'] ?? null) === self::ROLE_ID && ($body['secret_id'] ?? null) === self::SECRET_ID
-                ? Http::response(['auth' => ['client_token' => self::LOGIN_TOKEN, 'token_policies' => $this->policies, 'policies' => $this->policies, 'lease_duration' => 3600]])
-                : Http::response(['errors' => ['invalid role or secret ID']], 400),
+            $namespace !== null && ! in_array(trim($namespace, '/'), $this->namespaces, true) => Http::response(['errors' => ['namespace not found']], 404),
+            $method === 'POST' && $this->approle !== null && $path === 'auth/'.$this->approle.'/login' => $this->login($body),
             ! $known => Http::response(['errors' => ['permission denied']], 403),
             $method === 'GET' && $path === 'auth/token/lookup-self' => Http::response(['data' => ['policies' => $this->policies, 'expire_time' => $this->expires]]),
             $method === 'POST' && $path === 'auth/token/revoke-self' => Http::response(null, 204),
@@ -87,18 +109,36 @@ final class FakeOpenBao
         };
     }
 
-    /** Like OpenBao, 503 when sealed and 501 when new, unless the query asks for another code. */
+    /** @param  array<string, mixed>  $body */
+    private function login(array $body): PromiseInterface
+    {
+        if ($this->loginRefused !== null) {
+            return Http::response($this->loginRefused === '' ? null : ['errors' => [$this->loginRefused]], 400);
+        }
+        if (($body['role_id'] ?? null) !== self::ROLE_ID || ($body['secret_id'] ?? null) !== self::SECRET_ID || $this->secretIdUses === 0) {
+            return Http::response(['errors' => ['invalid role or secret ID']], 400);
+        }
+        if ($this->secretIdUses !== null) {
+            $this->secretIdUses--;
+        }
+
+        return Http::response(['auth' => ['client_token' => self::LOGIN_TOKEN, 'token_policies' => $this->policies, 'policies' => $this->policies, 'lease_duration' => 3600]]);
+    }
+
+    /** Like OpenBao, 503 when sealed, 501 when new and 473 on a performance standby, unless the query asks for another code. */
     private function health(string $query): PromiseInterface
     {
         parse_str($query, $asked);
         $status = match (true) {
             ! $this->initialized => (int) ($asked['uninitcode'] ?? 501),
             $this->sealed => (int) ($asked['sealedcode'] ?? 503),
+            $this->performanceStandby => ($asked['perfstandbyok'] ?? '') === 'true' ? 200 : (int) ($asked['performancestandbycode'] ?? 473),
             default => 200,
         };
 
         return Http::response([
-            'initialized' => $this->initialized, 'sealed' => $this->sealed, 'standby' => false, 'version' => '2.4.1', 'cluster_name' => 'bao-prod',
+            'initialized' => $this->initialized, 'sealed' => $this->sealed, 'standby' => $this->performanceStandby, 'performance_standby' => $this->performanceStandby,
+            'version' => '2.4.1', 'cluster_name' => 'bao-prod',
         ], $status);
     }
 

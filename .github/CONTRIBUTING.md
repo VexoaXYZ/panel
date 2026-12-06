@@ -21,12 +21,15 @@ The first time you open a pull request, a bot asks you to sign our [Contributor 
 - Fill in the template: what changed, why, and how you tested it.
 - Add or update tests for what you change.
 - Don't mix in unrelated formatting or renames.
-- Keep CI green. If you're new here, a maintainer has to start CI on your pull request, so it can take a little while to run.
+- Keep CI green. A maintainer has to start CI on your pull request, so it can take a little while to run. Once a maintainer has given you a role on the repository, it starts by itself.
 - Write plain, short user-facing copy. No em dashes in the UI.
 
 ## How review works
 
-- A maintainer has to approve every pull request before it's merged, and new pushes reset that approval.
+- Only maintainers merge. New pushes reset an approval.
+- **Trusted contributors** are people whose work we know well, listed in [TRUSTED](TRUSTED). A pull request from one of them, or approved by one of them, is labelled `ready to merge` once CI and the CLA pass, and a maintainer merges it without reading it line by line. Nobody approves their own pull request.
+- **Some paths always wait for a maintainer**, whoever wrote or approved the change: anything that runs on machines, decides who may do what, or changes the repository itself. They're listed in [MAINTAINER_PATHS](MAINTAINER_PATHS), and those pull requests are labelled `needs a maintainer`.
+- Everyone else's pull request needs an approval from a maintainer or a trusted contributor.
 - Conversations have to be resolved before merge.
 - We squash-merge, so your pull request becomes one commit on `main`. The pull request title becomes the commit title, so make it say what the change does.
 - We may ask for changes, push small fixes to your branch, or close a pull request that doesn't fit. We'll always say why.
@@ -87,7 +90,7 @@ Migrations have to run on SQLite, PostgreSQL and MySQL. Tests never touch your o
 
 ## Translations
 
-The panel speaks English, Spanish, German, Hindi and Simplified Chinese. Every other language lives in `lang/{code}.json`, keyed by the English text, and [lang/README.md](../lang/README.md) says how to add a string. Fixes to the translations are welcome as small pull requests.
+The panel speaks English, Spanish, German, Hindi and Simplified Chinese. Every other language lives in `lang/{code}.json`, keyed by the English text, and [lang/README.md](../lang/README.md) says how to add a string. Run `composer lang:sort` after adding one, and `composer lang:merge` if those files conflict when you merge `main`. Fixes to the translations are welcome as small pull requests.
 
 ## The daemon
 

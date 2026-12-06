@@ -297,10 +297,10 @@ class RepositoryDetector
             return $hint('Ruby', str_contains($gems, 'rails') ? 'Rails' : (str_contains($gems, 'sinatra') ? 'Sinatra' : null), 'bundler');
         }
         if ($has('go.mod')) {
-            return $hint('Go', null, 'go', preg_match('/^go\s+([\d.]+)/m', (string) ($contents['go.mod'] ?? ''), $m) === 1 ? $m[1] : null);
+            return $hint('Go', str_contains((string) ($contents['go.mod'] ?? ''), 'go.laravel.com') ? 'Laravel' : null, 'go', preg_match('/^go\s+([\d.]+)/m', (string) ($contents['go.mod'] ?? ''), $m) === 1 ? $m[1] : null);
         }
         if ($has('Cargo.toml')) {
-            return $hint('Rust', null, 'cargo');
+            return $hint('Rust', str_contains((string) ($contents['Cargo.toml'] ?? ''), 'laravel-rust') ? 'Laravel' : null, 'cargo');
         }
         if ($has('pom.xml') || $has('build.gradle') || $has('build.gradle.kts')) {
             $build = (string) ($contents['pom.xml'] ?? '').(string) ($contents['build.gradle'] ?? '').(string) ($contents['build.gradle.kts'] ?? '');
@@ -507,12 +507,18 @@ class RepositoryDetector
 
         if ($has('go.mod')) {
             $go = $contents['go.mod'] ?? '';
+            if (preg_match('#^\s*(require\s+)?go\.laravel\.com\s#m', $go) === 1) {
+                return $this->found('laravel-go', 'Laravel Go', self::TYPE_WEB, 'go.mod requires go.laravel.com.');
+            }
             $api = preg_match('#gin-gonic/gin|labstack/echo|gofiber/fiber|go-chi/chi#', $go) === 1;
 
             return $this->found('go', 'Go', $api ? self::TYPE_API : self::TYPE_APP, 'Has a go.mod.');
         }
 
         if ($has('Cargo.toml')) {
+            if (preg_match('/^\s*laravel-rust\s*=/m', $contents['Cargo.toml'] ?? '') === 1) {
+                return $this->found('laravel-rust', 'Laravel Rust', self::TYPE_WEB, 'Cargo.toml depends on laravel-rust.');
+            }
             $api = preg_match('/^\s*(axum|actix-web|rocket|warp)\s*=/m', $contents['Cargo.toml'] ?? '') === 1;
 
             return $this->found('rust', 'Rust', $api ? self::TYPE_API : self::TYPE_APP, 'Has a Cargo.toml.');

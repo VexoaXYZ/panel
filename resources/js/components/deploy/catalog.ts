@@ -32,6 +32,8 @@ const FEATURED = [
     'valkey',
     'nextjs',
     'laravel',
+    'laravel-rust',
+    'laravel-go',
     'astro',
     'node',
     'django',

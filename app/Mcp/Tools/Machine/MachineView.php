@@ -41,7 +41,8 @@ final class MachineView
             'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
             'waiting' => $machine->updates_checked_at === null ? null : $machine->updates_count,
             'security' => $machine->updates_checked_at === null ? null : $machine->security_updates_count,
-            'rebootRequired' => $machine->reboot_required,
+            'rebootRequired' => $machine->needsReboot(),
+            'servicesToRestart' => array_column($machine->restarts['services'] ?? [], 'unit'),
             'held' => $machine->held_packages ?? [],
             'complete' => $machine->updates_complete,
         ];
@@ -103,13 +104,14 @@ final class MachineView
         $result = is_array($job->result) ? $job->result : [];
         $report = null;
         if (in_array($job->kind, ['package_updates', 'package_install', 'package_install_versions'], true) && $result !== []) {
-            $packages = MachineUpdatesController::report($result)['packages'];
+            $normal = MachineUpdatesController::report($result);
+            $packages = $normal['packages'];
             $report = [
                 'manager' => $result['manager'] ?? null,
                 'total' => count($packages),
                 'securityCount' => count(array_filter($packages, fn (array $p) => $p['security'])),
                 'packages' => array_slice($packages, 0, 500),
-                'rebootRequired' => (bool) ($result['reboot_required'] ?? false),
+                'rebootRequired' => $normal['rebootRequired'],
                 'applied' => (bool) ($result['applied'] ?? false),
                 'held' => array_values(array_filter(is_array($result['held'] ?? null) ? $result['held'] : [], 'is_string')),
             ];

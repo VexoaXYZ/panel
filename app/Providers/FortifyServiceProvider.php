@@ -66,7 +66,7 @@ class FortifyServiceProvider extends ServiceProvider
     }
 
     /**
-     * Adding a passkey or two-factor needs a confirmed email, so nobody can
+     * Adding a passkey, two-factor or a connected account needs a confirmed email, so nobody can
      * add their own sign-in method to an account made with someone else's
      * address. Removing them stays open.
      */
@@ -82,6 +82,7 @@ class FortifyServiceProvider extends ServiceProvider
                 'two-factor.secret-key',
                 'two-factor.recovery-codes',
                 'two-factor.regenerate-recovery-codes',
+                'social.connect',
             ];
 
             foreach (Route::getRoutes()->getRoutes() as $route) {

@@ -19,6 +19,7 @@ use App\Notifications\WorkflowMessage;
 use App\Support\Audit\AuditContext;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\HostControl;
 use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\GitHub\GitHubApp;
@@ -39,7 +40,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use RuntimeException;
 use Throwable;
 
-/** @phpstan-type StepResult array{state: string, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
+/** @phpstan-type StepResult array{state: string, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, releaseBy?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
 class WorkflowEngine
 {
     public const MAX_STEPS = 50;
@@ -79,6 +80,8 @@ class WorkflowEngine
             'user_id' => $user?->id,
             'impersonation_session_id' => AuditContext::viewAsSession($user),
             'state' => 'running',
+            // Started through a connection that can't run commands, it deploys nothing that controls a machine.
+            'host_control' => $workflow->host_control && HostControl::allowed(),
             'trigger' => ['kind' => $kind, 'summary' => mb_substr($summary, 0, 200), 'data' => $data],
             'graph' => $workflow->graph,
             'steps' => [],
@@ -173,6 +176,12 @@ class WorkflowEngine
 
                 return;
             }
+            if ($failed && $node['kind'] === 'release' && self::alreadyReleasing($failed)) {
+                $this->settle($run, $node, $this->held($run, (int) ($step['releaseBy'] ?? now()->addMinutes(self::JOB_TIMEOUT_MINUTES)->getTimestamp())));
+                $run->save();
+
+                return;
+            }
             foreach ($jobs as $j) {
                 foreach (array_slice($j->log ?? [], -8) as $line) {
                     $this->log($run, $node['id'], 'info', mb_substr((string) $line, 0, 300));
@@ -260,7 +269,8 @@ class WorkflowEngine
         $rules = (array) ($node['rules'] ?? []);
         $workflow = $run->workflow;
 
-        return AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
+        // A run keeps the access it started with: what it deploys is held to it in the job queue (HostControl).
+        return HostControl::within($run->host_control, fn (): array => AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
             'trigger' => ['state' => 'succeeded', 'message' => $run->trigger['summary']],
             'redeploy' => $this->redeploy($run, $node, $rules),
             'release' => $this->release($run, $node, $rules),
@@ -277,7 +287,7 @@ class WorkflowEngine
             'wait' => ['state' => 'waiting', 'until' => now()->getTimestamp() + 60 * max(1, min(1440, (int) ($rules['minutes'] ?? 1))), 'message' => 'Waiting '.max(1, (int) ($rules['minutes'] ?? 1)).' min'],
             'branch' => $this->branch($run, $rules),
             default => ['state' => 'failed', 'message' => "{$workflow->name} has a step this version doesn’t know."],
-        });
+        }));
     }
 
     /** @param  array<string, mixed>  $node */
@@ -286,6 +296,23 @@ class WorkflowEngine
         $step = $run->steps[$node['id']];
         if ($node['kind'] === 'check_monitor') {
             $this->settle($run, $node, $this->checkMonitor($run, (array) $node['rules'], (int) ($step['deadline'] ?? 0)));
+
+            return;
+        }
+        if ($node['kind'] === 'release') {
+            $held = $this->held($run, (int) ($step['releaseBy'] ?? 0));
+            if ($held['state'] === 'waiting') {
+                $steps = $run->steps;
+                $steps[$node['id']]['startedAt'] = now()->getTimestamp();
+                $run->steps = $steps;
+                try {
+                    $held = $this->execute($run, $node);
+                } catch (Throwable $e) {
+                    report($e);
+                    $held = ['state' => 'failed', 'message' => self::failure($e)];
+                }
+            }
+            $this->settle($run, $node, $held);
 
             return;
         }
@@ -389,6 +416,11 @@ class WorkflowEngine
         $pushed = self::pushedCommit($last->command['job'] ?? [], (array) ($run->trigger['data'] ?? []));
         if ($pushed !== null) {
             $job = [...$last->command['job'], 'commit' => $pushed];
+            // Only a push GitHub told the panel about names a commit for an app that
+            // controls its machine: a webhook's or a test run's commit is anyone's.
+            if (HostControl::of($job) !== null && ($run->trigger['kind'] ?? null) !== 'git.push') {
+                return ['state' => 'failed', 'message' => "{$service} can control Docker on {$machine->name} (root access), so a workflow deploys a new commit of it only when it starts from a push to its repository."];
+            }
 
             return $this->sent($run, $node, fn () => $this->queue->deploy($machine, $user, $job), 'Deploying '.substr($pushed, 0, 7)." of {$service} on {$machine->name}");
         }
@@ -1022,7 +1054,7 @@ class WorkflowEngine
             return ['state' => 'failed', 'message' => "{$from->name} wasn’t copied from {$to->name}, or the other way round, so their apps don’t pair up."];
         }
 
-        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user);
+        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user, unattended: true);
         if ($blocked !== []) {
             return ['state' => 'failed', 'message' => 'Nothing was promoted. '.collect($blocked)->map(fn (string $why, string $app) => "{$app}: {$why}")->implode(' ')];
         }
@@ -1124,6 +1156,49 @@ class WorkflowEngine
         }
 
         return [$key, $service, null];
+    }
+
+    /**
+     * The machine releases one commit to a folder at a time, and turns away a
+     * second that arrives meanwhile. That's a queue, not a failure.
+     */
+    private static function alreadyReleasing(DaemonJob $job): bool
+    {
+        return is_array($job->error)
+            && ($job->error['phase'] ?? null) === 'prepare'
+            && str_ends_with((string) ($job->error['message'] ?? ''), 'is already being released');
+    }
+
+    /**
+     * What a release does while another one has the folder: step aside for a
+     * newer push, give up after $releaseBy, or try again shortly.
+     *
+     * @return StepResult
+     */
+    private function held(WorkflowRun $run, int $releaseBy): array
+    {
+        if ($this->newerPush($run)) {
+            return ['state' => 'succeeded', 'port' => 'skipped', 'message' => 'Skipped. A newer push is being released instead.'];
+        }
+        if ($releaseBy <= now()->getTimestamp()) {
+            return ['state' => 'failed', 'message' => 'Another release was still running there after '.self::JOB_TIMEOUT_MINUTES.' minutes. Run this again when it’s finished.'];
+        }
+
+        return ['state' => 'waiting', 'until' => now()->getTimestamp() + 15, 'releaseBy' => $releaseBy, 'message' => 'Another release is running there. This one starts when it finishes.'];
+    }
+
+    /** Whether a later push to the same branch started this workflow after this run. */
+    private function newerPush(WorkflowRun $run): bool
+    {
+        $push = fn (WorkflowRun $r): ?string => ($r->trigger['kind'] ?? null) === 'git.push'
+            ? ($r->trigger['data']['repo'] ?? '').'@'.($r->trigger['data']['branch'] ?? '')
+            : null;
+        if (($mine = $push($run)) === null) {
+            return false;
+        }
+
+        return $run->workflow->runs()->where('id', '>', $run->id)->where('state', '!=', 'cancelled')->get(['id', 'trigger'])
+            ->contains(fn (WorkflowRun $r) => $push($r) === $mine);
     }
 
     private function jobError(DaemonJob $job): string

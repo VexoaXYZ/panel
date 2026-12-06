@@ -6,6 +6,7 @@ use App\Mcp\McpContext;
 use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
+use App\Support\Deploys\AppNodes;
 
 abstract class ServiceAction extends Tool
 {
@@ -55,6 +56,8 @@ abstract class ServiceAction extends Tool
 
         $key = (string) $service['key'];
         $job = $this->work->queue($context, $machine, 'service_action', ['type' => 'service_action', 'service' => $key, 'action' => $this->action()], $key);
+        // An app stopped here stops its copies on other machines too.
+        app(AppNodes::class)->serviceAction($machine, $service, $this->action(), $context->user);
         $job = $context->waitForJob($job, (int) ($data['wait'] ?? 0));
 
         return [
