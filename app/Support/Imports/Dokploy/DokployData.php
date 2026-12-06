@@ -36,15 +36,24 @@ final class DokployData
     /** Partway through a copy. */
     public const BUSY = ['adopting', 'copying'];
 
-    private const TIMEOUT = 3600;
+    /** How long a copy may run, in seconds, whatever imports.dokploy.copy_timeout says: from 10 minutes to a day. */
+    public const TIMEOUT_MIN = 600;
+
+    public const TIMEOUT_MAX = 86400;
 
     /**
-     * The script stops itself this long after it starts, before the job's
-     * own timeout, so a job that timed out has nothing left running.
+     * The script stops itself this long before its time is up, before the
+     * job's own timeout, so a job that timed out has nothing left running.
      */
-    private const DEADLINE = self::TIMEOUT - 120;
+    private const MARGIN = 120;
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
+
+    /** How long one database's copy may run, in seconds. */
+    public static function timeout(): int
+    {
+        return max(self::TIMEOUT_MIN, min(self::TIMEOUT_MAX, (int) config('imports.dokploy.copy_timeout', 3600)));
+    }
 
     /** Whether Copy data is switched on here: off, its route, API endpoint, MCP tool and button aren't there. */
     public static function enabled(): bool
@@ -185,7 +194,7 @@ final class DokployData
         if (self::lingering($job)) {
             // Still copying, as far as anyone can tell: imports:tidy settles it once the script's time is up.
             ImportItem::query()->whereKey($item->id)->where('data_job_id', $job->id)->whereIn('data_state', self::BUSY)
-                ->update(['data_note' => __('ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.')]);
+                ->update(['data_note' => __('ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within :minutes minutes.', ['minutes' => (string) self::minutes($job)])]);
 
             return;
         }
@@ -218,13 +227,14 @@ final class DokployData
             throw new RuntimeException(__('ServerOS’s :name and Dokploy’s are the same container, so nothing was copied.', ['name' => (string) $item->service]));
         }
         $env = self::env($service, DaemonFacts::dockerBridge($machine->facts ?? []), $target['port'], $target['id']);
+        $timeout = self::timeout();
         $job = $this->queue->queue($machine, $user, 'service_exec', [
             'type' => 'service_exec',
             'service' => $source,
-            'command' => self::command($service['kind']),
-            'timeout_secs' => self::TIMEOUT,
+            'command' => self::command($service['kind'], $timeout),
+            'timeout_secs' => $timeout,
             'env' => (object) $env,
-        ], $source, self::TIMEOUT + 60);
+        ], $source, $timeout + 60);
         $item->forceFill(['data_state' => 'copying', 'data_job_id' => $job->id, 'data_note' => null])->save();
         $this->settle($job);
     }
@@ -347,21 +357,33 @@ final class DokployData
 
     /**
      * Whether a job is over but what it started may still run on the
-     * machine. Stopping a copy, or the daemon restarting under it, ends only
-     * the `docker exec` client: the script in Dokploy's container goes on
-     * until it stops itself, by its deadline. Only an exit code says the
-     * script ended. An adopt that was stopped may still go through.
+     * machine. Stopping a copy, the daemon restarting under it, or the
+     * daemon giving up on it at its own limit (an hour for a command, today)
+     * ends only the `docker exec` client: the script in Dokploy's container
+     * goes on until it stops itself, by its deadline. Only an exit code says
+     * the script ended. An adopt that was stopped may still go through.
      */
     private static function lingering(DaemonJob $job): bool
     {
         if ($job->isActive()) {
             return false;
         }
+        $phase = $job->error['phase'] ?? null;
         $unsure = $job->kind === 'service_exec'
-            ? ! is_int($job->result['exit_code'] ?? null) && ($job->state === 'cancelled' || ($job->error['phase'] ?? null) === 'interrupted')
+            ? ! is_int($job->result['exit_code'] ?? null) && (in_array($job->state, ['cancelled', 'timed_out'], true) || in_array($phase, ['interrupted', 'timeout'], true)
+                || ($phase === 'exec' && str_starts_with((string) ($job->error['message'] ?? ''), 'the command was still running after')))
             : $job->state === 'cancelled';
 
-        return $unsure && ($job->updated_at?->gte(now()->subSeconds(self::TIMEOUT + 60)) ?? false);
+        // The job's own timeout is the script's, and a minute: it has stopped itself by then.
+        return $unsure && ($job->updated_at?->gte(now()->subSeconds($job->timeoutSecs())) ?? false);
+    }
+
+    /** How long a copy's job gave its script, in minutes. */
+    private static function minutes(DaemonJob $job): int
+    {
+        $limit = $job->command['job']['timeout_secs'] ?? null;
+
+        return intdiv(is_int($limit) && $limit > 0 ? $limit : self::timeout(), 60);
     }
 
     /** A job still said to run that the machine hasn't said a word about for longer than it may run. */
@@ -486,8 +508,10 @@ final class DokployData
                     return $elsewhere;
                 case 5:
                     return __('An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.');
+                case 6:
+                    return __('Nothing changed: Dokploy’s container has no timeout command that works, and without one nothing would stop the copy at its time limit.');
                 case 124:
-                    return $partly(__('The copy took longer than an hour and stopped itself.'));
+                    return $partly(__('The copy took longer than :minutes minutes and stopped itself.', ['minutes' => (string) self::minutes($job)]));
             }
         }
         $said = self::said($output);
@@ -635,9 +659,10 @@ final class DokployData
      *   They're then checked against ServerOS's copy, which takes no writes.
      *
      * Exit codes: 3 the rows differ, 4 the other end isn't ServerOS's copy,
-     * 5 a copy is running already, 124 out of time.
+     * 5 a copy is running already, 6 no timeout to hold it to its deadline,
+     * 124 out of time.
      */
-    public static function command(string $kind): string
+    public static function command(string $kind, ?int $timeout = null): string
     {
         $body = match ($kind) {
             'postgres' => self::postgres(),
@@ -647,7 +672,7 @@ final class DokployData
             default => throw new RuntimeException("{$kind} data can’t be copied."),
         };
 
-        return strtr(self::HEAD, ['{DEADLINE}' => (string) self::DEADLINE, '{STALE}' => (string) (self::DEADLINE + 60)])
+        return strtr(self::HEAD, ['{DEADLINE}' => (string) (($timeout ?? self::timeout()) - self::MARGIN)])
             ."\n".$body."\n".strtr(self::STREAMED, ['{ROLLED_BACK}' => self::ROLLED_BACK])."\n".self::CHECK;
     }
 
@@ -655,25 +680,27 @@ final class DokployData
         set -e
         umask 077
         case "$TARGET_ID" in ''|*[!0-9a-f]*) echo 'ServerOS couldn’t tell which container its copy is in.' >&2; exit 4 ;; esac
+        # Every client runs under timeout: without it, nothing would stop the copy at its deadline.
+        if ! timeout -k 10 5 true >/dev/null 2>&1; then echo 'This container has no timeout command that works, so the copy didn’t start.' >&2; exit 6; fi
         now=$(date +%s)
         end=$((now + {DEADLINE}))
         # T runs a client under timeout with what's left until the deadline; call deadline right before each.
         deadline() {
           left=$((end - $(date +%s)))
           if [ "$left" -le 0 ]; then echo 'The copy ran out of time and stopped.' >&2; exit 124; fi
-          T=
-          if command -v timeout >/dev/null 2>&1; then T="timeout -k 10 $left"; fi
+          T="timeout -k 10 $left"
         }
         L="${TMPDIR:-/tmp}/serveros-import-copy.lock"
         if ! mkdir "$L" 2>/dev/null; then
-          since=$(cat "$L/since" 2>/dev/null || echo 0)
-          if [ $((now - since)) -lt {STALE} ]; then echo 'An earlier copy from this database is still running.' >&2; exit 5; fi
+          # A copy that's running holds the lock until its deadline, which it noted.
+          held=$(cat "$L/until" 2>/dev/null || echo 0)
+          if [ "$now" -lt $((held + 60)) ]; then echo 'An earlier copy from this database is still running.' >&2; exit 5; fi
           rm -rf "$L"
           mkdir "$L"
         fi
         D=
         trap 'rm -rf "$L" ${D:+"$D"}' EXIT
-        echo "$now" > "$L/since"
+        echo "$end" > "$L/until"
         D=$(mktemp -d "${TMPDIR:-/tmp}/serveros-import-copy.XXXXXX")
         : > "$D/dumped.raw"
         SH;

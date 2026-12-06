@@ -461,7 +461,8 @@ test('how a copy stopped is said plainly', function (int $code, string $note) {
 })->with([
     'not ServerOS’s container' => [4, 'Nothing changed: the database on shop-db’s port isn’t ServerOS’s shop-db, so ServerOS didn’t empty it. Check shop-db is running, then copy the data again.'],
     'an earlier copy still running' => [5, 'An earlier copy from Dokploy’s database is still running. Wait for it to finish, then copy the data again.'],
-    'out of time' => [124, "The copy took longer than an hour and stopped itself.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
+    'no timeout command' => [6, 'Nothing changed: Dokploy’s container has no timeout command that works, and without one nothing would stop the copy at its time limit.'],
+    'out of time' => [124, "The copy took longer than 60 minutes and stopped itself.\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
     'stopped part way' => [1, "The copy stopped (exit code 1).\nServerOS’s shop-db may now be empty or hold only part of the data. Copy the data again."],
 ]);
 
@@ -556,7 +557,7 @@ test('a cancelled copy counts as copying until its script has stopped itself, th
     $job->forceFill(['finished_at' => now(), 'result' => null] + $ended)->save();
     $data->jobFinished($job);
     expect(Imports::moves($import)['postgres:pg']['data'])->toMatchArray(['state' => 'copying',
-        'note' => 'ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within an hour.']);
+        'note' => 'ServerOS stopped waiting on the copy, but it may still be running in Dokploy’s container. It counts as copying until it has stopped itself, within 60 minutes.']);
 
     // It isn't started again, and imports:tidy leaves it, while the script may still run.
     Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
@@ -578,7 +579,44 @@ test('a cancelled copy counts as copying until its script has stopped itself, th
 })->with([
     'cancelled' => [['state' => 'cancelled', 'error' => ['phase' => 'cancelled', 'message' => 'command cancelled']]],
     'the daemon restarted' => [['state' => 'failed', 'error' => ['phase' => 'interrupted', 'message' => 'the daemon restarted while this job was running']]],
+    // Its docker exec client was stopped at the daemon's own limit for a command, or the job's.
+    'the daemon gave up at its limit' => [['state' => 'failed', 'error' => ['phase' => 'exec', 'message' => 'the command was still running after 3600s']]],
+    'the job timed out' => [['state' => 'timed_out', 'error' => ['phase' => 'timeout', 'message' => 'gave up after 3660s']]],
 ]);
+
+test('a copy’s time limit comes from the config, from 10 minutes to a day, and a stopped copy counts as copying for as long', function () {
+    [$workspace, $machine, $import] = dokployCopyImport(managed: true);
+    $data = app(DokployData::class);
+    $sent = fn () => collect(dokployCopyJobsSent())->where('type', 'service_exec')->where('service', 'docker:pg1')->values();
+
+    foreach ([7200 => 7200, 60 => 600, 999999 => 86400] as $set => $limit) {
+        config()->set('imports.dokploy.copy_timeout', $set);
+        expect(DokployData::timeout())->toBe($limit)
+            ->and(DokployData::command('postgres'))->toContain('end=$((now + '.($limit - 120).'))');
+    }
+
+    config()->set('imports.dokploy.copy_timeout', 7200);
+    $data->start($import, $workspace->owner);
+    $job = DaemonJob::query()->findOrFail(copyJobOf('postgres:pg'));
+    expect($sent()->sole())->toMatchArray(['timeout_secs' => 7200])
+        ->and($sent()->sole()['command'])->toContain('end=$((now + 7080))')
+        ->and($job->timeoutSecs())->toBe(7260);
+
+    // Stopped after its first hour: the script may run for another.
+    $job->forceFill(['state' => 'failed', 'finished_at' => now(), 'error' => ['phase' => 'exec', 'message' => 'the command was still running after 3600s']])->save();
+    $data->jobFinished($job);
+    expect(Imports::moves($import)['postgres:pg']['data']['note'])->toContain('within 120 minutes.');
+
+    $this->travel(100)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('copying');
+
+    $this->travel(25)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:tidy')->assertSuccessful();
+    expect(Imports::moves($import)['postgres:pg']['data']['state'])->toBe('failed');
+});
 
 test('a copy that fails before it runs isn’t taken as still running', function () {
     [$workspace, , $import] = dokployCopyImport(managed: true);
@@ -801,14 +839,15 @@ test('a copy refuses while an earlier one from the same container still runs, an
     $tmp = sys_get_temp_dir().'/copy-lock-'.Str::random(8);
     $lock = "{$tmp}/serveros-import-copy.lock";
     mkdir($lock, 0700, true);
-    file_put_contents("{$lock}/since", (string) time());
+    // It holds the lock until its deadline, which it noted.
+    file_put_contents("{$lock}/until", (string) (time() + 3000));
     try {
         $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'), $tmp);
         expect($run['code'])->toBe(5)
             ->and($run['calls'])->toBe('')
             ->and(is_dir($lock))->toBeTrue();
 
-        file_put_contents("{$lock}/since", (string) (time() - 3600));
+        file_put_contents("{$lock}/until", (string) (time() - 61));
         $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2|public."Odd Name" 0|app.orders 3'), $tmp);
         expect($run['code'])->toBe(0, $run['out'])
             ->and(is_dir($lock))->toBeFalse()
@@ -817,6 +856,24 @@ test('a copy refuses while an earlier one from the same container still runs, an
         exec('rm -rf '.escapeshellarg($tmp));
     }
 });
+
+test('a copy doesn’t start in a container without a timeout command that works', function (string $timeout) {
+    $tmp = sys_get_temp_dir().'/copy-lock-'.Str::random(8);
+    try {
+        $run = runCopyScript('postgres', postgresEnv(), postgresStubs('aaaaaaaaaaaa', 'public.users 2') + ['timeout' => $timeout], $tmp);
+
+        expect($run['code'])->toBe(6)
+            ->and($run['out'])->toContain('This container has no timeout command that works, so the copy didn’t start.')
+            ->and($run['calls'])->not->toContain('psql')->not->toContain('pg_dump')
+            ->and(glob("{$tmp}/*"))->toBe([]);
+    } finally {
+        exec('rm -rf '.escapeshellarg($tmp));
+    }
+})->with([
+    'none' => ['exit 127'],
+    // BusyBox before 1.30 takes -t SECS, and no -k.
+    'an old BusyBox' => ['case "$1" in -k) echo "timeout: unrecognized option: k" >&2; exit 1 ;; esac; exec "$@"'],
+]);
 
 test('a copy stops itself at its deadline', function () {
     // The clock jumps past the deadline after the script starts.
