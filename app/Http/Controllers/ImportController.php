@@ -298,7 +298,7 @@ class ImportController extends Controller
         Gate::authorize('manageMachines', $workspace);
         $back = $request->boolean('back');
         // Turned off, it isn't there, but for handing back what may be on ServerOS's proxy still.
-        abort_unless(DokployHandoff::enabled() || ($back && $import->handed_at !== null), 404);
+        abort_unless(DokployHandoff::enabled() || ($back && $handoff->givesBack($import)), 404);
 
         try {
             $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());

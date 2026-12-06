@@ -116,13 +116,16 @@ const handedOver = computed(
         props.summary.handoff?.state === 'handed' ||
         !!props.summary.handoff?.at,
 );
+// Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
+const handoffRejoin = computed(() => !!props.summary.handoff?.rejoin);
 const handoffEnabled = computed(() => !!props.handoffEnabled);
 // A step on its way can be taken over by Hand back, as a stuck one can; a hand back already on its way can't.
 // Turned off, Hand back stays only for what may still be on ServerOS's proxy.
 const takesBack = computed(
     () =>
-        (handoffEnabled.value || handedOver.value) &&
+        (handoffEnabled.value || handedOver.value || handoffRejoin.value) &&
         (handedOver.value ||
+            handoffRejoin.value ||
             handoffStuck.value ||
             (handingOff.value && props.summary.handoff?.state !== 'restoring')),
 );
@@ -289,6 +292,7 @@ const planKey = computed(() =>
         props.summary.switch?.joined,
         props.summary.handoff?.state,
         props.summary.handoff?.at,
+        props.summary.handoff?.rejoin,
         Object.entries(moves.value).map(([key, move]) => [
             key,
             move.state,
@@ -1278,9 +1282,11 @@ function discard(): void {
                     <DialogTitle class="text-base/6 font-semibold">{{
                         confirmingHandoff === 'back' && cancelsCheck
                             ? $t('Stop the check?')
-                            : confirmingHandoff === 'back'
-                              ? $t('Hand the ports back to Dokploy?')
-                              : $t('Hand ports 80 and 443 to ServerOS?')
+                            : confirmingHandoff === 'back' && handoffRejoin
+                              ? $t('Put the apps back on Dokploy’s network?')
+                              : confirmingHandoff === 'back'
+                                ? $t('Hand the ports back to Dokploy?')
+                                : $t('Hand ports 80 and 443 to ServerOS?')
                     }}</DialogTitle>
                     <DialogDescription
                         class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
@@ -1290,13 +1296,17 @@ function discard(): void {
                                 ? $t(
                                       'Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.',
                                   )
-                                : confirmingHandoff === 'back'
+                                : confirmingHandoff === 'back' && handoffRejoin
                                   ? $t(
-                                        'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
+                                        'Each app the hand back didn’t get back on Dokploy’s network is deployed again on it, so Dokploy’s Traefik reaches it.',
                                     )
-                                  : $t(
-                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app is deployed again with its domains on ServerOS’s own proxy, which gets its own certificates over ports 80 and 443. Apps behind basic auth keep their login. Then each domain is asked for from the machine: if one doesn’t answer, or an app doesn’t take its domains, Traefik gets the ports back.',
-                                    )
+                                  : confirmingHandoff === 'back'
+                                    ? $t(
+                                          'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched apps go back on Dokploy’s network, where Traefik reaches them, and their domains stay on ServerOS’s apps through Traefik. Apps behind basic auth go back to their Dokploy copies.',
+                                      )
+                                    : $t(
+                                          'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app is deployed again with its domains on ServerOS’s own proxy, which gets its own certificates over ports 80 and 443. Apps behind basic auth keep their login. Then each domain is asked for from the machine: if one doesn’t answer, or an app doesn’t take its domains, Traefik gets the ports back.',
+                                      )
                         }}
                     </DialogDescription>
                     <p

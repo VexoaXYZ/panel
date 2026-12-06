@@ -1560,12 +1560,14 @@ final class DokploySwitch
     /**
      * A deploy spec with the network an app had before a switch joined it
      * to Dokploy's ($from), or null when it isn't on Dokploy's network now.
+     * Also what a handoff deploys each app with: ServerOS's proxy doesn't
+     * reach it through Dokploy's network.
      *
      * @param  array<string, mixed>  $from
      * @param  array<string, mixed>  $spec
      * @return array<string, mixed>|null
      */
-    private static function unjoined(array $from, array $spec): ?array
+    public static function unjoined(array $from, array $spec): ?array
     {
         if (! isset($from['services'])) {
             if (($spec['network'] ?? null) !== self::NETWORK) {

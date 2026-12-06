@@ -2431,3 +2431,88 @@ test('the page’s look every few seconds reads nothing it read from Dokploy, an
         Model::encryptUsing(null);
     }
 });
+
+/**
+ * Joins the moved apps to Dokploy's network as a switch does: each app's deploy before was on a network of its own, and the
+ * switch's deploy is on Dokploy's, with what it had kept on its item.
+ *
+ * @return array<string, array<string, mixed>> each joined app's deploy, by service
+ */
+function handoffJoined(Import $import, Machine $machine): array
+{
+    DaemonJob::query()->where('service', 'storefront')->get()->each(function (DaemonJob $job) {
+        $spec = $job->command['job'];
+        unset($spec['network']);
+        $job->forceFill(['command' => ['job' => $spec]])->save();
+    });
+    DaemonJob::query()->update(['created_at' => now()->subMinutes(2)]);
+    $joined = [];
+    foreach (app(DokploySwitch::class)->targets($import->fresh(), $machine) as $target) {
+        $service = (string) $target['item']->service;
+        $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $import->user_id, 'kind' => 'deploy', 'service' => $service,
+            'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $target['rejoin']]]);
+        DaemonJob::query()->whereKey($job->id)->update(['created_at' => now()->subMinute()]);
+        ImportItem::query()->whereKey($target['item']->id)->update(['route_from' => json_encode($target['from'])]);
+        $joined[$service] = $target['rejoin'];
+    }
+
+    return $joined;
+}
+
+test('the handoff takes the apps off Dokploy’s network, and a hand back puts them back on it where Traefik reaches them', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $joined = handoffJoined($import, $machine);
+    expect(array_keys($joined))->toBe(['storefront', 'edge'])
+        ->and($joined['storefront']['network'])->toBe('dokploy-network');
+    $joinedEdge = Yaml::parse($joined['edge']['files']['compose.yaml']);
+    expect($joinedEdge['services']['web']['networks'])->toHaveKey('dokploy-network');
+
+    // Each goes to ServerOS's proxy on the network it had before the switch: nothing of it needs Dokploy's any more.
+    handoffVerifying($workspace, $import);
+    $deploys = collect(dokployHandoffJobsSent())->where('type', 'deploy')->filter(fn (array $job) => in_array($job['service'], ['storefront', 'edge'], true))->keyBy('service');
+    $edge = Yaml::parse($deploys['edge']['files']['compose.yaml']);
+    expect($deploys['storefront'])->not->toHaveKey('network')
+        ->and($deploys['storefront']['domains'])->toBe(['shop.example.com'])
+        ->and($edge['services']['web'])->not->toHaveKey('networks')
+        ->and($edge['services']['web']['ports'])->toBe(['127.0.0.1:20000:80'])
+        ->and($edge)->not->toHaveKey('networks')
+        ->and($deploys['edge']['domains'])->toBe(['edge.example.com']);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('handed');
+
+    // Handed back: once Traefik has the ports, each goes back on Dokploy's network, under the name its route there uses,
+    // and without its domains, which Traefik serves again.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $sent = count(dokployHandoffJobsSent());
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $back = collect(dokployHandoffJobsSent())->slice($sent)->keyBy('service');
+    $edge = Yaml::parse($back['edge']['files']['compose.yaml']);
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and($back->keys()->all())->toBe(['storefront', 'edge'])
+        ->and($back['storefront'])->toMatchArray(['network' => 'dokploy-network', 'domains' => [], 'https' => false, 'image' => 'nginx'])
+        ->and($edge['services']['web']['networks'])->toBe($joinedEdge['services']['web']['networks'])
+        ->and($edge['networks'])->toBe($joinedEdge['networks'])
+        ->and($back['edge']['domains'])->toBe([])
+        ->and(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => null]);
+
+    // One doesn't make it: the import says so, and Hand back tries that one again.
+    $items = ImportItem::query()->get()->keyBy('service');
+    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
+    DaemonJob::query()->whereKey($items['edge']->handoff_job_id)->update(['error' => json_encode(['message' => 'image pull failed'])]);
+    finishHandoffJob($items['edge']->handoff_job_id, 'failed');
+    expect(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => null, 'edge' => 'unjoined', 'admin' => null])
+        ->and($import->fresh()->handoff_note)->toBe("Dokploy’s Traefik has ports 80 and 443 again.\nedge isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: image pull failed. Hand back again to try again.")
+        ->and(Imports::present($import->fresh())['handoff']['rejoin'])->toBeTrue();
+
+    // Turned off meanwhile, that's still there to finish.
+    config()->set('imports.dokploy.handoff', false);
+    $sent = count(dokployHandoffJobsSent());
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $again = collect(dokployHandoffJobsSent())->slice($sent)->values();
+    expect($again->pluck('service')->all())->toBe(['edge'])
+        ->and($import->fresh()->handoff_state)->toBe('restored');
+    finishHandoffJob(ImportItem::query()->where('service', 'edge')->sole()->handoff_job_id, 'succeeded');
+    expect(Imports::present($import->fresh())['handoff']['rejoin'])->toBeFalse()
+        ->and(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertNotFound();
+});

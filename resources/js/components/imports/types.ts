@@ -47,6 +47,8 @@ export type ImportSummary = {
         at: string | null;
         // Stuck partway: Hand over ports, or Hand back, takes it over.
         stale: boolean;
+        // Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
+        rejoin: boolean;
     } | null;
     createdAt: string | null;
 };

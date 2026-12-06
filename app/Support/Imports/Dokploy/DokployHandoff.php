@@ -39,20 +39,23 @@ use Symfony\Component\Yaml\Yaml;
  *
  * Then a one-off container sets Traefik not to restart and stops it, and each
  * moved app is deployed again with its domains, which puts them on the
- * machine's proxy (Caddy by default). An app behind basic auth in Dokploy
- * gets the same login, set while it's on a placeholder domain, so it's never
- * served without it. Last, every domain is asked for from the machine itself:
- * the ports count as handed over only once each answers, over HTTPS with a
- * valid certificate where it had one, and without a server error.
+ * machine's proxy (Caddy by default), and on the network it had before the
+ * switch joined it to Dokploy's, so nothing it runs needs Dokploy after. An
+ * app behind basic auth in Dokploy gets the same login, set while it's on a
+ * placeholder domain, so it's never served without it. Last, every domain is
+ * asked for from the machine itself: the ports count as handed over only
+ * once each answers, over HTTPS with a valid certificate where it had one,
+ * and without a server error.
  *
  * If an app doesn't take its domains, or a domain doesn't answer, everything
  * goes back: another one-off container stops ServerOS's proxy and starts
  * Traefik, restarting as it did before, and checks Traefik has the ports.
- * Handing back does the same. A handoff that stalls once Traefik may be
- * stopped is handed back by the watchdog (imports:watch-handoffs), or as
- * soon as the machine is back when it went offline, and a hand back that
- * didn't finish is tried again. The watchdog runs in the panel: while the
- * panel is down, nothing hands back.
+ * Handing back does the same, then puts the switched apps back on Dokploy's
+ * network, where Traefik's routes reach them. A handoff that stalls once
+ * Traefik may be stopped is handed back by the watchdog
+ * (imports:watch-handoffs), or as soon as the machine is back when it went
+ * offline, and a hand back that didn't finish is tried again. The watchdog
+ * runs in the panel: while the panel is down, nothing hands back.
  *
  * Off unless the panel turns it on (imports.dokploy.handoff). Turned off, a
  * handoff that may have stopped Traefik is still handed back.
@@ -221,6 +224,11 @@ final class DokployHandoff
             $problems[] = self::t(':name has no deploy on :machine to give its domains to. Move it again.', ['name' => $name, 'machine' => $machine->name]);
 
             return null;
+        }
+        // On the network it had before the switch joined it to Dokploy's: ServerOS's proxy doesn't reach it through
+        // Dokploy's network, so once the ports are handed over nothing it runs needs Dokploy. A hand back joins it again.
+        if (is_array($item->route_from) && ($left = DokploySwitch::unjoined($item->route_from, $spec)) !== null) {
+            $spec = $left;
         }
         // Dokploy's redirects are middlewares on its routers, which ServerOS's proxy doesn't carry over.
         if ($service['redirects'] > 0) {
@@ -518,10 +526,26 @@ final class DokployHandoff
         return array_merge(...array_map(fn (array $t) => $t['domains'], $plan['targets']));
     }
 
-    /** Hands the ports back to Dokploy's Traefik. */
-    /** @return 'cancelled'|'restoring' whether it only stopped a check that hadn't changed anything, or is giving the ports back */
+    /**
+     * Hands the ports back to Dokploy's Traefik.
+     *
+     * @return 'cancelled'|'restoring'|'rejoining' whether it only stopped a check that hadn't changed anything, is giving the
+     *                                             ports back, or is putting apps a hand back left off Dokploy's network back on it
+     */
     public function back(Import $import, User $user): string
     {
+        // Handed back, with apps that didn't get back on Dokploy's network: only they go again.
+        if ($this->unjoined($import)) {
+            $this->machine($import);
+            // Said again by each that doesn't make it this time.
+            Import::query()->whereKey($import->id)->update(['handoff_note' => __('Dokploy’s Traefik has ports 80 and 443 again.'), 'updated_at' => now()]);
+            $import->refresh();
+            if ($this->rejoin($import, $user, 'unjoined') === 0 && $import->items()->where('handoff_state', 'unjoined')->exists()) {
+                throw new RuntimeException((string) $import->refresh()->handoff_note);
+            }
+
+            return 'rejoining';
+        }
         // A step on its way (asking Traefik, the stop, the apps, the check) is taken over as a stuck one is: whatever it
         // would send next finds the handoff no longer its own. The restore goes after a step still running on the machine,
         // since every step is the same service. One handing back already is left to finish, unless it's stuck.
@@ -594,9 +618,9 @@ final class DokployHandoff
             Machine::query()->whereKey($job->machine_id)->whereNull('rescan_wanted_at')->update(['rescan_wanted_at' => now()]);
         }
         if (in_array($job->kind, ['deploy', 'site_options'], true)) {
-            $item = ImportItem::query()->where('handoff_job_id', $job->id)->whereIn('handoff_state', ['guarding', 'locking', 'routing'])->with('import')->first();
+            $item = ImportItem::query()->where('handoff_job_id', $job->id)->whereIn('handoff_state', ['guarding', 'locking', 'routing', 'rejoining'])->with('import')->first();
             if ($item !== null) {
-                $this->itemFinished($item, $job);
+                $item->handoff_state === 'rejoining' ? $this->rejoined($item, $job) : $this->itemFinished($item, $job);
 
                 return;
             }
@@ -721,7 +745,101 @@ final class DokployHandoff
             if ($recorded) {
                 Activity::system($import->workspace_id, $ok ? 'import.handed_back' : 'import.handoff_failed', $import->label, $import->machine);
             }
+            // Traefik has the ports again: the apps it routes to go back on its network, where its routes reach them.
+            if ($recorded && $ok) {
+                $this->rejoin($import->refresh(), $user, null);
+            }
         }
+    }
+
+    /**
+     * Puts each app the handoff took off Dokploy's network back on it, once
+     * Traefik has the ports again: the routes the switch wrote in Traefik
+     * reach each app by its name there. Each is deployed from its latest
+     * deploy with only that changed, and without its domains, which
+     * Traefik serves again (ServerOS's proxy is stopped). Only the apps
+     * still marked $from: none after a hand back, "unjoined" when one
+     * didn't make it and Hand back tries again.
+     *
+     * @return int how many it sent
+     */
+    private function rejoin(Import $import, ?User $user, ?string $from): int
+    {
+        $machine = $import->machine;
+        $items = $import->items()->whereNotNull('route_from')->whereNotNull('service')
+            ->where(fn ($q) => $from === null ? $q->whereNull('handoff_state') : $q->where('handoff_state', $from))->orderBy('id')->get();
+        if ($machine === null || $user === null || $items->isEmpty()) {
+            return 0;
+        }
+        $targets = collect(app(DokploySwitch::class)->targets($import, $machine))->keyBy(fn (array $t) => $t['item']->id);
+        $sent = 0;
+        $jobs = [];
+        foreach ($items as $item) {
+            $target = $targets[$item->id] ?? null;
+            $mine = fn () => ImportItem::query()->whereKey($item->id)->where(fn ($q) => $from === null ? $q->whereNull('handoff_state') : $q->where('handoff_state', $from));
+            // On Dokploy's network already (deployed so since), or Switch domains wouldn't route it now: nothing to put back.
+            if ($target === null || $target['joined']) {
+                $mine()->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
+
+                continue;
+            }
+            if ($mine()->update(['handoff_state' => 'rejoining', 'handoff_job_id' => null, 'handoff_note' => null]) !== 1) {
+                continue;
+            }
+            try {
+                $this->machine($import);
+                $job = $this->queue->deploy($machine, $user, [...$target['rejoin'], 'domains' => [], 'https' => false]);
+            } catch (RuntimeException $e) {
+                $this->unjoinedStill($import, $item, $e->getMessage());
+
+                continue;
+            }
+            ImportItem::query()->whereKey($item->id)->where('handoff_state', 'rejoining')->update(['handoff_job_id' => $job->id]);
+            $jobs[] = $job;
+            $sent++;
+        }
+        foreach ($jobs as $job) {
+            $this->settle($job);
+        }
+
+        return $sent;
+    }
+
+    /** A deploy putting an app back on Dokploy's network finished. */
+    private function rejoined(ImportItem $item, DaemonJob $job): void
+    {
+        $done = ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', 'rejoining');
+        if ($job->state === 'succeeded') {
+            $done->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
+
+            return;
+        }
+        if ((clone $done)->exists()) {
+            $this->unjoinedStill($item->import, $item, self::why($job));
+        }
+    }
+
+    /** Says on the import that an app isn't back on Dokploy's network, so Traefik can't reach it: Hand back tries again. */
+    private function unjoinedStill(Import $import, ImportItem $item, string $why): void
+    {
+        $note = self::t(':app isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: :why Hand back again to try again.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.']);
+        ImportItem::query()->whereKey($item->id)->where('handoff_state', 'rejoining')->update(['handoff_state' => 'unjoined', 'handoff_job_id' => null, 'handoff_note' => mb_substr($note, 0, 1000)]);
+        $import->refresh();
+        Import::query()->whereKey($import->id)->update(['handoff_note' => trim(($import->handoff_note ?? '')."\n".$note), 'updated_at' => now()]);
+        $import->refresh();
+    }
+
+    /** Whether apps a hand back didn't get back on Dokploy's network are still off it, and none is on its way: Hand back tries again. */
+    public function unjoined(Import $import): bool
+    {
+        return $import->handoff_state === 'restored' && $import->items()->where('handoff_state', 'unjoined')->exists()
+            && ! $import->items()->where('handoff_state', 'rejoining')->exists();
+    }
+
+    /** Whether Hand back has something to give back: the ports, or apps a hand back didn't get back on Dokploy's network. */
+    public function givesBack(Import $import): bool
+    {
+        return $import->handed_at !== null || $this->unjoined($import);
     }
 
     /**
