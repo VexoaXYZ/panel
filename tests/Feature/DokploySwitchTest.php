@@ -17,6 +17,7 @@ use App\Support\DaemonJobQueue;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
+use App\Support\Projects\Placement;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -1382,6 +1383,31 @@ test('switching back puts each app the switch joined to Dokploy’s network back
     'Docker’s bridge' => [null],
     'a network of its own' => ['serveros'],
 ]);
+
+test('a switched app’s deploy on the network it had before the switch is there for whatever takes over from Dokploy', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $items = fn () => ImportItem::query()->get()->keyBy('service');
+    $latest = fn (string $app) => Placement::latestDeploy($machine, $app)->command['job'];
+    // Before any switch, each deploys as it is.
+    expect(DokploySwitch::beforeSwitch($items()['storefront'], $latest('storefront')))->toBe($latest('storefront'));
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    expect($import->fresh()->switch_state)->toBe('switched')
+        ->and($latest('storefront')['network'])->toBe('dokploy-network');
+
+    $storefront = DokploySwitch::beforeSwitch($items()['storefront'], $latest('storefront'));
+    $edge = DokploySwitch::beforeSwitch($items()['edge'], $latest('edge'));
+    expect($storefront)->toEqual([...$latest('storefront'), 'network' => 'serveros'])
+        ->and(Yaml::parse($edge['files']['compose.yaml']))->toBe(Yaml::parse("services:\n  web:\n    image: nginx:1.27-alpine\n  cache:\n    image: redis:7\n"))
+        ->and($edge['commit'])->not->toBe($latest('edge')['commit'])
+        // The admin never joined.
+        ->and(DokploySwitch::beforeSwitch($items()['admin'], $latest('admin')))->toBe($latest('admin'));
+});
 
 test('an app that couldn’t leave Dokploy’s network says so, and switching back again takes it off', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
