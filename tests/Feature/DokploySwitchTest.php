@@ -846,6 +846,23 @@ test('an app whose env still names one of Dokploy’s services stays on Dokploy,
     'the name as a user' => ['postgres://shop-db-6rlc1x:secret@172.17.0.1:5433/shop', null],
 ]);
 
+test('what an app’s env names is read from its latest deploy, not from what Dokploy had', function () {
+    [, $machine, $import] = dokploySwitchImport();
+    dokploySwitchDatabase($import);
+    // Dokploy's settings named its database; the move pointed them at ServerOS's copy.
+    dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'env' => "DATABASE_URL=postgres://shop:secret@shop-db-6rlc1x:5432/shop\n"]);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'env' => ['DATABASE_URL' => 'postgres://shop:secret@172.17.0.1:5433/shop']]);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $machine)['held'])->not->toHaveKey('application:store');
+
+    // A deploy since, from the panel, named Dokploy's database again.
+    $spec = DaemonJob::query()->where('service', 'storefront')->sole()->command['job'];
+    $this->travel(1)->minutes();
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $import->user_id, 'kind' => 'deploy', 'service' => 'storefront',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => [...$spec, 'env' => ['DATABASE_URL' => 'postgres://shop:secret@shop-db-6rlc1x:5432/shop']]]]);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $machine)['held']['application:store'])
+        ->toBe('Stays on Dokploy when the domains switch: DATABASE_URL in its env names shop-db-6rlc1x, which on Dokploy’s network leads to Dokploy’s own service.');
+});
+
 test('a Compose app stays on Dokploy when a service that joins Dokploy’s network names one of Dokploy’s services', function () {
     [, , $import] = dokploySwitchImport();
     // The cache doesn't join Dokploy's network: what it names doesn't matter there.
