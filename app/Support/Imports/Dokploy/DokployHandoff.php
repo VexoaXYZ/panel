@@ -1552,10 +1552,11 @@ final class DokployHandoff
     {
         $traefik = DokploySwitch::traefik($machine);
         if ($traefik !== null && ($traefik['details']['managed'] ?? null) !== 'true') {
+            $attempt = $import->handoff_attempt;
             $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key']);
-            Import::query()->whereKey($import->id)->update(['handoff_state' => 'checking', 'handoff_job_id' => $job->id, 'updated_at' => now()]);
-            $import->refresh();
-            $this->settle($job);
+            if ($this->link($import, 'checking', $attempt, $job)) {
+                $this->settle($job);
+            }
 
             return;
         }
@@ -2143,15 +2144,33 @@ final class DokployHandoff
         if ($traefik === null) {
             throw new RuntimeException(__('Dokploy’s Traefik isn’t running on :machine, so there’s nothing to hand over.', ['machine' => $machine->name]));
         }
+        $attempt = $import->handoff_attempt;
         $job = $this->queue->queue($machine, $user, 'service_exec', [
             'type' => 'service_exec',
             'service' => (string) $traefik['key'],
             'command' => $command,
             'timeout_secs' => $timeout,
         ], (string) $traefik['key'], $timeout + 60);
-        Import::query()->whereKey($import->id)->update(['handoff_state' => $state, 'handoff_job_id' => $job->id, 'updated_at' => now()]);
+        if ($this->link($import, $state, $attempt, $job)) {
+            $this->settle($job);
+        }
+    }
+
+    /**
+     * Links a job just sent to the import, only while it's still in $state
+     * on the attempt that sent it, with nothing linked yet. A hand back that
+     * stopped the check while the job was being sent wrote its own state and
+     * attempt: it stays as that, and the job, which nothing links, moves
+     * nothing when its word comes.
+     */
+    private function link(Import $import, string $state, ?string $attempt, DaemonJob $job): bool
+    {
+        $linked = Import::query()->whereKey($import->id)->where('handoff_state', $state)->whereNull('handoff_job_id')
+            ->where(fn ($q) => $attempt === null ? $q->whereNull('handoff_attempt') : $q->where('handoff_attempt', $attempt))
+            ->update(['handoff_job_id' => $job->id, 'updated_at' => now()]);
         $import->refresh();
-        $this->settle($job);
+
+        return $linked === 1;
     }
 
     /**

@@ -781,6 +781,43 @@ test('a stuck check, taken over by a hand back, changes nothing on the machine',
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
 });
 
+test('a check stopped by Hand back while its job is being sent stays stopped, and the job’s answer changes nothing', function (bool $managed, string $cancelOn) {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    if (! $managed) {
+        $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['restart_policy' => 'always']]]]])->save();
+    }
+    // Hand back lands once the job is recorded and on its way to the machine, before the handoff links it.
+    $cancelled = false;
+    DaemonJob::created(function (DaemonJob $job) use (&$cancelled, $cancelOn, $import, $workspace) {
+        if (! $cancelled && $job->kind === $cancelOn) {
+            $cancelled = true;
+            expect(app(DokployHandoff::class)->back(Import::query()->findOrFail($import->id), $workspace->owner))->toBe('cancelled');
+        }
+    });
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
+    if (! $managed && $cancelOn === 'service_exec') {
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    }
+    $job = DaemonJob::query()->where('kind', $cancelOn)->sole();
+    expect($cancelled)->toBeTrue()
+        ->and($import->fresh())->handoff_state->toBe('restored')->handoff_job_id->toBeNull()->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe('Stopped before anything changed: Dokploy’s Traefik kept the ports.');
+
+    // Its answer comes afterwards: nothing follows it, and Traefik isn't stopped.
+    $sent = count(dokployHandoffJobsSent());
+    $cancelOn === 'adopt'
+        ? finishHandoffJob($job->id, 'succeeded')
+        : finishHandoffJob($job->id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('restored')->handoff_job_id->toBeNull()->handed_at->toBeNull()
+        ->and(count(dokployHandoffJobsSent()))->toBe($sent)
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->not->toContain('deploy');
+})->with([
+    'asking Traefik' => [true, 'service_exec'],
+    'taking Traefik over' => [false, 'adopt'],
+    'asking Traefik once taken over' => [false, 'service_exec'],
+]);
+
 test('an app that changes after taking its domains sends it all back', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
