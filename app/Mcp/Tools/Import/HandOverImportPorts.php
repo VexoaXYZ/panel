@@ -21,6 +21,12 @@ final class HandOverImportPorts extends Tool
         return 'hand_over_import_ports';
     }
 
+    /** Only while handing over is turned on for this panel (imports.dokploy.handoff). */
+    public function enabled(): bool
+    {
+        return DokployHandoff::enabled();
+    }
+
     public function title(): string
     {
         return 'Hand ports 80 and 443 from Dokploy to ServerOS';

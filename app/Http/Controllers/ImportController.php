@@ -92,7 +92,7 @@ class ImportController extends Controller
                 return $handoff;
             }
             $machine = $import->machine;
-            if ($machine === null || $import->status !== Import::READY) {
+            if ($machine === null || $import->status !== Import::READY || ! DokployHandoff::enabled()) {
                 return $handoff = ['targets' => [], 'problems' => [], 'warnings' => [], 'minutes' => 0];
             }
             $plan = app(DokployHandoff::class)->plan($import, $machine);
@@ -127,6 +127,8 @@ class ImportController extends Controller
             'handoffWarnings' => fn () => $plan()['warnings'],
             // About how long the sites are down while the apps are deployed again.
             'handoffMinutes' => fn () => $plan()['minutes'],
+            // Whether Hand over ports is turned on for this panel. Off, Hand back stays while ServerOS's proxy may have the ports.
+            'handoffEnabled' => DokployHandoff::enabled(),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -289,6 +291,8 @@ class ImportController extends Controller
         // It stops and starts containers and the machine's proxy, as root on the machine.
         Gate::authorize('manageMachines', $workspace);
         $back = $request->boolean('back');
+        // Turned off, it isn't there, but for handing back what may be on ServerOS's proxy still.
+        abort_unless(DokployHandoff::enabled() || ($back && $import->handed_at !== null), 404);
 
         try {
             $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());

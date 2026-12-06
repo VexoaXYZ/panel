@@ -54,6 +54,9 @@ use Symfony\Component\Yaml\Yaml;
  * didn't finish is tried again. The watchdog runs in the panel: while the
  * panel is down, nothing hands back.
  *
+ * Off unless the panel turns it on (imports.dokploy.handoff). Turned off, a
+ * handoff that may have stopped Traefik is still handed back.
+ *
  * Each one-off container says it's done on the machine's loopback, where its
  * deploy's health check asks: a step that fails, or runs out of time, fails
  * its deploy, however long it took. Each runs once only, and is removed
@@ -120,6 +123,16 @@ final class DokployHandoff
     private const LOGIN_USER = '/^[A-Za-z0-9._@-]{1,64}$/';
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
+
+    /**
+     * Whether handing over is turned on for this panel (imports.dokploy.handoff).
+     * Off, nothing new is handed over; a handoff that may have stopped Traefik
+     * is still handed back, by the watchdog or with Hand back.
+     */
+    public static function enabled(): bool
+    {
+        return (bool) config('imports.dokploy.handoff');
+    }
 
     /**
      * What handing over would do: each moved app with its domains, anything
@@ -374,6 +387,9 @@ final class DokployHandoff
      */
     public function start(Import $import, User $user): array
     {
+        if (! self::enabled()) {
+            throw new RuntimeException(self::t('Handing the ports over is turned off on this panel.'));
+        }
         $machine = $this->machine($import);
         $stale = $this->stale($import);
         if (in_array($import->handoff_state, self::BUSY, true) && ! $stale) {
@@ -530,6 +546,13 @@ final class DokployHandoff
         $ok = $job->state === 'succeeded' && ($job->kind !== 'service_exec' || (int) ($job->result['exit_code'] ?? -1) === 0);
         $why = self::why($job);
 
+        // Turned off since it began, before anything changed: Traefik isn't stopped.
+        if ($import->handoff_state === 'checking' && in_array($job->kind, ['adopt', 'service_exec'], true) && ! self::enabled()) {
+            $this->record($import, $job, 'checking', ['handoff_state' => 'failed', 'handoff_note' => self::t('Nothing changed: handing the ports over was turned off on this panel.')]);
+
+            return;
+        }
+
         if ($import->handoff_state === 'checking' && $job->kind === 'adopt') {
             // Traefik is ServerOS's to run commands in now (changing nothing about it): ask it.
             if (! $ok || $user === null) {
@@ -645,21 +668,27 @@ final class DokployHandoff
      * done is removed.
      *
      * Only while the panel runs: with the panel down, nothing hands back.
+     * With handing over turned off, only handoffs that may have stopped
+     * Traefik (handed_at set), and their machines.
      *
      * @return int how many handoffs it acted on
      */
     public function watch(): int
     {
         $acted = 0;
+        // Turned off, only what may have stopped Traefik: that still gets the ports back.
+        $off = ! self::enabled();
         $imports = Import::query()
             ->where(fn ($q) => $q->whereIn('handoff_state', [...self::STOPPED, 'restoring', 'awaiting'])
                 ->orWhere(fn ($q) => $q->where('handoff_state', 'failed')->whereNotNull('handed_at')))
+            ->when($off, fn ($q) => $q->whereNotNull('handed_at'))
             ->with('machine', 'user')->get();
         foreach ($imports as $import) {
             $acted += $this->watchOne($import) ? 1 : 0;
         }
         // Any machine a handoff ran on may have a step's container left: one that ran while the machine was offline, say.
-        $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')->select('machine_id'))->get();
+        $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')
+            ->when($off, fn ($q) => $q->whereNotNull('handed_at'))->select('machine_id'))->get();
         foreach ($machines as $machine) {
             rescue(fn () => $this->tidy($machine));
         }

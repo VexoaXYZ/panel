@@ -46,6 +46,8 @@ const props = defineProps<{
     handoffProblems?: string[];
     handoffWarnings?: string[];
     handoffMinutes?: number;
+    // Whether Hand over ports is turned on for this panel.
+    handoffEnabled?: boolean;
     machines: { id: number; name: string }[];
     // Copy data is switched on here.
     canCopyData?: boolean;
@@ -112,12 +114,15 @@ const handedOver = computed(
         props.summary.handoff?.state === 'handed' ||
         !!props.summary.handoff?.at,
 );
+const handoffEnabled = computed(() => !!props.handoffEnabled);
 // A step on its way can be taken over by Hand back, as a stuck one can; a hand back already on its way can't.
+// Turned off, Hand back stays only for what may still be on ServerOS's proxy.
 const takesBack = computed(
     () =>
-        handedOver.value ||
-        handoffStuck.value ||
-        (handingOff.value && props.summary.handoff?.state !== 'restoring'),
+        (handoffEnabled.value || handedOver.value) &&
+        (handedOver.value ||
+            handoffStuck.value ||
+            (handingOff.value && props.summary.handoff?.state !== 'restoring')),
 );
 // A move queued or running, apps moving, data copying, domains switching or apps leaving Dokploy's network,
 // besides the handoff.
@@ -918,6 +923,7 @@ function discard(): void {
                     />
                     <DashButton
                         v-if="
+                            handoffEnabled &&
                             handable > 0 &&
                             (summary.switch?.state === 'switched' ||
                                 switchable === 0) &&

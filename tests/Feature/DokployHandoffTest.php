@@ -8,6 +8,7 @@ use App\Models\DaemonJob;
 use App\Models\Import;
 use App\Models\ImportItem;
 use App\Models\Machine;
+use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
@@ -39,6 +40,8 @@ use Symfony\Component\Yaml\Yaml;
  */
 function dokployHandoffImport(array $extra = [], bool $logins = true): array
 {
+    // Handing over is off unless a panel turns it on.
+    config()->set('imports.dokploy.handoff', true);
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
@@ -2185,4 +2188,67 @@ test('before handing over, the page says where Dokploy’s dashboard is, read at
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect($import->fresh()->handoff_state)->toBe('handed')
         ->and($import->fresh()->handoff_note)->toEndWith("\nWhile ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.");
+});
+
+test('handing over is off unless the panel turns it on: no button, no plan, no route, and no tool for agents', function () {
+    // As a panel has it, with nothing set.
+    expect(config('imports.dokploy.handoff'))->toBeFalse();
+    [$workspace, , $import] = dokployHandoffImport();
+    config()->set('imports.dokploy.handoff', false);
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn ($page) => $page
+        ->where('handoffEnabled', false)->where('handable', 0)->where('handoffProblems', [])->where('handoffWarnings', []));
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertNotFound();
+    // Nothing to give back either.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertNotFound();
+
+    $key = mcpKey($workspace);
+    expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->not->toContain('hand_over_import_ports')
+        ->and(mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id])['error'])->toBeTrue();
+    [, $secret] = McpToken::issueKey($workspace, $workspace->owner, 'CI', Scopes::ALL, McpToken::API);
+    $this->withHeader('Authorization', "Bearer {$secret}")->postJson("/api/v1/imports/{$import->id}/handoff")
+        ->assertForbidden()->assertJsonPath('error.message', 'That tool isn’t available here.');
+    expect(fn () => app(DokployHandoff::class)->start($import->fresh(), $workspace->owner))->toThrow(RuntimeException::class, 'Handing the ports over is turned off on this panel.')
+        ->and($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+});
+
+test('turned off partway, nothing more stops Traefik, and what may have stopped it is still handed back', function () {
+    // Asking Traefik when it's turned off: its answer stops nothing.
+    [$workspace, , $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    config()->set('imports.dokploy.handoff', false);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe('Nothing changed: handing the ports over was turned off on this panel.')
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+
+    // Traefik stopped, then it's turned off and the handoff stalls: the watchdog hands it back all the same.
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    config()->set('imports.dokploy.handoff', false);
+    Import::query()->whereKey($import->id)->update(['handed_at' => now()->subMinutes(31)]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+
+    // And a person can hand back what's on ServerOS's proxy, though handing over isn't there.
+    DaemonJob::query()->where('service', "dokploy-handoff-{$import->id}")->update(['state' => 'succeeded', 'finished_at' => now()]);
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'handed', 'handoff_job_id' => null]);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn ($page) => $page
+        ->where('handoffEnabled', false)->where('summary.handoff.state', 'handed')->where('handable', 0));
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertNotFound();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+
+    // Once handed back, the watchdog has nothing of it to look after: a step's container left on the machine is for the
+    // machine's next report to remove, not the watchdog.
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull();
+    $machine->forceFill(['last_seen_at' => now(), 'inventory' => ['services' => [...$machine->inventory['services'],
+        ['key' => 'docker:h9', 'name' => "serveros-dokploy-handoff-{$import->id}-handoff-1", 'status' => 'exited', 'details' => ['managed' => 'true', 'compose_project' => "serveros-dokploy-handoff-{$import->id}"]]]]])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->all())->toBe([]);
+    config()->set('imports.dokploy.handoff', true);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->pluck('service')->values()->all())->toBe(['docker:h9']);
 });
