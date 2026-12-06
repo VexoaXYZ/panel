@@ -315,7 +315,7 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
     $helper = Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'];
     expect($restore['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
-        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 150, stepMark($helper)))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 165, stepMark($helper)))
         ->and($import->fresh()->handoff_state)->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.')
         ->and($import->fresh()->handoff_note)->toContain('edge: Not tried: the app before it didn’t get ServerOS’s proxy going.')
@@ -1077,7 +1077,9 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
             #!/bin/sh
             echo "docker $*" >> "$CALLS"
             case "$1" in
-              inspect) [ "$MODE" = gone ] && exit 1; [ "$2" = -f ] && { [ "$MODE" = down ] && echo false || echo true; }; exit 0;;
+              inspect) [ "$MODE" = gone ] && exit 1
+                # flaps: runs when first asked, and has stopped by the next time.
+                [ "$2" = -f ] && { [ "$MODE" = down ] || { [ "$MODE" = flaps ] && [ -e "$CALLS.up" ]; } && echo false || { touch "$CALLS.up"; echo true; }; }; exit 0;;
               start) [ "$MODE" = startfail ] && exit 1; exit 0;;
               ps) echo c1; echo c2; exit 0;;
               network) [ "$7" = c2 ] && exit 1; exit 0;;
@@ -1126,7 +1128,7 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
 
     // It doesn't start, starts and stops again, or runs while the proxy still has a port or still runs: the proxy is started
     // again, and Traefik kept from coming back on its own.
-    foreach (['down', 'startfail', 'held', 'serving'] as $mode) {
+    foreach (['down', 'startfail', 'held', 'serving', 'flaps'] as $mode) {
         $down = runRestoreScript($mode);
         expect($down['code'])->toBe(1)
             ->and($down['output'])->toBe("Dokploy’s Traefik didn’t start, or didn’t get the ports, so ServerOS’s proxy has them again.\nserveros-handoff: settled")
@@ -1136,6 +1138,10 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
     }
     // Not at once: it's given half a minute to take the ports.
     expect(collect(runRestoreScript('held')['calls'])->filter(fn (string $call) => $call === 'sleep 2')->count())->toBe(15);
+    // It had them when first asked, and not five seconds later: it doesn't stay up, so it isn't waited on again.
+    $flaps = runRestoreScript('flaps');
+    expect(array_slice($flaps['calls'], 4, 5))->toBe(['docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy', 'sleep 5', 'docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl cat caddy'])
+        ->and($flaps['calls'])->not->toContain('sleep 2');
 
     // With no proxy installed to take them, Traefik isn't stopped again: nothing would be left on the ports.
     $none = runRestoreScript('down', unit: false);
@@ -1145,11 +1151,13 @@ test('a hand back leaves the ports with ServerOS’s proxy when Traefik can’t 
         ->and($none['calls'])->not->toContain('docker stop -t 10 dokploy-traefik')
         ->and($none['calls'])->not->toContain($enable);
 
-    // It runs, and has the ports: the proxy stays stopped, and Traefik restarts as it did before the handoff.
+    // It runs, has the ports, and still does five seconds later: the proxy stays stopped, and Traefik restarts as it did
+    // before the handoff.
     $ok = runRestoreScript('ok', 'unless-stopped');
     expect($ok['code'])->toBe(0)
         ->and($ok['output'])->toBe('')
         ->and($ok['calls'])->toBe(['docker inspect dokploy-traefik', $disable, 'docker update --restart=unless-stopped dokploy-traefik', 'docker start dokploy-traefik',
+            'docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy', 'sleep 5',
             'docker inspect -f {{.State.Running}} dokploy-traefik', 'nsenter -t 1 -m -u -i -n -p systemctl is-active --quiet caddy']);
 });
 

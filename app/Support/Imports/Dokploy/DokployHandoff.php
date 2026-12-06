@@ -115,7 +115,7 @@ final class DokployHandoff
     private const SETTLED = 'serveros-handoff: settled';
 
     /** Seconds each one-off step may take before its deploy fails. */
-    private const STEP_SECONDS = ['stop' => 120, 'verify' => 240, 'restore' => 150];
+    private const STEP_SECONDS = ['stop' => 120, 'verify' => 240, 'restore' => 165];
 
     /** Where the one-off steps say they're done, on the machine's loopback. */
     private const SIGNAL_PORT = 47100;
@@ -1487,7 +1487,9 @@ final class DokployHandoff
      * something serves the domains. The proxy is a service of the machine's
      * own, reached from the container through the machine's first process.
      * Done only once Traefik has the ports: it runs, the proxy doesn't,
-     * nothing of the proxy's listens on 80 or 443, and both answer.
+     * nothing of the proxy's listens on 80 or 443, and both answer, and
+     * all of that still holds five seconds later, so a Traefik that starts
+     * and then exits isn't taken for one that has them.
      *
      * The apps in $reach go back on Traefik's network first, under the names
      * its routes use, so their domains answer as soon as it has the ports.
@@ -1519,7 +1521,8 @@ final class DokployHandoff
             "{$host} disable --now {$unit} 2>/dev/null || true",
             "if docker update --restart={$restart} {$traefik} && docker start {$traefik}; then",
             '  for i in $(seq 1 15); do',
-            "    if {$holds}; then exit 0; fi",
+            // Asked again a few seconds on: one that answered once and then stopped goes the way of one that never started.
+            "    if {$holds}; then sleep 5; if {$holds}; then exit 0; fi; break; fi",
             '    sleep 2',
             '  done',
             'fi',
