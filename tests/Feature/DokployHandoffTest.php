@@ -2674,3 +2674,20 @@ test('apps a switch holds back for a copy don’t hand over without one', functi
     $this->actingAs($workspace->owner)->post($url)
         ->assertSessionHasErrors(['import' => 'Switch the domains first, so each one has answered from ServerOS before Dokploy’s Traefik stops.']);
 });
+
+test('the page’s look every few seconds says while apps a hand back sent are getting back on Dokploy’s network', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'restored', 'handoff_note' => 'Dokploy’s Traefik has ports 80 and 443 again.'])->save();
+    $items = ImportItem::query()->get()->keyBy('service');
+    $items['storefront']->forceFill(['handoff_state' => 'rejoining'])->save();
+    $items['edge']->forceFill(['handoff_state' => 'rejoining'])->save();
+    $look = fn (callable $then) => $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->reloadOnly(ImportController::POLLED, $then));
+
+    // Handed back, with both on their way: the page keeps looking, though nothing it shows as running is.
+    $look(fn ($reload) => $reload->where('summary.handoff.state', 'restored')->where('summary.handoff.rejoining', true)->where('summary.handoff.rejoin', false));
+    // One is back, one didn't make it: the look shows Hand back again, and stops.
+    $items['storefront']->forceFill(['handoff_state' => null])->save();
+    $items['edge']->forceFill(['handoff_state' => 'unjoined'])->save();
+    $look(fn ($reload) => $reload->where('summary.handoff.rejoining', false)->where('summary.handoff.rejoin', true));
+});

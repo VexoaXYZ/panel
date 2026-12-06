@@ -49,6 +49,8 @@ export type ImportSummary = {
         stale: boolean;
         // Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
         rejoin: boolean;
+        // Handed back, with apps on their way back onto Dokploy's network.
+        rejoining: boolean;
     } | null;
     createdAt: string | null;
 };

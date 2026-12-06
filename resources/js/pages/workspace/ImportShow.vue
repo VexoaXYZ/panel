@@ -143,6 +143,18 @@ const movingApps = computed(
         ),
 );
 const moving = computed(() => movingApps.value || handingOff.value);
+// Besides a handoff on its way, what still changes by itself: a hand back waiting for the machine, a step stuck past the
+// check (the watchdog hands it back), and apps a hand back puts back on Dokploy's network, whose notes come later.
+const handoffChanging = computed(() => {
+    const state = props.summary.handoff?.state ?? '';
+    return (
+        state === 'awaiting' ||
+        (handoffStuck.value &&
+            HANDING.includes(state) &&
+            state !== 'checking') ||
+        !!props.summary.handoff?.rejoining
+    );
+});
 // With the domains on ServerOS (or maybe, after a switch back that didn't run), its databases take the writes.
 const switchedOver = computed(
     () =>
@@ -260,7 +272,12 @@ const movable = computed(
 let timer: ReturnType<typeof setTimeout> | null = null;
 function poll(): void {
     if (timer) clearTimeout(timer);
-    if (props.summary.status !== 'reading' && !moving.value) return;
+    if (
+        props.summary.status !== 'reading' &&
+        !moving.value &&
+        !handoffChanging.value
+    )
+        return;
     timer = setTimeout(
         () =>
             router.reload({
@@ -270,7 +287,9 @@ function poll(): void {
         2500,
     );
 }
-watch(() => [props.summary.status, moving.value], poll, { immediate: true });
+watch(() => [props.summary.status, moving.value, handoffChanging.value], poll, {
+    immediate: true,
+});
 onBeforeUnmount(() => timer && clearTimeout(timer));
 
 // Worked out from what was read, which takes reading it again: asked for once a state they depend on changes.

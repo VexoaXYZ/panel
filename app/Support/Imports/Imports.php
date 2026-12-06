@@ -117,7 +117,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool}|null, handoff: array{state: string, note: string|null, at: string|null, stale: bool, rejoin: bool}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool}|null, handoff: array{state: string, note: string|null, at: string|null, stale: bool, rejoin: bool, rejoining: bool}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -153,6 +153,8 @@ final class Imports
                 'stale' => app(DokployHandoff::class)->stale($import),
                 // Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
                 'rejoin' => app(DokployHandoff::class)->unjoined($import),
+                // Handed back, with apps on their way back onto Dokploy's network: the page keeps looking until they're there.
+                'rejoining' => $import->items()->where('handoff_state', 'rejoining')->exists(),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];
