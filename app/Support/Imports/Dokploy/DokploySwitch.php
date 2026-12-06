@@ -1280,6 +1280,20 @@ final class DokploySwitch
     }
 
     /**
+     * A moved app's deploy spec on the network it had before a switch joined
+     * it to Dokploy's: what to deploy it with once Dokploy's Traefik and
+     * network are going, as a switch back would. $spec as it is when no
+     * switch joined the app, or a switch back put it back already.
+     *
+     * @param  array<string, mixed>  $spec  its latest deploy's, say
+     * @return array<string, mixed>
+     */
+    public static function beforeSwitch(ImportItem $item, array $spec): array
+    {
+        return is_array($item->route_from) ? (self::unjoined($item->route_from, $spec) ?? $spec) : $spec;
+    }
+
+    /**
      * A deploy spec with the network an app had before a switch joined it
      * to Dokploy's ($from), or null when it isn't on Dokploy's network now.
      *
