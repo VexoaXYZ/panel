@@ -7162,6 +7162,7 @@
     "a plan that includes them": "包含这些功能的方案",
     "a project": "某个项目",
     "a server": "一台服务器",
+    "a server error (5xx), so the app behind it isn’t answering": "服务器错误（5xx），说明其后的应用没有响应",
     "a symbol": "一个符号",
     "a workspace": "一个工作区",
     "acme": "acme",

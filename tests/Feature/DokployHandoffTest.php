@@ -2335,3 +2335,63 @@ test('more HTTPS domains under one registered domain than Let’s Encrypt can gi
     expect($plan()['problems'])->toBe([])
         ->and($plan()['warnings'])->toContain('ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (21 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.');
 });
+
+test('a domain that answers with a server error isn’t served, though one asking for a login or not found is', function () {
+    $run = function (string $wget, array $checks, int $seconds, ?string $dates = null) {
+        $dir = sys_get_temp_dir().'/verify-'.Str::random(8);
+        mkdir("{$dir}/bin", 0777, true);
+        file_put_contents("{$dir}/bin/wget", "#!/bin/sh\nfor url; do :; done\necho \"\$url\" >> \"\$DIR/calls\"\n".$wget);
+        file_put_contents("{$dir}/bin/sleep", "#!/bin/sh\nexit 0\n");
+        // The clock, when given: each look at it a little later.
+        if ($dates !== null) {
+            file_put_contents("{$dir}/dates", $dates);
+            file_put_contents("{$dir}/bin/date", "#!/bin/sh\nhead -n 1 \"\$DIR/dates\"\nsed -i 1d \"\$DIR/dates\"\n");
+            chmod("{$dir}/bin/date", 0755);
+        }
+        chmod("{$dir}/bin/wget", 0755);
+        chmod("{$dir}/bin/sleep", 0755);
+        touch("{$dir}/calls");
+        $command = str_replace('/etc/hosts', "{$dir}/hosts", DokployHandoff::verifyCommand($checks, $seconds));
+        exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' DIR='.escapeshellarg($dir).' sh -c '.escapeshellarg($command).' 2>&1', $out, $code);
+        $calls = array_values(array_filter(explode("\n", (string) file_get_contents("{$dir}/calls"))));
+        exec('rm -rf '.escapeshellarg($dir));
+
+        return [$code, $out, $calls];
+    };
+
+    // As busybox's wget says each: the app behind the proxy is down (502, 503, 504), or it answers, if only to say no.
+    [$code, $out] = $run(<<<'SH'
+        case "$url" in
+          *bad.example.com/) echo 'wget: server returned error: HTTP/1.1 502 Bad Gateway' >&2;;
+          *busy.example.com/) echo 'wget: server returned error: HTTP/1.1 503 Service Unavailable' >&2;;
+          *slow.example.com/) echo 'wget: server returned error: HTTP/1.0 504 Gateway Timeout' >&2;;
+          *login.example.com/) echo 'wget: server returned error: HTTP/1.1 401 Unauthorized' >&2;;
+          *private.example.com/) echo 'wget: server returned error: HTTP/1.1 403 Forbidden' >&2;;
+          *missing.example.com/) echo 'wget: server returned error: HTTP/1.1 404 Not Found' >&2;;
+        esac
+        exit 1
+        SH, [['https', 'bad.example.com'], ['https', 'busy.example.com'], ['http', 'slow.example.com'], ['https', 'login.example.com'], ['https', 'private.example.com'], ['http', 'missing.example.com']], 0);
+    expect($code)->toBe(1)
+        ->and($out)->toBe(['unserved bad.example.com error', 'unserved busy.example.com error', 'unserved slow.example.com error']);
+
+    // A server error is asked again until its time is up: an app still starting behind the proxy gets there.
+    [$code, $out, $calls] = $run(<<<'SH'
+        [ "$(wc -l < "$DIR/calls")" -ge 2 ] && exit 0
+        echo 'wget: server returned error: HTTP/1.1 502 Bad Gateway' >&2
+        exit 1
+        SH, [['https', 'shop.example.com']], 30, "1000\n1005\n1010\n");
+    expect($code)->toBe(0)->and($out)->toBe([])->and($calls)->toBe(['https://shop.example.com/', 'https://shop.example.com/']);
+});
+
+test('a domain that answers from ServerOS’s proxy with a server error gives the ports back, and says so', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    handoffVerifying($workspace, $import);
+    $verify = $import->fresh()->handoff_job_id;
+    DaemonJob::query()->whereKey($verify)->update(['error' => json_encode(['message' => 'health check failed', 'output_tail' => [
+        "serveros-dokploy-handoff-{$import->id}-handoff-1: unserved shop.example.com error",
+    ]])]);
+    finishHandoffJob($verify, 'failed');
+
+    expect($import->fresh())->handoff_state->toBe('restoring')
+        ->and($import->fresh()->handoff_note)->toBe("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\nshop.example.com: a server error (5xx), so the app behind it isn’t answering");
+});

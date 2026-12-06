@@ -43,7 +43,7 @@ use Symfony\Component\Yaml\Yaml;
  * gets the same login, set while it's on a placeholder domain, so it's never
  * served without it. Last, every domain is asked for from the machine itself:
  * the ports count as handed over only once each answers, over HTTPS with a
- * valid certificate where it had one.
+ * valid certificate where it had one, and without a server error.
  *
  * If an app doesn't take its domains, or a domain doesn't answer, everything
  * goes back: another one-off container stops ServerOS's proxy and starts
@@ -1198,10 +1198,11 @@ final class DokployHandoff
 
     /**
      * Asks for each domain until it answers, or its time is up, all at once.
-     * Any answer counts (a login asked for, a page not found): what's checked
+     * An answer counts (a login asked for, a page not found): what's checked
      * is that the machine's proxy serves the name, over HTTPS with a
-     * certificate a browser takes. Each one that doesn't is a line:
-     * "unserved <domain> <why>".
+     * certificate a browser takes, and that the app behind it answers. A
+     * server error (5xx, such as the proxy's 502 when the app is down) isn't
+     * served. Each one that doesn't is a line: "unserved <domain> <why>".
      *
      * @param  list<array{0: string, 1: string}>  $checks  scheme and domain
      */
@@ -1216,9 +1217,11 @@ final class DokployHandoff
             '  end=$(( $(date +%s) + '.$seconds.' ))',
             '  while :; do',
             '    if out=$(wget -q -T 15 -O /dev/null "$1://$2/" 2>&1); then echo ok > "$dir/$2"; return; fi',
-            '    case "$out" in *"server returned error"*) echo ok > "$dir/$2"; return;; esac',
+            // Busybox's wget says "server returned error: HTTP/1.1 502 Bad Gateway": a 5xx is asked again, any other is an answer.
+            '    case "$out" in *"server returned error: HTTP/"[0-9]"."[0-9]" 5"*) ;; *"server returned error"*) echo ok > "$dir/$2"; return;; esac',
             '    if [ "$(date +%s)" -ge "$end" ]; then',
             '      case "$out" in',
+            '        *"server returned error"*) echo error;;',
             '        *"certificate verify failed"*|*SSL_connect*|*ssl_client*|*TLS*) echo certificate;;',
             '        *"Connection refused"*) echo refused;;',
             '        *"timed out"*|*imeout*) echo timeout;;',
@@ -1257,10 +1260,11 @@ final class DokployHandoff
             'refused' => self::t('nothing answered'),
             'timeout' => self::t('no answer in time'),
             'other' => self::t('no answer'),
+            'error' => self::t('a server error (5xx), so the app behind it isn’t answering'),
         ];
         $found = [];
         foreach ([...(array) ($job->error['output_tail'] ?? []), ...ServiceView::output($job)] as $line) {
-            if (is_string($line) && preg_match('/unserved ([a-z0-9.-]+) (certificate|refused|timeout|other)\s*$/', $line, $m) === 1) {
+            if (is_string($line) && preg_match('/unserved ([a-z0-9.-]+) (certificate|refused|timeout|other|error)\s*$/', $line, $m) === 1) {
                 $found[$m[1]] = $why[$m[2]];
             }
         }
