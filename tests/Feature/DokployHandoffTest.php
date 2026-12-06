@@ -45,6 +45,9 @@ function dokployHandoffImport(array $extra = [], bool $logins = true): array
 {
     // Handing over is off unless a panel turns it on.
     config()->set('imports.dokploy.handoff', true);
+    // A handoff comes after a switch, and some of these switch back or copy on purpose.
+    config()->set('imports.dokploy.switch', true);
+    config()->set('imports.dokploy.copy', true);
     config()->set('daemon.commands_enabled', true);
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
@@ -2250,7 +2253,7 @@ test('handing over is off unless the panel turns it on: no button, no plan, no r
         ->and(mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id])['error'])->toBeTrue();
     [, $secret] = McpToken::issueKey($workspace, $workspace->owner, 'CI', Scopes::ALL, McpToken::API);
     $this->withHeader('Authorization', "Bearer {$secret}")->postJson("/api/v1/imports/{$import->id}/handoff")
-        ->assertForbidden()->assertJsonPath('error.message', 'That tool isn’t available here.');
+        ->assertNotFound();
     expect(fn () => app(DokployHandoff::class)->start($import->fresh(), $workspace->owner))->toThrow(RuntimeException::class, 'Handing the ports over is turned off on this panel.')
         ->and($import->fresh()->handoff_state)->toBeNull()
         ->and(dokployHandoffJobsSent())->toBe([]);
