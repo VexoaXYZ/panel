@@ -2591,3 +2591,78 @@ test('a domain disabled in Dokploy stays off: the handoff gives it to no app, an
     expect($import->fresh()->handoff_state)->toBe('routing')
         ->and($storefront)->toMatchArray(['domains' => ['shop.example.com'], 'https' => true, 'port' => 3000]);
 });
+
+/**
+ * A moved database of Dokploy's in the handoff import's snapshot, in the shop's project or one of its own ($project), and
+ * its item.
+ *
+ * @param  array<string, mixed>  $data  the item's data_state and data_at
+ */
+function handoffMovedDatabase(Import $import, string $name, string $appName, array $data, ?string $project = null): ImportItem
+{
+    $snapshot = $import->fresh()->snapshot;
+    $service = [...$snapshot['projects'][0]['environments'][0]['services'][0], 'kind' => 'postgres', 'id' => $name, 'name' => $name, 'appName' => $appName, 'env' => '', 'domains' => []];
+    if ($project === null) {
+        $snapshot['projects'][0]['environments'][0]['services'][] = $service;
+    } else {
+        $snapshot['projects'][] = ['id' => $project, 'name' => $project, 'env' => '', 'tags' => [], 'environments' => [['id' => "{$project}-env", 'name' => 'production', 'env' => '', 'services' => [$service]]]];
+    }
+    $import->forceFill(['snapshot' => $snapshot])->save();
+
+    return ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => "postgres:{$name}", 'service' => $name, 'state' => ImportItem::DONE, ...$data]);
+}
+
+test('an app behind basic auth hands over only once each moved database it may use has its data copied, as a switch asks, and again right before Traefik stops', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    // The switched apps' domains are on ServerOS: their databases take the writes there already. The app behind basic auth
+    // never switched, and uses a database of another project, copied a day ago.
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['routed' => true]);
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'][2]['env'] = 'DATABASE_URL=postgres://boss:pw@admin-db-1a1a1a:5432/admin';
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    $db = handoffMovedDatabase($import, 'admin-db', 'admin-db-1a1a1a', ['data_state' => 'copied', 'data_at' => now()->subDay()], project: 'back-office');
+    $url = $workspace->url()."/imports/{$import->id}/handoff";
+
+    $this->actingAs($workspace->owner)->post($url)
+        ->assertSessionHasErrors(['import' => 'Copy the data of admin-db first. Some domains are on ServerOS now, so switch them back, copy the data, then switch and hand the ports over again.']);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // Copied in time to start, but it counts for no longer by the time Traefik has answered: nothing stops.
+    $db->forceFill(['data_at' => now()->subMinutes(29)])->save();
+    $this->actingAs($workspace->owner)->post($url)->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('checking');
+    $this->travel(2)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $sent = count(dokployHandoffJobsSent());
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('failed')
+        ->handoff_note->toBe('Copy the data of admin-db first. Some domains are on ServerOS now, so switch them back, copy the data, then switch and hand the ports over again.')
+        ->handed_at->toBeNull()
+        ->and(count(dokployHandoffJobsSent()))->toBe($sent);
+
+    // Copied in time: Traefik stops.
+    $db->forceFill(['data_at' => now()->subMinutes(5)])->save();
+    $this->actingAs($workspace->owner)->post($url)->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh()->handoff_state)->toBe('freeing');
+});
+
+test('apps a switch holds back for a copy don’t hand over without one', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    // Never switched: each app with a domain waits for the shop's database, so there's nothing a switch would send.
+    $import->forceFill(['switch_state' => null, 'switched_at' => null])->save();
+    $db = handoffMovedDatabase($import, 'shop-db', 'shop-db-6rlc1x', ['data_state' => 'copied', 'data_at' => now()->subMinutes(31)]);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $machine)['waiting'])->toBe(['application:store', 'compose:edge']);
+    $url = $workspace->url()."/imports/{$import->id}/handoff";
+
+    $this->actingAs($workspace->owner)->post($url)
+        ->assertSessionHasErrors(['import' => 'Copy the data of shop-db first, then hand the ports over. Dokploy’s apps take writes until then, so a copy counts for 30 minutes.']);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // Copied: now they'd switch, and the switch comes first.
+    $db->forceFill(['data_at' => now()->subMinutes(5)])->save();
+    $this->actingAs($workspace->owner)->post($url)
+        ->assertSessionHasErrors(['import' => 'Switch the domains first, so each one has answered from ServerOS before Dokploy’s Traefik stops.']);
+});

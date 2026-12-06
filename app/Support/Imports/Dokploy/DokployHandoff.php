@@ -501,6 +501,11 @@ final class DokployHandoff
                 $plan['problems'][] = self::t(':name is deploying. Wait for it to finish, then hand the ports over.', ['name' => $target['name']]);
             }
         }
+        // Their domains leave Dokploy with Traefik, so each moved database they may use needs its data from right before, as
+        // a switch does. Apps held back from the switch for a copy, and apps behind basic auth (which don't switch), too.
+        if (($copy = $this->copyFirst($import, $plan['targets'])) !== null) {
+            $plan['problems'][] = $copy;
+        }
         // What it restarts as now, so a hand back puts that back: the machine reports it with its services.
         $restart = (string) ($traefik['details']['restart_policy'] ?? '');
         if (preg_match(self::RESTART, $restart) !== 1) {
@@ -527,6 +532,20 @@ final class DokployHandoff
         }
 
         return array_merge(...array_map(fn (array $t) => $t['domains'], $plan['targets']));
+    }
+
+    /**
+     * Why it doesn't hand over while a moved database these apps may use
+     * needs its data copied first (DokploySwitch's rule), or null.
+     *
+     * @param  list<Target>  $targets
+     */
+    private function copyFirst(Import $import, array $targets): ?string
+    {
+        $switch = app(DokploySwitch::class);
+        $names = $switch->uncopiedFor($import, array_map(fn (array $t) => $t['item'], $targets));
+
+        return $names === [] ? null : $switch->copyFirst($import, $names, handoff: true);
     }
 
     /**
@@ -665,11 +684,14 @@ final class DokployHandoff
             $answer = implode("\n", ServiceView::output($job));
             $others = $ok ? $this->unknownDomains($import, $answer) : null;
             $served = $ok ? $this->traefikProblems($import, $answer) : null;
-            if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $user === null) {
+            // Again right before Traefik stops, as a switch checks again right before its routes go in: a copy counts for so long.
+            $copy = $ok && ($machine = $import->machine) !== null ? $this->copyFirst($import, $this->plan($import, $machine)['targets']) : null;
+            if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $copy !== null || $user === null) {
                 $note = match (true) {
                     $others === null || $served === null => __('Couldn’t ask Dokploy’s Traefik which domains it serves: :why', ['why' => $why]),
                     $others !== [] => __('Dokploy’s Traefik also serves :domains, which no moved app has, so nothing changed. Move them first.', ['domains' => implode(', ', $others)]),
                     $served['problems'] !== [] => __("Nothing changed: ServerOS’s proxy wouldn’t serve these as Dokploy’s Traefik does.\n:problems", ['problems' => implode("\n", $served['problems'])]),
+                    $copy !== null => $copy,
                     default => __('Nobody to run it as.'),
                 };
                 $this->record($import, $job, 'checking', ['handoff_state' => 'failed', 'handoff_note' => $note]);

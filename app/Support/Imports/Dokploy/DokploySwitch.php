@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppReleases;
 use App\Support\Projects\Placement;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -496,15 +497,7 @@ final class DokploySwitch
         $snapshot = $import->snapshot ?? [];
         $services = self::services($snapshot);
         $names = self::dokployNames($services);
-        $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
-        $databases = $items->filter(fn (ImportItem $item) => isset(DokployMove::DATABASES[explode(':', $item->key, 2)[0]]))->values()->all();
-        // The databases that apps whose domains are on ServerOS use: their copies there take the writes now.
-        $inUse = [];
-        foreach ($items->where('routed', true) as $item) {
-            foreach (self::databasesOf($snapshot, $item->key, $databases) as $database) {
-                $inUse[$database->id] = true;
-            }
-        }
+        [$items, $databases, $inUse] = self::moved($import);
         $candidates = [];
         $held = [];
         $copy = [];
@@ -540,6 +533,49 @@ final class DokploySwitch
         [$candidates, $held] = self::wholeHosts($services, $candidates, $held);
 
         return ['targets' => array_values($candidates), 'held' => $held, 'copy' => array_values(array_unique($copy)), 'waiting' => $waiting];
+    }
+
+    /**
+     * The moved services, the moved databases among them, and the databases
+     * that apps whose domains are on ServerOS use: their copies there take
+     * the writes now.
+     *
+     * @return array{0: Collection<int, ImportItem>, 1: array<int, ImportItem>, 2: array<int, true>}
+     */
+    private static function moved(Import $import): array
+    {
+        $snapshot = $import->snapshot ?? [];
+        $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
+        $databases = $items->filter(fn (ImportItem $item) => isset(DokployMove::DATABASES[explode(':', $item->key, 2)[0]]))->values()->all();
+        $inUse = [];
+        foreach ($items->where('routed', true) as $item) {
+            foreach (self::databasesOf($snapshot, $item->key, $databases) as $database) {
+                $inUse[$database->id] = true;
+            }
+        }
+
+        return [$items, $databases, $inUse];
+    }
+
+    /**
+     * Of the moved databases these apps may use, the ones to copy before
+     * their domains leave Dokploy, by their names on the machine: the rule
+     * plan() holds apps back by (uncopied()). The handoff asks it of every
+     * app it gives domains, those behind basic auth too, which never switch.
+     *
+     * @param  list<ImportItem>  $apps
+     * @return list<string>
+     */
+    public function uncopiedFor(Import $import, array $apps): array
+    {
+        $snapshot = $import->snapshot ?? [];
+        [, $databases, $inUse] = self::moved($import);
+        $copy = [];
+        foreach ($apps as $app) {
+            array_push($copy, ...self::uncopied(self::databasesOf($snapshot, $app->key, $databases), $inUse));
+        }
+
+        return array_values(array_unique($copy));
     }
 
     /**
@@ -608,19 +644,22 @@ final class DokploySwitch
     }
 
     /**
-     * Why nothing switches while databases' data needs copying: copy it
-     * first. With domains on ServerOS, its databases take the writes, so
-     * copying waits for a switch back.
+     * Why nothing switches, or hands over, while databases' data needs
+     * copying: copy it first. With domains on ServerOS, its databases take
+     * the writes, so copying waits for a switch back.
      *
      * @param  list<string>  $names
      */
-    private function copyFirst(Import $import, array $names): string
+    public function copyFirst(Import $import, array $names, bool $handoff = false): string
     {
         $replace = ['names' => implode(', ', $names), 'minutes' => (string) self::copiedWithin()];
 
-        return $this->kept($import)
-            ? self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace)
-            : self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace);
+        return match (true) {
+            $handoff && $this->kept($import) => self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch and hand the ports over again.', $replace),
+            $handoff => self::say('Copy the data of :names first, then hand the ports over. Dokploy’s apps take writes until then, so a copy counts for :minutes minutes.', $replace),
+            $this->kept($import) => self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace),
+            default => self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace),
+        };
     }
 
     /**
