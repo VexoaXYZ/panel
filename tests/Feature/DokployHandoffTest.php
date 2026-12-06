@@ -448,7 +448,7 @@ test('an agent hands the ports over, and back, and its key needs to change thing
         ->and($over['data']['import']['handoff']['state'])->toBe('checking')
         // How long the sites are down, and that Dokploy's own page goes offline with Traefik.
         ->and($over['data']['minutes'])->toBe(3)
-        ->and($over['data']['warnings'])->toBe(['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.'])
+        ->and($over['data']['warnings'])->toBe(['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (1 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.'])
         ->and($over['text'])->not->toContain('opensesame1');
 
     // Back while Traefik is still being asked stops the check, which hadn't changed anything; then there's nothing to hand back.
@@ -1709,13 +1709,13 @@ test('the page says how long the sites are down, and that Dokploy’s own page g
     // The first app installs the proxy, then the rest go together, the one behind basic auth deployed twice: 1 + 1 + 2 minutes,
     // with the stop and the check.
     $page()->assertInertia(fn ($page) => $page->where('handoffMinutes', 5)
-        ->where('handoffWarnings', ['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
+        ->where('handoffWarnings', ['Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://203.0.113.10:3000 while ServerOS’s proxy has the ports.', 'ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (1 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
     // Installed already, they all go at once.
     $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'], ['key' => 'systemd:caddy.service', 'name' => 'caddy']]]])->save();
     $page()->assertInertia(fn ($page) => $page->where('handoffMinutes', 3));
     // Read from an export, Dokploy's own page's domain isn't known: it's on the machine's port 3000 all the same.
     $import->forceFill(['source' => 'file', 'label' => 'shop.json.enc'])->save();
-    $page()->assertInertia(fn ($page) => $page->where('handoffWarnings', ['While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
+    $page()->assertInertia(fn ($page) => $page->where('handoffWarnings', ['While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.', 'ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (1 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.', 'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.']));
 });
 
 test('a handoff that stalls once Traefik may have stopped is handed back by itself', function () {
@@ -2174,6 +2174,7 @@ test('before handing over, the page says where Dokploy’s dashboard is, read at
 
     $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn ($page) => $page->where('handoffWarnings', [
         'While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://203.0.113.10:3000.',
+        'ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (1 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.',
         'If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.',
     ]));
 
@@ -2290,4 +2291,47 @@ test('turned off partway, nothing more stops Traefik, and what may have stopped 
     config()->set('imports.dokploy.handoff', true);
     $this->artisan('imports:watch-handoffs')->assertSuccessful();
     expect(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->pluck('service')->values()->all())->toBe(['docker:h9']);
+});
+
+/**
+ * One more moved app with these HTTPS domains, its item and its deploy.
+ *
+ * @param  list<string>  $hosts
+ */
+function handoffAppWith(Import $import, Machine $machine, array $hosts): void
+{
+    $snapshot = $import->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'][] = DokploySnapshot::make([[
+        'project' => ['projectId' => 'prj', 'name' => 'Shop'],
+        'environments' => [['environmentId' => 'env', 'name' => 'production']],
+        'services' => [['kind' => 'application', 'applicationId' => 'many', 'environmentId' => 'env', 'name' => 'many', 'appName' => 'shop-many-1', 'sourceType' => 'docker', 'dockerImage' => 'nginx',
+            'domains' => array_map(fn (string $host) => ['host' => $host, 'path' => '/', 'port' => 80, 'https' => true], $hosts)]],
+    ]])['projects'][0]['environments'][0]['services'][0];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    $job = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $import->user_id, 'kind' => 'deploy', 'service' => 'many',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'many', 'image' => 'nginx', 'port' => 80, 'domains' => [], 'commit' => str_repeat('e', 40)]]]);
+    ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => 'application:many', 'service' => 'many', 'state' => ImportItem::DONE, 'daemon_job_id' => $job->id]);
+}
+
+test('more HTTPS domains under one registered domain than Let’s Encrypt can give certificates for stop the handoff before anything changes', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    // shop.example.com, and 20 more under example.com; two under example.co.uk, a registered domain of its own.
+    handoffAppWith($import, $machine, [...array_map(fn (int $n) => "s{$n}.example.com", range(1, 20)), 'a.example.co.uk', 'b.example.co.uk']);
+    $plan = fn () => app(DokployHandoff::class)->plan($import->fresh(), $machine->fresh());
+    $refused = '21 HTTPS domains here are under example.com, more than ServerOS hands over at once (20). Its proxy gets a new Let’s Encrypt certificate for each, and Let’s Encrypt gives at most 50 a week for one registered domain: past that, certificates fail partway and the ports go back to Dokploy. Take some off in Dokploy and read the import again.';
+
+    expect(DokployHandoff::registered('shop.example.com'))->toBe('example.com')
+        ->and(DokployHandoff::registered('a.b.example.co.uk'))->toBe('example.co.uk')
+        ->and(DokployHandoff::registered('Example.COM.'))->toBe('example.com')
+        ->and(DokployHandoff::registered('app.203-0-113-10.sslip.io'))->toBe('203-0-113-10.sslip.io')
+        ->and($plan()['problems'])->toBe([$refused]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasErrors(['import' => $refused]);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // A panel can allow more; that a handoff tried again asks again for what it didn't get is said before.
+    config()->set('imports.dokploy.handoff_certificates', 21);
+    expect($plan()['problems'])->toBe([])
+        ->and($plan()['warnings'])->toContain('ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (21 under example.com). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.');
 });

@@ -119,6 +119,24 @@ final class DokployHandoff
     /** How Traefik's restart policies read, as docker update takes them. */
     private const RESTART = '/^(no|always|unless-stopped|on-failure(:\d{1,3})?)$/';
 
+    /**
+     * Public suffixes of two labels that people register domains under (each
+     * name under one is a registered domain of its own), for counting
+     * certificates by registered domain.
+     */
+    private const SUFFIXES = [
+        'co.uk', 'org.uk', 'me.uk', 'ltd.uk', 'plc.uk', 'net.uk', 'ac.uk', 'gov.uk', 'sch.uk',
+        'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'id.au', 'asn.au',
+        'co.nz', 'net.nz', 'org.nz', 'ac.nz', 'govt.nz', 'geek.nz',
+        'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp', 'co.kr', 'or.kr', 'ne.kr',
+        'com.cn', 'net.cn', 'org.cn', 'com.hk', 'org.hk', 'com.tw', 'org.tw', 'com.sg', 'com.my', 'co.th', 'co.id', 'com.ph', 'com.vn',
+        'co.in', 'net.in', 'org.in', 'firm.in', 'gen.in', 'ind.in', 'com.pk',
+        'com.br', 'net.br', 'org.br', 'com.mx', 'org.mx', 'com.ar', 'com.co', 'com.pe', 'com.uy', 'com.ve', 'com.ec',
+        'co.za', 'org.za', 'co.ke', 'com.ng', 'com.eg', 'co.il', 'org.il', 'com.tr', 'com.sa', 'com.ua', 'com.pl', 'com.gr', 'com.cy', 'com.mt', 'co.at', 'or.at',
+        // Each name under these is someone else's: they're on the public suffix list too.
+        'nip.io', 'sslip.io', 'duckdns.org',
+    ];
+
     /** The logins ServerOS's proxy takes: the daemon refuses any other username. */
     private const LOGIN_USER = '/^[A-Za-z0-9._@-]{1,64}$/';
 
@@ -170,11 +188,18 @@ final class DokployHandoff
         if ($targets === [] && $problems === []) {
             $problems[] = self::t('No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.');
         }
+        // ServerOS's proxy gets a new certificate for every HTTPS domain at once, once Traefik stops.
+        [$registered, $certificates] = self::mostCertificates($targets);
+        $limit = max(1, (int) config('imports.dokploy.handoff_certificates', 20));
+        if ($certificates > $limit) {
+            $problems[] = self::t(':count HTTPS domains here are under :domain, more than ServerOS hands over at once (:limit). Its proxy gets a new Let’s Encrypt certificate for each, and Let’s Encrypt gives at most 50 a week for one registered domain: past that, certificates fail partway and the ports go back to Dokploy. Take some off in Dokploy and read the import again.', ['count' => (string) $certificates, 'domain' => $registered, 'limit' => (string) $limit]);
+        }
         $warnings = [
             // Read at its domain, it goes offline; read at the machine's port 3000, or from an export, that's where it's reached.
             ($dashboard = self::dashboardDomain($import)) !== null
                 ? self::dashboardWarning($machine, $dashboard)
                 : self::t('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://:address:3000.', ['address' => self::address($machine)]),
+            ...($certificates > 0 ? [self::t('ServerOS’s proxy gets a new Let’s Encrypt certificate for each HTTPS domain (:count under :domain). Let’s Encrypt gives at most 50 a week for one registered domain, and a handoff that fails and is tried again asks again for the ones it didn’t get, which uses more of them.', ['count' => (string) $certificates, 'domain' => $registered])] : []),
             self::t('If a step stalls, the panel hands the ports back by itself. That needs the panel running: while it’s down, nothing does, and Dokploy’s Traefik stays stopped until it’s back.'),
         ];
 
@@ -356,6 +381,47 @@ final class DokployHandoff
         }
 
         return array_values(array_filter($problems));
+    }
+
+    /**
+     * The registered domain with the most HTTPS domains in the plan, and how
+     * many: ServerOS's proxy gets a certificate for each, and Let's Encrypt
+     * counts new certificates by registered domain.
+     *
+     * @param  list<Target>  $targets
+     * @return array{0: string, 1: int}
+     */
+    private static function mostCertificates(array $targets): array
+    {
+        $by = [];
+        foreach ($targets as $target) {
+            if ($target['https']) {
+                foreach ($target['domains'] as $domain) {
+                    $by[self::registered($domain)][$domain] = true;
+                }
+            }
+        }
+        $counts = array_map('count', $by);
+        arsort($counts);
+
+        return $counts === [] ? ['', 0] : [(string) array_key_first($counts), (int) reset($counts)];
+    }
+
+    /**
+     * The registered domain a domain is under, as Let's Encrypt counts it:
+     * shop.example.com is under example.com, shop.example.co.uk under
+     * example.co.uk. No public suffix list ships with the panel, so the
+     * common suffixes of more than one label are listed here, and any other
+     * domain is taken to be its last two labels. One under a suffix that
+     * isn't listed counts with others under that suffix, so the limit is
+     * met sooner, never later.
+     */
+    public static function registered(string $domain): string
+    {
+        $labels = explode('.', strtolower(rtrim($domain, '.')));
+        $take = count($labels) > 2 && in_array(implode('.', array_slice($labels, -2)), self::SUFFIXES, true) ? 3 : 2;
+
+        return implode('.', array_slice($labels, -$take));
     }
 
     /**
