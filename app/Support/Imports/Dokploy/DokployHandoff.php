@@ -2282,10 +2282,12 @@ final class DokployHandoff
         return self::t('Dokploy’s own page at :domain goes offline with its Traefik. Reach it at http://:address:3000 while ServerOS’s proxy has the ports.', ['domain' => $domain, 'address' => self::address($machine)]);
     }
 
-    /** Where the machine is reached, for Dokploy's dashboard on its port 3000. */
+    /** Where the machine is reached, as a URL's host, for Dokploy's dashboard on its port 3000: an IPv6 address in brackets. */
     private static function address(Machine $machine): string
     {
-        return $machine->ip_address ?: $machine->name;
+        $address = $machine->ip_address ?: $machine->name;
+
+        return filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false ? "[{$address}]" : $address;
     }
 
     /**

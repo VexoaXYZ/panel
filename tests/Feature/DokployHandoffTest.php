@@ -2516,3 +2516,16 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
         ->and(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertNotFound();
 });
+
+test('the dashboard’s address on an IPv6 machine is in brackets wherever it’s a link', function () {
+    [, $machine, $import] = dokployHandoffImport();
+    $machine->forceFill(['ip_address' => '2a02:c207:2356:6801::1'])->save();
+    $warning = fn () => app(DokployHandoff::class)->plan($import->fresh(), $machine->fresh())['warnings'][0];
+
+    expect($warning())->toBe('Dokploy’s own page at dokploy.example.com goes offline with its Traefik. Reach it at http://[2a02:c207:2356:6801::1]:3000 while ServerOS’s proxy has the ports.');
+    $import->forceFill(['source' => 'file', 'label' => 'shop.json.enc'])->save();
+    expect($warning())->toBe('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://[2a02:c207:2356:6801::1]:3000.');
+    // A name, as it is.
+    $machine->forceFill(['ip_address' => ''])->save();
+    expect($warning())->toBe('While ServerOS’s proxy has the ports, Dokploy’s dashboard is at http://old-box:3000.');
+});
