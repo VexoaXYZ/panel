@@ -177,6 +177,20 @@ final class DokployHandoff
     }
 
     /**
+     * Why the machine can't leave its workspace now, if it can't: an import
+     * there has its ports, or is handing them over or back. Only the import
+     * hands them back, and it sends nothing to a machine that isn't its
+     * workspace's, so Dokploy's Traefik would be left stopped.
+     */
+    public static function keepsMachine(Machine $machine): ?string
+    {
+        $import = Import::query()->where('machine_id', $machine->id)->where('workspace_id', $machine->workspace_id)
+            ->where(fn ($q) => $q->whereNotNull('handed_at')->orWhereIn('handoff_state', self::BUSY))->first();
+
+        return $import === null ? null : self::t(':machine’s ports 80 and 443 are handed over, or being handed over, for the import from :import. Hand them back on the import first.', ['machine' => $machine->name, 'import' => $import->label]);
+    }
+
+    /**
      * What handing over would do: each moved app with its domains, anything
      * that has to be sorted out first, and what to know before (warnings).
      * Only what the panel knows: it's asked on every look at the page.

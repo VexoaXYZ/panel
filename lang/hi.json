@@ -505,6 +505,7 @@
     ":machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.": ":machine का डेमन किसी दूसरी मशीन के लिए कॉपियाँ चलाने के लिए बहुत पुराना है। यह खुद अपडेट हो जाता है, या सर्वर पर “sudo serverosd update” चलाएँ।",
     ":machine’s daemon is too old to share :app’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.": ":machine का डेमन :app की रिक्वेस्ट दूसरी मशीनों के साथ बाँटने के लिए बहुत पुराना है। यह खुद अपडेट हो जाता है, या सर्वर पर “sudo serverosd update” चलाएँ।",
     ":machine’s daemon is too old to switch domains. It updates itself, or run “sudo serverosd update” on the machine.": ":machine का daemon डोमेन बदलने के लिए बहुत पुराना है। यह खुद अपडेट होता है, या मशीन पर “sudo serverosd update” चलाएँ।",
+    ":machine’s ports 80 and 443 are handed over, or being handed over, for the import from :import. Hand them back on the import first.": ":machine के पोर्ट 80 और 443 :import से इम्पोर्ट के लिए सौंपे गए हैं, या सौंपे जा रहे हैं। पहले इम्पोर्ट पर उन्हें वापस सौंपें।",
     ":machine’s private network couldn’t be brought up to offer them.": ":machine का प्राइवेट नेटवर्क उन्हें उपलब्ध कराने के लिए चालू नहीं हो सका।",
     ":members, :invited": ":members, :invited",
     ":metric over the :range": ":range में :metric",

@@ -7,6 +7,7 @@ use App\Models\IntegrationServer;
 use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Audit\Audited;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Integrations\Capability;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\Servers\CloudServers;
@@ -225,6 +226,9 @@ class MachineServerController extends Controller
         }
         if (ServerOperations::busy($machine)) {
             throw ValidationException::withMessages(['confirm' => __('Something else is changing this server. Wait for it to finish.')]);
+        }
+        if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+            throw ValidationException::withMessages(['confirm' => $why]);
         }
 
         $provider = $row->integration->provider()->name();

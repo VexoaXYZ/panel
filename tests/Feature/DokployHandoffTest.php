@@ -3110,3 +3110,28 @@ test('a hand back puts the machine’s proxy back as it was before the handoff',
     expect($touched(runRestoreScript('down', was: 'enabled active')))->toBe([$stop, $enable])
         ->and($touched(runRestoreScript('down', was: 'disabled inactive')))->toBe([$disable, $enable]);
 });
+
+test('a machine can’t be removed or moved to another workspace while an import has its ports, or is handing them over or back', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $why = 'old-box’s ports 80 and 443 are handed over, or being handed over, for the import from https://dokploy.example.com. Hand them back on the import first.';
+
+    foreach ([['handed', now()], ['checking', null], ['restoring', now()], ['failed', now()], ['awaiting', now()]] as [$state, $handed]) {
+        $import->forceFill(['handoff_state' => $state, 'handed_at' => $handed])->save();
+        // Removed on its page.
+        $this->actingAs($workspace->owner)->delete($workspace->url()."/machines/{$machine->id}")
+            ->assertRedirect()->assertInertiaFlash('toast.type', 'error')->assertInertiaFlash('toast.message', $why);
+        // Moved into a new workspace.
+        $this->actingAs($workspace->owner)->post('/workspaces', ['name' => 'Elsewhere', 'machines' => [$machine->id]])->assertSessionHasErrors(['machines' => $why]);
+        // By an agent, or over the API, which runs the same tool.
+        $removed = mcpCall($workspace, mcpKey($workspace), 'remove_machine', ['machine' => $machine->id, 'confirm' => 'old-box']);
+        expect($removed['error'])->toBeTrue()
+            ->and($removed['text'])->toContain($why)
+            ->and($machine->fresh()?->workspace_id)->toBe($workspace->id);
+    }
+    expect(Workspace::query()->where('name', 'Elsewhere')->exists())->toBeFalse();
+
+    // A handoff that failed before Traefik was touched keeps nothing.
+    $import->forceFill(['handoff_state' => 'failed', 'handed_at' => null])->save();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/machines/{$machine->id}")->assertRedirect()->assertInertiaFlash('toast.type', 'success');
+    expect($machine->fresh())->toBeNull();
+});

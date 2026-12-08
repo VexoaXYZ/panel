@@ -505,6 +505,7 @@
     ":machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.": "El daemon de :machine es demasiado antiguo para ejecutar copias para otra máquina. Se actualiza solo, o ejecuta “sudo serverosd update” en el servidor.",
     ":machine’s daemon is too old to share :app’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.": "El daemon de :machine es demasiado antiguo para repartir las peticiones de :app con otras máquinas. Se actualiza solo, o ejecuta “sudo serverosd update” en el servidor.",
     ":machine’s daemon is too old to switch domains. It updates itself, or run “sudo serverosd update” on the machine.": "El daemon de :machine es demasiado antiguo para cambiar dominios. Se actualiza solo, o ejecuta “sudo serverosd update” en la máquina.",
+    ":machine’s ports 80 and 443 are handed over, or being handed over, for the import from :import. Hand them back on the import first.": "Los puertos 80 y 443 de :machine están entregados, o entregándose, para la importación desde :import. Devuélvelos primero en la importación.",
     ":machine’s private network couldn’t be brought up to offer them.": "No se pudo levantar la red privada de :machine para ofrecerlas.",
     ":members, :invited": ":members, :invited",
     ":metric over the :range": ":metric: :range",

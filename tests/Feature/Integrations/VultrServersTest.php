@@ -4,6 +4,7 @@ use App\Enums\Plan;
 use App\Jobs\AdvanceIntegrationOperation;
 use App\Models\Activity;
 use App\Models\DaemonEnrolment;
+use App\Models\Import;
 use App\Models\Integration;
 use App\Models\IntegrationOperation;
 use App\Models\IntegrationServer;
@@ -266,6 +267,23 @@ test('deleting the server destroys the instance and can keep the machine', funct
         ->and($machine->fresh())->not->toBeNull()
         ->and(IntegrationServer::query()->count())->toBe(0)
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'machine.server_delete')->sole()))->toBe($workspace->owner->name.' deleted the server of web-1 at Vultr, and kept the machine');
+});
+
+test('deleting the server waits until a Dokploy import has given its ports back', function () {
+    [$workspace, $machine, , $vultr] = vultrLinkedMachine();
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy',
+        'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'handoff_state' => 'handed', 'handed_at' => now()]);
+
+    foreach ([false, true] as $keep) {
+        $this->actingAs($workspace->owner)->delete(vultrUrl($machine, ''), ['confirm' => 'web-1', 'keep' => $keep])
+            ->assertSessionHasErrors(['confirm' => 'web-1’s ports 80 and 443 are handed over, or being handed over, for the import from https://dokploy.example.com. Hand them back on the import first.']);
+    }
+    expect($vultr->called('DELETE'))->toBe([])
+        ->and($machine->fresh())->not->toBeNull();
+
+    $import->forceFill(['handoff_state' => 'restored', 'handed_at' => null])->save();
+    $this->actingAs($workspace->owner)->delete(vultrUrl($machine, ''), ['confirm' => 'web-1'])->assertRedirect();
+    expect($machine->fresh())->toBeNull();
 });
 
 test('busy Vultr reads are tried again, but a POST is never sent twice after a server error', function () {

@@ -13,11 +13,13 @@ use App\Models\ProjectNode;
 use App\Models\ServiceGroup;
 use App\Models\Workspace;
 use App\Support\Admin\Impersonation;
+use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
 use App\Support\ConsoleLock;
 use App\Support\Files\FileJobs;
 use App\Support\Firewall;
 use App\Support\Health\WorkspaceHealth;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployInstalls;
 use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Integrations\Tailscale\TailscaleDevices;
@@ -225,6 +227,12 @@ class MachineController extends Controller
     {
         abort_unless($machine->workspace_id === $workspace->id, 404);
         Gate::authorize('manageMachines', $workspace);
+        if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+            AuditContext::nothingChanged();
+            Inertia::flash('toast', ['type' => 'error', 'message' => $why]);
+
+            return back();
+        }
 
         $name = $machine->name;
         Activity::record($workspace, 'machine.remove', $name);

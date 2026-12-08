@@ -505,6 +505,7 @@
     ":machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.": ":machine 的守护进程版本太旧，无法为其他机器运行副本。它会自动更新，或在服务器上运行 “sudo serverosd update”。",
     ":machine’s daemon is too old to share :app’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.": ":machine 的守护进程版本太旧，无法与其他机器分担 :app 的请求。它会自动更新，或在服务器上运行 “sudo serverosd update”。",
     ":machine’s daemon is too old to switch domains. It updates itself, or run “sudo serverosd update” on the machine.": ":machine 的守护进程版本太旧，无法切换域名。它会自动更新，或在该机器上运行“sudo serverosd update”。",
+    ":machine’s ports 80 and 443 are handed over, or being handed over, for the import from :import. Hand them back on the import first.": ":machine 的端口 80 和 443 已为来自 :import 的导入移交，或正在移交。请先在导入页面交还它们。",
     ":machine’s private network couldn’t be brought up to offer them.": "无法启动 :machine 的私有网络来提供它们。",
     ":members, :invited": ":members，:invited",
     ":metric over the :range": ":metric（:range）",
