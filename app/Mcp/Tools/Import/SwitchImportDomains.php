@@ -8,6 +8,7 @@ use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
+use App\Mcp\Tools\Machine\ServerWork;
 use App\Models\Import;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
@@ -33,7 +34,7 @@ final class SwitchImportDomains extends Tool
 
     public function description(): string
     {
-        return 'Sends the domains of every app move_import moved to ServerOS’s copy, as Switch domains on the import page does, through Dokploy’s own Traefik, which keeps ports 80 and 443 and the certificates: the apps join Dokploy’s network, ServerOS reads Traefik’s routes and asks each copy straight from Traefik, then adds its own routes ahead of Dokploy’s and checks each domain answers through Traefik as its copy does. A copy must answer no worse than its domain does now through Dokploy: never a server error (5xx), and no error at all where the domain answers without one. If one doesn’t, the domains go back to where they were. An app Traefik does more for than send it requests (basic auth, redirects, paths it strips or adds, middlewares, sign-in, its own entry point) stays on Dokploy with all its domains, as does an app whose env still names one of Dokploy’s services (which it would reach on Dokploy’s network), and any app sharing a host with something that stays; held lists them with why. While the domains are switched, those apps can’t roll back, leave Dokploy’s network or be removed. Nothing switches until every moved database its apps use (in their project, or named in their env) has its data copied (copy_import_data) within the last '.DokploySwitch::copiedWithin().' minutes, since Dokploy’s apps take writes until the switch: the error, and held, say which. Redis needs no copy. With back: true, takes ServerOS’s routes out so Dokploy serves every domain again, then puts each app the switch joined to Dokploy’s network back on the network it had (on Dokploy’s network, Dokploy’s services answer to their names). Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it. It runs in the background: follow import.switch in get_import.';
+        return 'Sends the domains of every app move_import moved to ServerOS’s copy, as Switch domains on the import page does, through Dokploy’s own Traefik, which keeps ports 80 and 443 and the certificates: the apps join Dokploy’s network, ServerOS reads Traefik’s routes and asks each copy straight from Traefik, then adds its own routes ahead of Dokploy’s and checks each domain answers through Traefik as its copy does. A copy must answer no worse than its domain does now through Dokploy: never a server error (5xx), and no error at all where the domain answers without one. If one doesn’t, the domains go back to where they were. An app Traefik does more for than send it requests (basic auth, redirects, paths it strips or adds, middlewares, sign-in, its own entry point) stays on Dokploy with all its domains, as does an app whose env still names one of Dokploy’s services (which it would reach on Dokploy’s network), and any app sharing a host with something that stays; held lists them with why. While the domains are switched, those apps can’t roll back, leave Dokploy’s network or be removed. Nothing switches until every moved database its apps use (in their project, or named in their env) has its data copied (copy_import_data) within the last '.DokploySwitch::copiedWithin().' minutes, since Dokploy’s apps take writes until the switch: the error, and held, say which. Redis needs no copy. With back: true, takes ServerOS’s routes out so Dokploy serves every domain again, then puts each app the switch joined to Dokploy’s network back on the network it had (on Dokploy’s network, Dokploy’s services answer to their names). Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it. Ask the person first, then pass confirm set to the name of the machine the import moved to, exactly, to switch and to switch back. It runs in the background: follow import.switch in get_import.';
     }
 
     public function inputSchema(): array
@@ -41,7 +42,8 @@ final class SwitchImportDomains extends Tool
         return Schema::object([
             'import' => Schema::integer('The import’s id, as import_from_dokploy returned it.', minimum: 1),
             'back' => Schema::boolean('Switch the domains back to Dokploy instead. Anything written to ServerOS’s databases while they were switched is lost.'),
-        ], ['import']);
+            'confirm' => Schema::confirm('the name of the machine the import moved to'),
+        ], ['import', 'confirm']);
     }
 
     public function scope(): string
@@ -62,7 +64,7 @@ final class SwitchImportDomains extends Tool
 
     public function handle(McpContext $context, array $arguments): array
     {
-        $data = $this->validate($arguments, ['import' => ['required', 'integer', 'min:1'], 'back' => ['sometimes', 'boolean']]);
+        $data = $this->validate($arguments, ['import' => ['required', 'integer', 'min:1'], 'back' => ['sometimes', 'boolean'], 'confirm' => ['nullable', 'string', 'max:200']]);
         $import = Import::query()->where('workspace_id', $context->workspace->id)->whereKey($data['import'])->first();
         if ($import === null) {
             throw new ToolError('No import #'.$data['import'].' in this workspace. get_import lists recent ones.');
@@ -70,6 +72,10 @@ final class SwitchImportDomains extends Tool
         // It runs on the machine, which takes what managing machines does.
         $context->require(WorkspacePermission::ManageMachines);
         $back = (bool) ($data['back'] ?? false);
+        $machine = $import->machine ?? throw new ToolError('That import has nothing moved to switch to.');
+        ServerWork::confirm($data, $machine->name, 'machine', $back
+            ? 'Dokploy serves every domain again, and anything written to ServerOS’s databases on '.$machine->name.' while they were switched is lost.'
+            : 'The moved apps’ domains go to ServerOS’s copies on '.$machine->name.', and their databases take the writes from then on.');
 
         try {
             $domains = $back ? [] : $this->switch->start($import, $context->user);
