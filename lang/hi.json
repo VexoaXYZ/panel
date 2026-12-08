@@ -5277,6 +5277,7 @@
     "ServerOS couldn’t read its Compose file.": "ServerOS इसकी Compose फ़ाइल नहीं पढ़ सका।",
     "ServerOS couldn’t read the reviews.": "ServerOS रिव्यू नहीं पढ़ सका।",
     "ServerOS couldn’t start it again, so start it from the provider’s console.": "ServerOS इसे फिर से स्टार्ट नहीं कर सका, इसलिए इसे प्रोवाइडर के कंसोल से स्टार्ट करें।",
+    "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.": "ServerOS डोमेन वापस बदलने के लिए Dokploy का Traefik नहीं संभाल सका।",
     "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.": "ServerOS डोमेन बदलने के लिए Dokploy का Traefik नहीं संभाल सका।",
     "ServerOS couldn’t take over Dokploy’s container to copy from it.": "ServerOS Dokploy का कंटेनर संभाल नहीं सका ताकि उससे कॉपी कर सके।",
     "ServerOS counts :file now. Visits show up within a couple of minutes.": "ServerOS अब :file गिनता है। विज़िट कुछ ही मिनट में दिखने लगेंगी।",

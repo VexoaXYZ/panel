@@ -5277,6 +5277,7 @@
     "ServerOS couldn’t read its Compose file.": "ServerOS konnte seine Compose-Datei nicht lesen.",
     "ServerOS couldn’t read the reviews.": "ServerOS konnte die Reviews nicht lesen.",
     "ServerOS couldn’t start it again, so start it from the provider’s console.": "ServerOS konnte ihn nicht wieder starten. Starten Sie ihn daher über die Konsole des Anbieters.",
+    "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.": "ServerOS konnte das Traefik von Dokploy nicht übernehmen, um die Domains zurückzustellen.",
     "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.": "ServerOS konnte das Traefik von Dokploy nicht übernehmen, um die Domains umzustellen.",
     "ServerOS couldn’t take over Dokploy’s container to copy from it.": "ServerOS konnte den Container von Dokploy nicht übernehmen, um daraus zu kopieren.",
     "ServerOS counts :file now. Visits show up within a couple of minutes.": "ServerOS zählt jetzt :file. Besuche erscheinen innerhalb weniger Minuten.",

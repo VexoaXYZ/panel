@@ -5277,6 +5277,7 @@
     "ServerOS couldn’t read its Compose file.": "ServerOS 无法读取它的 Compose 文件。",
     "ServerOS couldn’t read the reviews.": "ServerOS 无法读取审查记录。",
     "ServerOS couldn’t start it again, so start it from the provider’s console.": "ServerOS 无法将其重新启动，请从提供商控制台启动。",
+    "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.": "ServerOS 无法接管 Dokploy 的 Traefik 来把域名切换回去。",
     "ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.": "ServerOS 无法接管 Dokploy 的 Traefik 来切换域名。",
     "ServerOS couldn’t take over Dokploy’s container to copy from it.": "ServerOS 无法接管 Dokploy 的容器以从中复制。",
     "ServerOS counts :file now. Visits show up within a couple of minutes.": "ServerOS 现已开始统计 :file。访问数据会在几分钟内显示。",
