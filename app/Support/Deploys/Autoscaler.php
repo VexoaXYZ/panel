@@ -12,6 +12,7 @@ use App\Models\TrafficRollup;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
+use App\Support\Deploys\LoadBalancing\LoadBalancerProviders;
 use Carbon\CarbonImmutable;
 use RuntimeException;
 use Throwable;
@@ -253,11 +254,21 @@ final class Autoscaler
     public static function traffic(Machine $entry, string $app, int $copies, int $now, int $downWindow = self::DOWN_WINDOW, ?int $changedAt = null): array
     {
         $copies = max(1, $copies);
+        // Every proxy the app's requests come in through: its own machine's,
+        // edge proxies', and, when a load balancer sends to each machine with
+        // copies (Cloudflare, cloud provider, external), those machines'.
+        // Each request passes one of them only, so none counts twice.
         $machineIds = [$entry->id];
         $lb = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
         foreach ((array) ($lb?->config['synced_edge_nodes'] ?? []) as $edgeId) {
             if (is_int($edgeId)) {
                 $machineIds[] = $edgeId;
+            }
+        }
+        $driver = app(LoadBalancerProviders::class)->get(AppLoadBalancing::setting($entry, $app)['driver']);
+        if ($driver?->needsMultiEntry() ?? false) {
+            foreach (AppNodes::rows($entry, $app) as $row) {
+                $machineIds[] = (int) $row->node_machine_id;
             }
         }
         $machineIds = array_values(array_unique($machineIds));

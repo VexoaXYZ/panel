@@ -403,6 +403,40 @@ test('autoscaler at 1 copy with memory and RPS targets never throws DivisionByZe
         ->and($decision['from'])->toBe(1);
 });
 
+test('a Compose app’s copies are its scaled service’s containers, named by Compose', function () {
+    $env = roadmapSetup(['compose_file' => 'compose.yaml']);
+    $web = $env['web'];
+    $web->forceFill([
+        'inventory' => ['complete' => true, 'services' => [
+            ['key' => 'docker:web-1', 'name' => 'serveros-shop-web-1', 'status' => 'running'],
+            ['key' => 'docker:web-2', 'name' => 'serveros-shop-web-2', 'status' => 'running'],
+            ['key' => 'docker:web-3', 'name' => '/x1', 'compose_service' => 'web', 'compose_project' => 'shop', 'status' => 'running'],
+            ['key' => 'docker:db-1', 'name' => 'serveros-shop-postgres-1', 'status' => 'running'],
+            ['key' => 'docker:other', 'name' => 'serveros-blog-web-1', 'status' => 'running'],
+            ['key' => 'docker:web-4', 'name' => 'serveros-shop-web-4', 'status' => 'exited'],
+        ]],
+        'app_settings' => ['shop' => ['scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 4, 'cpu_target' => 70, 'compose_service' => 'web']]],
+    ])->save();
+
+    expect(AppScaling::containers($web, 'shop'))->toBe(['docker:web-1', 'docker:web-2', 'docker:web-3']);
+});
+
+test('traffic counts requests the machines with copies serve directly behind Cloudflare, cloud or external load balancers', function () {
+    $env = roadmapSetup();
+    $web = $env['web'];
+    $now = now()->getTimestamp();
+    AppRemote::query()->create(['machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $env['b']->id, 'replicas' => 2, 'target' => 2, 'ports' => [21001, 21002], 'state' => 'serving']);
+    foreach ([$web, $env['b']] as $m) {
+        TrafficRollup::query()->create(['machine_id' => $m->id, 'site' => TrafficRollup::siteOf('shop'), 'bucket' => intdiv($now - 60, 60) * 60, 'seconds' => 60, 'requests' => 1200, 'p95_ms' => 40.0]);
+    }
+
+    // Behind the entry's own proxy only its requests count: the worker's proxy serves none.
+    expect(Autoscaler::traffic($web, 'shop', 4, $now)['rps'])->toBe(5.0);
+
+    $web->forceFill(['app_settings' => ['shop' => ['scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 70, 'lb' => ['driver' => 'external']]]]])->save();
+    expect(Autoscaler::traffic($web, 'shop', 4, $now)['rps'])->toBe(10.0);
+});
+
 test('a scaling save keeps load balancer settings saved after it read the machine', function () {
     $env = roadmapSetup();
     $stale = $env['web']->fresh();

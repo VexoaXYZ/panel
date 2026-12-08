@@ -306,20 +306,12 @@ final class AppScaling
      */
     public static function composeServices(Machine $machine, string $app): array
     {
-        $prefix = 'serveros-'.$app.'-';
         $found = [];
         foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
             if (! is_array($service)) {
                 continue;
             }
-            $name = ltrim((string) ($service['name'] ?? ''), '/');
-            $svc = null;
-            if (is_string($service['compose_service'] ?? null) && $service['compose_service'] !== ''
-                && (($service['compose_project'] ?? null) === $app || str_starts_with($name, $prefix) || str_starts_with($name, $app.'-'))) {
-                $svc = $service['compose_service'];
-            } elseif (preg_match('/^(?:serveros-)?'.preg_quote($app, '/').'-([a-zA-Z0-9][a-zA-Z0-9._-]{0,62})-\d+$/', $name, $m) === 1) {
-                $svc = $m[1];
-            }
+            $svc = self::composeServiceOf($service, $app);
             if ($svc !== null && ! self::isDatabaseName($svc)) {
                 $found[$svc] = true;
             }
@@ -547,18 +539,49 @@ final class AppScaling
     public static function containers(Machine $machine, string $app): array
     {
         $live = AppReleases::live($machine)[$app] ?? null;
+        // A Compose app's copies are its scaled service's containers, named by
+        // Compose (serveros-www-web-1), not by commit like a built app's.
+        $compose = self::setting($machine, $app)['composeService'];
         $keys = [];
         foreach ($machine->inventory['services'] ?? [] as $service) {
-            $release = is_array($service) ? AppReleases::parse($service['name'] ?? null) : null;
+            if (! is_array($service) || ($service['status'] ?? null) !== 'running' || ! is_string($service['key'] ?? null)) {
+                continue;
+            }
+            if ($compose !== null && self::composeServiceOf($service, $app) === $compose) {
+                $keys[] = $service['key'];
+
+                continue;
+            }
+            $release = AppReleases::parse($service['name'] ?? null);
             if ($release === null || $release['app'] !== $app || ($live !== null && $release['commit'] !== $live)) {
                 continue;
             }
-            if (($service['status'] ?? null) === 'running' && is_string($service['key'] ?? null)) {
-                $keys[] = $service['key'];
-            }
+            $keys[] = $service['key'];
         }
 
         return $keys;
+    }
+
+    /**
+     * Which service of the app's Compose stack a container runs, from the
+     * labels the daemon reports or, without them, its Compose name.
+     *
+     * @param  array<mixed>  $service
+     */
+    private static function composeServiceOf(array $service, string $app): ?string
+    {
+        $name = ltrim(is_string($service['name'] ?? null) ? $service['name'] : '', '/');
+        if (is_string($service['compose_service'] ?? null) && $service['compose_service'] !== '') {
+            $ours = ($service['compose_project'] ?? null) === $app || ($service['compose_project'] ?? null) === 'serveros-'.$app
+                || str_starts_with($name, 'serveros-'.$app.'-') || str_starts_with($name, $app.'-');
+
+            return $ours ? $service['compose_service'] : null;
+        }
+        if (preg_match('/^(?:serveros-)?'.preg_quote($app, '/').'-([a-zA-Z0-9][a-zA-Z0-9._-]{0,62})-\d+$/', $name, $m) === 1) {
+            return $m[1];
+        }
+
+        return null;
     }
 
     /**
