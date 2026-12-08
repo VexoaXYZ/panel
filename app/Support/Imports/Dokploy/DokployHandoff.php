@@ -68,6 +68,7 @@ use Throwable;
  * once it's done.
  *
  * @phpstan-import-type Service from DokploySnapshot
+ * @phpstan-import-type Domain from DokploySnapshot
  *
  * @phpstan-type Target array{item: ImportItem, name: string, appName: string, domains: list<string>, https: bool, auth: array{user: string, password: string}|null, deploy: array<string, mixed>, took: int|null}
  */
@@ -834,25 +835,40 @@ final class DokployHandoff
      * still marked $from: none after a hand back, "unjoined" when one
      * didn't make it and Hand back tries again.
      *
+     * An app the handoff gave its domains to straight away (one behind
+     * basic auth in Dokploy, which a switch leaves alone) goes back as it
+     * was before too: deployed again without the domains the handoff gave
+     * it, so nothing counts it as serving from ServerOS (copying its
+     * databases, say) while Traefik serves it.
+     *
      * @return int how many it sent
      */
     private function rejoin(Import $import, ?User $user, ?string $from): int
     {
         $machine = $import->machine;
-        $items = $import->items()->whereNotNull('route_from')->whereNotNull('service')
+        $items = $import->items()->whereNotNull('service')
             ->where(fn ($q) => $from === null ? $q->whereNull('handoff_state') : $q->where('handoff_state', $from))->orderBy('id')->get();
         if ($machine === null || $user === null || $items->isEmpty()) {
             return 0;
         }
-        $targets = collect(app(DokploySwitch::class)->targets($import, $machine))->keyBy(fn (array $t) => $t['item']->id);
+        $targets = $items->contains(fn (ImportItem $item) => $item->route_from !== null)
+            ? collect(app(DokploySwitch::class)->targets($import, $machine))->keyBy(fn (array $t) => $t['item']->id) : collect();
+        $services = self::services($import->snapshot ?? []);
         $sent = 0;
         $jobs = [];
         foreach ($items as $item) {
-            $target = $targets[$item->id] ?? null;
             $mine = fn () => ImportItem::query()->whereKey($item->id)->where(fn ($q) => $from === null ? $q->whereNull('handoff_state') : $q->where('handoff_state', $from));
-            // On Dokploy's network already (deployed so since), or Switch domains wouldn't route it now: nothing to put back.
-            if ($target === null || $target['joined']) {
-                $mine()->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
+            if ($item->route_from !== null) {
+                $target = $targets[$item->id] ?? null;
+                // On Dokploy's network already (deployed so since), or Switch domains wouldn't route it now: nothing to put back.
+                $spec = $target === null || $target['joined'] ? null : [...$target['rejoin'], 'domains' => [], 'https' => false];
+            } else {
+                $spec = $this->unrouted($machine, $item, $services[$item->key]['domains'] ?? []);
+            }
+            if ($spec === null) {
+                if ($from !== null) {
+                    $mine()->update(['handoff_state' => null, 'handoff_job_id' => null, 'handoff_note' => null]);
+                }
 
                 continue;
             }
@@ -861,7 +877,7 @@ final class DokployHandoff
             }
             try {
                 $this->machine($import);
-                $job = $this->queue->deploy($machine, $user, [...$target['rejoin'], 'domains' => [], 'https' => false]);
+                $job = $this->queue->deploy($machine, $user, $spec);
             } catch (RuntimeException $e) {
                 $this->unjoinedStill($import, $item, null, $e->getMessage());
 
@@ -878,7 +894,31 @@ final class DokployHandoff
         return $sent;
     }
 
-    /** A deploy putting an app back on Dokploy's network finished. */
+    /**
+     * An app's latest deploy without the domains a handoff gave it: its
+     * domains in Dokploy, and the placeholder it waited on behind basic
+     * auth. Any other domain stays. Null when it has none of them.
+     *
+     * @param  list<Domain>  $domains  its domains in Dokploy
+     * @return array<string, mixed>|null
+     */
+    private function unrouted(Machine $machine, ImportItem $item, array $domains): ?array
+    {
+        $spec = Placement::latestDeploy($machine, (string) $item->service)?->command['job'] ?? null;
+        if (! is_array($spec)) {
+            return null;
+        }
+        $given = array_filter([...array_map(fn (array $domain) => DokploySwitch::host($domain), $domains), $item->handoff_host]);
+        $had = array_values(array_filter((array) ($spec['domains'] ?? []), 'is_string'));
+        $kept = array_values(array_filter($had, fn (string $domain) => ! in_array(strtolower($domain), $given, true)));
+        if (count($kept) === count($had)) {
+            return null;
+        }
+
+        return [...$spec, 'domains' => $kept, ...($kept === [] ? ['https' => false] : [])];
+    }
+
+    /** A deploy putting an app back on Dokploy's network, or taking the handoff's domains off it, finished. */
     private function rejoined(ImportItem $item, DaemonJob $job): void
     {
         $done = ImportItem::query()->whereKey($item->id)->where('handoff_job_id', $job->id)->where('handoff_state', 'rejoining');
@@ -922,7 +962,9 @@ final class DokployHandoff
     /** Says on the import that an app isn't back on Dokploy's network, so Traefik can't reach it: Hand back tries again. */
     private function unjoinedStill(Import $import, ImportItem $item, ?string $job, string $why): void
     {
-        $note = self::t(':app isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: :why Hand back again to try again.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.']);
+        $note = $item->route_from === null
+            ? self::t(':app still has the domains the handoff gave it on ServerOS: :why Hand back again to try again.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.'])
+            : self::t(':app isn’t back on Dokploy’s network, so Dokploy’s Traefik can’t reach it: :why Hand back again to try again.', ['app' => (string) $item->service, 'why' => rtrim($why, '.').'.']);
         // Only while it still waits on that job: one settled meanwhile says nothing more.
         $unjoined = ImportItem::query()->whereKey($item->id)->where('handoff_state', 'rejoining')
             ->where(fn ($q) => $job === null ? $q->whereNull('handoff_job_id') : $q->where('handoff_job_id', $job))

@@ -116,7 +116,7 @@ const handedOver = computed(
         props.summary.handoff?.state === 'handed' ||
         !!props.summary.handoff?.at,
 );
-// Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
+// Handed back, with apps it didn't put back as they were: Hand back again puts them back.
 const handoffRejoin = computed(() => !!props.summary.handoff?.rejoin);
 const handoffEnabled = computed(() => !!props.handoffEnabled);
 // A step on its way can be taken over by Hand back, as a stuck one can; a hand back already on its way can't.
@@ -1302,7 +1302,7 @@ function discard(): void {
                         confirmingHandoff === 'back' && cancelsCheck
                             ? $t('Stop the check?')
                             : confirmingHandoff === 'back' && handoffRejoin
-                              ? $t('Put the apps back on Dokploy’s network?')
+                              ? $t('Put the apps back as they were?')
                               : confirmingHandoff === 'back'
                                 ? $t('Hand the ports back to Dokploy?')
                                 : $t('Hand ports 80 and 443 to ServerOS?')
@@ -1317,7 +1317,7 @@ function discard(): void {
                                   )
                                 : confirmingHandoff === 'back' && handoffRejoin
                                   ? $t(
-                                        'Each app the hand back didn’t get back on Dokploy’s network is deployed again on it, so Dokploy’s Traefik reaches it.',
+                                        'Each app the hand back didn’t put back is deployed again: a switched app on Dokploy’s network, where Dokploy’s Traefik reaches it, and an app behind basic auth without the domains the handoff gave it.',
                                     )
                                   : confirmingHandoff === 'back'
                                     ? $t(

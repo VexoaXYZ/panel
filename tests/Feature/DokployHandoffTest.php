@@ -18,10 +18,12 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppVersions;
 use App\Support\Deploys\HostControl;
 use App\Support\Domains\DomainResolver;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySnapshot;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
+use App\Support\Projects\Placement;
 use App\Support\Workflows\WorkflowEngine;
 use App\Support\Workflows\WorkflowSteps;
 use Illuminate\Console\Scheduling\Schedule;
@@ -328,7 +330,11 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull()
-        ->and(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0);
+        // The one that took its domain goes back to having none on ServerOS, as before the handoff.
+        ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'deploy', 'service' => 'storefront', 'domains' => [], 'https' => false])
+        ->and(ImportItem::query()->whereNotNull('handoff_state')->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'rejoining']);
+    finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+    expect(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0);
 });
 
 test('an app behind basic auth whose placeholder the proxy didn’t take gets no login, and it all goes back', function () {
@@ -2582,16 +2588,19 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
     $back = collect(dokployHandoffJobsSent())->slice($sent)->keyBy('service');
     $edge = Yaml::parse($back['edge']['files']['compose.yaml']);
     expect($import->fresh()->handoff_state)->toBe('restored')
-        ->and($back->keys()->all())->toBe(['storefront', 'edge'])
+        // And the app behind basic auth, which the switch left alone, without the domain the handoff gave it.
+        ->and($back->keys()->all())->toBe(['storefront', 'edge', 'admin'])
+        ->and($back['admin'])->toMatchArray(['domains' => [], 'https' => false])
         ->and($back['storefront'])->toMatchArray(['network' => 'dokploy-network', 'domains' => [], 'https' => false, 'image' => 'nginx'])
         ->and($edge['services']['web']['networks'])->toBe($joinedEdge['services']['web']['networks'])
         ->and($edge['networks'])->toBe($joinedEdge['networks'])
         ->and($back['edge']['domains'])->toBe([])
-        ->and(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => null]);
+        ->and(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => 'rejoining']);
 
     // One doesn't make it: the import says so, and Hand back tries that one again.
     $items = ImportItem::query()->get()->keyBy('service');
     finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
+    finishHandoffJob($items['admin']->handoff_job_id, 'succeeded');
     DaemonJob::query()->whereKey($items['edge']->handoff_job_id)->update(['error' => json_encode(['message' => 'image pull failed'])]);
     finishHandoffJob($items['edge']->handoff_job_id, 'failed');
     expect(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => null, 'edge' => 'unjoined', 'admin' => null])
@@ -2620,10 +2629,11 @@ test('an app getting back on Dokploy’s network whose deploy’s word never cam
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
     $items = ImportItem::query()->get()->keyBy('service');
     expect($import->fresh()->handoff_state)->toBe('restored')
-        ->and($items->map->handoff_state->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => null]);
+        ->and($items->map->handoff_state->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => 'rejoining']);
 
     // The storefront's deploy worked, but its word never reached the handoff; the edge's is still on its way.
     DaemonJob::query()->whereKey($items['storefront']->handoff_job_id)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    finishHandoffJob($items['admin']->handoff_job_id, 'succeeded');
     $this->artisan('imports:watch-handoffs')->assertSuccessful();
     expect(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => null, 'edge' => 'rejoining', 'admin' => null])
         ->and(Imports::present($import->fresh())['handoff'])->toMatchArray(['rejoin' => false, 'rejoining' => true]);
@@ -3192,4 +3202,93 @@ test('the workspace hears when the watchdog stops trying to hand the ports back 
     $tries(5);
     expect($import->fresh()->handoff_state)->toBe('failed');
     Notification::assertSentToTimes($workspace->owner, MonitorAlert::class, 2);
+});
+
+/** Hands the ports over, all the way, then back: Traefik has them again, and the apps the hand back sent are on their way. */
+function handoffHandedBack(Workspace $workspace, Import $import): void
+{
+    handoffVerifying($workspace, $import);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('restored');
+}
+
+test('a hand back takes the domains the handoff gave an app behind basic auth off it again, so its database copies again', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    // The app behind basic auth never switched: before the handoff, it had no domain on ServerOS.
+    expect(Placement::latestDeploy($machine, 'admin')->command['job']['domains'])->toBe([]);
+    $sent = count(dokployHandoffJobsSent());
+    handoffHandedBack($workspace, $import);
+
+    // The handoff gave it its domain on ServerOS's proxy, which is stopped now: it's deployed again without it, as it was.
+    $admin = collect(dokployHandoffJobsSent())->slice($sent)->where('type', 'deploy')->where('service', 'admin')->last();
+    expect($admin)->toMatchArray(['domains' => [], 'https' => false, 'image' => 'nginx'])
+        ->and(ImportItem::query()->where('service', 'admin')->sole()->handoff_state)->toBe('rejoining');
+    foreach (ImportItem::query()->whereNotNull('handoff_job_id')->get() as $item) {
+        finishHandoffJob($item->handoff_job_id, 'succeeded');
+    }
+    expect(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0)
+        ->and(Imports::present($import->fresh())['handoff']['rejoin'])->toBeFalse()
+        ->and(Placement::latestDeploy($machine, 'admin')->command['job']['domains'])->toBe([]);
+
+    // Switched back, its database copies again: no app of it serves from ServerOS with a domain.
+    $import->forceFill(['switch_state' => 'reverted', 'switched_at' => null])->save();
+    $db = handoffMovedDatabase($import, 'shop-db', 'shop-db-6rlc1x', []);
+    $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'], ['key' => 'docker:db1', 'name' => 'shop-db-6rlc1x.1.abc', 'status' => 'running', 'details' => []]]]])->save();
+    expect(app(DokployData::class)->start($import->fresh(), $workspace->owner))->toBe(1)
+        ->and($db->fresh()->data_state)->toBe('adopting')
+        ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'adopt', 'service' => 'docker:db1']);
+});
+
+test('a hand back that doesn’t get the handoff’s domains off an app behind basic auth says so, and Hand back tries it again', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffHandedBack($workspace, $import);
+    $items = ImportItem::query()->get()->keyBy('service');
+    finishHandoffJob($items['storefront']->handoff_job_id, 'succeeded');
+    finishHandoffJob($items['edge']->handoff_job_id, 'succeeded');
+
+    // Its deploy fails: the import says so, and offers Hand back.
+    DaemonJob::query()->whereKey($items['admin']->handoff_job_id)->update(['error' => json_encode(['message' => 'image pull failed'])]);
+    finishHandoffJob($items['admin']->handoff_job_id, 'failed');
+    expect(ImportItem::query()->where('service', 'admin')->sole()->handoff_state)->toBe('unjoined')
+        ->and($import->fresh()->handoff_note)->toBe("Dokploy’s Traefik has ports 80 and 443 again.\nadmin still has the domains the handoff gave it on ServerOS: image pull failed. Hand back again to try again.")
+        ->and(Imports::present($import->fresh())['handoff']['rejoin'])->toBeTrue();
+
+    // Hand back sends it again, and only it. The machine never says how that one ended: the watchdog settles it, and Hand
+    // back offers it once more.
+    $sent = count(dokployHandoffJobsSent());
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $again = collect(dokployHandoffJobsSent())->slice($sent)->values();
+    expect($again->pluck('service')->all())->toBe(['admin'])
+        ->and($again[0])->toMatchArray(['domains' => [], 'https' => false]);
+    DaemonJob::query()->whereKey(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id)->update(['updated_at' => now()->subHours(2)]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(ImportItem::query()->where('service', 'admin')->sole()->handoff_state)->toBe('unjoined')
+        ->and($import->fresh()->handoff_note)->toContain('admin still has the domains the handoff gave it on ServerOS: old-box never said how its deploy ended.');
+
+    // Its word, coming late, changes nothing; Hand back sends it again, and this time it's back as it was.
+    $lost = DaemonJob::query()->where('service', 'admin')->latest()->first();
+    finishHandoffJob($lost->id, 'failed');
+    expect(ImportItem::query()->where('service', 'admin')->sole()->handoff_state)->toBe('unjoined');
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+    expect(ImportItem::query()->whereNotNull('handoff_state')->count())->toBe(0)
+        ->and(Placement::latestDeploy($machine, 'admin')->command['job']['domains'])->toBe([]);
+});
+
+test('the watchdog’s own hand back takes the handoff’s domains off the apps too', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffVerifying($workspace, $import);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    // Handed over, and a hand back failed: the watchdog tries it again by itself.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'updated_at' => now()->subHour()]);
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+
+    $sent = count(dokployHandoffJobsSent());
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and(collect(dokployHandoffJobsSent())->slice($sent)->pluck('domains', 'service')->all())->toBe(['storefront' => [], 'edge' => [], 'admin' => []]);
 });
