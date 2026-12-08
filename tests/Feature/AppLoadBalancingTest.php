@@ -637,6 +637,32 @@ test('an AWS load balancer that fails part way is undone, or kept to delete late
         ->and($row->fresh()->config['partial'] ?? null)->toBeNull();
 });
 
+test('Cloudflare saves each monitor and pool as it makes them, so a later failure keeps them', function () {
+    $env = lbSetup(fakeGateway: false);
+    $cf = new FakeCloudflare;
+    $zoneId = $cf->zone('example.com');
+    Http::preventStrayRequests();
+    Http::fake([
+        'api.cloudflare.com/*' => fn (HttpRequest $r) => $cf->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    lbIntegration($env['workspace'], 'cloudflare', ['token' => FakeCloudflare::TOKEN], ['zones' => 1]);
+    $cf->failNext('POST', "zones/{$zoneId}/load_balancers", 500);
+
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloudflare'])
+        ->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+
+    $row = AppLoadBalancer::query()->firstOrFail();
+    expect($cf->lbMonitors)->toHaveCount(1)
+        ->and($cf->lbPools)->toHaveCount(1)
+        ->and($row->monitor_id)->toBe(array_key_first($cf->lbMonitors))
+        ->and($row->pool_id)->toBe(array_key_first($cf->lbPools));
+
+    // Retried, it reuses them instead of making another monitor and pool.
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::ACTIVE);
+    expect($cf->lbMonitors)->toHaveCount(1)->and($cf->lbPools)->toHaveCount(1);
+});
+
 test('a load balancer whose machine is deleted while its removal fails is kept and removed later', function () {
     $env = lbSetup(fakeGateway: false);
     [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
@@ -677,6 +703,66 @@ test('a failed removal carries on at the next sync instead of handing its resour
 
     expect($hetzner->loadBalancers)->toBeEmpty()
         ->and(AppLoadBalancer::query()->find($row->id))->toBeNull();
+});
+
+test('Cloudflare cleanup keeps IDs when Cloudflare refuses a delete, and only ignores not found', function () {
+    $env = lbSetup(fakeGateway: false);
+    $cf = new FakeCloudflare;
+    $cf->zone('example.com');
+    Http::preventStrayRequests();
+    Http::fake([
+        'api.cloudflare.com/*' => fn (HttpRequest $r) => $cf->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    lbIntegration($env['workspace'], 'cloudflare', ['token' => FakeCloudflare::TOKEN], ['zones' => 1]);
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloudflare'])->assertOk()
+        ->assertJsonPath('loadBalancer.mode', CloudflareLoadBalancerDriver::MODE_LB);
+    $row = AppLoadBalancer::query()->firstOrFail();
+    $cf->failNext('DELETE', 'accounts/'.$row->config['account_id'].'/load_balancers/pools/'.$row->pool_id, 403, FakeCloudflare::error(10000, 'Authentication error'));
+
+    app(AppLoadBalancing::class)->remove($env['web'], 'shop', $env['workspace']->owner);
+
+    $kept = $row->fresh();
+    expect($kept)->not->toBeNull()
+        ->and($kept->state)->toBe(AppLoadBalancer::REMOVING)
+        ->and($kept->pool_id)->toBe($row->pool_id)
+        ->and($kept->monitor_id)->toBe($row->monitor_id)
+        ->and($cf->lbPools)->toHaveCount(1);
+
+    // Retried, the zone load balancer it deleted already is not found and ignored, the rest goes.
+    expect(app(AppLoadBalancing::class)->retryRemovals())->toBe(1)
+        ->and($cf->lbPools)->toBeEmpty()
+        ->and($cf->lbMonitors)->toBeEmpty();
+});
+
+test('a Cloudflare rate limit or outage while checking for load balancing keeps the zone load balancer', function () {
+    Sleep::fake();
+    $env = lbSetup(fakeGateway: false);
+    $cf = new FakeCloudflare;
+    $zoneId = $cf->zone('example.com');
+    Http::preventStrayRequests();
+    Http::fake([
+        'api.cloudflare.com/*' => fn (HttpRequest $r) => $cf->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    lbIntegration($env['workspace'], 'cloudflare', ['token' => FakeCloudflare::TOKEN], ['zones' => 1]);
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloudflare'])->assertOk()
+        ->assertJsonPath('loadBalancer.mode', CloudflareLoadBalancerDriver::MODE_LB);
+    $row = AppLoadBalancer::query()->firstOrFail();
+
+    Cache::flush();
+    foreach (range(1, 3) as $try) {
+        $cf->failNext('GET', 'accounts/acc1/load_balancers/pools', 503);
+    }
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()
+        ->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED)
+        ->assertJsonPath('loadBalancer.mode', CloudflareLoadBalancerDriver::MODE_LB);
+
+    expect($cf->loadBalancers[$zoneId])->toHaveCount(1)
+        ->and($cf->lbPools)->toHaveCount(1)
+        ->and($cf->lbMonitors)->toHaveCount(1)
+        ->and($cf->recordsNamed('shop.example.com'))->toBeEmpty()
+        ->and($row->fresh()->external_id)->toBe($row->external_id);
 });
 
 test('cloud load balancers follow protocol and health check changes', function () {

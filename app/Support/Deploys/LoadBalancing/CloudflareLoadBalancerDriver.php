@@ -103,8 +103,14 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
 
         $integration = $match['integration'];
         $zone = $match['zone'];
-        $accountId = $this->accountId($integration, $zone);
-        $hasLb = $accountId !== null && $this->supportsLoadBalancing($integration, $accountId);
+        try {
+            $accountId = $this->accountId($integration, $zone);
+            $hasLb = $accountId !== null && $this->supportsLoadBalancing($integration, $accountId);
+        } catch (IntegrationFailed) {
+            // Cloudflare didn't answer: shown as it was last synced.
+            $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
+            $hasLb = $row?->mode === self::MODE_LB;
+        }
 
         return [
             'usable' => true,
@@ -146,7 +152,6 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
 
         $integration = $match['integration'];
         $zone = $match['zone'];
-        $accountId = $this->accountId($integration, $zone);
         $client = $this->client($integration);
 
         $healthyOrigins = array_values(array_filter(
@@ -165,7 +170,24 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
         }
 
         $preferDns = (bool) (($lb->config ?? [])['force_dns_fallback'] ?? false);
-        $canLb = ! $preferDns && $accountId !== null && $this->supportsLoadBalancing($integration, $accountId);
+        // Only a definite "no" (a permission or entitlement refusal) moves it
+        // to DNS: a rate limit or an outage while asking keeps what runs now.
+        try {
+            $accountId = $this->accountId($integration, $zone);
+            $canLb = ! $preferDns && $accountId !== null && $this->supportsLoadBalancing($integration, $accountId);
+        } catch (IntegrationFailed $e) {
+            return new LoadBalancerSyncResult(
+                state: AppLoadBalancer::FAILED,
+                mode: $lb->mode ?? self::MODE_DNS,
+                integrationId: $integration->id,
+                externalId: $lb->external_id,
+                poolId: $lb->pool_id,
+                monitorId: $lb->monitor_id,
+                hostname: $domains[0],
+                error: $e->getMessage(),
+                config: $lb->config ?? [],
+            );
+        }
 
         if ($canLb) {
             try {
@@ -295,9 +317,12 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
                 $monitorId = null;
             }
         }
+        // Where they're made, saved at once: a later step failing never loses them.
+        $this->persist($lb, ['integration_id' => $integration->id, 'mode' => self::MODE_LB], ['zone_id' => $zone['id'], 'zone_name' => $zone['name'], 'account_id' => $accountId]);
         if ($monitorId === null || $monitorId === '') {
             $made = (array) ($client->post('accounts/'.rawurlencode($accountId).'/load_balancers/monitors', $monitorPayload)['result'] ?? []);
             $monitorId = is_string($made['id'] ?? null) ? $made['id'] : throw new IntegrationFailed(self::t('Cloudflare didn’t return a monitor ID.'));
+            $this->persist($lb, ['monitor_id' => $monitorId]);
         }
 
         // 2. Upsert Account Origin Pool (weights proportional to replicas on each machine)
@@ -331,6 +356,7 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
         if ($poolId === null || $poolId === '') {
             $made = (array) ($client->post('accounts/'.rawurlencode($accountId).'/load_balancers/pools', $poolPayload)['result'] ?? []);
             $poolId = is_string($made['id'] ?? null) ? $made['id'] : throw new IntegrationFailed(self::t('Cloudflare didn’t return a pool ID.'));
+            $this->persist($lb, ['pool_id' => $poolId]);
         }
 
         // 3. Upsert Zone Load Balancer for each domain belonging to this zone before removing fallback DNS.
@@ -371,16 +397,20 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             }
             $made = (array) ($client->post('zones/'.rawurlencode($zone['id']).'/load_balancers', $lbPayload)['result'] ?? []);
             $activeIds[$hostname] = is_string($made['id'] ?? null) ? $made['id'] : throw new IntegrationFailed(self::t('Cloudflare didn’t return a load balancer ID.'));
+            $this->persist($lb, $hostname === $domains[0] ? ['external_id' => $activeIds[$hostname]] : [], ['load_balancer_ids' => [...$existingIds, ...$activeIds]]);
             $this->clearConflictingManagedDns($entry, $app, $hostname, $client);
         }
 
-        // Remove ServerOS-created multi-origin DNS fallback records only after Zone LBs are live.
-        $this->cleanupFallbackDnsRecords($client, $zone['id'], $config);
+        // Remove ServerOS-created multi-origin DNS fallback records only after
+        // Zone LBs are live. Records Cloudflare wouldn't delete are kept to try again.
+        $leftRecords = $this->cleanupFallbackDnsRecords($client, $zone['id'], $config);
 
-        // Remove stale Zone LBs for domains the app dropped.
+        // Remove stale Zone LBs for domains the app dropped; one that won't go stays listed.
+        $kept = $activeIds;
         foreach ($existingIds as $oldHost => $oldId) {
-            if (! isset($activeIds[$oldHost]) && is_string($oldId) && $oldId !== '') {
-                $this->ignoreMissing(fn () => $client->delete('zones/'.rawurlencode($zone['id']).'/load_balancers/'.rawurlencode($oldId)));
+            if (! isset($activeIds[$oldHost]) && is_string($oldId) && $oldId !== ''
+                && ! $this->deleted(fn () => $client->delete('zones/'.rawurlencode($zone['id']).'/load_balancers/'.rawurlencode($oldId)))) {
+                $kept[$oldHost] = $oldId;
             }
         }
 
@@ -401,8 +431,8 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
                 'steering' => $steering,
                 'session_affinity' => $affinity,
                 'tls_mode' => $tlsMode,
-                'load_balancer_ids' => $activeIds,
-                'dns_records' => [],
+                'load_balancer_ids' => $kept,
+                'dns_records' => $leftRecords,
                 'fallback_notice' => null,
             ],
         );
@@ -525,6 +555,8 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
     /**
      * Whether this Cloudflare account & API token can manage Load Balancers.
      * Cached briefly so page loads don't hit Cloudflare on every poll.
+     *
+     * @throws IntegrationFailed when Cloudflare couldn't say (rate limits, outages)
      */
     public function supportsLoadBalancing(Integration $integration, string $accountId, bool $fresh = false): bool
     {
@@ -542,10 +574,12 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
 
             return true;
         } catch (IntegrationFailed $e) {
-            // Only cache "unsupported" on permission/entitlement errors; transient 5xx/rate limits should not flap mode.
-            if ($e->reason === IntegrationFailed::PERMISSION) {
-                $this->rememberCapability($integration, $accountId, false);
+            // Only a permission or entitlement refusal says it's unsupported;
+            // a rate limit or outage says nothing, so it's thrown on.
+            if ($e->reason !== IntegrationFailed::PERMISSION) {
+                throw $e;
             }
+            $this->rememberCapability($integration, $accountId, false);
 
             return false;
         }
@@ -574,6 +608,8 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
                 $this->ignoreMissing(fn () => $client->delete('accounts/'.rawurlencode($accountId).'/load_balancers/monitors/'.rawurlencode($lb->monitor_id)));
             }
         }
+        // All of it is gone (any failure above was thrown): forget it.
+        $this->persist($lb, ['external_id' => null, 'pool_id' => null, 'monitor_id' => null], ['load_balancer_ids' => []]);
     }
 
     private function rememberCapability(Integration $integration, string $accountId, bool $supported): void
@@ -591,7 +627,12 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             $id = $this->client($integration)->get('accounts', ['per_page' => 1])['result'][0]['id'] ?? null;
 
             return is_string($id) && $id !== '' ? $id : null;
-        } catch (IntegrationFailed) {
+        } catch (IntegrationFailed $e) {
+            // A token that may not list accounts can't use Load Balancing; anything else is thrown on.
+            if ($e->reason !== IntegrationFailed::PERMISSION) {
+                throw $e;
+            }
+
             return null;
         }
     }
@@ -611,14 +652,21 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
         return substr("serveros-{$entry->id}-{$safe}", 0, 63);
     }
 
-    /** @param  array<string, mixed>  $config */
-    private function cleanupFallbackDnsRecords(CloudflareClient $client, string $zoneId, array $config): void
+    /**
+     * @param  array<string, mixed>  $config
+     * @return list<string> the records still there
+     */
+    private function cleanupFallbackDnsRecords(CloudflareClient $client, string $zoneId, array $config): array
     {
+        $left = [];
         foreach ((array) ($config['dns_records'] ?? []) as $recordId) {
-            if (is_string($recordId) && $recordId !== '') {
-                $this->ignoreMissing(fn () => $client->delete('zones/'.rawurlencode($zoneId).'/dns_records/'.rawurlencode($recordId)));
+            if (is_string($recordId) && $recordId !== ''
+                && ! $this->deleted(fn () => $client->delete('zones/'.rawurlencode($zoneId).'/dns_records/'.rawurlencode($recordId)))) {
+                $left[] = $recordId;
             }
         }
+
+        return $left;
     }
 
     private function clearConflictingManagedDns(Machine $entry, string $app, string $hostname, CloudflareClient $client): void
@@ -631,20 +679,57 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
         if ($row === null) {
             return;
         }
-        if ($row->created_record && $row->record_id !== null) {
-            $this->ignoreMissing(fn () => $client->delete('zones/'.rawurlencode($row->zone_id).'/dns_records/'.rawurlencode($row->record_id)));
+        // Kept (and tried again next sync) while Cloudflare won't delete it;
+        // the zone load balancer takes precedence over it meanwhile.
+        if ($row->created_record && $row->record_id !== null
+            && ! $this->deleted(fn () => $client->delete('zones/'.rawurlencode($row->zone_id).'/dns_records/'.rawurlencode($row->record_id)))) {
+            return;
         }
         $row->delete();
     }
 
+    /**
+     * Runs a deletion, where "not found" means it's gone already. Any other
+     * failure (permission, rate limit, outage) is thrown on: the resource
+     * may still exist, so its ID must be kept.
+     */
     private function ignoreMissing(callable $work): void
     {
         try {
             $work();
         } catch (IntegrationFailed $e) {
             if ($e->reason !== IntegrationFailed::NOT_FOUND) {
-                report($e);
+                throw $e;
             }
+        }
+    }
+
+    /** Deletes, and says whether it's gone (false: still there, kept for later). */
+    private function deleted(callable $work): bool
+    {
+        try {
+            $this->ignoreMissing($work);
+
+            return true;
+        } catch (IntegrationFailed $e) {
+            report($e);
+
+            return false;
+        }
+    }
+
+    /**
+     * Saves what a sync made as soon as it's made, so a failure later in
+     * the same sync never loses a billed resource's ID.
+     *
+     * @param  array<string, mixed>  $values
+     * @param  array<string, mixed>  $config
+     */
+    private function persist(AppLoadBalancer $lb, array $values, array $config = []): void
+    {
+        $lb->forceFill([...$values, 'config' => [...($lb->config ?? []), ...$config]]);
+        if ($lb->exists) {
+            $lb->save();
         }
     }
 
