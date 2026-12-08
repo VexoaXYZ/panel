@@ -1565,6 +1565,43 @@ test('while its domains are switched, a moved app can’t be deployed with env t
     expect(DaemonJob::query()->where('service', 'storefront')->where('state', 'queued')->exists())->toBeTrue();
 });
 
+test('while its domains are switched, a deploy that moves an app off the port Traefik reaches it on is refused, and goes ahead once switched back', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'build' => ['method' => 'image', 'image' => 'nginx']]);
+    dokploySwitchAll($workspace, $import);
+    $queue = app(DaemonJobQueue::class);
+    $owner = $workspace->owner;
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->sole()->command['job'];
+    $edge = DaemonJob::query()->where('service', 'edge')->where('kind', 'deploy')->sole()->command['job'];
+    // The Compose app as it's switched, with its web service changed.
+    $web = fn (array $change) => [...$edge, 'files' => ['compose.yaml' => Yaml::dump(array_replace_recursive(Yaml::parse($edge['files']['compose.yaml']), ['services' => ['web' => $change]]), 8, 2)]];
+
+    // Traefik's routes go to storefront:3000 and the web service's name on port 80, as they were when it switched.
+    expect(fn () => $queue->deploy($machine, $owner, [...$storefront, 'port' => 4000]))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, which Traefik reaches on port 3000, and this deploy moves it off that port. Switch the domains back on the import first, then switch them again once it’s deployed.')
+        ->and(fn () => $queue->deploy($machine, $owner, $web(['expose' => ['8080']])))
+        ->toThrow(RuntimeException::class, 'edge serves domains switched from Dokploy, which Traefik reaches on port 80, and this deploy moves it off that port.')
+        ->and(fn () => $queue->deploy($machine, $owner, $web(['ports' => ['127.0.0.1:8080:8080/tcp']])))
+        ->toThrow(RuntimeException::class, 'edge serves domains switched from Dokploy, which Traefik reaches on port 80, and this deploy moves it off that port.');
+    expect(DaemonJob::query()->where('state', 'refused')->count())->toBe(3);
+
+    // Its env, its image's tag, or the machine's side of a port goes ahead.
+    $queue->deploy($machine, $owner, [...$storefront, 'env' => ['LOG_LEVEL' => 'debug'], 'image' => 'nginx:1.28', 'build' => ['method' => 'image', 'image' => 'nginx:1.28']]);
+    $queue->deploy($machine, $owner, $web(['image' => 'nginx:1.28', 'ports' => ['8081:80']]));
+    expect(DaemonJob::query()->where('kind', 'deploy')->where('state', 'queued')->pluck('service')->sort()->values()->all())->toBe(['edge', 'storefront']);
+
+    // Switched back, it's the app's own again.
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted');
+    $queue->deploy($machine, $owner, [...$storefront, 'port' => 4000]);
+    $queue->deploy($machine, $owner, $web(['expose' => ['8080']]));
+    expect(DaemonJob::query()->where('kind', 'deploy')->where('state', 'queued')->count())->toBe(4)
+        ->and(DaemonJob::query()->where('state', 'refused')->count())->toBe(3);
+});
+
 test('switching back lets Dokploy’s Traefik go when a switch adopted it, once nothing on the machine is switched', function () {
     [$workspace, $machine, $import] = dokploySwitchImport();
     dokploySwitchJoined($import);

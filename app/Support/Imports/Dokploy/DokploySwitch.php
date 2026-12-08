@@ -1761,12 +1761,13 @@ final class DokploySwitch
      * Why a job would break domains switched to a moved app, or null: a
      * rollback (its release before the switch isn't on Dokploy's network),
      * a deploy that leaves the network, or whose env names one of Dokploy's
-     * services (which it would reach there), removing it, or removing
-     * Dokploy's Traefik. Every job is asked as it's sent to the machine.
+     * services (which it would reach there), or that moves it off the port
+     * the routes reach it on, removing it, or removing Dokploy's Traefik.
+     * Every job is asked as it's sent to the machine ($id is its record).
      *
      * @param  array<string, mixed>  $job
      */
-    public static function refusal(Machine $machine, string $kind, array $job): ?string
+    public static function refusal(Machine $machine, string $kind, array $job, ?string $id = null): ?string
     {
         if (! in_array($kind, ['deploy', 'rollback', 'service_remove'], true) || ! self::liveOn($machine)) {
             return null;
@@ -1787,6 +1788,9 @@ final class DokploySwitch
                 if ($kind === 'deploy' && $service === $app) {
                     if (! self::keepsNetwork($import, $item, $job)) {
                         return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
+                    }
+                    if (($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
+                        return __(':app serves domains switched from Dokploy, which Traefik reaches on port :port, and this deploy moves it off that port. Switch the domains back on the import first, then switch them again once it’s deployed.', ['app' => $app, 'port' => (string) $port]);
                     }
                     $reached = isset($services[$item->key]) ? self::reaches($services[$item->key], $job, self::dokployNames($services)) : null;
                     if ($reached !== null) {
@@ -1820,6 +1824,80 @@ final class DokploySwitch
         $target = app(self::class)->composeTarget($import, $item, $service, $job);
 
         return is_array($target) && $target['joined'];
+    }
+
+    /**
+     * The port a switched app's routes reach it on that a deploy moves it
+     * off, or null. Traefik's routes go to the port each domain had at the
+     * switch (Dokploy's, or else the app's own), and nothing writes them
+     * again after a deploy, so a deploy that says the app, or a Compose
+     * app's service with a domain, listens on other ports now would leave
+     * the domain answering 502. One that says nothing of its ports (a
+     * Compose service without expose or ports, or no port) can't be told
+     * apart from one that keeps them, so it goes ahead.
+     *
+     * @param  array<string, mixed>  $job
+     */
+    private static function portLeft(Machine $machine, Import $import, ImportItem $item, array $job, ?string $id): ?int
+    {
+        $service = self::services($import->snapshot ?? [])[$item->key] ?? null;
+        if ($service === null) {
+            return null;
+        }
+        // What it runs now, which the routes were checked against, or one since that kept to them.
+        $before = Placement::latestDeploy($machine, (string) $item->service, $id)?->command['job'] ?? null;
+        $before = is_array($before) ? $before : [];
+        foreach (self::enabled($service['domains']) as $domain) {
+            $web = $service['kind'] === 'compose' ? $domain['service'] : null;
+            $port = $domain['port'] ?? ($web === null ? ($before['port'] ?? null) : null);
+            if (($service['kind'] === 'compose' && ! is_string($web)) || ! is_int($port)) {
+                continue;
+            }
+            $was = self::listens($before, $web);
+            $now = self::listens($job, $web);
+            if ($now !== $was && $now !== [] && ! in_array(true, array_map(fn (array $r) => $r[0] <= $port && $port <= $r[1], $now), true)) {
+                return $port;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The ports a deploy says an app listens on in its container, as
+     * ranges: its port, or a Compose service's expose and the container's
+     * side of its ports.
+     *
+     * @param  array<string, mixed>  $spec
+     * @return list<array{0: int, 1: int}>
+     */
+    private static function listens(array $spec, ?string $web): array
+    {
+        if ($web === null) {
+            return is_int($spec['port'] ?? null) ? [[$spec['port'], $spec['port']]] : [];
+        }
+        $file = $spec['files']['compose.yaml'] ?? null;
+        try {
+            $compose = is_string($file) ? Yaml::parse($file) : null;
+        } catch (ParseException) {
+            $compose = null;
+        }
+        $definition = is_array($compose) && is_array($compose['services'] ?? null) ? ($compose['services'][$web] ?? null) : null;
+        if (! is_array($definition)) {
+            return [];
+        }
+        $ranges = [];
+        foreach ([...(array) ($definition['expose'] ?? []), ...(array) ($definition['ports'] ?? [])] as $entry) {
+            // 3000, "3000/tcp", "8080:3000", "127.0.0.1:8080:3000-3001", or {target: 3000}.
+            $target = is_array($entry) ? ($entry['target'] ?? null) : $entry;
+            $parts = explode(':', explode('/', (string) (is_scalar($target) ? $target : ''))[0]);
+            if (preg_match('/^(\d+)(?:-(\d+))?$/', trim((string) end($parts)), $m) === 1) {
+                $ranges[] = [(int) $m[1], (int) ($m[2] ?? $m[1])];
+            }
+        }
+        sort($ranges);
+
+        return array_values(array_unique($ranges, SORT_REGULAR));
     }
 
     /**
