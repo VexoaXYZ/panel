@@ -3,6 +3,7 @@
 use App\Enums\Plan;
 use App\Enums\WorkspacePermission;
 use App\Mcp\Scopes;
+use App\Mcp\Tools\Import\SwitchImportDomains;
 use App\Models\Activity;
 use App\Models\DaemonJob;
 use App\Models\Import;
@@ -487,6 +488,13 @@ test('an agent switches domains only with a key that may run commands', function
     $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'switch_import_domains', ['import' => $import->id]);
     expect($commands['error'])->toBeFalse()
         ->and($commands['data']['domains'])->toBe(['shop.example.com', 'edge.example.com']);
+});
+
+test('switching back says that what ServerOS’s databases took while the domains were switched is lost, on the page and to agents', function () {
+    $lost = 'Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it.';
+    expect((string) file_get_contents(resource_path('js/pages/workspace/ImportShow.vue')))->toContain("Then the moved apps go back to the network they had. {$lost}")
+        ->and(app(SwitchImportDomains::class)->description())->toContain("back on the network it had (on Dokploy’s network, Dokploy’s services answer to their names). {$lost}")
+        ->and(app(SwitchImportDomains::class)->inputSchema()['properties']['back']['description'])->toContain('Anything written to ServerOS’s databases while they were switched is lost.');
 });
 
 test('apps that join straight away start the routes once, after the last of them', function () {
