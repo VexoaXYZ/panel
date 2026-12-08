@@ -643,6 +643,8 @@ class DaemonGatewayController extends Controller
 
     private function afterJob(DaemonJob $job): void
     {
+        // Always, not only when the whole report was taken: the job is saved already, and the machine doesn't send a report
+        // the panel turned down again, so what follows the job would never run.
         defer(function () use ($job) {
             app(DaemonJobQueue::class)->followUp($job);
             if ($job->kind === 'network') {
@@ -687,7 +689,7 @@ class DaemonGatewayController extends Controller
                     ['machine_id' => $machine->id, 'machine' => $machine->name, 'service' => $job->service, 'outcome' => $outcome, 'job_id' => $job->id]);
                 app(JobAlerts::class)->deployFinished($job);
             }
-        });
+        })->always();
     }
 
     /**
