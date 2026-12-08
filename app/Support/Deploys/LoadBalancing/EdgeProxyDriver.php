@@ -164,8 +164,18 @@ final class EdgeProxyDriver extends LoadBalancerDriver
 
                 continue;
             }
-            if (AppNodes::clash($edge, $app, $entry) === 'own') {
-                $errors[] = $edge->name.': '.self::t('Already hosts its own app named :app.', ['app' => $app]);
+            // The edge's route is keyed by the app's name alone: it must not
+            // be anyone else's there, neither an app of its own, copies of
+            // another machine's app, nor another app's edge route.
+            $why = match (AppNodes::clash($edge, $app, $entry)) {
+                'own' => self::t('Already hosts its own app named :app.', ['app' => $app]),
+                'other' => self::t('Already runs copies of another machine’s app named :app.', ['app' => $app]),
+                default => self::claimedBy($edge, $entry, $app) !== null
+                    ? self::t('Already serves another machine’s app named :app as an edge proxy.', ['app' => $app])
+                    : null,
+            };
+            if ($why !== null) {
+                $errors[] = $edge->name.': '.$why;
 
                 continue;
             }
@@ -238,11 +248,10 @@ final class EdgeProxyDriver extends LoadBalancerDriver
         if ($actor === null) {
             return;
         }
+        // Only edges this app's routes were sent to: ones picked but refused
+        // (the entry itself, another app's machine) hold someone else's.
         $config = $lb->config ?? [];
-        $ids = array_values(array_unique(array_filter(
-            [...(is_array($config['edge_nodes'] ?? null) ? $config['edge_nodes'] : []), ...(is_array($config['synced_edge_nodes'] ?? null) ? $config['synced_edge_nodes'] : [])],
-            'is_int',
-        )));
+        $ids = array_values(array_unique(array_filter(is_array($config['synced_edge_nodes'] ?? null) ? $config['synced_edge_nodes'] : [], 'is_int')));
         if ($ids !== []) {
             $this->clearEdges($ids, $entry, $app, $actor);
         }
@@ -312,6 +321,10 @@ final class EdgeProxyDriver extends LoadBalancerDriver
             if (! $edge->isReporting() || ! DaemonJobQueue::canRunMultiEntry($edge)) {
                 continue;
             }
+            // Checked again now: the name may be someone else's there since.
+            if ($edge->id === $entry->id || AppNodes::clash($edge, $app, $entry) !== null || self::claimedBy($edge, $entry, $app) !== null) {
+                continue;
+            }
             try {
                 $this->queue->queue($edge, $actor, 'upstreams', [
                     'type' => 'upstreams',
@@ -324,6 +337,14 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 // Offline or unavailable edge machine; cleared next sync.
             }
         }
+    }
+
+    /** Another machine's app of this name whose edge route is on `edge`, if any. */
+    public static function claimedBy(Machine $edge, Machine $entry, string $app): ?AppLoadBalancer
+    {
+        return AppLoadBalancer::query()->where('service', $app)->where('driver', self::KEY)
+            ->where(fn ($query) => $query->whereNull('machine_id')->orWhere('machine_id', '!=', $entry->id))->get()
+            ->first(fn (AppLoadBalancer $other) => in_array($edge->id, array_filter((array) ($other->config['synced_edge_nodes'] ?? []), 'is_int'), true));
     }
 
     private function unusableReason(Machine $node): ?string

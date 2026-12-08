@@ -801,3 +801,35 @@ test('cloud load balancers follow protocol and health check changes', function (
     expect(array_values($aws->targetGroups['us-east-1'])[0]['HealthCheckPath'])->toBe('/ready');
 });
 
+test('removing edge proxies clears only edges this app was sent to', function () {
+    $env = lbSetup();
+    // The entry itself is picked too: refused, so nothing of the app's was sent there.
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['web']->id, $env['edge']->id]])
+        ->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::DEGRADED);
+
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'entry_proxy'])->assertOk();
+
+    $cleared = fn (Machine $m) => DaemonJob::query()->where('machine_id', $m->id)->where('kind', 'upstreams')->get()
+        ->filter(fn (DaemonJob $job) => ($job->command['job']['edge'] ?? false) && ($job->command['job']['domains'] ?? null) === []);
+    expect($cleared($env['web']))->toHaveCount(0)
+        ->and($cleared($env['edge']))->toHaveCount(1);
+});
+
+test('an edge proxy is never given an app name another machine’s app holds there', function () {
+    $env = lbSetup();
+    $other = Machine::factory()->for($env['workspace'])->create(['name' => 'other-entry']);
+    AppLoadBalancer::query()->create([
+        'machine_id' => $other->id, 'service' => 'shop', 'driver' => 'edge_proxy',
+        'state' => AppLoadBalancer::ACTIVE, 'config' => ['edge_nodes' => [$env['edge']->id], 'synced_edge_nodes' => [$env['edge']->id]],
+    ]);
+
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id]])
+        ->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+    expect(DaemonJob::query()->where('machine_id', $env['edge']->id)->where('kind', 'upstreams')->exists())->toBeFalse();
+
+    // Copies of another machine's app by that name on the edge are refused too.
+    AppLoadBalancer::query()->where('machine_id', $other->id)->delete();
+    AppRemote::query()->create(['machine_id' => $other->id, 'service' => 'shop', 'node_machine_id' => $env['edge']->id, 'replicas' => 1, 'target' => 1, 'ports' => [25000], 'state' => 'serving']);
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+    expect(DaemonJob::query()->where('machine_id', $env['edge']->id)->where('kind', 'upstreams')->exists())->toBeFalse();
+});
