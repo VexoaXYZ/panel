@@ -12,6 +12,8 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
+use App\Support\Deploys\LoadBalancing\EdgeProxyDriver;
 use Illuminate\Support\Collection;
 use RuntimeException;
 
@@ -107,8 +109,14 @@ class ProjectNetwork
     {
         $ids = collect();
         foreach ($project->nodes()->with('machine')->get() as $node) {
-            $nodes = $node->machine?->app_settings[$node->name]['scaling']['nodes'] ?? [];
+            $scaling = $node->machine?->app_settings[$node->name]['scaling'] ?? [];
+            $nodes = is_array($scaling) ? ($scaling['nodes'] ?? []) : [];
+            $lb = is_array($scaling) ? ($scaling['lb'] ?? []) : [];
+            $edgeNodes = is_array($lb) && ($lb['driver'] ?? null) === EdgeProxyDriver::KEY && is_array($lb['edge_nodes'] ?? null)
+                ? $lb['edge_nodes']
+                : [];
             $ids = $ids->concat(array_filter(is_array($nodes) ? $nodes : [], 'is_int'))
+                ->concat(array_filter($edgeNodes, 'is_int'))
                 // Copies of this app only: its machine may run apps of other projects.
                 ->concat(AppRemote::query()->where('machine_id', $node->machine_id)->where('service', $node->name)->pluck('node_machine_id'));
         }
@@ -186,6 +194,15 @@ class ProjectNetwork
             ->whereIn('id', ProjectNode::query()->where('project_id', $member->project_id)->whereNotNull('origin_id')->whereNotNull('data_state')->whereIn('template', ProjectData::COPYABLE)->select('origin_id'))
             ->get();
 
+        // Entry container ports for apps served by dedicated edge proxies over this project network.
+        $edgeEntryPorts = collect();
+        foreach (ProjectNode::query()->where('project_id', $member->project_id)->where('machine_id', $member->machine_id)->where('kind', 'app')->get() as $appNode) {
+            $lb = $member->machine->app_settings[$appNode->name]['scaling']['lb'] ?? null;
+            if (is_array($lb) && ($lb['driver'] ?? null) === EdgeProxyDriver::KEY) {
+                $edgeEntryPorts = $edgeEntryPorts->concat(AppLoadBalancing::entryPorts($member->machine, $appNode->name));
+            }
+        }
+
         return $used->concat($copied)
             ->filter(fn (ProjectNode $resource) => $resource->machine_id === $member->machine_id)
             ->unique('id')
@@ -193,6 +210,7 @@ class ProjectNetwork
             ->map(fn (ProjectNode $resource) => $this->links->port($resource))
             // App copies here, for another machine's proxy.
             ->concat(AppNodes::exposedOn($member->project_id, $member->machine_id))
+            ->concat($edgeEntryPorts)
             ->filter(fn (mixed $port) => is_int($port) && self::offers($port))
             ->unique()
             ->values()

@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\DaemonJob;
 use App\Models\Machine;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use App\Support\Integrations\Cloudflare\CloudflareDns;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -38,6 +39,9 @@ class PointCloudflareDomains implements ShouldQueue
         if ($this->finishedJobId !== null) {
             $job = DaemonJob::query()->find($this->finishedJobId);
             if ($job !== null) {
+                if (is_string($job->service) && AppLoadBalancing::usesMultiEntry($job->machine, $job->service)) {
+                    return;
+                }
                 $dns->jobFinished($job);
             }
 
@@ -45,7 +49,7 @@ class PointCloudflareDomains implements ShouldQueue
         }
 
         $machine = Machine::query()->find($this->machineId);
-        if ($machine !== null && $dns->connected($machine->workspace_id)) {
+        if ($machine !== null && $dns->connected($machine->workspace_id) && ! AppLoadBalancing::usesMultiEntry($machine, $this->service)) {
             $dns->point($machine, $this->service, $this->domains);
         }
     }

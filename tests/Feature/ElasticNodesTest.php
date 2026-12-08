@@ -1,5 +1,6 @@
 <?php
 
+use App\Actions\Machines\MoveMachines;
 use App\Enums\Feature;
 use App\Enums\Limit;
 use App\Enums\Plan;
@@ -452,4 +453,76 @@ test('elastic warm standby min_nodes provisions automatically and supports Digit
         expect(app(ElasticNodes::class)->terminate($row, $workspace->owner, 'test'))->toBeTrue()
             ->and($row->fresh()->state)->toBe(AppElasticNode::TERMINATED);
     }
+});
+
+test('elastic workers protect against cross-workspace transfers, shared workloads, and provisioning timeouts', function () {
+    [$workspace, $entry, $project, $integration] = elasticApp();
+
+    // 1. Provisioning timeout moves worker to cleanup_pending, expires enrolment, and deletes server.
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id,
+        'service' => 'api',
+        'integration_id' => $integration->id,
+        'server_id' => '99999',
+        'name' => 'sos-api-timedout',
+        'location' => 'fsn1',
+        'server_type' => 'cx22',
+        'state' => AppElasticNode::PROVISIONING,
+    ]);
+    $row->forceFill(['created_at' => now()->subMinutes(60), 'updated_at' => now()->subMinutes(60)])->save();
+    $enrolment = DaemonEnrolment::query()->create([
+        'workspace_id' => $workspace->id,
+        'user_id' => $workspace->owner_id,
+        'token_hash' => hash('sha256', 'tok-timeout'),
+        'expires_at' => now()->addHour(),
+    ]);
+    IntegrationServer::query()->create([
+        'integration_id' => $integration->id,
+        'server_id' => '99999',
+        'name' => 'sos-api-timedout',
+        'daemon_enrolment_id' => $enrolment->id,
+        'synced_at' => now(),
+    ]);
+
+    app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+    expect($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($enrolment->fresh()->expires_at->isPast())->toBeTrue();
+
+    // 2. Manual terminate never deletes a worker that hosts another workload.
+    $sharedWorker = Machine::factory()->for($workspace)->create(['name' => 'sos-api-shared', 'last_seen_at' => now()]);
+    $project->nodes()->create(['machine_id' => $sharedWorker->id, 'name' => 'billing', 'kind' => 'app']);
+    $sharedRow = AppElasticNode::query()->create([
+        'machine_id' => $entry->id,
+        'service' => 'api',
+        'integration_id' => $integration->id,
+        'node_machine_id' => $sharedWorker->id,
+        'server_id' => '88888',
+        'name' => 'sos-api-shared',
+        'location' => 'fsn1',
+        'server_type' => 'cx22',
+        'state' => AppElasticNode::READY,
+    ]);
+
+    expect(app(ElasticNodes::class)->terminate($sharedRow, $workspace->owner, 'manual'))->toBeTrue()
+        ->and($sharedRow->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and(Machine::query()->find($sharedWorker->id))->not->toBeNull();
+
+    // 3. Moving an elastic worker to another workspace revokes the old workspace's deletion authority.
+    $otherWorkspace = Workspace::factory()->onPlan(Plan::Pro)->create();
+    $movedWorker = Machine::factory()->for($workspace)->create(['name' => 'sos-api-moved', 'last_seen_at' => now()]);
+    $movedRow = AppElasticNode::query()->create([
+        'machine_id' => $entry->id,
+        'service' => 'api',
+        'integration_id' => $integration->id,
+        'node_machine_id' => $movedWorker->id,
+        'server_id' => '77777',
+        'name' => 'sos-api-moved',
+        'location' => 'fsn1',
+        'server_type' => 'cx22',
+        'state' => AppElasticNode::READY,
+    ]);
+
+    app(MoveMachines::class)->move(collect([$movedWorker]), $otherWorkspace, $workspace->owner);
+    expect($movedRow->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($movedRow->fresh()->node_machine_id)->toBeNull();
 });

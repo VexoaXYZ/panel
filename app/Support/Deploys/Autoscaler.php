@@ -459,7 +459,8 @@ final class Autoscaler
             $hotMaxReason = ScalingReason::of('CPU is :cpu% a copy, over the :target% target, but it’s at its maximum of :max.', ['cpu' => $cpu, 'target' => $target, 'max' => $setting['max']]);
         }
         if ($memTarget !== null && $mem !== null && $mem > $memTarget * (1 + self::TOLERANCE)) {
-            $memWanted = (int) ceil($from * $mem / $memTarget);
+            // Memory per copy is largely baseline, so step up by one copy rather than ratcheting proportionally.
+            $memWanted = $from + 1;
             if ($hotWanted === null || $memWanted > $hotWanted) {
                 $hotWanted = $memWanted;
                 $hotReason = ScalingReason::of('Memory averaged :mem% a copy over 2 minutes, over the :target% target.', ['mem' => $mem, 'target' => $memTarget]);
@@ -495,12 +496,14 @@ final class Autoscaler
             return $this->up($machine, $app, $from, $to, $keys, $hotReason, $metrics);
         }
 
-        // Scale down by one only when EVERY enabled trigger stays safely below target
+        // Scale down by one only when above the floor and EVERY enabled trigger stays safely below target
         // with one fewer copy across the entire down window.
-        $cpuCool = $from > $setting['min'] && $peak * $from / ($from - 1) < $target * (1 - self::TOLERANCE);
-        $memCool = $memTarget === null || ($memPeak !== null && $memPeak * $from / ($from - 1) < $memTarget * (1 - self::TOLERANCE));
-        $rpsCool = $rpsTarget === null || ($traffic['rpsPeak'] !== null && $rpsTarget * (1 - self::TOLERANCE) > $traffic['rpsPeak'] * $from / ($from - 1));
-        $p95Cool = $p95Target === null || ($traffic['p95Peak'] !== null && $traffic['p95Peak'] < $p95Target * (1 - self::TOLERANCE));
+        $canScaleDown = $from > $setting['min'] && $from > 1;
+        $cpuCool = $canScaleDown && $peak * $from / ($from - 1) < $target * (1 - self::TOLERANCE);
+        // Memory per copy is baseline-dominated, so compare peak directly to target without multiplying by from/(from-1).
+        $memCool = $canScaleDown && ($memTarget === null || ($memPeak !== null && $memPeak < $memTarget * (1 - self::TOLERANCE)));
+        $rpsCool = $canScaleDown && ($rpsTarget === null || ($traffic['rpsPeak'] !== null && $rpsTarget * (1 - self::TOLERANCE) > $traffic['rpsPeak'] * $from / ($from - 1)));
+        $p95Cool = $canScaleDown && ($p95Target === null || ($traffic['p95Peak'] !== null && $traffic['p95Peak'] < $p95Target * (1 - self::TOLERANCE)));
 
         if ($cpuCool && $memCool && $rpsCool && $p95Cool) {
             if ($since < $downWindow) {
@@ -846,31 +849,17 @@ final class Autoscaler
         if ($plan !== null && $fits === 0 && $plan['waiting'] !== []) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: copies on :machine failed, so it waits before starting more there.', ['machine' => $plan['waiting'][0]]), 'metrics' => $metrics];
         }
-        $needsCloudCapacity = ($spread && $fits === 0) || ($fits !== null && $to - $from > $fits);
-        $elasticOutcome = null;
-        if ($needsCloudCapacity && ElasticNodes::enabled($machine, $app)) {
-            $actorId = AppScaling::setting($machine, $app)['userId'];
-            $actor = ($actorId !== null ? User::query()->find($actorId) : null) ?? $machine->workspace->owner;
-            if ($actor !== null) {
-                $elasticOutcome = app(ElasticNodes::class)->ensureCapacity($machine, $app, $actor, $reason->translated());
-            }
-        }
+        $needsCloudCapacity = (($spread && $fits === 0) || ($fits !== null && $to - $from > $fits))
+            && ElasticNodes::enabled($machine, $app);
         if ($fits === 0) {
-            if ($elasticOutcome !== null && $elasticOutcome['node'] !== null) {
-                $msg = $elasticOutcome['created']
-                    ? 'Started a new cloud worker (:name) for more copies.'
-                    : 'Waiting for cloud worker :name to finish joining for more copies.';
-
+            if ($needsCloudCapacity) {
                 return [
                     'action' => 'hold',
                     'from' => $from,
                     'to' => $from,
-                    'reason' => $reason->then($msg, ['name' => $elasticOutcome['node']->name]),
-                    'metrics' => [...($metrics ?? []), 'elastic_node' => $elasticOutcome['node']->name],
+                    'reason' => $reason,
+                    'metrics' => [...($metrics ?? []), 'needs_cloud_capacity' => true, 'out_of_memory' => true],
                 ];
-            }
-            if ($elasticOutcome !== null && $elasticOutcome['reason'] !== null) {
-                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then($elasticOutcome['reason']), 'metrics' => $metrics];
             }
             if ($spread) {
                 return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: none of its machines has the memory for another copy.'), 'metrics' => $metrics];
@@ -880,10 +869,10 @@ final class Autoscaler
         }
         if ($fits !== null && $to - $from > $fits) {
             $reason = $reason->then('Only :count more fit in :machine’s memory.', ['count' => $fits, 'machine' => $machine->name]);
-            if ($elasticOutcome !== null && $elasticOutcome['node'] !== null && $elasticOutcome['created']) {
-                $reason = $reason->then('Started cloud worker :name for the rest.', ['name' => $elasticOutcome['node']->name]);
-            }
             $to = $from + $fits;
+            if ($needsCloudCapacity) {
+                $metrics = [...($metrics ?? []), 'needs_cloud_capacity' => true];
+            }
         }
 
         return ['action' => 'up', 'from' => $from, 'to' => $to, 'reason' => $reason, 'metrics' => $metrics];
@@ -972,8 +961,17 @@ final class Autoscaler
             || $scanned->lt(now()->subMinutes(10)) || AppDeploys::busy($machine, $app) !== null) {
             return false;
         }
+        $composeService = AppScaling::setting($machine, $app)['composeService'];
+        $composePrefix = 'serveros-'.preg_replace('/[^a-z0-9_-]+/i', '-', $app).'-';
         foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
-            if (is_array($service) && (AppReleases::parse(is_string($service['name'] ?? null) ? $service['name'] : null)['app'] ?? null) === $app) {
+            if (! is_array($service)) {
+                continue;
+            }
+            $name = is_string($service['name'] ?? null) ? $service['name'] : '';
+            if ((AppReleases::parse($name)['app'] ?? null) === $app) {
+                return false;
+            }
+            if ($composeService !== null && $name !== '' && (str_starts_with($name, $composePrefix) || ($service['compose_project'] ?? null) === "serveros-{$app}")) {
                 return false;
             }
         }
@@ -995,7 +993,8 @@ final class Autoscaler
         if ($decision === null) {
             return;
         }
-        if (! in_array($decision['action'], ['up', 'down'], true)) {
+        $needsCloud = ($decision['metrics']['needs_cloud_capacity'] ?? false) === true;
+        if (! in_array($decision['action'], ['up', 'down'], true) && ! $needsCloud) {
             AppScaling::record($machine, $app, $decision['action'], $decision['from'], $decision['to'], $decision['reason'], $decision['metrics']);
             $counts['held']++;
 
@@ -1013,6 +1012,41 @@ final class Autoscaler
 
             return;
         }
+        if ($needsCloud) {
+            $metrics = $decision['metrics'] ?? [];
+            $outOfMemory = ($metrics['out_of_memory'] ?? false) === true;
+            unset($metrics['needs_cloud_capacity'], $metrics['out_of_memory']);
+            $elasticOutcome = app(ElasticNodes::class)->ensureCapacity($machine, $app, $user, $decision['reason']->translated());
+            if ($outOfMemory) {
+                $reason = $decision['reason'];
+                if ($elasticOutcome['node'] !== null) {
+                    $msg = $elasticOutcome['created']
+                        ? 'Started a new cloud worker (:name) for more copies.'
+                        : 'Waiting for cloud worker :name to finish joining for more copies.';
+                    $reason = $reason->then($msg, ['name' => $elasticOutcome['node']->name]);
+                    $metrics['elastic_node'] = $elasticOutcome['node']->name;
+                } elseif ($elasticOutcome['reason'] !== null) {
+                    $reason = $reason->then($elasticOutcome['reason']);
+                } else {
+                    $reason = $reason->then('Holding steady: none of its machines has the memory for another copy.');
+                }
+                AppScaling::record($machine, $app, 'hold', $decision['from'], $decision['from'], $reason, $metrics);
+                $counts['held']++;
+
+                return;
+            }
+            if ($elasticOutcome['node'] !== null && $elasticOutcome['created']) {
+                $decision['reason'] = $decision['reason']->then('Started cloud worker :name for the rest.', ['name' => $elasticOutcome['node']->name]);
+                $metrics['elastic_node'] = $elasticOutcome['node']->name;
+            }
+            $decision['metrics'] = $metrics;
+        }
+        $action = $decision['action'];
+        if ($action !== 'up' && $action !== 'down') {
+            $counts['held']++;
+
+            return;
+        }
         try {
             if (($decision['metrics']['retire'] ?? false) === true && is_int($decision['metrics']['node'] ?? null)) {
                 app(AppNodes::class)->retireLost($machine, $app, Machine::query()->findOrFail($decision['metrics']['node']), $user);
@@ -1024,9 +1058,9 @@ final class Autoscaler
             } elseif (($decision['metrics']['restart'] ?? false) === true) {
                 $this->scaling->restartHere($machine, $app, $decision['from'], $decision['to'], $user, $decision['reason'], $decision['metrics']);
             } else {
-                $this->scaling->scale($machine, $app, $decision['from'], $decision['to'], $user, $decision['action'], $decision['reason'], $decision['metrics'], auto: true);
+                $this->scaling->scale($machine, $app, $decision['from'], $decision['to'], $user, $action, $decision['reason'], $decision['metrics'], auto: true);
             }
-            $counts[$decision['action']]++;
+            $counts[$action]++;
         } catch (RuntimeException $e) {
             AppScaling::record($machine, $app, 'refused', $decision['from'], $decision['from'], $e->getMessage(), $decision['metrics']);
             $counts['held']++;

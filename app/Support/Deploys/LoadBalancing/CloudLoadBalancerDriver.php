@@ -14,6 +14,7 @@ use App\Support\Integrations\IntegrationProviders;
 use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
 use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
 use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
+use Illuminate\Support\Facades\Cache;
 
 /**
  * Cloud provider native load balancer (Hetzner, DigitalOcean, Vultr, AWS):
@@ -116,27 +117,44 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
 
         $spec = $this->buildSpec($entry, $app, $region, $targets, $config);
 
+        // If switching cloud accounts or regions, delete the previous load balancer first so it is never orphaned.
+        $sameResource = is_string($lb->external_id) && $lb->external_id !== ''
+            && $lb->integration_id === $integration->id
+            && ($lb->region === null || $lb->region === '' || $lb->region === $region);
+        if (! $sameResource && is_string($lb->external_id) && $lb->external_id !== '' && $lb->integration !== null) {
+            $this->remove($lb, $entry, $app, $user);
+        }
+
         try {
             $providerMeta = is_array($config['provider_meta'] ?? null) ? $config['provider_meta'] : [];
-            $provisioned = is_string($lb->external_id) && $lb->external_id !== '' && $lb->integration_id === $integration->id
-                ? $provider->syncLoadBalancer($integration, $lb->external_id, $spec, $lb->pool_id, $lb->monitor_id, $providerMeta)
+            $provisioned = $sameResource
+                ? $provider->syncLoadBalancer($integration, (string) $lb->external_id, $spec, $lb->pool_id, $lb->monitor_id, $providerMeta)
                 : $provider->createLoadBalancer($integration, $spec);
         } catch (IntegrationFailed $e) {
             return new LoadBalancerSyncResult(
                 state: AppLoadBalancer::FAILED,
                 mode: $integration->provider,
-                integrationId: $integration->id,
-                externalId: $lb->external_id,
-                poolId: $lb->pool_id,
-                monitorId: $lb->monitor_id,
+                integrationId: $sameResource ? $lb->integration_id : null,
+                externalId: $sameResource ? $lb->external_id : null,
+                poolId: $sameResource ? $lb->pool_id : null,
+                monitorId: $sameResource ? $lb->monitor_id : null,
                 region: $region,
                 error: $e->getMessage(),
                 config: $config,
             );
         }
 
+        $unlinked = array_values(array_filter($targets, fn (LoadBalancerTarget $t) => $t->providerServerId === null));
+        $degradedNote = null;
+        if ($unlinked !== [] && in_array($integration->provider, ['digitalocean', 'vultr'], true)) {
+            $degradedNote = self::t('Some machines aren’t linked to this :provider account and were skipped: :names.', [
+                'provider' => $provider->name(),
+                'names' => implode(', ', array_map(fn (LoadBalancerTarget $t) => $t->name, $unlinked)),
+            ]);
+        }
+
         return new LoadBalancerSyncResult(
-            state: AppLoadBalancer::ACTIVE,
+            state: $degradedNote !== null ? AppLoadBalancer::DEGRADED : AppLoadBalancer::ACTIVE,
             mode: $integration->provider,
             integrationId: $integration->id,
             externalId: $provisioned->id,
@@ -145,6 +163,7 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
             region: $provisioned->region,
             hostname: $spec->hostname,
             address: $provisioned->address,
+            error: $degradedNote,
             config: [
                 ...$config,
                 'integration_id' => $integration->id,
@@ -160,6 +179,9 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
         if (! is_string($lb->external_id) || $lb->external_id === '' || $lb->integration === null) {
             return;
         }
+        if ($lb->integration->workspace_id !== $entry->workspace_id) {
+            return;
+        }
         $provider = $this->providers->get($lb->integration->provider);
         if (! $provider instanceof ManagesLoadBalancers) {
             return;
@@ -172,7 +194,7 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
             $provider->deleteLoadBalancer($lb->integration, $lb->external_id, $region, $lb->pool_id, $lb->monitor_id, $providerMeta);
         } catch (IntegrationFailed $e) {
             if ($e->reason !== IntegrationFailed::NOT_FOUND) {
-                report($e);
+                throw $e;
             }
         }
     }
@@ -216,7 +238,11 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
             $provider = $supported[$integration->provider];
             $regions = [];
             try {
-                $regions = $provider->loadBalancerRegions($integration);
+                $regions = Cache::remember(
+                    'integrations:lb:regions:'.$integration->id,
+                    now()->addMinutes(10),
+                    fn () => $provider->loadBalancerRegions($integration),
+                );
             } catch (IntegrationFailed) {
                 // Keep account selectable even if region listing transiently fails.
             }
@@ -297,8 +323,9 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
         $domains = DeployRequest::plainDomains(array_values(array_filter((array) ($deploy['domains'] ?? []), 'is_string')));
         $healthPath = is_string($deploy['health']['path'] ?? null) && $deploy['health']['path'] !== '' ? $deploy['health']['path'] : '/';
         $protocol = in_array($config['protocol'] ?? null, ['http', 'tcp'], true) ? (string) $config['protocol'] : 'http';
-        $safe = preg_replace('/[^a-z0-9-]/', '-', strtolower($app)) ?: 'app';
-        $name = substr("serveros-{$entry->id}-{$safe}", 0, 32);
+        $safe = trim((string) preg_replace('/[^a-z0-9-]/', '-', strtolower($app)), '-') ?: 'app';
+        $hash = substr(sha1($entry->id.':'.$app), 0, 6);
+        $name = rtrim(substr("sos-{$entry->id}-{$safe}", 0, 25), '-').'-'.$hash;
 
         return new LoadBalancerSpec(
             name: $name,

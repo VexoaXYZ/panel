@@ -89,6 +89,7 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
         'elasticloadbalancing:DescribeLoadBalancers',
         'elasticloadbalancing:CreateLoadBalancer',
         'elasticloadbalancing:DeleteLoadBalancer',
+        'elasticloadbalancing:AddTags',
         'elasticloadbalancing:DescribeTargetGroups',
         'elasticloadbalancing:CreateTargetGroup',
         'elasticloadbalancing:DeleteTargetGroup',

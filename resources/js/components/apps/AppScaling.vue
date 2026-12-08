@@ -524,7 +524,7 @@ function eventStatus(event: ScalingEvent): {
                                     'Runs as many copies as you set. The proxy shares requests between them.',
                                 )
                               : $t(
-                                    'Adds copies when CPU is high and takes them away, one at a time, when it’s been low for ten minutes.',
+                                    'Adds copies when usage is high and takes them away, one at a time, after the scale-down wait.',
                                 )
                     "
                     :error="errors.scaling"

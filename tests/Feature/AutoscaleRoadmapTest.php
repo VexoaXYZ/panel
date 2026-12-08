@@ -226,11 +226,14 @@ test('coordinated rollout aborts cleanly and keeps staged siblings on live relea
     $rowB->refresh();
     $rowC->refresh();
 
+    $retireJob = DaemonJob::query()->where('machine_id', $b->id)->where('kind', 'retire')->first();
     expect($rowC->state)->toBe('evicting')
         ->and($rowB->state)->toBe('serving')
+        ->and($rowB->release_id)->toBeNull()
         ->and($rowB->ports)->toBe([21001])
         ->and($rowB->pending_ports)->toBeNull()
-        ->and(DaemonJob::query()->where('machine_id', $b->id)->where('kind', 'retire')->exists())->toBeTrue();
+        ->and($retireJob)->not->toBeNull()
+        ->and($retireJob->command['job']['rollback'] ?? false)->toBeTrue();
 });
 
 test('autoscaler scales up on memory %, RPS/copy, or p95 latency and only scales down when all enabled triggers are cool', function () {
@@ -352,4 +355,49 @@ test('Compose apps allow scaling a chosen stateless service while refusing datab
 
     $scaleJob = DaemonJob::query()->where('machine_id', $env['web']->id)->where('kind', 'scale')->latest()->first();
     expect($scaleJob->command['job']['compose_service'] ?? null)->toBe('web');
+});
+
+test('autoscaler at 1 copy with memory and RPS targets never throws DivisionByZeroError', function () {
+    $env = roadmapSetup();
+    $web = $env['web'];
+    $now = now()->getTimestamp();
+
+    // Only 1 copy running on entry machine, min=1, with memory + RPS + p95 targets enabled.
+    $env['live']->forceFill(['result' => ['replicas' => 1, 'port' => 21000, 'commit' => str_repeat('a', 40)]])->save();
+    $web->forceFill([
+        'inventory' => [
+            'complete' => true,
+            'services' => [[
+                'key' => 'docker:shop-1',
+                'name' => 'serveros-shop-'.str_repeat('a', 12),
+                'kind' => 'container',
+                'status' => 'running',
+            ]],
+        ],
+        'app_settings' => [
+            'shop' => [
+                'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+                'scaling' => [
+                    'mode' => 'auto',
+                    'min' => 1,
+                    'max' => 4,
+                    'cpu_target' => 70,
+                    'memory_target' => 75,
+                    'rps_target' => 50,
+                    'p95_target_ms' => 200,
+                ],
+            ],
+        ],
+    ])->save();
+
+    seedSamples($web, ['docker:shop-1'], $now, cpu: 10.0, memMb: 120);
+    TrafficRollup::query()->create([
+        'machine_id' => $web->id, 'site' => TrafficRollup::siteOf('shop'),
+        'bucket' => intdiv($now - 60, 60) * 60, 'seconds' => 60, 'requests' => 300, 'p95_ms' => 40.0,
+    ]);
+
+    $decision = app(Autoscaler::class)->decide($web, 'shop', $now);
+    expect($decision)->not->toBeNull()
+        ->and($decision['action'])->toBe('hold')
+        ->and($decision['from'])->toBe(1);
 });

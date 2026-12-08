@@ -3,6 +3,7 @@
 namespace App\Support\Deploys;
 
 use App\Enums\Limit;
+use App\Models\AppElasticNode;
 use App\Models\AppRemote;
 use App\Models\AppScalingEvent;
 use App\Models\DaemonJob;
@@ -922,9 +923,20 @@ final class AppScaling
             if (! DaemonJobQueue::canRunElsewhere($machine)) {
                 $fail(__(':machine’s daemon is too old to share :app’s requests with other machines. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name, 'app' => $app]), 'nodes');
             }
+            $elasticNodeIds = AppElasticNode::query()
+                ->where('machine_id', $machine->id)
+                ->where('service', $app)
+                ->whereIn('state', AppElasticNode::ACTIVE)
+                ->whereNotNull('node_machine_id')
+                ->pluck('node_machine_id')
+                ->map(fn ($v) => (int) $v)
+                ->all();
             foreach ($nodes as $id) {
                 $node = $usable->get($id);
                 if ($node === null) {
+                    if (in_array($id, $elasticNodeIds, true)) {
+                        continue;
+                    }
                     $fail(__('Pick machines of the app’s project whose private network is up.'), 'nodes');
                 }
                 match (AppNodes::clash($node, $app, $machine)) {

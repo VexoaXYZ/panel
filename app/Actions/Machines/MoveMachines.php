@@ -4,6 +4,8 @@ namespace App\Actions\Machines;
 
 use App\Models\Activity;
 use App\Models\AgentFix;
+use App\Models\AppElasticNode;
+use App\Models\AppLoadBalancer;
 use App\Models\BackupDestination;
 use App\Models\Machine;
 use App\Models\MaintenanceWindow;
@@ -128,6 +130,18 @@ class MoveMachines
             ->update(['state' => 'skipped', 'outcome' => $moved, 'finished_at' => now()]);
         MaintenanceWindow::query()->where('machine_id', $machine->id)->whereIn('state', ['scheduled', 'active'])
             ->update(['state' => 'cancelled', 'phase' => null, 'outcome' => $moved, 'finished_at' => now()]);
+
+        // Never leave cross-workspace cloud deletion authority behind when a machine transfers.
+        AppLoadBalancer::query()->where('machine_id', $machine->id)->delete();
+        AppElasticNode::query()
+            ->where(fn ($q) => $q->where('machine_id', $machine->id)->orWhere('node_machine_id', $machine->id))
+            ->whereNotIn('state', [AppElasticNode::TERMINATED])
+            ->update([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => $moved,
+                'terminated_at' => now(),
+            ]);
     }
 
     /**

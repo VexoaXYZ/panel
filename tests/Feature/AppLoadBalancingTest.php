@@ -3,6 +3,7 @@
 use App\Enums\Feature;
 use App\Enums\Limit;
 use App\Enums\Plan;
+use App\Mcp\McpServer;
 use App\Models\AppLoadBalancer;
 use App\Models\AppRemote;
 use App\Models\DaemonJob;
@@ -266,7 +267,8 @@ test('Dedicated edge proxy driver pushes WireGuard upstreams to chosen edge mach
     expect($edgeJob)->not->toBeNull()
         ->and($edgeJob->command['job']['edge'])->toBeTrue()
         ->and($edgeJob->command['job']['domains'])->toBe(['shop.example.com'])
-        ->and($edgeJob->command['job']['remote'])->toContain("{$prefix}.3:21001", "{$prefix}.3:21002");
+        ->and($edgeJob->command['job']['remote'])->toContain("{$prefix}.2:21000", "{$prefix}.3:21001", "{$prefix}.3:21002")
+        ->and($edgeJob->command['job']['options'])->toBeArray();
 
     // Switching back to entry_proxy clears the edge machine's proxy config.
     $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], [
@@ -445,4 +447,18 @@ test('Extensions can register a custom load balancer driver (for partner provide
     $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], [
         'driver' => 'external',
     ])->assertUnprocessable();
+
+    // Explicit sync also respects Feature::LoadBalancing entitlement.
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])
+        ->assertOk()
+        ->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+
+    // MCP/API log redactor hides origin_ca_key and origin_ca_cert.
+    $redacted = McpServer::redact([
+        'driver' => 'cloudflare',
+        'origin_ca_key' => '-----BEGIN PRIVATE KEY-----secret-----END PRIVATE KEY-----',
+        'origin_ca_cert' => '-----BEGIN CERTIFICATE-----cert-----END CERTIFICATE-----',
+    ]);
+    expect($redacted['origin_ca_key'])->toBe('[hidden]')
+        ->and($redacted['origin_ca_cert'])->toBe('[hidden]');
 });

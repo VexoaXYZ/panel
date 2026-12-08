@@ -80,6 +80,9 @@ final class ExternalLoadBalancerDriver extends LoadBalancerDriver
         ];
 
         foreach ($origins as $origin) {
+            if (! $origin->healthy) {
+                continue;
+            }
             $addr = $origin->address;
             if ($addr === null || $addr === '') {
                 continue;
@@ -95,11 +98,12 @@ final class ExternalLoadBalancerDriver extends LoadBalancerDriver
             $safeName = preg_replace('/[^A-Za-z0-9_-]/', '-', $origin->machineName) ?: 'node-'.$origin->machineId;
             $weight = max(1, $origin->replicas);
             $hostPort = str_contains($addr, ':') ? "[{$addr}]:443" : "{$addr}:443";
-            $haproxyLines[] = "    server {$safeName} {$hostPort} ssl verify none sni str({$domain}) weight {$weight} check inter 15s fall 3 rise 2";
+            $haproxyLines[] = "    server {$safeName} {$hostPort} ssl verify required ca-file /etc/ssl/certs/ca-certificates.crt sni str({$domain}) verifyhost {$domain} weight {$weight} check inter 15s fall 3 rise 2";
             $nginxLines[] = "    server {$hostPort} weight={$weight} max_fails=3 fail_timeout=15s;";
         }
 
         $nginxLines[] = '}';
+        $nginxLines[] = "server {\n    listen 443 ssl;\n    server_name {$domain};\n    location / {\n        proxy_pass https://serveros_{$app};\n        proxy_ssl_server_name on;\n        proxy_ssl_name {$domain};\n        proxy_ssl_verify on;\n        proxy_set_header Host {$domain};\n        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto https;\n    }\n}";
 
         return [
             'healthPath' => $healthPath,

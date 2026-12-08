@@ -29,7 +29,7 @@ return new class extends Migration
             $table->string('address', 255)->nullable();
             $table->json('origins')->nullable();
             $table->json('config')->nullable();
-            $table->text('secrets')->nullable();
+            $table->longText('secrets')->nullable();
             $table->string('state', 24)->default('idle');
             $table->string('error', 500)->nullable();
             $table->timestamp('synced_at')->nullable();

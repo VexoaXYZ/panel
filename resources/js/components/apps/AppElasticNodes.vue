@@ -111,6 +111,7 @@ const ACTIVE = [
     'joining_network',
     'ready',
     'draining',
+    'cleanup_pending',
     'terminating',
 ];
 // States a worker can be removed by hand from.
@@ -143,8 +144,11 @@ let optionLoads = 0;
 const optional = (value: number | ''): number | null =>
     value === '' || Number.isNaN(value) ? null : value;
 
+let baseline: ElasticProps['setting'] = { ...props.elastic.setting };
+
 function fill(e: ElasticProps): void {
     const s = e.setting;
+    baseline = { ...s };
     on.value = s.enabled;
     integrationId.value = s.integrationId;
     location.value = s.location ?? '';
@@ -158,9 +162,7 @@ function fill(e: ElasticProps): void {
 
 fill(props.elastic);
 
-const dirty = computed(() => {
-    const s = props.elastic.setting;
-
+function isDirtyAgainst(s: ElasticProps['setting']): boolean {
     return (
         on.value !== s.enabled ||
         integrationId.value !== s.integrationId ||
@@ -172,13 +174,16 @@ const dirty = computed(() => {
         optional(idleMinutes.value) !== s.idleMinutes ||
         optional(hourlyCap.value) !== s.hourlyCap
     );
-});
+}
 
-// A form nobody has touched follows what's saved.
+const dirty = computed(() => isDirtyAgainst(props.elastic.setting));
+
+// A form nobody has touched follows what's saved (comparing against prior baseline, not incoming props).
 watch(
     () => props.elastic,
     (next) => {
-        if (!dirty.value) fill(next);
+        if (!isDirtyAgainst(baseline)) fill(next);
+        else baseline = { ...next.setting };
     },
 );
 
@@ -302,10 +307,15 @@ const types = computed(() => {
         ? all.filter((t) => !t.locations?.length || t.locations.includes(where))
         : all;
 
-    return [...here].sort(
-        (a, b) =>
-            (hourlyIn(a, where) ?? Infinity) - (hourlyIn(b, where) ?? Infinity),
-    );
+    return [...here].sort((a, b) => {
+        const pa = hourlyIn(a, where);
+        const pb = hourlyIn(b, where);
+        if (pa === null && pb === null) return a.name.localeCompare(b.name);
+        if (pa === null) return 1;
+        if (pb === null) return -1;
+
+        return pa - pb;
+    });
 });
 
 const typeOptions = computed<SelectMenuOption<string>[]>(() => {
@@ -413,6 +423,7 @@ function nodeStatus(node: ElasticNode): { status: DashStatus; label: string } {
             return { status: 'live', label: trans('Ready') };
         case 'draining':
             return { status: 'deploying', label: trans('Draining') };
+        case 'cleanup_pending':
         case 'terminating':
             return { status: 'deploying', label: trans('Removing') };
         case 'failed':
@@ -445,6 +456,8 @@ async function save(): Promise<void> {
             hourly_cap: optional(hourlyCap.value),
         });
         if (answer.ok) {
+            const saved = answer.body.elastic as ElasticProps | undefined;
+            if (saved) fill(saved);
             emit('updated', answer.body);
             toast.success(trans('Cloud workers saved.'));
 

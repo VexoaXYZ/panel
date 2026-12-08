@@ -4,11 +4,13 @@ namespace App\Support\Deploys\LoadBalancing;
 
 use App\Models\AppLoadBalancer;
 use App\Models\Machine;
+use App\Models\ProjectMachine;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\DeployRequest;
+use App\Support\Deploys\SiteSwitches;
 use App\Support\Projects\ProjectNetwork;
 use RuntimeException;
 
@@ -117,9 +119,13 @@ final class EdgeProxyDriver extends LoadBalancerDriver
             );
         }
 
-        // Build full WireGuard upstream list across every serving origin (entry + remote copies).
-        $remote = $this->wireguardUpstreams($origins);
         $this->network->sync($project, $actor);
+
+        $memberIds = ProjectMachine::query()
+            ->where('project_id', $project->id)
+            ->pluck('machine_id')
+            ->map(fn ($v) => (int) $v)
+            ->all();
 
         $edges = Machine::query()
             ->where('workspace_id', $entry->workspace_id)
@@ -136,12 +142,29 @@ final class EdgeProxyDriver extends LoadBalancerDriver
         $synced = [];
         $addresses = [];
         $errors = [];
+        $upstreamsCount = 0;
         $tls = AppLoadBalancing::originTlsPayload($lb, $entry, $app);
+        $siteOptions = SiteSwitches::job($app, SiteSwitches::stored($entry, $app))['options'];
 
         foreach ($edgeIds as $id) {
+            if ($id === $entry->id) {
+                $errors[] = self::t(':machine is already the app’s entry machine and cannot be added as an edge proxy.', ['machine' => $entry->name]);
+
+                continue;
+            }
             $edge = $edges->get($id);
             if ($edge === null) {
                 $errors[] = self::t('Machine #:id is no longer in this workspace.', ['id' => $id]);
+
+                continue;
+            }
+            if (! in_array($edge->id, $memberIds, true)) {
+                $errors[] = $edge->name.': '.self::t('Not a member of this app’s project.');
+
+                continue;
+            }
+            if (AppNodes::clash($edge, $app, $entry) === 'own') {
+                $errors[] = $edge->name.': '.self::t('Already hosts its own app named :app.', ['app' => $app]);
 
                 continue;
             }
@@ -156,6 +179,14 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 continue;
             }
 
+            $remote = $this->wireguardUpstreams($origins, $edge->id);
+            if ($remote === []) {
+                $errors[] = $edge->name.': '.self::t('No healthy WireGuard container upstreams are ready yet.');
+
+                continue;
+            }
+            $upstreamsCount = max($upstreamsCount, count($remote));
+
             $job = [
                 'type' => 'upstreams',
                 'service' => $app,
@@ -163,6 +194,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 'domains' => $domains,
                 'remote' => $remote,
                 'health' => $spec['health'] ?? null,
+                'options' => $siteOptions,
                 ...$tls['job'],
             ];
 
@@ -193,7 +225,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 ...$config,
                 'edge_nodes' => $edgeIds,
                 'synced_edge_nodes' => $synced,
-                'upstreams_count' => count($remote),
+                'upstreams_count' => $upstreamsCount,
             ],
         );
     }
@@ -240,16 +272,28 @@ final class EdgeProxyDriver extends LoadBalancerDriver
      * @param  list<LoadBalancerOrigin>  $origins
      * @return list<string>
      */
-    private function wireguardUpstreams(array $origins): array
+    private function wireguardUpstreams(array $origins, int $edgeMachineId): array
     {
         $list = [];
         foreach ($origins as $origin) {
-            if (! $origin->healthy || $origin->wireguardIp === null || $origin->wireguardIp === '') {
+            if (! $origin->healthy || $origin->ports === []) {
                 continue;
             }
-            $ports = $origin->ports !== [] ? $origin->ports : [$origin->port];
-            foreach ($ports as $port) {
-                if ($port > 0) {
+            // If this edge machine also hosts copies, route locally over loopback (validated against its ledger).
+            if ($origin->machineId === $edgeMachineId) {
+                foreach ($origin->ports as $port) {
+                    if ($port > 1023) {
+                        $list[] = '127.0.0.1:'.$port;
+                    }
+                }
+
+                continue;
+            }
+            if ($origin->wireguardIp === null || $origin->wireguardIp === '') {
+                continue;
+            }
+            foreach ($origin->ports as $port) {
+                if ($port > 1023) {
                     $list[] = $origin->wireguardIp.':'.$port;
                 }
             }

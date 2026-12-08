@@ -153,8 +153,14 @@ const saving = ref(false);
 const syncing = ref(false);
 const errors = ref<Record<string, string>>({});
 
+let baseline: LoadBalancerProps['setting'] = {
+    ...props.loadBalancer.setting,
+    edgeNodes: [...props.loadBalancer.setting.edgeNodes],
+};
+
 function fill(lb: LoadBalancerProps): void {
     const s = lb.setting;
+    baseline = { ...s, edgeNodes: [...s.edgeNodes] };
     driver.value = s.driver;
     steering.value = s.steering;
     sessionAffinity.value = s.sessionAffinity;
@@ -174,9 +180,7 @@ const sameIds = (a: number[], b: number[]) =>
     a.length === b.length &&
     [...a].sort().every((id, i) => id === [...b].sort()[i]);
 
-const dirty = computed(() => {
-    const s = props.loadBalancer.setting;
-
+function isDirtyAgainst(s: LoadBalancerProps['setting']): boolean {
     return (
         driver.value !== s.driver ||
         steering.value !== s.steering ||
@@ -190,13 +194,21 @@ const dirty = computed(() => {
         originKey.value.trim() !== '' ||
         clearOriginCa.value
     );
-});
+}
 
-// A form nobody has touched follows what's saved.
+const dirty = computed(() => isDirtyAgainst(props.loadBalancer.setting));
+
+// A form nobody has touched follows what's saved (comparing against prior baseline, not incoming props).
 watch(
     () => props.loadBalancer,
     (next) => {
-        if (!dirty.value) fill(next);
+        if (!isDirtyAgainst(baseline)) fill(next);
+        else {
+            baseline = {
+                ...next.setting,
+                edgeNodes: [...next.setting.edgeNodes],
+            };
+        }
     },
 );
 
@@ -239,9 +251,12 @@ const configTabs = computed(() => [
     { value: 'nginx' as const, label: trans('nginx') },
 ]);
 
-const cloudflare = computed(() =>
-    driver.value === 'cloudflare' ? chosen.value?.details : undefined,
-);
+const cloudflare = computed(() => {
+    if (driver.value !== 'cloudflare') return undefined;
+    const d = chosen.value?.details;
+
+    return d && !Array.isArray(d) && Object.keys(d).length > 0 ? d : undefined;
+});
 const fullCloudflare = computed(() => !!cloudflare.value?.hasLoadBalancing);
 
 const candidates = computed<EdgeCandidate[]>(() =>
@@ -272,9 +287,10 @@ const regionOptions = computed<SelectMenuOption<string>[]>(() =>
 );
 
 // A region from another account doesn't carry over.
-watch(integrationId, () => {
+watch(integrationId, (next, prev) => {
+    if (prev === undefined || next === prev) return;
     const regions = account.value?.regions ?? [];
-    if (regions.length && !regions.some((r) => r.id === region.value))
+    if (!regions.length || !regions.some((r) => r.id === region.value))
         region.value = '';
 });
 
@@ -310,7 +326,7 @@ const status = computed<{ status: DashStatus; label: string }>(() => {
 
 const configured = computed(() => props.loadBalancer.state !== 'idle');
 const targetAddress = computed(
-    () => props.loadBalancer.hostname ?? props.loadBalancer.address ?? '',
+    () => props.loadBalancer.address ?? props.loadBalancer.hostname ?? '',
 );
 
 function weight(value: number): string {
@@ -364,6 +380,7 @@ async function save(): Promise<void> {
             integration_id: integrationId.value,
             region: region.value.trim() || null,
             protocol: protocol.value,
+            force_dns_fallback: props.loadBalancer.setting.forceDnsFallback,
         };
         if (driver.value === 'cloudflare' && tlsMode.value === 'origin_ca') {
             if (clearOriginCa.value) body.clear_origin_ca = true;

@@ -6,6 +6,7 @@ use App\Enums\Feature;
 use App\Models\Activity;
 use App\Models\AppElasticNode;
 use App\Models\AppRemote;
+use App\Models\DaemonEnrolment;
 use App\Models\Integration;
 use App\Models\IntegrationServer;
 use App\Models\Machine;
@@ -353,9 +354,38 @@ final class ElasticNodes
                 return ['node' => null, 'created' => false, 'reason' => __('The configured cloud account is no longer connected.')];
             }
 
+            if ($why !== 'manual') {
+                $recentFailures = AppElasticNode::query()
+                    ->where('machine_id', $fresh->id)
+                    ->where('service', $app)
+                    ->whereIn('state', [AppElasticNode::FAILED, AppElasticNode::CLEANUP_PENDING])
+                    ->where('updated_at', '>=', now()->subMinutes(30))
+                    ->count();
+                if ($recentFailures >= 3) {
+                    return ['node' => null, 'created' => false, 'reason' => __('Paused automatic cloud worker creation after repeated failures in the last 30 minutes.')];
+                }
+            }
+
             [$image, $hourlyCost, $currency] = $this->resolvePlanDetails($integration, $manager, $setting);
 
-            if ($setting['hourlyCap'] !== null && $hourlyCost !== null) {
+            if ($setting['hourlyCap'] !== null) {
+                // Fail closed: never bypass the spend cap when pricing is missing or currencies mix.
+                if ($hourlyCost === null) {
+                    return [
+                        'node' => null,
+                        'created' => false,
+                        'reason' => __('Couldn’t verify the server price against your hourly spend cap right now.'),
+                    ];
+                }
+                foreach ($active as $existing) {
+                    if ($existing->hourly_cost === null || ($currency !== null && $existing->currency !== null && $existing->currency !== $currency)) {
+                        return [
+                            'node' => null,
+                            'created' => false,
+                            'reason' => __('Can’t enforce the hourly spend cap while an active worker has unknown pricing or a different currency.'),
+                        ];
+                    }
+                }
                 $currentHourly = (float) $active->sum(fn (AppElasticNode $n) => (float) ($n->hourly_cost ?? 0.0));
                 if ($currentHourly + $hourlyCost > $setting['hourlyCap'] + 0.00001) {
                     return [
@@ -500,14 +530,11 @@ final class ElasticNodes
             ->orderBy('id')
             ->get();
 
-        // 1. Advance provisioning rows.
+        // 1. Advance provisioning rows; clean up failed or timed-out servers instead of abandoning them.
         foreach ($rows->where('state', AppElasticNode::PROVISIONING) as $row) {
             $op = $row->operation;
             if ($op !== null && $op->state === 'failed') {
-                $row->forceFill([
-                    'state' => AppElasticNode::FAILED,
-                    'error' => $op->error ?? __('Cloud server provisioning failed.'),
-                ])->save();
+                $this->scheduleCleanup($row, $entry, $app, $actor, $op->error ?? __('Cloud server provisioning failed.'));
 
                 continue;
             }
@@ -520,7 +547,7 @@ final class ElasticNodes
 
             if (is_int($machineId)) {
                 $node = Machine::query()->find($machineId);
-                if ($node !== null) {
+                if ($node !== null && $node->workspace_id === $entry->workspace_id) {
                     $this->attachMachine($row, $entry, $node, $actor);
 
                     continue;
@@ -528,10 +555,7 @@ final class ElasticNodes
             }
 
             if ($row->created_at !== null && $row->created_at->lt(now()->subMinutes(self::PROVISION_TIMEOUT_MINUTES))) {
-                $row->forceFill([
-                    'state' => AppElasticNode::FAILED,
-                    'error' => __('Timed out waiting for the cloud server to join ServerOS.'),
-                ])->save();
+                $this->scheduleCleanup($row, $entry, $app, $actor, __('Timed out waiting for the cloud server to join ServerOS.'));
             }
         }
 
@@ -546,11 +570,14 @@ final class ElasticNodes
 
         foreach ($rows->where('state', AppElasticNode::JOINING_NETWORK) as $row) {
             $node = $row->node;
-            if ($node === null) {
-                $row->forceFill(['state' => AppElasticNode::FAILED, 'error' => __('The worker machine was removed.')])->save();
+            if ($node === null || $node->workspace_id !== $entry->workspace_id) {
+                $this->scheduleCleanup($row, $entry, $app, $actor, __('The worker machine was removed.'));
 
                 continue;
             }
+            // Re-ensure worker is in scaling.nodes in case an earlier lock timed out.
+            $this->addToScalingNodes($entry, $app, $node->id);
+
             $member = $project === null ? null : ProjectMachine::query()
                 ->where('project_id', $project->id)
                 ->where('machine_id', $node->id)
@@ -564,12 +591,21 @@ final class ElasticNodes
                 ])->save();
                 $done['ready']++;
                 $this->loadBalancing->syncIfActive($entry, $app, $actor);
+            } elseif ($row->updated_at !== null && $row->updated_at->lt(now()->subMinutes(20))) {
+                $this->scheduleCleanup($row, $entry, $app, $actor, __('Timed out waiting for the cloud worker to join the project network.'));
             } elseif ($project !== null && $member === null) {
                 $this->network->sync($project, $actor);
             }
         }
 
-        // 3. Advance draining rows once all copies are gone.
+        // 2b. Retry provider deletion for any cleanup_pending or interrupted terminating rows.
+        foreach ($rows->whereIn('state', [AppElasticNode::CLEANUP_PENDING, AppElasticNode::TERMINATING]) as $row) {
+            if ($this->deleteCloudServer($row, $entry, $app, $actor, $row->error ?? 'cleanup')) {
+                $done['terminated']++;
+            }
+        }
+
+        // 3. Advance draining rows once all copies are gone (and retry stuck drains).
         foreach ($rows->where('state', AppElasticNode::DRAINING) as $row) {
             if ($this->finishTerminationIfDrained($row, $entry, $app, $actor)) {
                 $done['terminated']++;
@@ -593,57 +629,73 @@ final class ElasticNodes
             }
         }
 
-        // 5. Track idle time on ready workers and terminate workers idle past idle_minutes.
-        $readyRows = AppElasticNode::query()
-            ->where('machine_id', $entry->id)
-            ->where('service', $app)
-            ->where('state', AppElasticNode::READY)
-            ->with(['node', 'integration'])
-            ->orderByDesc('id')
-            ->get();
+        // 5. Track idle time on ready workers and select workers idle past idle_minutes under the app lock.
+        $toTerminate = [];
+        $scalingLock = AppScaling::lock($entry, $app);
+        if (! $scalingLock->get()) {
+            return $done;
+        }
+        try {
+            $readyRows = AppElasticNode::query()
+                ->where('machine_id', $entry->id)
+                ->where('service', $app)
+                ->where('state', AppElasticNode::READY)
+                ->with(['node', 'integration'])
+                ->orderByDesc('id')
+                ->get();
 
-        $keepReady = ($setting['enabled'] && $scalingMode !== 'off') ? $setting['minNodes'] : 0;
-        $remaining = $readyRows->count();
+            $keepReady = ($setting['enabled'] && $scalingMode !== 'off') ? $setting['minNodes'] : 0;
+            $remaining = $readyRows->count();
 
-        foreach ($readyRows as $row) {
-            $node = $row->node;
-            if ($node === null) {
-                if ($this->terminate($row, $actor, 'Worker machine no longer exists.')) {
-                    $done['terminated']++;
-                }
-                $remaining--;
+            foreach ($readyRows as $row) {
+                $node = $row->node;
+                if ($node === null || $node->workspace_id !== $entry->workspace_id) {
+                    $toTerminate[] = [$row, 'Worker machine no longer exists.'];
+                    $remaining--;
 
-                continue;
-            }
-
-            if ($this->isBusyOrShared($entry, $app, $node)) {
-                if ($row->idle_since !== null) {
-                    $row->forceFill(['idle_since' => null])->save();
-                }
-
-                continue;
-            }
-
-            if ($remaining <= $keepReady) {
-                // Kept warm for min_nodes: do not count down towards deletion.
-                if ($row->idle_since !== null) {
-                    $row->forceFill(['idle_since' => null])->save();
+                    continue;
                 }
 
-                continue;
-            }
+                // Re-ensure ready worker stays listed in scaling.nodes while active.
+                $this->ensureListedInScalingNodes($entry, $app, $node->id);
 
-            if ($row->idle_since === null) {
-                $row->forceFill(['idle_since' => now()])->save();
+                if ($this->isBusyOrShared($entry, $app, $node)) {
+                    if ($row->idle_since !== null) {
+                        $row->forceFill(['idle_since' => null])->save();
+                    }
 
-                continue;
-            }
-
-            if ($row->idle_since->lte(now()->subMinutes($setting['idleMinutes']))) {
-                if ($this->terminate($row, $actor, "Idle for {$setting['idleMinutes']} minutes.")) {
-                    $done['terminated']++;
+                    continue;
                 }
-                $remaining--;
+
+                if ($remaining <= $keepReady) {
+                    // Kept warm for min_nodes: do not count down towards deletion.
+                    if ($row->idle_since !== null) {
+                        $row->forceFill(['idle_since' => null])->save();
+                    }
+
+                    continue;
+                }
+
+                if ($row->idle_since === null) {
+                    $row->forceFill(['idle_since' => now()])->save();
+
+                    continue;
+                }
+
+                if ($row->idle_since->lte(now()->subMinutes($setting['idleMinutes']))) {
+                    // Remove from scaling.nodes while holding the app lock so autoscaler cannot place copies mid-teardown.
+                    $this->unlistedFromScalingNodes($entry, $app, $node->id);
+                    $toTerminate[] = [$row, "Idle for {$setting['idleMinutes']} minutes."];
+                    $remaining--;
+                }
+            }
+        } finally {
+            $scalingLock->release();
+        }
+
+        foreach ($toTerminate as [$row, $reason]) {
+            if ($this->terminate($row, $actor, $reason)) {
+                $done['terminated']++;
             }
         }
 
@@ -656,6 +708,9 @@ final class ElasticNodes
      */
     public function terminate(AppElasticNode $row, User $actor, string $reason = 'manual'): bool
     {
+        if ($row->state === AppElasticNode::TERMINATED) {
+            return true;
+        }
         $entry = $row->machine;
         $app = $row->service;
 
@@ -665,7 +720,31 @@ final class ElasticNodes
         }
 
         $node = $row->node;
+        if ($node !== null && $node->workspace_id !== $entry->workspace_id) {
+            // Machine was transferred to another workspace: detach tracking without touching the remote workspace's server.
+            $row->forceFill([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => __('Worker moved to another workspace.'),
+                'terminated_at' => now(),
+            ])->save();
+
+            return true;
+        }
+
         if ($node !== null) {
+            // Never delete a server that hosts other apps or project workloads.
+            if ($this->hasOtherWorkloads($entry, $app, $node)) {
+                $row->forceFill([
+                    'state' => AppElasticNode::TERMINATED,
+                    'node_machine_id' => null,
+                    'error' => __('Detached from elastic pool; server kept because it hosts other workloads.'),
+                    'terminated_at' => now(),
+                ])->save();
+
+                return true;
+            }
+
             $remote = AppRemote::query()
                 ->where('machine_id', $entry->id)
                 ->where('service', $app)
@@ -692,6 +771,30 @@ final class ElasticNodes
         }
 
         return $this->deleteCloudServer($row, $entry, $app, $actor, $reason);
+    }
+
+    /**
+     * Called when a Machine is being deleted so its elastic cloud servers are
+     * terminated instead of orphaned by cascade delete.
+     */
+    public function machineDeleting(Machine $machine): void
+    {
+        $actor = $machine->workspace?->owner;
+        if ($actor === null) {
+            return;
+        }
+        $rows = AppElasticNode::query()
+            ->where('machine_id', $machine->id)
+            ->whereIn('state', AppElasticNode::ACTIVE)
+            ->with(['machine', 'node', 'integration'])
+            ->get();
+        foreach ($rows as $row) {
+            try {
+                $this->deleteCloudServer($row, $machine, $row->service, $actor, 'entry machine deleted');
+            } catch (Throwable $e) {
+                report($e);
+            }
+        }
     }
 
     /**
@@ -774,6 +877,28 @@ final class ElasticNodes
         }
     }
 
+    private function scheduleCleanup(AppElasticNode $row, Machine $entry, string $app, User $actor, string $error): void
+    {
+        $row->forceFill([
+            'state' => AppElasticNode::CLEANUP_PENDING,
+            'error' => mb_substr($error, 0, 500),
+        ])->save();
+
+        // Expire any pending enrolment so a late-booting server cannot claim and become untracked.
+        $enrolmentId = IntegrationServer::query()
+            ->where('integration_id', $row->integration_id)
+            ->where('server_id', $row->server_id)
+            ->value('daemon_enrolment_id');
+        if (is_int($enrolmentId)) {
+            DaemonEnrolment::query()
+                ->whereKey($enrolmentId)
+                ->whereNull('used_at')
+                ->update(['expires_at' => now()->subSecond()]);
+        }
+
+        $this->deleteCloudServer($row, $entry, $app, $actor, $error);
+    }
+
     private function finishTerminationIfDrained(AppElasticNode $row, Machine $entry, string $app, User $actor): bool
     {
         if ($row->node_machine_id !== null) {
@@ -782,8 +907,22 @@ final class ElasticNodes
                 ->where('service', $app)
                 ->where('node_machine_id', $row->node_machine_id)
                 ->first();
-            if ($remote !== null && ($remote->replicas > 0 || $remote->busy())) {
-                return false;
+            if ($remote !== null) {
+                $lostOrFailed = in_array($remote->state, ['lost', 'failed'], true);
+                if ($lostOrFailed && ($remote->updated_at === null || $remote->updated_at->lt(now()->subMinutes(10)))) {
+                    // Unreachable worker stuck in lost/failed past grace period: proceed with teardown.
+                } elseif ($remote->replicas > 0 || $remote->busy()) {
+                    // Retry draining if the remote was busy earlier and is now idle with remaining copies.
+                    if (! $remote->busy() && ! $lostOrFailed && $row->node !== null) {
+                        try {
+                            $this->nodes->setTarget($entry, $app, $row->node, 0, $actor);
+                        } catch (Throwable $e) {
+                            $row->forceFill(['error' => mb_substr($e->getMessage(), 0, 500)])->save();
+                        }
+                    }
+
+                    return false;
+                }
             }
         }
 
@@ -792,18 +931,42 @@ final class ElasticNodes
 
     private function deleteCloudServer(AppElasticNode $row, Machine $entry, string $app, User $actor, string $reason): bool
     {
+        $integration = $row->integration;
+        // Strict workspace boundary check before any provider deletion call.
+        if ($integration->workspace_id !== $entry->workspace_id) {
+            $row->forceFill([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => __('Cloud account no longer belongs to this workspace.'),
+                'terminated_at' => now(),
+            ])->save();
+
+            return true;
+        }
+
+        $node = $row->node;
+        if ($node !== null && ($node->workspace_id !== $entry->workspace_id || $this->hasOtherWorkloads($entry, $app, $node))) {
+            $row->forceFill([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => __('Server retained because it moved or hosts other workloads.'),
+                'terminated_at' => now(),
+            ])->save();
+
+            return true;
+        }
+
         $row->forceFill(['state' => AppElasticNode::TERMINATING])->save();
 
-        $integration = $row->integration;
         $manager = CloudServers::manager($integration);
         if ($manager !== null) {
             try {
                 $manager->delete($integration, $row->server_id);
             } catch (IntegrationFailed $e) {
-                // If already gone at the provider, still clean up locally.
+                // If already gone at the provider, still clean up locally; otherwise retry in reconcile().
                 if ($e->reason !== IntegrationFailed::NOT_FOUND) {
                     $row->forceFill([
-                        'state' => AppElasticNode::FAILED,
+                        'state' => AppElasticNode::CLEANUP_PENDING,
                         'error' => mb_substr($e->getMessage(), 0, 500),
                     ])->save();
 
@@ -817,15 +980,14 @@ final class ElasticNodes
             ->where('server_id', $row->server_id)
             ->delete();
 
-        $node = $row->node;
-        if ($node !== null) {
+        if ($node !== null && $node->id !== $entry->id) {
             $this->removeFromScalingNodes($entry, $app, $node->id);
-            AppRemote::query()->where('node_machine_id', $node->id)->delete();
             $project = AppNodes::project($entry, $app);
             if ($project !== null) {
                 ProjectMachine::query()->where('project_id', $project->id)->where('machine_id', $node->id)->delete();
                 $this->network->sync($project, $actor);
             }
+            // Let Machine::deleting trigger AppNodes::machineLeaving cleanly rather than raw-deleting AppRemote rows.
             $node->delete();
         }
 
@@ -847,6 +1009,25 @@ final class ElasticNodes
         return true;
     }
 
+    /** Whether a worker hosts any app or project workload other than `$entry/$app`. */
+    private function hasOtherWorkloads(Machine $entry, string $app, Machine $node): bool
+    {
+        $otherRemotes = AppRemote::query()
+            ->where('node_machine_id', $node->id)
+            ->where(fn ($q) => $q->where('machine_id', '!=', $entry->id)->orWhere('service', '!=', $app))
+            ->where(fn ($q) => $q->where('replicas', '>', 0)->orWhereIn('state', AppRemote::BUSY))
+            ->exists();
+        if ($otherRemotes) {
+            return true;
+        }
+        if (ProjectNode::query()->where('machine_id', $node->id)->exists()) {
+            return true;
+        }
+        $ownApps = array_keys(is_array($node->app_settings) ? $node->app_settings : []);
+
+        return $ownApps !== [];
+    }
+
     /** Whether a worker currently runs copies of `$app` or hosts any other workload. */
     private function isBusyOrShared(Machine $entry, string $app, Machine $node): bool
     {
@@ -859,14 +1040,37 @@ final class ElasticNodes
             return true;
         }
 
-        // Never auto-delete a server that has any other app or project resource deployed on it.
-        if (ProjectNode::query()->where('machine_id', $node->id)->exists()) {
-            return true;
+        return $this->hasOtherWorkloads($entry, $app, $node);
+    }
+
+    /** Caller already holds `AppScaling::lock($entry, $app)`. */
+    private function ensureListedInScalingNodes(Machine $entry, string $app, int $nodeId): void
+    {
+        $fresh = $entry->fresh() ?? $entry;
+        $settings = $fresh->app_settings ?? [];
+        $nodes = is_array($settings[$app]['scaling']['nodes'] ?? null) ? array_map('intval', $settings[$app]['scaling']['nodes']) : [];
+        if (in_array($nodeId, $nodes, true)) {
+            return;
         }
+        $settings[$app]['scaling']['nodes'] = array_values(array_unique([...$nodes, $nodeId]));
+        $fresh->forceFill(['app_settings' => $settings])->save();
+    }
 
-        $ownApps = array_keys(is_array($node->app_settings) ? $node->app_settings : []);
-
-        return $ownApps !== [];
+    /** Caller already holds `AppScaling::lock($entry, $app)`. */
+    private function unlistedFromScalingNodes(Machine $entry, string $app, int $nodeId): void
+    {
+        $fresh = $entry->fresh() ?? $entry;
+        $settings = $fresh->app_settings ?? [];
+        if (! is_array($settings[$app]['scaling']['nodes'] ?? null)) {
+            return;
+        }
+        $nodes = array_values(array_filter(array_map('intval', $settings[$app]['scaling']['nodes']), fn (int $id) => $id !== $nodeId));
+        if ($nodes === []) {
+            unset($settings[$app]['scaling']['nodes']);
+        } else {
+            $settings[$app]['scaling']['nodes'] = $nodes;
+        }
+        $fresh->forceFill(['app_settings' => $settings])->save();
     }
 
     private function addToScalingNodes(Machine $entry, string $app, int $nodeId): void
@@ -952,14 +1156,17 @@ final class ElasticNodes
 
     private function actorFor(Machine $entry, string $app): ?User
     {
+        $workspace = $entry->workspace;
         $userId = AppScaling::setting($entry, $app)['userId'];
         if ($userId !== null) {
             $user = User::query()->find($userId);
-            if ($user !== null) {
+            if ($user !== null && $workspace->members()->whereKey($user->id)->exists() && $user->can('manageMachines', $workspace)) {
                 return $user;
             }
         }
 
-        return $entry->workspace->owner;
+        $owner = $workspace->owner;
+
+        return ($owner !== null && $owner->can('manageMachines', $workspace)) ? $owner : null;
     }
 }

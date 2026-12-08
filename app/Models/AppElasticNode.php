@@ -62,6 +62,8 @@ class AppElasticNode extends Model
 
     public const string DRAINING = 'draining';
 
+    public const string CLEANUP_PENDING = 'cleanup_pending';
+
     public const string TERMINATING = 'terminating';
 
     public const string TERMINATED = 'terminated';
@@ -74,6 +76,7 @@ class AppElasticNode extends Model
         self::JOINING_NETWORK,
         self::READY,
         self::DRAINING,
+        self::CLEANUP_PENDING,
         self::TERMINATING,
     ];
 

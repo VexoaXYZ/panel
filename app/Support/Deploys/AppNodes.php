@@ -328,7 +328,12 @@ final class AppNodes
         if ($target > $have) {
             $live = self::liveRelease($entry, $app) ?? throw new RuntimeException(ScalingReason::of(':app has no deploy to copy.', ['app' => $app])->translated());
             if ($have > 0 && $row->release_id === $live['id']) {
-                $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
+                $sharedStorage = AppScaling::setting($entry, $app)['sharedStorage'];
+                $cmd = ['type' => 'scale', 'service' => $app, 'replicas' => $target, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true];
+                if ($sharedStorage) {
+                    $cmd['shared_storage'] = true;
+                }
+                $job = $this->send($node, $user, 'scale', $cmd, $app);
                 $state = 'starting';
             } else {
                 // A different version there: the new one starts beside it,
@@ -535,6 +540,10 @@ final class AppNodes
     {
         /** @var array<string, array{0: Machine, 1: string}> $apps */
         $apps = [];
+        // Edge/multi-entry upstreams jobs are owned by load balancing, never entry-proxy replay.
+        if ($job->kind === 'upstreams' && ($job->command['job']['edge'] ?? false) === true) {
+            return;
+        }
         // The app's own machine deployed, rolled back, or took a list.
         if (in_array($job->kind, ['deploy', 'rollback', 'upstreams'], true) && is_string($job->service) && ! ($job->command['job']['elsewhere'] ?? false)
             && ($job->kind === 'upstreams' || AppRemote::query()->where('machine_id', $job->machine_id)->where('service', $job->service)->exists())) {
@@ -753,8 +762,19 @@ final class AppNodes
             $waiting[] = $row->id;
         }
 
-        // If all rolling nodes for a release are now staged, switch traffic across all of them together.
+        // If all rolling nodes for a release are now staged (and none failed/aborted), switch traffic together.
         foreach (array_keys($rollReleaseIds) as $releaseId) {
+            $aborted = AppRemote::query()
+                ->where('machine_id', $entry->id)
+                ->where('service', $app)
+                ->where('release_id', $releaseId)
+                ->whereIn('state', ['failed', 'evicting', 'lost'])
+                ->exists();
+            if ($aborted) {
+                $this->abortStagedRollout($entry, $app, $releaseId, $user, 'another machine failed');
+
+                continue;
+            }
             $stillRolling = AppRemote::query()
                 ->where('machine_id', $entry->id)
                 ->where('service', $app)
@@ -941,7 +961,23 @@ final class AppNodes
 
                 continue;
             }
-            if ($row->state === 'replacing' || $row->state === 'roll_staged') {
+            if ($row->state === 'replacing') {
+                continue;
+            }
+            if ($row->state === 'roll_staged') {
+                // Never leave staged rows stuck forever if a sibling went lost or timed out.
+                $stillRolling = is_string($row->release_id) && $row->release_id !== '' && AppRemote::query()
+                    ->where('machine_id', $row->machine_id)
+                    ->where('service', $row->service)
+                    ->where('release_id', $row->release_id)
+                    ->whereIn('state', ['rolling', 'roll_exposing'])
+                    ->exists();
+                $staleStaged = $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(15));
+                if ($user !== null && is_string($row->release_id) && $row->release_id !== '' && (! $stillRolling || $staleStaged)) {
+                    $this->abortStagedRollout($row->machine, $row->service, $row->release_id, $user, 'staged rollout timed out');
+                    $changed++;
+                }
+
                 continue;
             }
             // A step whose job is over without a word, or went quiet.
@@ -1396,32 +1432,9 @@ final class AppNodes
         $total = AppScaling::total($row->machine, $row->service);
         AppScaling::record($row->machine, $row->service, 'refused', $total, $total, $reason);
 
-        // If a coordinated rollout failed on one node, keep staged siblings on their live release
-        // rather than switching partial traffic to the failed release.
+        // If a coordinated rollout failed on one node, unstage siblings and keep their live release serving.
         if ($wasRolling && is_string($failedReleaseId) && $failedReleaseId !== '') {
-            $staged = AppRemote::query()
-                ->where('machine_id', $row->machine_id)
-                ->where('service', $row->service)
-                ->where('release_id', $failedReleaseId)
-                ->where('state', 'roll_staged')
-                ->with('node')
-                ->get();
-            foreach ($staged as $sibling) {
-                $sibling->forceFill(['state' => 'serving', 'pending_ports' => null, 'job_id' => null])->save();
-                try {
-                    $this->send($sibling->node, $user, 'retire', ['type' => 'retire', 'service' => $sibling->service], $sibling->service);
-                } catch (RuntimeException) {
-                    // Best-effort cleanup of staged release.
-                }
-                AppScaling::record(
-                    $row->machine,
-                    $row->service,
-                    'hold',
-                    $total,
-                    $total,
-                    ScalingReason::of('Coordinated rollout paused on :machine because :failed didn’t stage the new release.', ['machine' => $sibling->node->name, 'failed' => $row->node->name]),
-                );
-            }
+            $this->abortStagedRollout($row->machine, $row->service, $failedReleaseId, $user, $row->node->name);
         }
         if ($sentTo) {
             try {
@@ -1435,6 +1448,51 @@ final class AppNodes
         }
         $this->stopThere($row, $user);
         $this->offer(self::project($row->machine, $row->service), $row->node, $user);
+    }
+
+    /**
+     * Unstages every sibling staged for a failed/timed-out coordinated rollout,
+     * sending `retire` with `rollback: true` so the daemon stops the newly staged
+     * containers and keeps the prior live release serving without interruption.
+     */
+    private function abortStagedRollout(Machine $entry, string $app, string $failedReleaseId, User $user, string $failedNode): void
+    {
+        $staged = AppRemote::query()
+            ->where('machine_id', $entry->id)
+            ->where('service', $app)
+            ->where('release_id', $failedReleaseId)
+            ->where('state', 'roll_staged')
+            ->with('node')
+            ->get();
+        if ($staged->isEmpty()) {
+            return;
+        }
+        $total = AppScaling::total($entry, $app);
+        foreach ($staged as $sibling) {
+            $sibling->forceFill([
+                'state' => 'serving',
+                'release_id' => null,
+                'pending_ports' => null,
+                'job_id' => null,
+            ])->save();
+            try {
+                $this->send($sibling->node, $user, 'retire', [
+                    'type' => 'retire',
+                    'service' => $sibling->service,
+                    'rollback' => true,
+                ], $sibling->service);
+            } catch (RuntimeException) {
+                // Best-effort cleanup of staged release.
+            }
+            AppScaling::record(
+                $entry,
+                $app,
+                'hold',
+                $total,
+                $total,
+                ScalingReason::of('Coordinated rollout paused on :machine because :failed didn’t stage the new release.', ['machine' => $sibling->node->name, 'failed' => $failedNode]),
+            );
+        }
     }
 
     /** Stops whatever of the app runs on the row's machine, if it can be asked. */

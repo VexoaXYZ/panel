@@ -6,6 +6,8 @@ use App\Enums\MachineEnvironment;
 use App\Exceptions\MachineLimitReached;
 use App\Models\Concerns\HasTags;
 use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\ElasticNodes;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use App\Support\Machines\MachineDisks;
 use App\Support\Machines\MachineName;
 use Carbon\CarbonImmutable;
@@ -114,8 +116,12 @@ class Machine extends Model
                 throw MachineLimitReached::for($machine->workspace);
             }
         });
-        // App copies on it, or of its apps on other machines, go with it.
-        static::deleting(fn (Machine $machine) => app(AppNodes::class)->machineLeaving($machine, null, deleting: true));
+        // App copies on it, or of its apps on other machines, go with it — along with its load balancers and elastic workers.
+        static::deleting(function (Machine $machine): void {
+            app(AppLoadBalancing::class)->machineDeleting($machine);
+            app(ElasticNodes::class)->machineDeleting($machine);
+            app(AppNodes::class)->machineLeaving($machine, null, deleting: true);
+        });
     }
 
     /**

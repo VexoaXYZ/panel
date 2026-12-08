@@ -171,10 +171,10 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             try {
                 return $this->syncLoadBalancer($lb, $entry, $app, $integration, $client, $accountId, $zone, $domains, $healthyOrigins);
             } catch (IntegrationFailed $e) {
-                // If Cloudflare turned down LB creation due to permission/entitlement,
-                // degrade automatically to free proxied multi-origin DNS.
-                if (in_array($e->reason, [IntegrationFailed::PERMISSION, IntegrationFailed::INVALID], true)) {
+                // Only fall back to free proxied multi-origin DNS on permission/entitlement errors, never 5xx/rate limits.
+                if ($e->reason === IntegrationFailed::PERMISSION) {
                     $this->rememberCapability($integration, $accountId, false);
+                    $this->cleanupZoneLoadBalancers($lb, $client);
 
                     return $this->syncMultiOriginDns($lb, $entry, $app, $integration, $client, $zone, $domains, $healthyOrigins, $e->getMessage());
                 }
@@ -193,40 +193,24 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             }
         }
 
+        // If switching back from Cloudflare LB to DNS mode, remove stale Zone LB/pool/monitor first so DNS records take effect.
+        if ($lb->mode === self::MODE_LB || $lb->external_id !== null || $lb->pool_id !== null || $lb->monitor_id !== null) {
+            $this->cleanupZoneLoadBalancers($lb, $client);
+        }
+
         return $this->syncMultiOriginDns($lb, $entry, $app, $integration, $client, $zone, $domains, $healthyOrigins);
     }
 
     public function remove(AppLoadBalancer $lb, Machine $entry, string $app, ?User $user = null): void
     {
         $integration = $lb->integration;
-        if ($integration === null) {
+        if ($integration === null || $integration->workspace_id !== $entry->workspace_id) {
             return;
         }
         $client = $this->client($integration);
+        $this->cleanupZoneLoadBalancers($lb, $client);
         $config = $lb->config ?? [];
         $zoneId = is_string($config['zone_id'] ?? null) ? $config['zone_id'] : null;
-        $accountId = is_string($config['account_id'] ?? null) ? $config['account_id'] : null;
-
-        // 1. Delete Zone Load Balancers
-        $lbIds = array_values(array_unique(array_filter([
-            $lb->external_id,
-            ...(is_array($config['load_balancer_ids'] ?? null) ? array_values($config['load_balancer_ids']) : []),
-        ], 'is_string')));
-        if ($zoneId !== null) {
-            foreach ($lbIds as $id) {
-                $this->ignoreMissing(fn () => $client->delete('zones/'.rawurlencode($zoneId).'/load_balancers/'.rawurlencode($id)));
-            }
-        }
-
-        // 2. Delete Account Pool & Monitor
-        if ($accountId !== null) {
-            if (is_string($lb->pool_id) && $lb->pool_id !== '') {
-                $this->ignoreMissing(fn () => $client->delete('accounts/'.rawurlencode($accountId).'/load_balancers/pools/'.rawurlencode($lb->pool_id)));
-            }
-            if (is_string($lb->monitor_id) && $lb->monitor_id !== '') {
-                $this->ignoreMissing(fn () => $client->delete('accounts/'.rawurlencode($accountId).'/load_balancers/monitors/'.rawurlencode($lb->monitor_id)));
-            }
-        }
 
         // 3. Delete any extra multi-origin DNS records created in fallback mode
         $dnsRecords = is_array($config['dns_records'] ?? null) ? $config['dns_records'] : [];
@@ -349,10 +333,7 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             $poolId = is_string($made['id'] ?? null) ? $made['id'] : throw new IntegrationFailed(self::t('Cloudflare didn’t return a pool ID.'));
         }
 
-        // Remove any ServerOS-created multi-origin DNS fallback records before attaching Zone LBs.
-        $this->cleanupFallbackDnsRecords($client, $zone['id'], $config);
-
-        // 3. Upsert Zone Load Balancer for each domain belonging to this zone
+        // 3. Upsert Zone Load Balancer for each domain belonging to this zone before removing fallback DNS.
         $steering = is_string($config['steering'] ?? null) && in_array($config['steering'], self::STEERING_POLICIES, true) ? $config['steering'] : 'off';
         $affinity = is_string($config['session_affinity'] ?? null) && in_array($config['session_affinity'], self::SESSION_AFFINITIES, true) ? $config['session_affinity'] : 'none';
         $existingIds = is_array($config['load_balancer_ids'] ?? null) ? $config['load_balancer_ids'] : [];
@@ -363,7 +344,6 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             if ($match === null || $match['zone']['id'] !== $zone['id']) {
                 continue;
             }
-            $this->clearConflictingManagedDns($entry, $app, $hostname, $client);
 
             $lbPayload = [
                 'name' => $hostname,
@@ -380,6 +360,7 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
                 try {
                     $client->put('zones/'.rawurlencode($zone['id']).'/load_balancers/'.rawurlencode($existing), $lbPayload);
                     $activeIds[$hostname] = $existing;
+                    $this->clearConflictingManagedDns($entry, $app, $hostname, $client);
 
                     continue;
                 } catch (IntegrationFailed $e) {
@@ -390,7 +371,11 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             }
             $made = (array) ($client->post('zones/'.rawurlencode($zone['id']).'/load_balancers', $lbPayload)['result'] ?? []);
             $activeIds[$hostname] = is_string($made['id'] ?? null) ? $made['id'] : throw new IntegrationFailed(self::t('Cloudflare didn’t return a load balancer ID.'));
+            $this->clearConflictingManagedDns($entry, $app, $hostname, $client);
         }
+
+        // Remove ServerOS-created multi-origin DNS fallback records only after Zone LBs are live.
+        $this->cleanupFallbackDnsRecords($client, $zone['id'], $config);
 
         // Remove stale Zone LBs for domains the app dropped.
         foreach ($existingIds as $oldHost => $oldId) {
@@ -556,10 +541,38 @@ final class CloudflareLoadBalancerDriver extends LoadBalancerDriver
             $this->rememberCapability($integration, $accountId, true);
 
             return true;
-        } catch (IntegrationFailed) {
-            $this->rememberCapability($integration, $accountId, false);
+        } catch (IntegrationFailed $e) {
+            // Only cache "unsupported" on permission/entitlement errors; transient 5xx/rate limits should not flap mode.
+            if ($e->reason === IntegrationFailed::PERMISSION) {
+                $this->rememberCapability($integration, $accountId, false);
+            }
 
             return false;
+        }
+    }
+
+    private function cleanupZoneLoadBalancers(AppLoadBalancer $lb, CloudflareClient $client): void
+    {
+        $config = $lb->config ?? [];
+        $zoneId = is_string($config['zone_id'] ?? null) ? $config['zone_id'] : null;
+        $accountId = is_string($config['account_id'] ?? null) ? $config['account_id'] : null;
+
+        $lbIds = array_values(array_unique(array_filter([
+            $lb->external_id,
+            ...(is_array($config['load_balancer_ids'] ?? null) ? array_values($config['load_balancer_ids']) : []),
+        ], 'is_string')));
+        if ($zoneId !== null) {
+            foreach ($lbIds as $id) {
+                $this->ignoreMissing(fn () => $client->delete('zones/'.rawurlencode($zoneId).'/load_balancers/'.rawurlencode($id)));
+            }
+        }
+        if ($accountId !== null) {
+            if (is_string($lb->pool_id) && $lb->pool_id !== '') {
+                $this->ignoreMissing(fn () => $client->delete('accounts/'.rawurlencode($accountId).'/load_balancers/pools/'.rawurlencode($lb->pool_id)));
+            }
+            if (is_string($lb->monitor_id) && $lb->monitor_id !== '') {
+                $this->ignoreMissing(fn () => $client->delete('accounts/'.rawurlencode($accountId).'/load_balancers/monitors/'.rawurlencode($lb->monitor_id)));
+            }
         }
     }
 

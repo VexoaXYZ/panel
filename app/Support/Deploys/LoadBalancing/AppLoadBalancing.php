@@ -14,6 +14,7 @@ use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployRequest;
+use App\Support\Deploys\SiteSwitches;
 use App\Support\Integrations\Cloudflare\CloudflareDns;
 use App\Support\Machines\CloudflareTunnel;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -90,12 +91,13 @@ final class AppLoadBalancing
         $origins = [];
 
         if ($entryCopies > 0) {
+            $entryPorts = self::entryPorts($entry, $app);
             $origins[] = $this->makeOrigin(
                 machine: $entry,
                 replicas: $entryCopies,
                 totalReplicas: $totalReplicas,
                 wireguardIp: is_string($wgByMachine->get($entry->id)) ? (string) $wgByMachine->get($entry->id) : null,
-                ports: [],
+                ports: $entryPorts,
                 isEntry: true,
                 healthy: $entry->isReporting(),
             );
@@ -168,46 +170,62 @@ final class AppLoadBalancing
             throw ValidationException::withMessages(['origin_ca_cert' => __('Paste PEM-encoded certificate and private key blocks.')]);
         }
 
-        $existing = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
-        if ($existing !== null && $existing->driver !== $driver->key()) {
-            $this->teardownRow($existing, $entry, $app, $user);
+        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        try {
+            $synced = $lock->block(20, function () use ($entry, $app, $driver, $data, $cert, $key, $user): AppLoadBalancer {
+                $existing = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
+                if ($existing !== null && $existing->driver !== $driver->key()) {
+                    $this->teardownRow($existing, $entry, $app, $user);
+                }
+
+                $before = self::setting($entry, $app);
+                $lbSetting = array_filter([
+                    'driver' => $driver->key(),
+                    'steering' => array_key_exists('steering', $data) ? $data['steering'] : $before['steering'],
+                    'session_affinity' => array_key_exists('session_affinity', $data) ? $data['session_affinity'] : $before['sessionAffinity'],
+                    'tls_mode' => array_key_exists('tls_mode', $data) ? $data['tls_mode'] : $before['tlsMode'],
+                    'edge_nodes' => array_key_exists('edge_nodes', $data)
+                        ? array_values(array_unique(array_map('intval', (array) $data['edge_nodes'])))
+                        : $before['edgeNodes'],
+                    'integration_id' => array_key_exists('integration_id', $data)
+                        ? ($data['integration_id'] !== null ? (int) $data['integration_id'] : null)
+                        : $before['integrationId'],
+                    'region' => array_key_exists('region', $data)
+                        ? (is_string($data['region']) && trim($data['region']) !== '' ? trim($data['region']) : null)
+                        : $before['region'],
+                    'protocol' => array_key_exists('protocol', $data) ? $data['protocol'] : $before['protocol'],
+                    'force_dns_fallback' => array_key_exists('force_dns_fallback', $data)
+                        ? (! empty($data['force_dns_fallback']) ? true : null)
+                        : ($before['forceDnsFallback'] ? true : null),
+                ], fn ($v) => $v !== null);
+
+                AppScaling::changeSettings($entry, $app, function (array $settings) use ($lbSetting) {
+                    $scaling = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
+                    $scaling['lb'] = $lbSetting;
+                    $settings['scaling'] = $scaling;
+
+                    return $settings;
+                });
+
+                $row = AppLoadBalancer::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app]);
+                $secrets = is_array($row->secrets) ? $row->secrets : [];
+                if (! empty($data['clear_origin_ca'])) {
+                    unset($secrets['origin_ca_cert'], $secrets['origin_ca_key']);
+                } elseif ($cert !== null && $cert !== '' && $key !== null && $key !== '') {
+                    $secrets['origin_ca_cert'] = $cert;
+                    $secrets['origin_ca_key'] = $key;
+                }
+                $row->forceFill([
+                    'driver' => $driver->key(),
+                    'config' => [...(is_array($row->config) ? $row->config : []), ...$lbSetting],
+                    'secrets' => $secrets === [] ? null : $secrets,
+                ])->save();
+
+                return $this->syncNow($entry->fresh() ?? $entry, $app, $user);
+            });
+        } catch (LockTimeoutException) {
+            throw ValidationException::withMessages(['lb' => __('Another load balancer update is already running. Try again in a moment.')]);
         }
-
-        $lbSetting = array_filter([
-            'driver' => $driver->key(),
-            'steering' => $data['steering'] ?? null,
-            'session_affinity' => $data['session_affinity'] ?? null,
-            'tls_mode' => $data['tls_mode'] ?? null,
-            'edge_nodes' => isset($data['edge_nodes']) ? array_values(array_unique(array_map('intval', $data['edge_nodes']))) : null,
-            'integration_id' => isset($data['integration_id']) ? (int) $data['integration_id'] : null,
-            'region' => isset($data['region']) && trim((string) $data['region']) !== '' ? trim((string) $data['region']) : null,
-            'protocol' => $data['protocol'] ?? null,
-            'force_dns_fallback' => ! empty($data['force_dns_fallback']) ? true : null,
-        ], fn ($v) => $v !== null);
-
-        AppScaling::changeSettings($entry, $app, function (array $settings) use ($lbSetting) {
-            $scaling = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
-            $scaling['lb'] = $lbSetting;
-            $settings['scaling'] = $scaling;
-
-            return $settings;
-        });
-
-        $row = AppLoadBalancer::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app]);
-        $secrets = is_array($row->secrets) ? $row->secrets : [];
-        if (! empty($data['clear_origin_ca'])) {
-            unset($secrets['origin_ca_cert'], $secrets['origin_ca_key']);
-        } elseif ($cert !== null && $cert !== '' && $key !== null && $key !== '') {
-            $secrets['origin_ca_cert'] = $cert;
-            $secrets['origin_ca_key'] = $key;
-        }
-        $row->forceFill([
-            'driver' => $driver->key(),
-            'config' => [...(is_array($row->config) ? $row->config : []), ...$lbSetting],
-            'secrets' => $secrets === [] ? null : $secrets,
-        ])->save();
-
-        $synced = $this->sync($entry, $app, $user);
 
         Activity::record($entry->workspace, 'app.load_balancer', $app, $entry, $user, [
             'driver' => $driver->key(),
@@ -224,9 +242,9 @@ final class AppLoadBalancing
      */
     public function sync(Machine $entry, string $app, ?User $user = null): AppLoadBalancer
     {
-        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 60);
+        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
         try {
-            return $lock->block(15, fn () => $this->syncNow($entry, $app, $user));
+            return $lock->block(20, fn () => $this->syncNow($entry, $app, $user));
         } catch (LockTimeoutException) {
             return AppLoadBalancer::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app, 'driver' => self::setting($entry, $app)['driver']]);
         }
@@ -246,15 +264,35 @@ final class AppLoadBalancing
         }
     }
 
-    /** Tears down external load balancer resources and removes the tracking row. */
+    /** Tears down external load balancer resources and removes the tracking row when confirmed. */
     public function remove(Machine $entry, string $app, ?User $user = null): void
     {
-        $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
-        if ($row === null) {
-            return;
+        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        try {
+            $lock->block(20, function () use ($entry, $app, $user): void {
+                $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
+                if ($row === null) {
+                    return;
+                }
+                if ($this->teardownRow($row, $entry, $app, $user)) {
+                    $row->delete();
+                } else {
+                    $row->forceFill(['state' => AppLoadBalancer::REMOVING])->save();
+                }
+            });
+        } catch (LockTimeoutException) {
+            // Another sync holds the lock; next cleanup attempt will remove it.
         }
-        $this->teardownRow($row, $entry, $app, $user);
-        $row->delete();
+    }
+
+    /** Called from Machine::deleting to tear down external LBs instead of orphaning them. */
+    public function machineDeleting(Machine $machine): void
+    {
+        $actor = $machine->workspace?->owner;
+        $rows = AppLoadBalancer::query()->where('machine_id', $machine->id)->get();
+        foreach ($rows as $row) {
+            $this->teardownRow($row, $machine, $row->service, $actor);
+        }
     }
 
     /**
@@ -316,9 +354,12 @@ final class AppLoadBalancing
         $origins = $this->origins($entry, $app);
         $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
 
+        $enabled = $entry->workspace->hasFeature(Feature::LoadBalancing);
         $drivers = [];
         foreach ($this->providers->all() as $driver) {
-            $avail = $driver->available($entry, $app);
+            $avail = $enabled || $driver->key() === EntryProxyDriver::KEY
+                ? $driver->available($entry, $app)
+                : ['usable' => false, 'reason' => __('Load balancing isn’t enabled on this workspace.'), 'details' => []];
             $drivers[] = [
                 'key' => $driver->key(),
                 'name' => $driver->name(),
@@ -361,6 +402,18 @@ final class AppLoadBalancing
         $origins = $this->origins($entry, $app);
 
         $row = AppLoadBalancer::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app]);
+
+        // Enforce workspace entitlement on explicit and automatic syncs too (entry_proxy is always free).
+        if ($driver->key() !== EntryProxyDriver::KEY && ! $entry->workspace->hasFeature(Feature::LoadBalancing)) {
+            $row->forceFill([
+                'driver' => $driver->key(),
+                'state' => AppLoadBalancer::FAILED,
+                'error' => __('Load balancing isn’t enabled on this workspace.'),
+            ])->save();
+
+            return $row;
+        }
+
         $row->forceFill([
             'driver' => $driver->key(),
             'state' => AppLoadBalancer::SYNCING,
@@ -377,13 +430,24 @@ final class AppLoadBalancing
             ],
         ])->save();
 
-        // When a driver sends public traffic directly to secondary machines, ensure
-        // their reverse proxies are configured to serve the app's domains + TLS.
-        if ($driver->needsMultiEntry()) {
-            $this->syncMultiEntryNodes($row, $entry, $app, $user);
-        }
+        try {
+            // When a driver sends public traffic directly to secondary machines, ensure
+            // their reverse proxies are configured to serve the app's domains + TLS + site policy.
+            if ($driver->needsMultiEntry()) {
+                $this->syncMultiEntryNodes($row, $entry, $app, $user);
+            }
 
-        $result = $driver->sync($row, $entry, $app, $origins, $user);
+            $result = $driver->sync($row, $entry, $app, $origins, $user);
+        } catch (Throwable $e) {
+            report($e);
+            $row->forceFill([
+                'state' => AppLoadBalancer::FAILED,
+                'error' => mb_substr($e->getMessage(), 0, 500),
+                'synced_at' => now(),
+            ])->save();
+
+            return $row;
+        }
 
         $row->forceFill([
             'mode' => $result->mode,
@@ -420,6 +484,7 @@ final class AppLoadBalancing
             return;
         }
         $tls = self::originTlsPayload($row, $entry, $app);
+        $siteOptions = SiteSwitches::job($app, SiteSwitches::stored($entry, $app))['options'];
         $queue = app(DaemonJobQueue::class);
 
         foreach (AppNodes::rows($entry, $app) as $remote) {
@@ -442,6 +507,7 @@ final class AppLoadBalancing
                     'domains' => $domains,
                     'remote' => $localUpstreams,
                     'health' => $spec['health'] ?? null,
+                    'options' => $siteOptions,
                     ...$tls['job'],
                 ], $app, 180, trigger: AppNodes::TRIGGER, audit: false, secretEnv: $tls['secretEnv']);
             } catch (RuntimeException $e) {
@@ -450,17 +516,50 @@ final class AppLoadBalancing
         }
     }
 
-    private function teardownRow(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): void
+    /** @return list<int> */
+    public static function entryPorts(Machine $entry, string $app): array
+    {
+        $job = AppNodes::liveJob($entry, $app);
+        $result = is_array($job?->result) ? $job->result : [];
+        $ports = [];
+        if (is_int($result['port'] ?? null) && $result['port'] > 1023) {
+            $ports[] = $result['port'];
+        }
+        foreach ((array) ($result['copies'] ?? []) as $copy) {
+            if (is_array($copy) && is_int($copy['port'] ?? null) && $copy['port'] > 1023) {
+                $ports[] = $copy['port'];
+            }
+        }
+
+        return array_values(array_unique($ports));
+    }
+
+    private function teardownRow(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): bool
     {
         $driver = $this->providers->get($row->driver);
         if ($driver === null) {
-            return;
+            return true;
         }
         try {
             $driver->remove($row, $entry, $app, $user);
         } catch (Throwable $e) {
             report($e);
+
+            return false;
         }
+        // Clear stale provider IDs so a subsequent driver never reuses an old driver's resource IDs.
+        $row->forceFill([
+            'mode' => null,
+            'integration_id' => null,
+            'external_id' => null,
+            'pool_id' => null,
+            'monitor_id' => null,
+            'region' => null,
+            'address' => null,
+            'error' => null,
+        ])->save();
+
+        return true;
     }
 
     /** @param  list<int>  $ports */
