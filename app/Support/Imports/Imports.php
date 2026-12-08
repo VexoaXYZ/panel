@@ -91,7 +91,8 @@ final class Imports
     {
         $started = DB::transaction(function () use ($import, $credentials) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
-            if ($locked === null || in_array($locked->switch_state, DokploySwitch::BUSY, true)) {
+            // Nor while the ports are being handed over or back: the handoff works from what was read too.
+            if ($locked === null || in_array($locked->switch_state, DokploySwitch::BUSY, true) || in_array($locked->handoff_state, DokployHandoff::BUSY, true)) {
                 return false;
             }
             $locked->forceFill(['status' => Import::READING, 'credentials' => $credentials, 'error' => null, 'error_field' => null])->save();

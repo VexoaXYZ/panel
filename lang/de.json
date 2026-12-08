@@ -6802,6 +6802,7 @@
     "Wait for you: nothing installs until someone approves it.": "Auf Freigabe warten: Es wird nichts installiert, bis jemand es freigibt.",
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "Warten Sie, bis die Daten kopiert sind und ServerOS die Datenbank-Container von Dokploy wieder freigegeben hat, und verwerfen Sie den Import dann.",
     "Wait until it’s read, then change it.": "Warte, bis es gelesen ist, und ändere es dann.",
+    "Wait until it’s read, then hand the ports over.": "Warte, bis es gelesen ist, und übergib dann die Ports.",
     "Wait until it’s read, then move it.": "Warten Sie, bis es gelesen ist, und verschieben Sie es dann.",
     "Wait until it’s read, then switch.": "Warte, bis es gelesen ist, und stelle dann um.",
     "Waiting": "Wartet",

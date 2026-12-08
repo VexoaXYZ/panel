@@ -2585,3 +2585,17 @@ test('an import isn’t read again once a switch has claimed it, even one that b
         ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull()
         ->and($import->fresh()->read_at->lt(now()->subMinutes(59)))->toBeTrue();
 })->with(['preparing', 'switching', 'reverting']);
+
+test('once the ports are handed over, a switched app may move off the port Traefik’s routes used, as they reach nothing then', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'build' => ['method' => 'image', 'image' => 'nginx']]);
+    dokploySwitchAll($workspace, $import);
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->sole()->command['job'];
+
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    app(DaemonJobQueue::class)->deploy($machine, $workspace->owner, [...$storefront, 'port' => 4000]);
+
+    expect(DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->where('state', 'queued')->count())->toBe(1)
+        ->and(DaemonJob::query()->where('state', 'refused')->count())->toBe(0);
+});

@@ -6802,6 +6802,7 @@
     "Wait for you: nothing installs until someone approves it.": "आपका इंतज़ार करते हैं: किसी की मंज़ूरी तक कुछ इंस्टॉल नहीं होता।",
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "इसका डेटा कॉपी होने और ServerOS के Dokploy के डेटाबेस कंटेनर छोड़ने तक रुकें, फिर इसे हटाएँ।",
     "Wait until it’s read, then change it.": "इसके पढ़े जाने तक रुकें, फिर इसे बदलें।",
+    "Wait until it’s read, then hand the ports over.": "इसके पढ़े जाने तक रुकें, फिर पोर्ट सौंपें।",
     "Wait until it’s read, then move it.": "इसके पढ़े जाने तक रुकें, फिर इसे ले जाएँ।",
     "Wait until it’s read, then switch.": "इसके पढ़े जाने तक रुकें, फिर स्विच करें।",
     "Waiting": "इंतज़ार",

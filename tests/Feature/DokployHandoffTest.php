@@ -3490,3 +3490,33 @@ test('the watchdog’s own hand back takes the handoff’s domains off the apps 
     expect($import->fresh()->handoff_state)->toBe('restored')
         ->and(collect(dokployHandoffJobsSent())->slice($sent)->pluck('domains', 'service')->all())->toBe(['storefront' => [], 'edge' => [], 'admin' => []]);
 });
+
+test('a handoff doesn’t start while the import is being read again, nor from a plan made before a read that finished meanwhile', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+
+    $import->forceFill(['status' => Import::READING])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")
+        ->assertSessionHasErrors(['import' => 'Wait until it’s read, then hand the ports over.']);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // A read that finishes between the plan and the claim: the claim doesn't take, so nothing goes from the older read.
+    $import->forceFill(['status' => Import::READY])->save();
+    $planned = $import->fresh();
+    Import::query()->whereKey($import->id)->update(['read_at' => now()->addHour()]);
+    expect(fn () => app(DokployHandoff::class)->start($planned, $workspace->owner))->toThrow(RuntimeException::class)
+        ->and($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // As read, it starts.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('checking');
+});
+
+test('an import isn’t read again once a handoff has claimed it, even one that began after the page looked', function () {
+    [, , $import] = dokployHandoffImport();
+    $import->forceFill(['handoff_state' => 'checking'])->save();
+
+    expect(Imports::readAgain($import, ['api_key' => 'x']))->toBeNull()
+        ->and($import->fresh()->status)->toBe(Import::READY);
+});

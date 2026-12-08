@@ -506,6 +506,10 @@ final class DokployHandoff
         if (! self::enabled()) {
             throw new RuntimeException(self::t('Handing the ports over is turned off on this panel.'));
         }
+        // It works from what was read: not while that's being read again.
+        if ($import->status !== Import::READY) {
+            throw new RuntimeException(__('Wait until it’s read, then hand the ports over.'));
+        }
         $machine = $this->machine($import);
         $stale = $this->stale($import);
         if (in_array($import->handoff_state, self::BUSY, true) && ! $stale) {
@@ -561,7 +565,11 @@ final class DokployHandoff
             throw new RuntimeException(implode("\n", $plan['problems']));
         }
         // Only while the domains stay as they were checked: a switch back starting at the same moment wins or loses as a whole.
-        $switched = fn ($q) => $switchable ? $q->where('switch_state', 'switched') : $q->where(fn ($q) => $q->whereNull('switch_state')->orWhereNotIn('switch_state', DokploySwitch::BUSY));
+        // And only from what the plan was made from: not while it's read again, nor after a read that finished meanwhile.
+        $readAt = $import->read_at;
+        $switched = fn ($q) => ($switchable ? $q->where('switch_state', 'switched') : $q->where(fn ($q) => $q->whereNull('switch_state')->orWhereNotIn('switch_state', DokploySwitch::BUSY)))
+            ->where('status', Import::READY)
+            ->where(fn ($q) => $readAt === null ? $q->whereNull('read_at') : $q->where('read_at', $readAt));
         if (! $this->claim($import, ['failed', 'restored'], 'checking', $stale, none: true, also: $switched, set: ['handoff_facts' => self::encodeFacts(['restart' => $restart, 'dashboard' => [], 'adopt' => self::facts($import)['adopt']])])) {
             throw new RuntimeException(__('It’s handing the ports over already, or the domains are switching. Wait for it to finish.'));
         }
