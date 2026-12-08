@@ -165,6 +165,13 @@ final class ApiRoutes
                 ['PUT', 'machines/{machine}/apps/{app}/domain', 'set_app_domain'],
                 ['PATCH', 'machines/{machine}/apps/{app}/settings', 'update_app_settings'],
                 ['PATCH', 'machines/{machine}/apps/{app}/site', 'update_site_settings'],
+                ['GET', 'machines/{machine}/apps/{app}/scaling', 'get_app_scaling'],
+                ['PUT', 'machines/{machine}/apps/{app}/scaling', 'update_app_scaling'],
+                ['PUT', 'machines/{machine}/apps/{app}/load-balancer', 'update_app_load_balancer'],
+                ['POST', 'machines/{machine}/apps/{app}/load-balancer/sync', 'sync_app_load_balancer'],
+                ['PUT', 'machines/{machine}/apps/{app}/elastic', 'update_app_elastic_scaling'],
+                ['POST', 'machines/{machine}/apps/{app}/elastic/workers', 'provision_elastic_worker'],
+                ['DELETE', 'machines/{machine}/apps/{app}/elastic/workers/{worker}', 'remove_elastic_worker'],
             ],
             'Projects' => [
                 ['GET', 'projects', 'list_projects'],

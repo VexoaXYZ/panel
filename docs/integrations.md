@@ -176,3 +176,9 @@ Step 3 of [#158](https://github.com/serveroshq/panel/issues/158). An app's setti
 - **Cache arrays, not objects.** `cache.serializable_classes` is off, so a cached object comes back as `__PHP_Incomplete_Class`. Cache `toArray()` and rebuild (see `ServerPlans::fromArray()`).
 - **POSTs aren't retried after a server error,** only when the provider turned them away unread (429), so nothing is made twice.
 - **If the catalogue key already has a state** from elsewhere in the panel (Cloudflare tunnels, PagerDuty workflow steps), merge it in `WorkspaceIntegrations::accounts()` instead of replacing it.
+
+## Load balancers & elastic cloud workers
+
+Cloud providers that manage load balancers implement `App\Support\Integrations\LoadBalancers\ManagesLoadBalancers` and advertise `Capability::LoadBalancers` (Hetzner Cloud, DigitalOcean, Vultr, and AWS ELBv2). Cloudflare also advertises `Capability::LoadBalancers`, creating a Cloudflare Monitor, weighted Origin Pool, and Zone Load Balancer when supported by the account/token and falling back automatically to free proxied multi-origin DNS records otherwise.
+
+Cloud providers that advertise both `Capability::CreateServers` and `Capability::DeleteServers` (and implement `ManagesServers`) automatically appear as elastic cloud worker targets on an app's Scaling tab (`App\Support\Deploys\ElasticNodes`). Workers are booted through `ServerOperations::create()`, enrolled into the app's project WireGuard mesh on first daemon check-in (`CloudServers::claim()`), and drained cleanly before deletion once idle.

@@ -24,7 +24,10 @@ use App\Support\Integrations\Servers\CloudServers;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use Tests\Support\FakeAws;
+use Tests\Support\FakeDigitalOcean;
 use Tests\Support\FakeHetzner;
+use Tests\Support\FakeVultr;
 
 function elasticApp(string $service = 'api'): array
 {
@@ -399,4 +402,54 @@ test('elastic scaling respects the workspace ElasticScaling feature entitlement'
             'server_type' => 'cx22',
         ])->assertUnprocessable()
         ->assertJsonValidationErrors(['elastic']);
+});
+
+test('elastic warm standby min_nodes provisions automatically and supports DigitalOcean, Vultr, and AWS accounts', function () {
+    [$workspace, $entry] = elasticApp();
+
+    // Install fakes for DigitalOcean, Vultr, and AWS.
+    FakeDigitalOcean::install();
+    FakeVultr::install();
+    FakeAws::install();
+
+    $providers = [
+        ['provider' => 'digitalocean', 'label' => 'DO Prod', 'credentials' => ['token' => FakeDigitalOcean::TOKEN], 'meta' => [], 'location' => 'nyc3', 'type' => 's-2vcpu-4gb'],
+        ['provider' => 'vultr', 'label' => 'Vultr Prod', 'credentials' => ['api_key' => FakeVultr::KEY], 'meta' => [], 'location' => 'ewr', 'type' => 'vc2-2c-4gb'],
+        ['provider' => 'aws', 'label' => 'AWS Prod', 'credentials' => ['access_key_id' => FakeAws::KEY_ID, 'secret_access_key' => FakeAws::SECRET], 'meta' => ['regions' => ['us-east-1']], 'location' => 'us-east-1', 'type' => 't3.small'],
+    ];
+
+    foreach ($providers as $case) {
+        AppElasticNode::query()->delete();
+        $int = Integration::query()->create([
+            'workspace_id' => $workspace->id,
+            'provider' => $case['provider'],
+            'label' => $case['label'],
+            'fingerprint' => $case['provider'].'-'.Str::random(8),
+            'status' => Integration::CONNECTED,
+            'credentials' => $case['credentials'],
+            'meta' => $case['meta'],
+        ]);
+
+        // Saving with min_nodes=1 triggers warm standby provisioning automatically.
+        $this->actingAs($workspace->owner)
+            ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+                'enabled' => true,
+                'integration_id' => $int->id,
+                'location' => $case['location'],
+                'server_type' => $case['type'],
+                'min_nodes' => 1,
+                'max_nodes' => 2,
+                'idle_minutes' => 15,
+            ])->assertOk();
+
+        $row = AppElasticNode::query()->where('integration_id', $int->id)->first();
+        expect($row)->not->toBeNull("{$case['provider']} failed to provision warm standby worker")
+            ->and($row->state)->toBe(AppElasticNode::PROVISIONING)
+            ->and($row->location)->toBe($case['location'])
+            ->and($row->server_type)->toBe($case['type']);
+
+        // Clean deletion through provider API.
+        expect(app(ElasticNodes::class)->terminate($row, $workspace->owner, 'test'))->toBeTrue()
+            ->and($row->fresh()->state)->toBe(AppElasticNode::TERMINATED);
+    }
 });
