@@ -27,7 +27,8 @@ use Symfony\Component\Yaml\Yaml;
  * which changes nothing about it), ahead of Dokploy's routes. Each domain
  * is then asked through Traefik and must answer as its copy does; if one
  * doesn't, the routes from before go back. Switching back is removing the
- * file, then putting each app back on the network it had. Apps Traefik
+ * file (adopting Traefik again first when ServerOS doesn't manage it), then
+ * putting each app back on the network it had. Apps Traefik
  * does more for than send them requests (basic auth, redirects,
  * middlewares, paths it rewrites), or whose env still names one of
  * Dokploy's services, stay on Dokploy, and say why.
@@ -169,13 +170,37 @@ final class DokploySwitch
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
         try {
-            $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), self::files($import), 120);
+            $this->revert($import, $user, $machine);
         } catch (RuntimeException $e) {
             // Nothing ran, so domains that were on ServerOS still are, and ones switched back already stay so.
             $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : ($was === 'reverted' ? 'reverted' : 'failed'), 'switch_note' => $e->getMessage()])->save();
 
             throw $e;
         }
+    }
+
+    /**
+     * Takes ServerOS's routes out from inside Traefik's container, adopting
+     * it first when ServerOS doesn't manage it, as a switch does: Dokploy
+     * may have started a new container since the switch (an update, a
+     * restart of its stack), or ServerOS let the old one go. The adopt's
+     * word carries the switch back on (jobFinished()).
+     */
+    private function revert(Import $import, User $user, Machine $machine, bool $adopted = false): void
+    {
+        $traefik = self::traefik($machine);
+        if (! $adopted && $traefik !== null && ($traefik['details']['managed'] ?? null) !== 'true') {
+            if (! self::owns($import, $machine)) {
+                throw new RuntimeException(self::movedAway($machine));
+            }
+            $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key']);
+            // Still switching back: only the job it waits on is the adopt.
+            $import->forceFill(['switch_state' => 'reverting', 'switch_job_id' => $job->id])->save();
+            $this->settle($job);
+
+            return;
+        }
+        $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), self::files($import), 120);
     }
 
     /**
@@ -284,15 +309,33 @@ final class DokploySwitch
         $output = ServiceView::output($job);
         $user = $job->user ?? $import->user;
 
-        if ($job->kind === 'adopt' && $import->switch_state === 'adopting') {
+        // Adopted for a switch, or for a switch back (revert()).
+        if ($job->kind === 'adopt' && in_array($import->switch_state, ['adopting', 'reverting'], true)) {
+            $from = (string) $import->switch_state;
             if ($job->state !== 'succeeded' || $user === null) {
-                $this->record($import, $job, 'adopting', ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message'] : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.')]);
+                $this->record($import, $job, $from, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message']
+                    : ($from === 'reverting' ? __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.') : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.'))]);
 
                 return;
             }
             // Taken off the adopt first: a switch back that took the switch over since keeps it.
             // ServerOS adopted Traefik for this, so lets it go again once nothing is switched.
-            if (! $this->record($import, $job, 'adopting', ['switch_job_id' => null, 'switch_adopted' => true])) {
+            if (! $this->record($import, $job, $from, ['switch_job_id' => null, 'switch_adopted' => true])) {
+                return;
+            }
+            if ($from === 'reverting') {
+                $machine = $import->machine;
+                try {
+                    if ($machine === null) {
+                        throw new RuntimeException(__('Choose the machine to move it to first.'));
+                    }
+                    // The machine reports Traefik as ServerOS's at its next scan; the adopt says so now.
+                    $this->revert($import, $user, $machine, adopted: true);
+                } catch (RuntimeException $e) {
+                    // Nothing ran, so domains that were on ServerOS still are.
+                    $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
+                }
+
                 return;
             }
             // The machine reports Traefik as ServerOS's at its next scan; the adopt says so now.

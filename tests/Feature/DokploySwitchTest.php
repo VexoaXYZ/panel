@@ -1704,6 +1704,60 @@ test('apps that were on Dokploy’s network before the switch stay there when it
     expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe(['service_exec']);
 });
 
+test('switching back adopts Traefik first when ServerOS doesn’t manage it, as when Dokploy started a new one, and takes the routes out there', function (string $key, bool $adopted) {
+    [$workspace, $machine, $import] = dokploySwitchImport();
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    expect($import->fresh())->switch_state->toBe('switched')->switch_adopted->toBeTrue();
+
+    // Dokploy recreated Traefik (a new container, which nothing has adopted), or ServerOS let it go since.
+    $machine->forceFill(['inventory' => ['services' => [['key' => $key, 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => []]]]])->save();
+    $import->forceFill(['switch_adopted' => $adopted])->save();
+    $sent = count(dokploySwitchJobsSent());
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->values()->all())->toBe([['type' => 'adopt', 'service' => $key, 'dry_run' => false]])
+        ->and($import->fresh()->switch_state)->toBe('reverting');
+
+    // As the machine reports it once adopted: the route file is taken out from inside it.
+    $machine->forceFill(['inventory' => ['services' => [['key' => $key, 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    $revert = collect(dokploySwitchJobsSent())->last();
+    expect($revert)->toMatchArray(['type' => 'service_exec', 'service' => $key, 'command' => DokploySwitch::revertCommand()])
+        ->and($import->fresh())->switch_state->toBe('reverting')->switch_adopted->toBeTrue();
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh())->switch_state->toBe('reverted')->switched_at->toBeNull()
+        ->and(ImportItem::query()->where('routed', true)->exists())->toBeFalse()
+        // And lets it go again, as nothing is switched.
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->values()->all())->toBe([['type' => 'unadopt', 'service' => $key]]);
+})->with([
+    'a new container' => ['docker:tr2', true],
+    'let go since' => ['docker:tr1', false],
+]);
+
+test('a switch back whose adopt of Traefik fails leaves the domains switched, and can be tried again', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport();
+    $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['routed' => true]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $adopt = DaemonJob::query()->findOrFail($import->fresh()->switch_job_id);
+    expect($adopt->kind)->toBe('adopt');
+    finishSwitchJob($adopt->id, 'failed');
+
+    expect($import->fresh())->switch_state->toBe('switched')->switch_adopted->toBeFalse()
+        ->and($import->fresh()->switch_note)->toBe('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.')
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'service_exec')->all())->toBe([])
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect(collect(dokploySwitchJobsSent())->where('type', 'adopt')->count())->toBe(2);
+});
+
 test('a Traefik adopted before any switch stays adopted after switching back', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);
