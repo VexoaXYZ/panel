@@ -2095,6 +2095,29 @@ test('a handoff that goes back by itself gives Traefik the ports again when no o
         ->and($import->fresh()->handoff_note ?? '')->not->toContain('Other apps on');
 })->with('handoff goes back by itself');
 
+test('a handoff doesn’t start, or stop Traefik, while other apps have domains on ServerOS’s proxy', function () {
+    $refused = 'Other apps on old-box have domains on ServerOS’s proxy: blog.example.com. Dokploy’s Traefik has no route for them, so if the handoff failed it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.';
+
+    // Before it starts: nothing is asked.
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $blog = handoffOtherApp($machine);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasErrors(['import' => $refused]);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+    // Taken off: it starts.
+    $blog->forceFill(['command' => ['job' => [...$blog->command['job'], 'domains' => []]]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('checking');
+
+    // Given while Traefik was asked: Traefik isn't stopped.
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    handoffOtherApp($machine);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()->handoff_note->toBe($refused)
+        ->and(collect(dokployHandoffJobsSent())->pluck('type')->all())->toBe(['service_exec']);
+});
+
 test('Traefik restarts as it did before the handoff once it has the ports back', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true', 'restart_policy' => 'unless-stopped']]]]])->save();

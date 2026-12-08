@@ -4370,6 +4370,7 @@
     "Other": "其他",
     "Other apps on :machine have domains on ServerOS’s proxy now: :domains. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.": ":machine 上的其他应用现在在 ServerOS 的代理上有域名：:domains。Dokploy 的 Traefik 没有它们的路由，因此为了让它们保持在线，端口没有交还给它。请从这些应用上移除这些域名，或把它们交给 Dokploy，然后再交还。",
     "Other apps on :machine have domains on ServerOS’s proxy now: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.": ":machine 上的其他应用现在在 ServerOS 的代理上有域名：:domains。交还会让它们下线，因为 80 和 443 端口只能归两者之一。请先从这些应用上移除这些域名，然后再交还。",
+    "Other apps on :machine have domains on ServerOS’s proxy: :domains. Dokploy’s Traefik has no route for them, so if the handoff failed it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.": ":machine 上的其他应用在 ServerOS 的代理上有域名：:domains。Dokploy 的 Traefik 没有它们的路由，因此如果移交失败，它无法自动交还端口。请从这些应用上移除这些域名，或把它们交给 Dokploy，然后再移交端口。",
     "Other domains": "其他域名",
     "Other machines": "其他机器",
     "Other processes": "其他进程",

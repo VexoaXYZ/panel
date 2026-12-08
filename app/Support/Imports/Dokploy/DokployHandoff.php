@@ -545,6 +545,10 @@ final class DokployHandoff
         if (($copy = $this->copyFirst($import, $plan['targets'])) !== null) {
             $plan['problems'][] = $copy;
         }
+        // Traefik has no route for other apps' domains on ServerOS's proxy, so a handoff that fails couldn't go back by itself.
+        if (($others = $this->othersFirst($import, $machine)) !== null) {
+            $plan['problems'][] = $others;
+        }
         // What it restarts as now, so a hand back puts that back: the machine reports it with its services.
         $restart = (string) ($traefik['details']['restart_policy'] ?? '');
         if (preg_match(self::RESTART, $restart) !== 1) {
@@ -671,6 +675,19 @@ final class DokployHandoff
     }
 
     /**
+     * Why it doesn't hand over while other apps on the machine have domains
+     * on ServerOS's proxy, or null: Traefik has no route for them, so a
+     * handoff that had to go back couldn't, by itself, without taking them
+     * offline.
+     */
+    private function othersFirst(Import $import, Machine $machine): ?string
+    {
+        $others = $this->otherDomains($import, $machine);
+
+        return $others === [] ? null : self::t('Other apps on :machine have domains on ServerOS’s proxy: :domains. Dokploy’s Traefik has no route for them, so if the handoff failed it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
+    }
+
+    /**
      * Why the ports stay with ServerOS's proxy rather than go back to Traefik.
      *
      * @param  list<string>  $others  other apps' domains on the proxy
@@ -766,12 +783,15 @@ final class DokployHandoff
             $served = $ok ? $this->traefikProblems($import, $answer) : null;
             // Again right before Traefik stops, as a switch checks again right before its routes go in: a copy counts for so long.
             $copy = $ok && ($machine = $import->machine) !== null ? $this->copyFirst($import, $this->plan($import, $machine)['targets']) : null;
-            if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $copy !== null || $user === null) {
+            // And whether another app got a domain on ServerOS's proxy since it began.
+            $taken = $ok && ($machine = $import->machine) !== null ? $this->othersFirst($import, $machine) : null;
+            if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $copy !== null || $taken !== null || $user === null) {
                 $note = match (true) {
                     $others === null || $served === null => __('Couldn’t ask Dokploy’s Traefik which domains it serves: :why', ['why' => $why]),
                     $others !== [] => __('Dokploy’s Traefik also serves :domains, which no moved app has, so nothing changed. Move them first.', ['domains' => implode(', ', $others)]),
                     $served['problems'] !== [] => __("Nothing changed: ServerOS’s proxy wouldn’t serve these as Dokploy’s Traefik does.\n:problems", ['problems' => implode("\n", $served['problems'])]),
                     $copy !== null => $copy,
+                    $taken !== null => $taken,
                     default => __('Nobody to run it as.'),
                 };
                 $this->record($import, $job, 'checking', ['handoff_state' => 'failed', 'handoff_note' => $note]);
