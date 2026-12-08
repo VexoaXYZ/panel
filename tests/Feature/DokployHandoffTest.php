@@ -451,7 +451,7 @@ test('a stuck handoff can be handed back, and only by an admin', function () {
     $workspace->members()->attach($member, ['role' => 'member']);
     $this->actingAs($member)->post($workspace->url()."/imports/{$import->id}/handoff")->assertForbidden();
 
-    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy']]]);
     $this->travel(-10)->minutes();
     $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => $old->id])->save();
@@ -627,7 +627,7 @@ test('an import of only apps behind basic auth hands over without a switch, taki
 
 test('a stuck stop taken over by a hand back that fails can still be handed back', function () {
     [$workspace, , $import] = dokployHandoffImport();
-    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy']]]);
     $this->travel(-10)->minutes();
     $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => $old->id])->save();
@@ -998,7 +998,7 @@ test('a stop that goes out while a hand back is restoring is undone after it', f
 
 test('a handoff’s one-off step can’t be retried on its own', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
-    $helper = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    $helper = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'repo' => '', 'files' => ['compose.yaml' => 'services: {}'], 'compose_file' => 'compose.yaml']]]);
 
     $this->actingAs($workspace->owner)->postJson($workspace->url().'/machines/'.$machine->id.'/jobs/'.$helper->id.'/retry')
@@ -1073,7 +1073,7 @@ test('a restore whose answer comes late doesn’t take a newer restore’s place
 
 test('an agent can’t retry a handoff’s one-off step either', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
-    $helper = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    $helper = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'repo' => '', 'files' => ['compose.yaml' => 'services: {}'], 'compose_file' => 'compose.yaml']]]);
 
     $retry = mcpCall($workspace, mcpKey($workspace), 'retry_job', ['job' => $helper->id]);
@@ -1354,7 +1354,7 @@ test('a workflow can’t redeploy a handoff’s one-off step', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
     $service = "dokploy-handoff-{$import->id}";
-    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => $service, 'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => $service, 'repo' => '', 'files' => ['compose.yaml' => 'services: {}'], 'compose_file' => 'compose.yaml']]]);
     $graph = WorkflowSteps::clean(['nodes' => [
         ['id' => 't', 'kind' => 'trigger', 'x' => 0, 'y' => 0, 'title' => '', 'description' => '', 'rules' => ['event' => 'manual']],
@@ -1376,7 +1376,7 @@ test('a handoff’s one-off step can’t be rolled back to, or deployed any way 
     $spec = fn (string $what) => ['type' => 'deploy', 'service' => $service, 'repo' => '', 'files' => ['compose.yaml' => "services: {handoff: {image: docker:27-cli, command: [sh, -c, {$what}]}}"], 'compose_file' => 'compose.yaml', 'commit' => sha1($what)];
     foreach (['stop', 'restore'] as $i => $what) {
         DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => $service,
-            'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $spec($what)], 'created_at' => now()->subMinutes(5 - $i)]);
+            'trigger' => DokployHandoff::STEP_TRIGGER, 'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => $spec($what)], 'created_at' => now()->subMinutes(5 - $i)]);
     }
 
     // Nothing offers it: no versions, and no retry.
@@ -2508,6 +2508,9 @@ test('each step’s container is removed once its step is done, and nothing else
     [$workspace, $machine, $import] = dokployHandoffImport();
     $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now(), 'handoff_facts' => ['restart' => 'always', 'dashboard' => []]])->save();
     $service = "dokploy-handoff-{$import->id}";
+    // Its steps went out, as the handoff sends them.
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
+        'service' => $service, 'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => $service]]]);
     $step = fn (string $key) => ['key' => $key, 'name' => "serveros-{$service}-handoff-1", 'status' => 'exited', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$service}"]];
     $report = fn (array $also) => test()->postJson("/api/gateway/machines/{$machine->uid}/ingest", ['envelopes' => [['v' => 1, 'kind' => 'inventory', 'payload' => [
         'scanned_at' => now()->timestamp, 'complete' => true, 'listeners' => [], 'unknown' => [], 'warnings' => [],
@@ -2542,7 +2545,7 @@ test('each step’s container is removed once its step is done, and nothing else
     Import::query()->whereKey($import->id)->update(['handoff_state' => 'routing']);
     $report([$step('docker:h2')]);
     Import::query()->whereKey($import->id)->update(['handoff_state' => 'handed']);
-    $running = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy',
+    $running = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => $service, 'state' => 'running', 'command' => ['job' => ['type' => 'deploy', 'service' => $service]]]);
     $report([$step('docker:h2')]);
     expect($removals())->toHaveCount(1);
@@ -3323,7 +3326,7 @@ test('a take-over of Traefik whose word never comes is settled by the watchdog, 
         ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1']);
 });
 
-test('a step’s name is the handoff’s only on a machine an import uses, or where a handoff sent one', function () {
+test('a step’s name is the handoff’s only where a handoff sent one', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
     $other = Machine::factory()->for($workspace)->create(['name' => 'new-box']);
@@ -3344,12 +3347,12 @@ test('a step’s name is the handoff’s only on a machine an import uses, or wh
     $queue->deploy($machine, $workspace->owner, $spec('dokploy-handoff-'.($import->id + 1)));
     expect(collect(dokployHandoffJobsSent())->pluck('service')->all())->toBe([$named, $named, 'dokploy-handoff-'.($import->id + 1)]);
 
-    // On the import's machine, its step's name is the handoff's.
-    expect(fn () => $queue->deploy($machine, $workspace->owner, $spec($named)))->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.');
-
-    // And stays so once the import is discarded, where its handoff sent a step.
+    // Where the import's handoff sent a step, its step's name is the handoff's.
     $step = $queue->deployHandoffStep($machine, $workspace->owner, $spec($named));
     $step->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    expect(fn () => $queue->deploy($machine, $workspace->owner, $spec($named)))->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.');
+
+    // And stays so once the import is discarded.
     $import->items()->delete();
     $import->delete();
     expect($step->fresh()->isRetryable())->toBeFalse()
@@ -3362,6 +3365,62 @@ test('a step’s name is the handoff’s only on a machine an import uses, or wh
     expect(app(DokployHandoff::class)->tidy($other))->toBe(0)
         ->and(app(DokployHandoff::class)->tidy($machine))->toBe(1)
         ->and(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->pluck('service')->values()->all())->toBe(['docker:h1']);
+});
+
+test('an app of someone’s own named like a step, on the machine of an import whose handoff never sent one, is theirs: deployed, retried, rolled back, and never tidied away', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $named = "dokploy-handoff-{$import->id}";
+    $spec = fn (string $commit) => ['type' => 'deploy', 'service' => $named, 'repo' => 'https://github.com/acme/shop', 'port' => 8080, 'domains' => [], 'commit' => str_repeat($commit, 40)];
+    $queue = app(DaemonJobQueue::class);
+
+    // It deploys like any app, twice, and the second fails: it's retried, and the first is a version to go back to.
+    $first = $queue->deploy($machine, $workspace->owner, $spec('d'));
+    $first->forceFill(['state' => 'succeeded', 'finished_at' => now()->subMinute()])->save();
+    $second = $queue->deploy($machine, $workspace->owner, $spec('e'));
+    $second->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    expect($second->fresh()->isRetryable())->toBeTrue()
+        ->and(AppVersions::for($machine, $named))->toHaveCount(1);
+    $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$machine->id}/jobs/{$second->id}/retry")->assertSuccessful();
+    DaemonJob::query()->whereKeyNot($first->id)->where('service', $named)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$machine->id}/apps/{$named}/rollback", ['commit' => str_repeat('d', 40), 'confirm' => $named])->assertSuccessful();
+
+    // The machine reports its container: it's left alone.
+    $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'],
+        ['key' => 'docker:m1', 'name' => "serveros-{$named}-web-1", 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$named}"]]]]])->save();
+    expect(app(DokployHandoff::class)->tidy($machine))->toBe(0)
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->all())->toBe([])
+        ->and(DokployHandoff::isStep($machine, $named))->toBeFalse();
+});
+
+test('a handoff never sends its steps under the name of an app of someone’s own: it doesn’t start, or stops before Traefik does, saying so', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $named = "dokploy-handoff-{$import->id}";
+    $said = "An app on old-box is named {$named}, the name the handoff’s one-off steps run as, so ServerOS won’t send them there. Remove that app, or deploy it under another name, then hand the ports over.";
+    $traefik = $machine->inventory['services'];
+    $own = fn () => $machine->forceFill(['inventory' => ['services' => [...$traefik,
+        ['key' => 'docker:m1', 'name' => "serveros-{$named}-web-1", 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$named}"]]]]])->save();
+    $own();
+
+    // The page says so, and it doesn't start.
+    expect(app(DokployHandoff::class)->plan($import, $machine)['problems'])->toBe([$said]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasErrors(['import' => $said]);
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(dokployHandoffJobsSent())->toBe([]);
+
+    // Deployed while Traefik is asked: the handoff stops there, Traefik isn't stopped, and nothing goes out under its name.
+    $machine->forceFill(['inventory' => ['services' => $traefik]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    $own();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe($said)
+        ->and(DaemonJob::query()->where('trigger', DokployHandoff::STEP_TRIGGER)->exists())->toBeFalse()
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
+
+    // And a step never goes out over it, however it's asked for.
+    $step = new ReflectionMethod(DokployHandoff::class, 'runHelper');
+    expect(fn () => $step->invoke(app(DokployHandoff::class), $machine, $workspace->owner, ['type' => 'deploy', 'service' => $named]))->toThrow(RuntimeException::class, $said)
+        ->and(DaemonJob::query()->where('trigger', DokployHandoff::STEP_TRIGGER)->exists())->toBeFalse();
 });
 
 /**

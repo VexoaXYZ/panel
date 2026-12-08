@@ -1148,6 +1148,7 @@
     "An agent found a fix and is waiting for you to approve it.": "Ein Agent hat eine Korrektur gefunden und wartet auf Ihre Genehmigung.",
     "An agent has your role here, so it can stop services, redeploy or remove machines.": "Ein Agent hat hier Ihre Rolle und kann daher Dienste stoppen, neu deployen oder Maschinen entfernen.",
     "An app ServerOS deployed.": "Eine App, die ServerOS deployt hat.",
+    "An app on :machine is named :name, the name the handoff’s one-off steps run as, so ServerOS won’t send them there. Remove that app, or deploy it under another name, then hand the ports over.": "Eine App auf :machine heißt :name, der Name, unter dem die einmaligen Schritte der Übergabe laufen, daher sendet ServerOS sie nicht dorthin. Entferne diese App oder stelle sie unter einem anderen Namen bereit und übergib dann die Ports.",
     "An app wants to work in ServerOS for you.": "Eine App möchte in ServerOS für Sie arbeiten.",
     "An app with :rest": "Eine App mit :rest",
     "An app with a Compose file": "Eine App mit Compose-Datei",

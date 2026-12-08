@@ -1148,6 +1148,7 @@
     "An agent found a fix and is waiting for you to approve it.": "智能体找到了修复方案，正在等待你批准。",
     "An agent has your role here, so it can stop services, redeploy or remove machines.": "智能体在此拥有你的角色权限，因此可以停止服务、重新部署或移除机器。",
     "An app ServerOS deployed.": "由 ServerOS 部署的应用。",
+    "An app on :machine is named :name, the name the handoff’s one-off steps run as, so ServerOS won’t send them there. Remove that app, or deploy it under another name, then hand the ports over.": ":machine 上有一个名为 :name 的应用，这正是移交的一次性步骤所用的名称，因此 ServerOS 不会把它们发送到那里。请移除该应用，或以其他名称部署它，然后再移交端口。",
     "An app wants to work in ServerOS for you.": "有应用想要在 ServerOS 中为你工作。",
     "An app with :rest": "搭配 :rest 的应用",
     "An app with a Compose file": "包含 Compose 文件的应用",

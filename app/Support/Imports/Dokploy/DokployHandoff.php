@@ -169,19 +169,33 @@ final class DokployHandoff
 
     /**
      * Whether a service of this name on the machine is a handoff's one-off
-     * step, which only the handoff sends: named for an import on the
-     * machine, or sent there by a handoff before (whose import may have been
-     * discarded since). Anywhere else, the name is anyone's.
+     * step: one a handoff sent there (marked by its trigger, so it stays the
+     * handoff's once its import is discarded). Until a handoff sends one,
+     * the name is anyone's, even on an import's machine: an app of someone's
+     * own named so is theirs, and the handoff doesn't take it over.
      */
     public static function isStep(Machine|int $machine, ?string $service): bool
     {
-        if ($service === null || preg_match('/^'.preg_quote(self::HELPER_PREFIX, '/').'(\d+)$/', $service, $m) !== 1) {
+        if ($service === null || preg_match('/^'.preg_quote(self::HELPER_PREFIX, '/').'\d+$/', $service) !== 1) {
             return false;
         }
         $machine = $machine instanceof Machine ? $machine->id : $machine;
 
-        return Import::query()->whereKey((int) $m[1])->where('machine_id', $machine)->exists()
-            || DaemonJob::query()->where('machine_id', $machine)->where('kind', 'deploy')->where('service', $service)->where('trigger', self::STEP_TRIGGER)->exists();
+        return DaemonJob::query()->where('machine_id', $machine)->where('kind', 'deploy')->where('service', $service)->where('trigger', self::STEP_TRIGGER)->exists();
+    }
+
+    /**
+     * Why a handoff's steps can't go out to the machine under this name, or
+     * null: an app of someone's own there has it already. The handoff never
+     * deploys over it, nor removes it: it says so, and nothing changes.
+     */
+    private static function nameTaken(Machine $machine, string $service): ?string
+    {
+        if (self::isStep($machine, $service) || ! in_array($service, Placement::taken($machine)['services'], true)) {
+            return null;
+        }
+
+        return self::t('An app on :machine is named :name, the name the handoff’s one-off steps run as, so ServerOS won’t send them there. Remove that app, or deploy it under another name, then hand the ports over.', ['machine' => $machine->name, 'name' => $service]);
     }
 
     /**
@@ -235,6 +249,9 @@ final class DokployHandoff
         }
         if ($targets === [] && $problems === []) {
             $problems[] = self::t('No moved app has a domain, so there’s nothing for ServerOS’s proxy to serve.');
+        }
+        if (($taken = self::nameTaken($machine, self::HELPER_PREFIX.$import->id)) !== null) {
+            $problems[] = $taken;
         }
         // ServerOS's proxy gets a new certificate for every HTTPS domain at once, once Traefik stops.
         [$registered, $certificates] = self::mostCertificates($targets);
@@ -734,7 +751,7 @@ final class DokployHandoff
     {
         // A step that failed leaves its container too, but no fresh look at the machine follows a failed deploy as one follows
         // a deploy that worked: one is asked for, so its container shows up to be removed.
-        if ($job->kind === 'deploy' && $job->state !== 'succeeded' && ! $job->isActive() && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
+        if ($job->kind === 'deploy' && $job->state !== 'succeeded' && ! $job->isActive() && $job->trigger === self::STEP_TRIGGER) {
             Machine::query()->whereKey($job->machine_id)->whereNull('rescan_wanted_at')->update(['rescan_wanted_at' => now()]);
         }
         if (in_array($job->kind, ['deploy', 'site_options'], true)) {
@@ -794,8 +811,8 @@ final class DokployHandoff
             $served = $ok ? $this->traefikProblems($import, $answer) : null;
             // Again right before Traefik stops, as a switch checks again right before its routes go in: a copy counts for so long.
             $copy = $ok && ($machine = $import->machine) !== null ? $this->copyFirst($import, $this->plan($import, $machine)['targets']) : null;
-            // And whether another app got a domain on ServerOS's proxy since it began.
-            $taken = $ok && ($machine = $import->machine) !== null ? $this->othersFirst($import, $machine) : null;
+            // And whether another app got a domain on ServerOS's proxy since it began, or the steps' name.
+            $taken = $ok && ($machine = $import->machine) !== null ? ($this->othersFirst($import, $machine) ?? self::nameTaken($machine, self::HELPER_PREFIX.$import->id)) : null;
             if ($others === null || $served === null || $others !== [] || $served['problems'] !== [] || $copy !== null || $taken !== null || $user === null) {
                 $note = match (true) {
                     $others === null || $served === null => __('Couldn’t ask Dokploy’s Traefik which domains it serves: :why', ['why' => $why]),
@@ -1913,6 +1930,10 @@ final class DokployHandoff
      */
     private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
     {
+        // Never over an app of someone's own that has the name.
+        if (($taken = self::nameTaken($machine, (string) $spec['service'])) !== null) {
+            throw new RuntimeException($taken);
+        }
         // A removal runs beside a deploy, and takes every container of the step's service with it, this one's too.
         if ($this->removing($machine, (string) $spec['service'])) {
             throw new RuntimeException(self::t('ServerOS is removing the last step’s container on :machine. Try again in a minute.', ['machine' => $machine->name]));
@@ -1927,7 +1948,7 @@ final class DokployHandoff
      * privileged in its process space), it could be started again from the
      * services list, outside the handoff. Only that container: it has no
      * data, and nothing else is touched, not even an app of someone's own
-     * named like one where no handoff runs. Never while its handoff is
+     * named like one where no handoff sent a step. Never while its handoff is
      * partway, when the next step may go out at any moment, nor while a
      * step of it runs.
      *
@@ -1988,7 +2009,7 @@ final class DokployHandoff
         $found = [];
         foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
             $project = is_array($service) ? (string) ($service['details']['compose_project'] ?? '') : '';
-            // Only a step's: an app of someone's own named so, where no handoff runs, is theirs.
+            // Only a step's: an app of someone's own named so, where no handoff sent one, is theirs.
             if (preg_match('/^serveros-('.preg_quote(self::HELPER_PREFIX, '/').'(\d+))$/', $project, $m) === 1 && is_string($service['key'] ?? null) && str_starts_with($service['key'], 'docker:')
                 && self::isStep($machine, $m[1])) {
                 $found[] = ['key' => $service['key'], 'service' => $m[1], 'import' => (int) $m[2]];
@@ -2741,7 +2762,7 @@ final class DokployHandoff
         // A step of the handoff's own says why it stopped in its last lines, plainer than how its container exited. The daemon
         // gives each line its container's name.
         $said = array_values(array_filter(self::lines($job), fn (string $line) => $line !== self::SETTLED));
-        if ($said !== [] && str_starts_with((string) $job->service, self::HELPER_PREFIX)) {
+        if ($said !== [] && $job->trigger === self::STEP_TRIGGER) {
             return implode("\n", array_slice($said, -3));
         }
 
