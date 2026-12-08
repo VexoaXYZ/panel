@@ -710,10 +710,11 @@ test('a switch back that doesn’t run leaves the domains switched', function ()
     expect($import->fresh()->switch_state)->toBe('switched')
         ->and($import->fresh()->switch_note)->toContain('can’t remove the file');
 
-    // Nor when Traefik is gone before it's sent.
+    // Nor when Traefik is gone before it's sent, and a fresh scan doesn't find it either.
     $machine->forceFill(['inventory' => ['services' => []]])->save();
-    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])
-        ->assertSessionHasErrors('import');
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect(DaemonJob::query()->findOrFail($import->fresh()->switch_job_id)->kind)->toBe('discover');
+    dokploySwitchScanned($machine, $import->fresh()->switch_job_id, []);
     expect($import->fresh()->switch_state)->toBe('switched');
 
     // Its data can't be copied over, and it can't be discarded.
@@ -1832,6 +1833,85 @@ test('switching back adopts Traefik first when ServerOS doesn’t manage it, as 
     'a new container' => ['docker:tr2', true],
     'let go since' => ['docker:tr1', false],
 ]);
+
+/** A switched import whose machine's last scan has no Traefik, as one taken while Dokploy swapped its container. */
+function dokploySwitchedWithoutTraefik(): array
+{
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'switched', 'switched_at' => now(), 'switch_adopted' => true])->save();
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['routed' => true]);
+    $machine->forceFill(['inventory' => ['services' => []]])->save();
+
+    return [$workspace, $machine, $import];
+}
+
+/** The machine's word on a scan, through the gateway as the daemon sends it: the inventory, then the job's end. */
+function dokploySwitchScanned(Machine $machine, string $job, array $services): void
+{
+    test()->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', ['envelopes' => [
+        ['v' => 1, 'kind' => 'inventory', 'payload' => ['scanned_at' => now()->timestamp + 5, 'complete' => true, 'services' => $services, 'listeners' => []]],
+        ['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job, 'state' => 'succeeded', 'result' => ['services' => count($services)]]],
+    ]], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+}
+
+test('a switch back whose machine’s last scan has no Traefik asks the machine to look again, and takes the routes out of the one it finds', function (bool $managed, array $types) {
+    [$workspace, $machine, $import] = dokploySwitchedWithoutTraefik();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $scan = DaemonJob::query()->findOrFail($import->fresh()->switch_job_id);
+    expect($scan->kind)->toBe('discover')
+        ->and(collect(dokploySwitchJobsSent())->last())->toBe(['type' => 'discover'])
+        ->and($import->fresh())->switch_state->toBe('reverting')
+        ->and($import->fresh()->switch_note)->toBe('Dokploy’s Traefik isn’t in old-box’s last scan, so ServerOS is looking again.');
+
+    // Dokploy started a new container; the daemon carries an adoption over by its name, or it's Dokploy's alone.
+    $sent = count(dokploySwitchJobsSent());
+    dokploySwitchScanned($machine, $scan->id, [['key' => 'docker:tr2', 'name' => 'dokploy-traefik', 'kind' => 'docker', 'status' => 'running', 'details' => $managed ? ['managed' => 'true'] : []]]);
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe($types)
+        ->and($import->fresh()->switch_state)->toBe('reverting');
+    if (! $managed) {
+        finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    }
+    $revert = collect(dokploySwitchJobsSent())->last();
+    expect($revert)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr2', 'command' => DokploySwitch::revertCommand()])
+        ->and($import->fresh()->switch_note)->toBeNull();
+
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh())->switch_state->toBe('reverted')->switched_at->toBeNull()
+        ->and(ImportItem::query()->where('routed', true)->exists())->toBeFalse();
+})->with([
+    'adopted still' => [true, ['service_exec']],
+    'Dokploy’s alone' => [false, ['adopt']],
+]);
+
+test('a switch back whose fresh scan still has no Traefik says it isn’t running, and keeps the domains switched', function () {
+    [$workspace, $machine, $import] = dokploySwitchedWithoutTraefik();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+
+    dokploySwitchScanned($machine, $import->fresh()->switch_job_id, []);
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()->switch_job_id->toBeNull()
+        ->and($import->fresh()->switch_note)->toBe('Dokploy’s Traefik isn’t running on old-box. Start it in Dokploy, and it serves every domain without ServerOS’s routes.')
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2);
+});
+
+test('a switch back’s scan the machine never answers counts as stuck once its time is up, and Switch back looks again', function () {
+    [$workspace, , $import] = dokploySwitchedWithoutTraefik();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    $scan = $import->fresh()->switch_job_id;
+    DaemonJob::query()->whereKey($scan)->update(['state' => 'running']);
+
+    $this->travel(3)->minutes();
+    expect(app(DokploySwitch::class)->stuck($import->fresh()))->toBeFalse();
+    $this->travel(2)->minutes();
+    Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
+    expect(app(DokploySwitch::class)->stuck($import->fresh()))->toBeTrue();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_job_id)->not->toBe($scan)
+        ->and(DaemonJob::query()->findOrFail($import->fresh()->switch_job_id)->kind)->toBe('discover');
+});
 
 test('a switch back whose adopt of Traefik fails leaves the domains switched, and can be tried again', function () {
     [$workspace, $machine, $import] = dokploySwitchImport();

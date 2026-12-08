@@ -704,6 +704,9 @@ class DaemonGatewayController extends Controller
             }
             if (in_array($job->kind, ['service_exec', 'adopt', 'unadopt'], true)) {
                 app(DokployData::class)->jobFinished($job);
+            }
+            // A switch back may wait on a scan for Dokploy's Traefik.
+            if (in_array($job->kind, ['service_exec', 'adopt', 'unadopt', 'discover'], true)) {
                 app(DokploySwitch::class)->jobFinished($job);
             }
             // A move moves on, and its trouble never stops what follows either.
