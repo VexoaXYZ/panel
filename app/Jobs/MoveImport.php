@@ -18,9 +18,11 @@ use Illuminate\Support\Facades\Log;
  * Moves an import's ready services onto its machine, as the person who
  * started it. Each service takes a request or two (its branch, its deploy),
  * so one run moves what fits in about a minute and queues the next run for
- * the rest. One move at a time per import: it holds the import's lock from
- * when it's started until its last run ends, so a second Move meanwhile is
- * told it's already moving rather than queued to do nothing.
+ * the rest, from the service it stopped at: what failed in this move is
+ * tried again only when another move starts. One move at a time per
+ * import: it holds the import's lock from when it's started until its last
+ * run ends, so a second Move meanwhile is told it's already moving rather
+ * than queued to do nothing.
  *
  * Whether it may deploy Compose apps is decided by who asked, and kept for
  * every run after: a Compose file can control the machine, so an MCP key
@@ -42,14 +44,16 @@ class MoveImport implements ShouldQueue
 
     /**
      * @param  string|null  $owner  the lock this run was queued with, which it takes over
+     * @param  string|null  $from  the key of the service it goes on from, when the last run queued it
      */
-    public function __construct(public int $importId, public int $userId, public bool $compose = false, public ?string $owner = null) {}
+    public function __construct(public int $importId, public int $userId, public bool $compose = false, public ?string $owner = null, public ?string $from = null) {}
 
     /**
      * Queues a move of the import, holding its lock: false, and nothing
-     * queued, when a move of it is already running or queued.
+     * queued, when a move of it is already running or queued. Only a run
+     * going on from where the last one stopped has $from.
      */
-    public static function start(Import $import, User $user, bool $compose): bool
+    public static function start(Import $import, User $user, bool $compose, ?string $from = null): bool
     {
         $lock = self::lock($import->id, self::QUEUED_SECONDS);
         if (! $lock->get()) {
@@ -59,7 +63,7 @@ class MoveImport implements ShouldQueue
         if ($import->error_field === Import::MOVE_FAILED) {
             $import->forceFill(['error' => null, 'error_field' => null])->save();
         }
-        self::dispatch($import->id, $user->id, $compose, $lock->owner());
+        self::dispatch($import->id, $user->id, $compose, $lock->owner(), $from);
 
         return true;
     }
@@ -89,9 +93,9 @@ class MoveImport implements ShouldQueue
         if (! $lock->get()) {
             return;
         }
-        $more = false;
+        $next = null;
         try {
-            $more = $move->run($import, $user, microtime(true) + self::SECONDS, $this->compose)['more'];
+            $next = $move->run($import, $user, microtime(true) + static::SECONDS, $this->compose, $this->from)['next'];
         } catch (\RuntimeException $e) {
             Log::warning('Moving an import failed', ['import' => $import->id, 'error' => $e->getMessage()]);
             // Kept on the import, so the page and get_import say why nothing (more) moved: the machine went offline, say.
@@ -100,8 +104,8 @@ class MoveImport implements ShouldQueue
         } finally {
             $lock->release();
         }
-        if ($more) {
-            self::start($import, $user, $this->compose);
+        if ($next !== null) {
+            self::start($import, $user, $this->compose, $next);
         }
     }
 

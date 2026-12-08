@@ -325,7 +325,7 @@ test('a move stops between services when its time is up, and one move runs at a 
     $import = movableImport($workspace, $machine);
 
     $result = app(DokployMove::class)->run($import, $workspace->owner, microtime(true) - 1);
-    expect($result)->toBe(['started' => 0, 'more' => true])
+    expect($result)->toBe(['started' => 0, 'next' => 'postgres:pg_shop'])
         ->and(Project::query()->count())->toBe(1)
         ->and(movedDeploys())->toBe([]);
 
@@ -337,6 +337,129 @@ test('a move stops between services when its time is up, and one move runs at a 
 
     (new MoveImport($import->id, $workspace->owner_id, compose: true))->handle(app(DokployMove::class));
     expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web']);
+});
+
+/**
+ * The gateway and GitHub as moving sees them, where the storefront's branch
+ * (or the database's deploy, with $database) fails only once a run's time is
+ * up, as a repository that times out does.
+ */
+function slowFailure(float &$until, bool $database = false): void
+{
+    $wait = function () use (&$until) {
+        while (microtime(true) < $until) {
+            usleep(5_000);
+        }
+    };
+    Http::swap(new HttpFactory);
+    Http::fake([
+        '127.0.0.1:8090/*' => function (GatewayRequest $request) use ($wait, $database) {
+            if ($database && str_contains($request->body(), '"service":"shop-db"')) {
+                $wait();
+
+                return Http::response(['error' => 'busy'], 500);
+            }
+
+            return Http::response(['queued' => true], 202);
+        },
+        'api.github.com/repos/acme/storefront/commits/*' => function () use ($wait, $database) {
+            if ($database) {
+                return Http::response(['sha' => MOVE_COMMIT]);
+            }
+            $wait();
+
+            return Http::response(['message' => 'Not Found'], 404);
+        },
+        'api.github.com/*' => Http::response(['message' => 'Not Found'], 404),
+    ]);
+}
+
+/** How many times the storefront's branch was asked for. */
+function branchLookups(): int
+{
+    return collect(Http::recorded())->filter(fn (array $pair) => str_contains($pair[0]->url(), 'repos/acme/storefront/commits'))->count();
+}
+
+test('a move’s next run goes on from where the last stopped, so what failed in it can’t keep the rest from moving', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $until = microtime(true) + 2;
+    slowFailure($until);
+
+    // The storefront's branch takes the run's time and fails, so it stops before the rest.
+    $first = app(DokployMove::class)->run($import, $workspace->owner, $until, compose: true);
+    expect($first)->toBe(['started' => 1, 'next' => 'compose:cmp_edge'])
+        ->and(Imports::moves($import)['application:app_store']['state'])->toBe(ImportItem::FAILED)
+        ->and(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db']);
+
+    // The next run takes what this move hasn't tried, and leaves the failure, so it's the last.
+    $until = microtime(true) + 2;
+    $second = app(DokployMove::class)->run($import->fresh(), $workspace->owner, $until, compose: true, from: $first['next']);
+    expect($second)->toBe(['started' => 2, 'next' => null])
+        ->and(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'edge', 'web'])
+        ->and(branchLookups())->toBe(1)
+        ->and(Imports::moves($import)['application:app_store']['state'])->toBe(ImportItem::FAILED);
+});
+
+test('a run queued by the last goes on from where it stopped and queues no more, and only a new Move tries again what failed', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    Queue::fake();
+    $move = fn () => $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/move")->assertSessionHasNoErrors();
+    $move();
+    $first = Queue::pushed(MoveImport::class)->sole();
+    expect($first->from)->toBeNull();
+
+    // The first run, with two seconds rather than fifty: the storefront's branch takes them all and fails.
+    $until = microtime(true) + 3;
+    slowFailure($until);
+    $short = new class($first->importId, $first->userId, $first->compose, $first->owner) extends MoveImport
+    {
+        public const SECONDS = 2;
+    };
+    $short->handle(app(DokployMove::class));
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db'])
+        ->and(Imports::moves($import)['application:app_store']['state'])->toBe(ImportItem::FAILED)
+        ->and(MoveImport::underway($import))->toBeTrue();
+    // It queues the next run (as its own class, which only a test has) from the service it stopped at.
+    $next = Queue::pushed($short::class)->sole();
+    expect($next->from)->toBe('compose:cmp_edge');
+
+    // The run it queued moves the rest, doesn't try the storefront again, and is the last.
+    $next->handle(app(DokployMove::class));
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'edge', 'web'])
+        ->and(branchLookups())->toBe(1)
+        ->and(Imports::moves($import)['application:app_store']['state'])->toBe(ImportItem::FAILED)
+        ->and(MoveImport::underway($import))->toBeFalse();
+    Queue::assertPushed($short::class, 1);
+    Queue::assertPushed(MoveImport::class, 1);
+
+    // Moving again starts from the top, and tries the storefront again.
+    Http::swap(new HttpFactory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202), 'api.github.com/*' => Http::response(['sha' => MOVE_COMMIT])]);
+    $move();
+    $again = Queue::pushed(MoveImport::class)->last();
+    expect($again->from)->toBeNull();
+    $again->handle(app(DokployMove::class));
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['storefront'])
+        ->and(Imports::moves($import)['application:app_store']['state'])->toBe(ImportItem::DEPLOYING);
+});
+
+test('a database that failed earlier in the move leaves the apps a later run moves on Dokploy’s name for it', function () {
+    [$workspace, $machine] = moveMachine();
+    $import = movableImport($workspace, $machine);
+    $until = microtime(true) + 2;
+    slowFailure($until, database: true);
+
+    $first = app(DokployMove::class)->run($import, $workspace->owner, $until, compose: true);
+    expect($first['next'])->toBe('application:app_store')
+        ->and(Imports::moves($import)['postgres:pg_shop']['state'])->toBe(ImportItem::FAILED);
+
+    $until = microtime(true) + 2;
+    app(DokployMove::class)->run($import->fresh(), $workspace->owner, $until, compose: true, from: $first['next']);
+    // The database's deploy was sent once, and turned down.
+    expect(collect(movedDeploys())->pluck('service')->all())->toBe(['shop-db', 'storefront', 'edge', 'web'])
+        ->and(collect(movedDeploys())->firstWhere('service', 'storefront')['env']['DB_HOST'])->toBe('shop-db-k2j8x1');
 });
 
 test('a Move while the import is already moving, or queued to, is refused and says so', function () {
