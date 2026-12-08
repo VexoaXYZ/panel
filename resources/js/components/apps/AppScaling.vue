@@ -2,6 +2,8 @@
 import { useMediaQuery } from '@vueuse/core';
 import { trans } from 'laravel-vue-i18n';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import AppLoadBalancer from '@/components/apps/AppLoadBalancer.vue';
+import type { LoadBalancerProps } from '@/components/apps/AppLoadBalancer.vue';
 import { fieldErrors, sendJson } from '@/components/apps/appTypes';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashTable from '@/components/dash/DashTable.vue';
@@ -12,7 +14,10 @@ import DashTray from '@/components/dash/DashTray.vue';
 import FilterPills from '@/components/dash/FilterPills.vue';
 import StatusBadge from '@/components/dash/StatusBadge.vue';
 import type { DashStatus } from '@/components/dash/StatusBadge.vue';
+import FilledIcon from '@/components/icons/FilledIcon.vue';
 import SettingsRow from '@/components/machines/settings/SettingsRow.vue';
+import SelectMenu from '@/components/ui/select/SelectMenu.vue';
+import type { SelectMenuOption } from '@/components/ui/select/SelectMenu.vue';
 import { describe, errorMessage } from '@/lib/errors';
 import { timeAgo } from '@/lib/timeAgo';
 import { toast } from '@/lib/toast';
@@ -44,6 +49,15 @@ type Scaling = {
         min: number;
         max: number;
         cpuTarget: number;
+        memoryTarget: number | null;
+        rpsTarget: number | null;
+        p95TargetMs: number | null;
+        upCooldownSecs: number;
+        downCooldownSecs: number;
+        maxStep: number;
+        coordinatedRollout: boolean;
+        sharedStorage: boolean;
+        composeService: string | null;
         nodes: number[];
     };
     running: number;
@@ -53,6 +67,15 @@ type Scaling = {
     fits: number | null;
     perCopyMb: number;
     cpu: number | null;
+    memory: number | null;
+    rps: number | null;
+    p95: number | null;
+    hasVolumes: boolean;
+    readOnlyVolumes: boolean;
+    isCompose: boolean;
+    canScaleCompose: boolean;
+    composeServices: string[];
+    loadBalancer?: LoadBalancerProps;
     max: number;
     events: ScalingEvent[];
     here: number;
@@ -83,6 +106,24 @@ const emit = defineEmits<{ log: [jobId: string, title: string] }>();
 
 const narrow = useMediaQuery('(max-width: 639px)');
 
+// The autoscaler's defaults (Autoscaler::UP_COOLDOWN, DOWN_COOLDOWN and
+// AppScaling::DEFAULT_STEP).
+const UP_COOLDOWN = 60;
+const DOWN_COOLDOWN = 600;
+const MAX_STEP = 4;
+
+const optional = (value: number | ''): number | null =>
+    value === '' || Number.isNaN(value) ? null : value;
+
+// Whether any trigger or timing past the defaults is set.
+const tuned = (s: Scaling['setting']): boolean =>
+    s.memoryTarget !== null ||
+    s.rpsTarget !== null ||
+    s.p95TargetMs !== null ||
+    s.upCooldownSecs !== UP_COOLDOWN ||
+    s.downCooldownSecs !== DOWN_COOLDOWN ||
+    s.maxStep !== MAX_STEP;
+
 const args = computed(() => ({
     workspace: props.workspaceSlug,
     machine: props.machineId,
@@ -97,6 +138,17 @@ const replicas = ref(2);
 const min = ref(1);
 const max = ref(4);
 const cpuTarget = ref(70);
+// Blank ('') is off: what an emptied number field gives.
+const memoryTarget = ref<number | ''>('');
+const rpsTarget = ref<number | ''>('');
+const p95TargetMs = ref<number | ''>('');
+const upCooldownSecs = ref(UP_COOLDOWN);
+const downCooldownSecs = ref(DOWN_COOLDOWN);
+const maxStep = ref(MAX_STEP);
+const coordinatedRollout = ref(false);
+const sharedStorage = ref(false);
+const composeService = ref('');
+const moreOpen = ref(false);
 const nodes = ref<number[]>([]);
 const saving = ref(false);
 const errors = ref<Record<string, string>>({});
@@ -116,6 +168,17 @@ function fill(next: Scaling): void {
     min.value = next.setting.min;
     max.value = next.setting.max;
     cpuTarget.value = next.setting.cpuTarget;
+    memoryTarget.value = next.setting.memoryTarget ?? '';
+    rpsTarget.value = next.setting.rpsTarget ?? '';
+    p95TargetMs.value = next.setting.p95TargetMs ?? '';
+    upCooldownSecs.value = next.setting.upCooldownSecs;
+    downCooldownSecs.value = next.setting.downCooldownSecs;
+    maxStep.value = next.setting.maxStep;
+    coordinatedRollout.value = next.setting.coordinatedRollout;
+    sharedStorage.value = next.setting.sharedStorage;
+    composeService.value = next.setting.composeService ?? '';
+    // Open when something in it is set, so nothing set is hidden.
+    if (tuned(next.setting)) moreOpen.value = true;
     nodes.value = [...next.setting.nodes];
 }
 
@@ -169,29 +232,76 @@ const sameNodes = (a: number[], b: number[]) =>
     a.length === b.length &&
     [...a].sort().every((id, i) => id === [...b].sort()[i]);
 
+// Which of the optional rows show, for the form as it is now.
+const showCompose = computed(
+    () =>
+        !!state.value?.isCompose &&
+        state.value.canScaleCompose &&
+        mode.value !== 'off',
+);
+const showSharedStorage = computed(
+    () =>
+        !!state.value?.hasVolumes &&
+        !state.value.readOnlyVolumes &&
+        mode.value !== 'off',
+);
+const showRollout = computed(
+    () => mode.value !== 'off' && nodes.value.length > 0,
+);
+
 const dirty = computed(() => {
     const s = state.value?.setting;
     if (!s) return false;
     if (mode.value !== s.mode) return true;
+    if (mode.value === 'off') return false;
+    if (state.value?.nodes && !sameNodes(nodes.value, s.nodes)) return true;
+    if (showRollout.value && coordinatedRollout.value !== s.coordinatedRollout)
+        return true;
+    if (showSharedStorage.value && sharedStorage.value !== s.sharedStorage)
+        return true;
     if (
-        mode.value !== 'off' &&
-        state.value?.nodes &&
-        !sameNodes(nodes.value, s.nodes)
+        showCompose.value &&
+        (composeService.value.trim() || null) !== s.composeService
     )
         return true;
     if (mode.value === 'manual') return replicas.value !== s.replicas;
-    if (mode.value === 'auto')
-        return (
-            min.value !== s.min ||
-            max.value !== s.max ||
-            cpuTarget.value !== s.cpuTarget
-        );
 
-    return false;
+    return (
+        min.value !== s.min ||
+        max.value !== s.max ||
+        cpuTarget.value !== s.cpuTarget ||
+        optional(memoryTarget.value) !== s.memoryTarget ||
+        optional(rpsTarget.value) !== s.rpsTarget ||
+        optional(p95TargetMs.value) !== s.p95TargetMs ||
+        upCooldownSecs.value !== s.upCooldownSecs ||
+        downCooldownSecs.value !== s.downCooldownSecs ||
+        maxStep.value !== s.maxStep
+    );
+});
+
+// The app can't be scaled as saved, but the form is fixing what stops it:
+// a Compose service picked, or its volumes marked as shared storage. The
+// panel checks again on save and says if something else still stops it.
+const fixing = computed(() => {
+    const s = state.value?.setting;
+    if (!s) return false;
+    const picked = composeService.value.trim();
+
+    return (
+        (showCompose.value && !!picked && picked !== s.composeService) ||
+        (showSharedStorage.value && sharedStorage.value && !s.sharedStorage)
+    );
 });
 
 const blocked = computed(
-    () => !!state.value?.unavailable && mode.value !== 'off',
+    () => !!state.value?.unavailable && mode.value !== 'off' && !fixing.value,
+);
+
+const composeOptions = computed<SelectMenuOption<string>[]>(() =>
+    (state.value?.composeServices ?? []).map((name) => ({
+        value: name,
+        label: name,
+    })),
 );
 
 async function save(): Promise<void> {
@@ -202,11 +312,26 @@ async function save(): Promise<void> {
         const body: Record<string, unknown> = { mode: mode.value };
         if (mode.value !== 'off' && state.value?.nodes)
             body.nodes = nodes.value;
+        if (mode.value !== 'off') {
+            body.coordinated_rollout = showRollout.value
+                ? coordinatedRollout.value
+                : false;
+            if (showSharedStorage.value)
+                body.shared_storage = sharedStorage.value;
+            if (showCompose.value)
+                body.compose_service = composeService.value.trim() || null;
+        }
         if (mode.value === 'manual') body.replicas = replicas.value;
         if (mode.value === 'auto') {
             body.min = min.value;
             body.max = max.value;
             body.cpu_target = cpuTarget.value;
+            body.memory_target = optional(memoryTarget.value);
+            body.rps_target = optional(rpsTarget.value);
+            body.p95_target_ms = optional(p95TargetMs.value);
+            body.up_cooldown_secs = upCooldownSecs.value;
+            body.down_cooldown_secs = downCooldownSecs.value;
+            body.max_step = maxStep.value;
         }
         const answer = await sendJson(
             onWorkspace(appsRoutes.scaling.update(args.value)).url,
@@ -240,6 +365,23 @@ async function save(): Promise<void> {
         saving.value = false;
     }
 }
+
+// The load balancer saved or synced: it answers with the whole tab.
+function balancerUpdated(body: Record<string, unknown>): void {
+    saves++;
+    loadError.value = null;
+    const next = body as unknown as Scaling;
+    if (!dirty.value) fill(next);
+    else state.value = next;
+    schedule();
+}
+
+const showBalancer = computed(
+    () =>
+        !!state.value?.loadBalancer &&
+        (state.value.setting.mode !== 'off' ||
+            state.value.loadBalancer.state !== 'idle'),
+);
 
 function copies(n: number): string {
     return n === 1
@@ -276,9 +418,38 @@ const summary = computed(() => {
                   machine: props.machineName,
               }),
           ];
-    if (s.cpu !== null)
+    if (s.cpu !== null && s.memory !== null)
+        parts.push(
+            trans('Each uses :cpu% of its CPU and :memory% of its memory.', {
+                cpu: String(s.cpu),
+                memory: String(s.memory),
+            }),
+        );
+    else if (s.cpu !== null)
         parts.push(
             trans('Each uses :cpu% of its CPU.', { cpu: String(s.cpu) }),
+        );
+    else if (s.memory !== null)
+        parts.push(
+            trans('Each uses :memory% of its memory.', {
+                memory: String(s.memory),
+            }),
+        );
+    if (s.rps !== null)
+        parts.push(
+            trans('Each serves about :rps requests a second.', {
+                rps: String(
+                    s.rps < 10
+                        ? Math.round(s.rps * 10) / 10
+                        : Math.round(s.rps),
+                ),
+            }),
+        );
+    if (s.p95 !== null)
+        parts.push(
+            trans('95% of requests finish within :ms ms.', {
+                ms: String(Math.round(s.p95)),
+            }),
         );
     if (s.fits !== null)
         parts.push(
@@ -363,6 +534,83 @@ function eventStatus(event: ScalingEvent): {
                 >
                     {{ state.unavailable }}
                 </p>
+
+                <SettingsRow
+                    v-if="showCompose"
+                    :label="$t('Service to scale')"
+                    :hint="
+                        $t(
+                            'The stateless web or API service in the Compose stack that runs as copies.',
+                        )
+                    "
+                    label-for="app-scaling-compose"
+                    :error="errors.compose_service"
+                    :stack="narrow"
+                >
+                    <SelectMenu
+                        v-if="composeOptions.length"
+                        id="app-scaling-compose"
+                        v-model="composeService"
+                        :options="composeOptions"
+                        :placeholder="$t('Pick a service')"
+                        :disabled="!canManage || saving"
+                        class="h-[30px] w-[200px] rounded-[7px] border-[0.5px] border-edge-card bg-surface-field pr-[9px] pl-2.5 text-[13px]/5 text-fg-primary shadow-field"
+                    />
+                    <div v-else class="dash-field w-[200px]">
+                        <input
+                            id="app-scaling-compose"
+                            v-model="composeService"
+                            type="text"
+                            maxlength="63"
+                            placeholder="web"
+                            class="font-ui-mono text-[12.5px]"
+                            spellcheck="false"
+                            autocomplete="off"
+                            :disabled="!canManage || saving"
+                        />
+                    </div>
+                </SettingsRow>
+
+                <p
+                    v-if="
+                        state.hasVolumes &&
+                        state.readOnlyVolumes &&
+                        mode !== 'off'
+                    "
+                    class="border-b-[0.5px] border-edge-tabs py-2.5 text-[12.5px]/[18px] text-fg-muted"
+                >
+                    {{
+                        $t(
+                            'Its volumes are all read-only, so copies can share them safely.',
+                        )
+                    }}
+                </p>
+                <SettingsRow
+                    v-else-if="showSharedStorage"
+                    :label="$t('Volumes')"
+                    :hint="
+                        $t(
+                            'Only when every copy reaches the same storage, like NFS.',
+                        )
+                    "
+                    :error="errors.shared_storage"
+                    :stack="true"
+                >
+                    <label
+                        class="flex items-center gap-2 text-[12.5px]/[18px] text-fg-primary"
+                    >
+                        <input
+                            v-model="sharedStorage"
+                            type="checkbox"
+                            :disabled="!canManage || saving"
+                        />
+                        {{
+                            $t(
+                                'Volumes use shared external storage across machines',
+                            )
+                        }}
+                    </label>
+                </SettingsRow>
 
                 <SettingsRow
                     v-if="mode === 'manual'"
@@ -453,11 +701,40 @@ function eventStatus(event: ScalingEvent): {
                                 >{{
                                     ['failed', 'lost'].includes(node.state)
                                         ? $t('not serving')
-                                        : $t('changing')
+                                        : node.state === 'roll_staged'
+                                          ? $t('staged')
+                                          : $t('changing')
                                 }}</span
                             >
                         </label>
                     </div>
+                </SettingsRow>
+
+                <SettingsRow
+                    v-if="showRollout"
+                    :label="$t('Releases')"
+                    :hint="
+                        $t(
+                            'Each machine starts the new release first, then all switch at once.',
+                        )
+                    "
+                    :error="errors.coordinated_rollout"
+                    :stack="true"
+                >
+                    <label
+                        class="flex items-center gap-2 text-[12.5px]/[18px] text-fg-primary"
+                    >
+                        <input
+                            v-model="coordinatedRollout"
+                            type="checkbox"
+                            :disabled="!canManage || saving || blocked"
+                        />
+                        {{
+                            $t(
+                                'Stage new releases on every machine before switching traffic',
+                            )
+                        }}
+                    </label>
                 </SettingsRow>
 
                 <template v-if="mode === 'auto'">
@@ -521,6 +798,198 @@ function eventStatus(event: ScalingEvent): {
                             <span class="text-[12.5px] text-fg-muted">%</span>
                         </div>
                     </SettingsRow>
+
+                    <div class="border-b-[0.5px] border-edge-tabs py-2.5">
+                        <button
+                            type="button"
+                            class="flex cursor-pointer items-center gap-1.5 rounded-md text-[12.5px]/[18px] text-fg-secondary hover:text-fg-primary focus-visible:outline-2 focus-visible:outline-(--ds-ring)"
+                            :aria-expanded="moreOpen"
+                            aria-controls="app-scaling-more"
+                            @click="moreOpen = !moreOpen"
+                        >
+                            <FilledIcon
+                                name="chevron-right"
+                                :size="12"
+                                class="text-fg-muted transition-transform duration-150"
+                                :class="{ 'rotate-90': moreOpen }"
+                            />
+                            {{ $t('More triggers and timing') }}
+                        </button>
+                    </div>
+                    <div v-if="moreOpen" id="app-scaling-more">
+                        <SettingsRow
+                            :label="$t('Memory to aim for')"
+                            :hint="
+                                $t(
+                                    'Adds copies when memory use passes it too. Blank is off.',
+                                )
+                            "
+                            label-for="app-scaling-memory"
+                            :error="errors.memory_target"
+                            :stack="narrow"
+                        >
+                            <div class="flex items-center gap-2">
+                                <div class="dash-field w-[72px]">
+                                    <input
+                                        id="app-scaling-memory"
+                                        v-model.number="memoryTarget"
+                                        type="number"
+                                        min="30"
+                                        max="95"
+                                        :placeholder="$t('Off')"
+                                        class="font-ui-mono text-[12.5px]"
+                                        :disabled="
+                                            !canManage || saving || blocked
+                                        "
+                                    />
+                                </div>
+                                <span class="text-[12.5px] text-fg-muted"
+                                    >%</span
+                                >
+                            </div>
+                        </SettingsRow>
+                        <SettingsRow
+                            :label="$t('Requests per copy')"
+                            :hint="
+                                $t(
+                                    'Requests a second each copy should take. Blank is off.',
+                                )
+                            "
+                            label-for="app-scaling-rps"
+                            :error="errors.rps_target"
+                            :stack="narrow"
+                        >
+                            <div class="flex items-center gap-2">
+                                <div class="dash-field w-[96px]">
+                                    <input
+                                        id="app-scaling-rps"
+                                        v-model.number="rpsTarget"
+                                        type="number"
+                                        min="5"
+                                        max="100000"
+                                        :placeholder="$t('Off')"
+                                        class="font-ui-mono text-[12.5px]"
+                                        :disabled="
+                                            !canManage || saving || blocked
+                                        "
+                                    />
+                                </div>
+                                <span class="text-[12.5px] text-fg-muted">{{
+                                    $t('req/s')
+                                }}</span>
+                            </div>
+                        </SettingsRow>
+                        <SettingsRow
+                            :label="$t('p95 response time')"
+                            :hint="
+                                $t(
+                                    'Adds copies when 1 in 20 requests is slower than this. Blank is off.',
+                                )
+                            "
+                            label-for="app-scaling-p95"
+                            :error="errors.p95_target_ms"
+                            :stack="narrow"
+                        >
+                            <div class="flex items-center gap-2">
+                                <div class="dash-field w-[96px]">
+                                    <input
+                                        id="app-scaling-p95"
+                                        v-model.number="p95TargetMs"
+                                        type="number"
+                                        min="50"
+                                        max="30000"
+                                        :placeholder="$t('Off')"
+                                        class="font-ui-mono text-[12.5px]"
+                                        :disabled="
+                                            !canManage || saving || blocked
+                                        "
+                                    />
+                                </div>
+                                <span class="text-[12.5px] text-fg-muted">{{
+                                    $t('ms')
+                                }}</span>
+                            </div>
+                        </SettingsRow>
+                        <SettingsRow
+                            :label="$t('Wait after adding')"
+                            :hint="
+                                $t(
+                                    'Before it adds more copies. 30 to 600 seconds.',
+                                )
+                            "
+                            label-for="app-scaling-up-cooldown"
+                            :error="errors.up_cooldown_secs"
+                            :stack="narrow"
+                        >
+                            <div class="flex items-center gap-2">
+                                <div class="dash-field w-[96px]">
+                                    <input
+                                        id="app-scaling-up-cooldown"
+                                        v-model.number="upCooldownSecs"
+                                        type="number"
+                                        min="30"
+                                        max="600"
+                                        class="font-ui-mono text-[12.5px]"
+                                        :disabled="
+                                            !canManage || saving || blocked
+                                        "
+                                    />
+                                </div>
+                                <span class="text-[12.5px] text-fg-muted">{{
+                                    $t('seconds')
+                                }}</span>
+                            </div>
+                        </SettingsRow>
+                        <SettingsRow
+                            :label="$t('Wait before removing')"
+                            :hint="
+                                $t(
+                                    'How long load stays low before a copy goes. 120 to 3600 seconds.',
+                                )
+                            "
+                            label-for="app-scaling-down-cooldown"
+                            :error="errors.down_cooldown_secs"
+                            :stack="narrow"
+                        >
+                            <div class="flex items-center gap-2">
+                                <div class="dash-field w-[96px]">
+                                    <input
+                                        id="app-scaling-down-cooldown"
+                                        v-model.number="downCooldownSecs"
+                                        type="number"
+                                        min="120"
+                                        max="3600"
+                                        class="font-ui-mono text-[12.5px]"
+                                        :disabled="
+                                            !canManage || saving || blocked
+                                        "
+                                    />
+                                </div>
+                                <span class="text-[12.5px] text-fg-muted">{{
+                                    $t('seconds')
+                                }}</span>
+                            </div>
+                        </SettingsRow>
+                        <SettingsRow
+                            :label="$t('Most copies added at once')"
+                            :hint="$t('Between 1 and 10.')"
+                            label-for="app-scaling-step"
+                            :error="errors.max_step"
+                            :stack="narrow"
+                        >
+                            <div class="dash-field w-[72px]">
+                                <input
+                                    id="app-scaling-step"
+                                    v-model.number="maxStep"
+                                    type="number"
+                                    min="1"
+                                    max="10"
+                                    class="font-ui-mono text-[12.5px]"
+                                    :disabled="!canManage || saving || blocked"
+                                />
+                            </div>
+                        </SettingsRow>
+                    </div>
                 </template>
 
                 <div
@@ -553,6 +1022,16 @@ function eventStatus(event: ScalingEvent): {
             </p>
         </div>
     </DashTray>
+
+    <AppLoadBalancer
+        v-if="showBalancer && state?.loadBalancer"
+        :service="service"
+        :machine-id="machineId"
+        :can-manage="canManage"
+        :online="online"
+        :load-balancer="state.loadBalancer"
+        @updated="balancerUpdated"
+    />
 
     <DashTray v-if="state" icon="history" :title="$t('Scaling log')">
         <p

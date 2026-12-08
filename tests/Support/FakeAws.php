@@ -137,6 +137,18 @@ final class FakeAws
         return $this;
     }
 
+    /** @var array<string, array<string, array<string, mixed>>> */
+    public array $loadBalancers = [];
+
+    /** @var array<string, array<string, array<string, mixed>>> */
+    public array $targetGroups = [];
+
+    /** @var array<string, array<string, array<string, mixed>>> */
+    public array $listeners = [];
+
+    /** @var array<string, list<array{Id: string, Port: int}>> by target group arn */
+    public array $registeredTargets = [];
+
     public function elasticIp(string $region, string $ip, ?string $instanceId): self
     {
         $this->addresses[$region][] = ['publicIp' => $ip, 'allocationId' => 'eipalloc-0fa'.count($this->addresses[$region] ?? []), 'domain' => 'vpc', 'instanceId' => $instanceId];
@@ -181,7 +193,7 @@ final class FakeAws
         $host = (string) parse_url($request->url(), PHP_URL_HOST);
         if (preg_match('/^api\.pricing\.([a-z0-9-]+)\.amazonaws\.com$/', $host, $m) === 1) {
             [$service, $region] = ['pricing', $m[1]];
-        } elseif (preg_match('/^(ec2|sts|ssm)\.([a-z0-9-]+)\.amazonaws\.com$/', $host, $m) === 1) {
+        } elseif (preg_match('/^(ec2|sts|ssm|elasticloadbalancing)\.([a-z0-9-]+)\.amazonaws\.com$/', $host, $m) === 1) {
             [$service, $region] = [$m[1], $m[2]];
         } else {
             return Http::response('Unknown host', 404);
@@ -212,6 +224,7 @@ final class FakeAws
             'sts' => $this->sts($action),
             'ssm' => $this->ssm($region, $action, $params),
             'pricing' => $this->pricing($action, $params),
+            'elasticloadbalancing' => $this->elb($region, $action, $params),
             default => $this->ec2($region, $action, $params),
         };
     }
@@ -747,5 +760,117 @@ final class FakeAws
         }
 
         return $out;
+    }
+
+    /** @param  array<string, mixed>  $params */
+    private function elb(string $region, string $action, array $params): PromiseInterface
+    {
+        $ns = 'http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/';
+        $this->loadBalancers[$region] ??= [];
+        $this->targetGroups[$region] ??= [];
+        $this->listeners[$region] ??= [];
+
+        if ($action === 'CreateTargetGroup') {
+            $name = (string) ($params['Name'] ?? 'serveros-tg');
+            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':targetgroup/{$name}/".substr(md5($name.count($this->targetGroups[$region])), 0, 16);
+            $this->targetGroups[$region][$arn] = ['TargetGroupArn' => $arn, 'TargetGroupName' => $name, 'TargetType' => (string) ($params['TargetType'] ?? 'ip')];
+            $this->registeredTargets[$arn] = [];
+
+            return Http::response(self::xml('CreateTargetGroupResponse', ['CreateTargetGroupResult' => ['TargetGroups' => ['member' => $this->targetGroups[$region][$arn]]]], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'RegisterTargets') {
+            $arn = (string) ($params['TargetGroupArn'] ?? '');
+            if (! isset($this->targetGroups[$region][$arn])) {
+                return $this->error('elasticloadbalancing', 400, 'TargetGroupNotFound', 'Target group not found');
+            }
+            for ($i = 1; isset($params["Targets.member.{$i}.Id"]); $i++) {
+                $id = (string) $params["Targets.member.{$i}.Id"];
+                $port = (int) ($params["Targets.member.{$i}.Port"] ?? 80);
+                $this->registeredTargets[$arn] = array_values(array_filter($this->registeredTargets[$arn] ?? [], fn (array $t) => $t['Id'] !== $id || $t['Port'] !== $port));
+                $this->registeredTargets[$arn][] = ['Id' => $id, 'Port' => $port];
+            }
+
+            return Http::response(self::xml('RegisterTargetsResponse', ['RegisterTargetsResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DeregisterTargets') {
+            $arn = (string) ($params['TargetGroupArn'] ?? '');
+            for ($i = 1; isset($params["Targets.member.{$i}.Id"]); $i++) {
+                $id = (string) $params["Targets.member.{$i}.Id"];
+                $port = (int) ($params["Targets.member.{$i}.Port"] ?? 80);
+                $this->registeredTargets[$arn] = array_values(array_filter($this->registeredTargets[$arn] ?? [], fn (array $t) => $t['Id'] !== $id || $t['Port'] !== $port));
+            }
+
+            return Http::response(self::xml('DeregisterTargetsResponse', ['DeregisterTargetsResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DescribeTargetHealth') {
+            $arn = (string) ($params['TargetGroupArn'] ?? '');
+            if (! isset($this->targetGroups[$region][$arn])) {
+                return $this->error('elasticloadbalancing', 400, 'TargetGroupNotFound', 'Target group not found');
+            }
+            $members = array_map(fn (array $t) => ['Target' => $t, 'TargetHealth' => ['State' => 'healthy']], $this->registeredTargets[$arn] ?? []);
+            $xml = '<?xml version="1.0" encoding="UTF-8"?><DescribeTargetHealthResponse xmlns="'.$ns.'"><DescribeTargetHealthResult><TargetHealthDescriptions>';
+            foreach ($members as $m) {
+                $xml .= '<member><Target><Id>'.htmlspecialchars($m['Target']['Id'], ENT_XML1).'</Id><Port>'.$m['Target']['Port'].'</Port></Target><TargetHealth><State>healthy</State></TargetHealth></member>';
+            }
+            $xml .= '</TargetHealthDescriptions></DescribeTargetHealthResult></DescribeTargetHealthResponse>';
+
+            return Http::response($xml, 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'CreateLoadBalancer') {
+            $name = (string) ($params['Name'] ?? 'serveros-lb');
+            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':loadbalancer/app/{$name}/".substr(md5($name.count($this->loadBalancers[$region])), 0, 16);
+            $dns = "{$name}-123456.{$region}.elb.amazonaws.com";
+            $this->loadBalancers[$region][$arn] = ['LoadBalancerArn' => $arn, 'LoadBalancerName' => $name, 'DNSName' => $dns, 'Type' => (string) ($params['Type'] ?? 'application')];
+
+            return Http::response(self::xml('CreateLoadBalancerResponse', ['CreateLoadBalancerResult' => ['LoadBalancers' => ['member' => $this->loadBalancers[$region][$arn]]]], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DescribeLoadBalancers') {
+            $arn = (string) ($params['LoadBalancerArns.member.1'] ?? '');
+            if ($arn !== '' && ! isset($this->loadBalancers[$region][$arn])) {
+                return $this->error('elasticloadbalancing', 400, 'LoadBalancerNotFound', 'Load balancer not found');
+            }
+            $items = $arn !== '' ? [$this->loadBalancers[$region][$arn]] : array_values($this->loadBalancers[$region]);
+            $xml = '<?xml version="1.0" encoding="UTF-8"?><DescribeLoadBalancersResponse xmlns="'.$ns.'"><DescribeLoadBalancersResult><LoadBalancers>';
+            foreach ($items as $lb) {
+                $xml .= '<member>'.self::children($lb).'</member>';
+            }
+            $xml .= '</LoadBalancers></DescribeLoadBalancersResult></DescribeLoadBalancersResponse>';
+
+            return Http::response($xml, 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'CreateListener') {
+            $lbArn = (string) ($params['LoadBalancerArn'] ?? '');
+            $arn = str_replace(':loadbalancer/', ':listener/', $lbArn).'/'.substr(md5($lbArn.count($this->listeners[$region])), 0, 16);
+            $this->listeners[$region][$arn] = ['ListenerArn' => $arn, 'LoadBalancerArn' => $lbArn];
+
+            return Http::response(self::xml('CreateListenerResponse', ['CreateListenerResult' => ['Listeners' => ['member' => $this->listeners[$region][$arn]]]], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DeleteListener') {
+            unset($this->listeners[$region][(string) ($params['ListenerArn'] ?? '')]);
+
+            return Http::response(self::xml('DeleteListenerResponse', ['DeleteListenerResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DeleteLoadBalancer') {
+            unset($this->loadBalancers[$region][(string) ($params['LoadBalancerArn'] ?? '')]);
+
+            return Http::response(self::xml('DeleteLoadBalancerResponse', ['DeleteLoadBalancerResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'DeleteTargetGroup') {
+            $arn = (string) ($params['TargetGroupArn'] ?? '');
+            unset($this->targetGroups[$region][$arn], $this->registeredTargets[$arn]);
+
+            return Http::response(self::xml('DeleteTargetGroupResponse', ['DeleteTargetGroupResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        return $this->error('elasticloadbalancing', 400, 'InvalidAction', 'Unknown ELB action '.$action);
     }
 }

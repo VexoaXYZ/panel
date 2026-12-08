@@ -20,6 +20,9 @@ final class FakeVultr
     public array $instances = [];
 
     /** @var array<string, array<string, mixed>> */
+    public array $loadBalancers = [];
+
+    /** @var array<string, array<string, mixed>> */
     public array $snapshots = [];
 
     /** @var list<array{method: string, path: string, body: array<string, mixed>, query: array<string, mixed>}> */
@@ -155,6 +158,10 @@ final class FakeVultr
                 ['id' => 159, 'name' => 'Custom', 'arch' => 'x64', 'family' => 'iso'],
             ], $query),
             $method === 'GET' && $path === 'ssh-keys' => $this->page('ssh_keys', [['id' => '3b8066a7-b438-455a-9688-44afc9a3597f', 'date_created' => '2026-01-01T00:00:00+00:00', 'name' => 'sam@laptop', 'ssh_key' => 'ssh-ed25519 AAAA']], $query),
+            $method === 'POST' && $path === 'load-balancers' => $this->createLoadBalancer($body),
+            $method === 'GET' && $parts[0] === 'load-balancers' && count($parts) === 2 => isset($this->loadBalancers[$id]) ? Http::response(['load_balancer' => $this->loadBalancers[$id]]) : $this->notFound(),
+            $method === 'PATCH' && $parts[0] === 'load-balancers' && count($parts) === 2 => $this->updateLoadBalancer($id, $body),
+            $method === 'DELETE' && $parts[0] === 'load-balancers' && count($parts) === 2 => $this->deleteLoadBalancer($id),
             default => $this->notFound(),
         };
     }
@@ -315,5 +322,48 @@ final class FakeVultr
             'monthly_cost' => $monthly, 'hourly_cost' => round($monthly / 730, 3), 'type' => $type, 'locations' => $locations,
             ...($type === 'vcg' ? ['gpu_vram_gb' => 4, 'gpu_type' => 'NVIDIA_A100'] : []),
         ];
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function createLoadBalancer(array $body): PromiseInterface
+    {
+        $id = 'vultr-lb-'.(count($this->loadBalancers) + 1);
+        $this->loadBalancers[$id] = [
+            'id' => $id,
+            'label' => (string) ($body['label'] ?? 'lb'),
+            'region' => (string) ($body['region'] ?? 'ams'),
+            'ipv4' => '198.51.100.'.(50 + count($this->loadBalancers)),
+            'instances' => array_values((array) ($body['instances'] ?? [])),
+            'health_check' => is_array($body['health_check'] ?? null) ? $body['health_check'] : [],
+            'forwarding_rules' => array_values((array) ($body['forwarding_rules'] ?? [])),
+        ];
+
+        return Http::response(['load_balancer' => $this->loadBalancers[$id]], 202);
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function updateLoadBalancer(string $id, array $body): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return $this->notFound();
+        }
+        $this->loadBalancers[$id] = [
+            ...$this->loadBalancers[$id],
+            'instances' => array_values((array) ($body['instances'] ?? [])),
+            'health_check' => is_array($body['health_check'] ?? null) ? $body['health_check'] : [],
+            'forwarding_rules' => array_values((array) ($body['forwarding_rules'] ?? [])),
+        ];
+
+        return Http::response([], 204);
+    }
+
+    private function deleteLoadBalancer(string $id): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return $this->notFound();
+        }
+        unset($this->loadBalancers[$id]);
+
+        return Http::response([], 204);
     }
 }

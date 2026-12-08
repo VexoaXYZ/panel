@@ -25,6 +25,8 @@ final class AwsClient extends ProviderClient
 
     public const string STS_VERSION = '2011-06-15';
 
+    public const string ELB_VERSION = '2015-12-01';
+
     public const string PRICING_REGION = 'us-east-1';
 
     private const int MAX_PAGES = 20;
@@ -85,6 +87,17 @@ final class AwsClient extends ProviderClient
     public function sts(string $region, string $action, array $params = []): array
     {
         return $this->query('sts', $region, $action, self::STS_VERSION, $params, true);
+    }
+
+    /**
+     * An Elastic Load Balancing v2 (ALB/NLB) Query API action.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array<string, mixed>
+     */
+    public function elb(string $region, string $action, array $params = [], bool $repeatable = false): array
+    {
+        return $this->query('elasticloadbalancing', $region, $action, self::ELB_VERSION, $params, $repeatable || str_starts_with($action, 'Describe'));
     }
 
     /**
@@ -283,7 +296,7 @@ final class AwsClient extends ProviderClient
             in_array($code, ['InstanceLimitExceeded', 'VcpuLimitExceeded'], true) => new IntegrationFailed($this->t('This account has used its vCPU limit for this kind of instance in :region. Ask AWS for more under Service Quotas, or stop another instance first.', ['region' => $region]), IntegrationFailed::INVALID, $status),
             in_array($code, ['IncorrectInstanceState', 'IncorrectState'], true) => new IntegrationFailed($this->t('The instance isn’t in a state that allows that right now. Try again in a minute.'), IntegrationFailed::CONFLICT, $status),
             $code === 'InvalidSnapshot.InUse' => new IntegrationFailed($this->t('An AMI uses this snapshot, so AWS won’t delete it. Deregister the AMI first.'), IntegrationFailed::CONFLICT, $status),
-            str_ends_with($code, '.NotFound') || in_array($code, ['ParameterNotFound', 'NotFoundException'], true) => new IntegrationFailed($this->t('AWS can’t find it. It may have been deleted there.'), IntegrationFailed::NOT_FOUND, $status),
+            str_ends_with($code, '.NotFound') || in_array($code, ['ParameterNotFound', 'NotFoundException', 'LoadBalancerNotFound', 'TargetGroupNotFound', 'ListenerNotFound'], true) => new IntegrationFailed($this->t('AWS can’t find it. It may have been deleted there.'), IntegrationFailed::NOT_FOUND, $status),
             default => null,
         };
     }

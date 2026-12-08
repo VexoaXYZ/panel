@@ -387,6 +387,7 @@ final class ActivityLine
                 'auto' => $set('turned on auto-scaling for', $t('(:min to :max copies, :target% CPU)', ['min' => (int) ($meta['min'] ?? 1), 'max' => (int) ($meta['max'] ?? 1), 'target' => (int) ($meta['cpu_target'] ?? 0)]).$elsewhere($meta)),
                 default => $set('turned off scaling for', null, 'warn'),
             },
+            'app.load_balancer' => $set('updated load balancing for', isset($meta['driver']) ? $t('(:driver)', ['driver' => (string) $meta['driver']]) : null),
             'app.schedule_skipped' => $set('didn’t run a scheduled command in', $t(':schedule: :reason', ['schedule' => (string) ($meta['schedule'] ?? ''), 'reason' => rtrim((string) ($meta['reason'] ?? ''), '.')]), 'warn'),
             'app.dns_point' => $set($t('pointed :domain at', ['domain' => (string) ($meta['domain'] ?? '')]), ($meta['change'] ?? null) === 'took_over' ? 'through Cloudflare, in place of the record that was there' : 'through Cloudflare'),
             'app.dns_remove' => ($meta['deleted'] ?? false)

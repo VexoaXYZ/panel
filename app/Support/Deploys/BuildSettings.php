@@ -65,7 +65,7 @@ final class BuildSettings
 
     /**
      * @param  array{enabled: bool, path: string, expected_status: int, timeout_secs: int, retries: int, start_period_secs: int, interval_secs: int|null}  $health
-     * @param  list<array{name: string, path: string}>  $volumes
+     * @param  list<array{name: string, path: string, read_only?: bool}>  $volumes
      * @param  array<string, array{build: bool, runtime: bool}>  $flags  each setting's switches, by name
      */
     public function __construct(
@@ -124,9 +124,10 @@ final class BuildSettings
             $prefix.'health.start_period_secs' => ['sometimes', 'integer', 'between:0,900'],
             $prefix.'health.interval_secs' => ['sometimes', 'nullable', 'integer', 'between:1,300'],
             $prefix.'volumes' => ['sometimes', 'array', 'max:'.self::MAX_VOLUMES],
-            $prefix.'volumes.*' => ['array:name,path'],
+            $prefix.'volumes.*' => ['array:name,path,read_only'],
             $prefix.'volumes.*.name' => ['required', 'string', 'regex:'.self::VOLUME_NAME_PATTERN, 'distinct'],
             $prefix.'volumes.*.path' => ['required', 'string', 'max:500', 'regex:'.self::VOLUME_PATH_PATTERN, 'distinct'],
+            $prefix.'volumes.*.read_only' => ['sometimes', 'boolean'],
             $prefix.'release_command' => ['sometimes', ...$command],
             $prefix.'post_deploy_command' => ['sometimes', ...$command],
             $prefix.'submodules' => ['sometimes', 'boolean'],
@@ -201,7 +202,9 @@ final class BuildSettings
                 'interval_secs' => isset($health['interval_secs']) ? (int) $health['interval_secs'] : null,
             ],
             volumes: array_values(array_filter(array_map(
-                fn ($v) => is_array($v) && is_string($v['name'] ?? null) && is_string($v['path'] ?? null) ? ['name' => $v['name'], 'path' => $v['path']] : null,
+                fn ($v) => is_array($v) && is_string($v['name'] ?? null) && is_string($v['path'] ?? null)
+                    ? array_filter(['name' => $v['name'], 'path' => $v['path'], 'read_only' => ! empty($v['read_only']) ? true : null], fn ($val) => $val !== null)
+                    : null,
                 is_array($spec['volumes'] ?? null) ? $spec['volumes'] : [],
             ))),
             releaseCommand: $text($spec['release_command'] ?? null),
@@ -282,7 +285,11 @@ final class BuildSettings
             ];
         }
         if (array_key_exists('volumes', $data) && is_array($data['volumes'])) {
-            $next->volumes = array_values(array_map(fn (array $v) => ['name' => (string) $v['name'], 'path' => rtrim((string) $v['path'], '/') ?: '/'], $data['volumes']));
+            $next->volumes = array_values(array_map(fn (array $v) => array_filter([
+                'name' => (string) $v['name'],
+                'path' => rtrim((string) $v['path'], '/') ?: '/',
+                'read_only' => ! empty($v['read_only']) ? true : null,
+            ], fn ($val) => $val !== null), $data['volumes']));
         }
         foreach (['submodules', 'lfs'] as $key) {
             if (array_key_exists($key, $data)) {

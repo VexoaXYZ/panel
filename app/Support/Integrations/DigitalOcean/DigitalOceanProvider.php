@@ -7,6 +7,10 @@ use App\Support\Integrations\Capability;
 use App\Support\Integrations\ConnectedAccount;
 use App\Support\Integrations\ConnectField;
 use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
+use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
+use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
+use App\Support\Integrations\LoadBalancers\ProvisionedLoadBalancer;
 use App\Support\Integrations\Provider;
 use App\Support\Integrations\Servers\ActionState;
 use App\Support\Integrations\Servers\ManagesServers;
@@ -22,7 +26,7 @@ use App\Support\Integrations\Servers\SshKey;
 use App\Support\Integrations\Servers\StartedServer;
 use Illuminate\Support\Facades\Cache;
 
-final class DigitalOceanProvider extends Provider implements ManagesServers
+final class DigitalOceanProvider extends Provider implements ManagesLoadBalancers, ManagesServers
 {
     private const array SYSTEMS = ['ubuntu', 'debian'];
 
@@ -57,7 +61,7 @@ final class DigitalOceanProvider extends Provider implements ManagesServers
 
     public function capabilities(): array
     {
-        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers];
+        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers, Capability::LoadBalancers];
     }
 
     public function describe(Capability $capability): string
@@ -408,5 +412,113 @@ final class DigitalOceanProvider extends Provider implements ManagesServers
             architecture: 'x86',
             recommended: $image['slug'] === $lts,
         ), $images);
+    }
+
+    public function loadBalancerRegions(Integration $integration): array
+    {
+        $rows = array_filter($this->client($integration)->all('regions', 'regions'), fn (array $r) => (bool) ($r['available'] ?? true));
+
+        return array_values(array_filter(array_map(fn (array $r) => is_string($r['slug'] ?? null)
+            ? ['id' => $r['slug'], 'name' => (string) ($r['name'] ?? $r['slug'])]
+            : null, $rows)));
+    }
+
+    public function createLoadBalancer(Integration $integration, LoadBalancerSpec $spec): ProvisionedLoadBalancer
+    {
+        $dropletIds = $this->dropletIds($spec->targets);
+        if ($dropletIds === []) {
+            throw new IntegrationFailed(self::t('DigitalOcean Load Balancers target droplets linked to this DigitalOcean account. Link the serving machines first.'));
+        }
+        $body = $this->client($integration)->post('load_balancers', $this->doLoadBalancerPayload($spec, $dropletIds));
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+        $id = is_string($lb['id'] ?? null) && $lb['id'] !== '' ? $lb['id'] : throw new IntegrationFailed(self::t('DigitalOcean didn’t say which load balancer it made.'));
+
+        return new ProvisionedLoadBalancer(
+            id: $id,
+            region: $spec->region,
+            address: is_string($lb['ip'] ?? null) && $lb['ip'] !== '' ? $lb['ip'] : null,
+        );
+    }
+
+    public function syncLoadBalancer(Integration $integration, string $externalId, LoadBalancerSpec $spec, ?string $poolId = null, ?string $monitorId = null, array $meta = []): ProvisionedLoadBalancer
+    {
+        $dropletIds = $this->dropletIds($spec->targets);
+        if ($dropletIds === []) {
+            throw new IntegrationFailed(self::t('DigitalOcean Load Balancers target droplets linked to this DigitalOcean account. Link the serving machines first.'));
+        }
+        try {
+            $body = $this->client($integration)->put('load_balancers/'.rawurlencode($externalId), $this->doLoadBalancerPayload($spec, $dropletIds));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason === IntegrationFailed::NOT_FOUND) {
+                return $this->createLoadBalancer($integration, $spec);
+            }
+            throw $e;
+        }
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+
+        return new ProvisionedLoadBalancer(
+            id: $externalId,
+            region: $spec->region,
+            address: is_string($lb['ip'] ?? null) && $lb['ip'] !== '' ? $lb['ip'] : null,
+        );
+    }
+
+    public function deleteLoadBalancer(Integration $integration, string $externalId, string $region, ?string $poolId = null, ?string $monitorId = null, array $meta = []): void
+    {
+        try {
+            $this->client($integration)->delete('load_balancers/'.rawurlencode($externalId));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason !== IntegrationFailed::NOT_FOUND) {
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * @param  list<LoadBalancerTarget>  $targets
+     * @return list<int>
+     */
+    private function dropletIds(array $targets): array
+    {
+        $ids = [];
+        foreach ($targets as $target) {
+            if ($target->providerServerId !== null && ctype_digit($target->providerServerId)) {
+                $ids[] = (int) $target->providerServerId;
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * @param  list<int>  $dropletIds
+     * @return array<string, mixed>
+     */
+    private function doLoadBalancerPayload(LoadBalancerSpec $spec, array $dropletIds): array
+    {
+        $proto = $spec->protocol === 'tcp' ? 'tcp' : 'http';
+
+        return [
+            'name' => $spec->name,
+            'region' => $spec->region,
+            'size_unit' => 1,
+            'forwarding_rules' => [[
+                'entry_protocol' => $proto,
+                'entry_port' => $spec->listenPort,
+                'target_protocol' => $proto,
+                'target_port' => $spec->targetPort,
+                'tls_passthrough' => false,
+            ]],
+            'health_check' => [
+                'protocol' => $proto,
+                'port' => $spec->healthPort,
+                'path' => $proto === 'http' ? $spec->healthPath : '',
+                'check_interval_seconds' => 15,
+                'response_timeout_seconds' => 5,
+                'unhealthy_threshold' => 3,
+                'healthy_threshold' => 2,
+            ],
+            'droplet_ids' => $dropletIds,
+        ];
     }
 }

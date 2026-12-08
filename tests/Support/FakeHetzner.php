@@ -18,6 +18,9 @@ final class FakeHetzner
     /** @var array<int, array<string, mixed>> */
     public array $servers = [];
 
+    /** @var array<int, array<string, mixed>> */
+    public array $loadBalancers = [];
+
     /** @var array<int, array{status: string, polls: int, error: string|null, then?: callable}> */
     public array $actions = [];
 
@@ -147,6 +150,12 @@ final class FakeHetzner
             $method === 'DELETE' && $parts[0] === 'images' => $this->deleteImage((int) $parts[1]),
             $method === 'GET' && $path === 'ssh_keys' => $this->page('ssh_keys', [['id' => 7, 'name' => 'sam@laptop', 'fingerprint' => 'aa:bb', 'public_key' => 'ssh-ed25519 AAAA', 'labels' => [], 'created' => '2026-01-01T00:00:00+00:00']], $query),
             $method === 'GET' && $path === 'pricing' => Http::response(['pricing' => ['currency' => 'EUR', 'vat_rate' => '19.00']]),
+            $method === 'POST' && $path === 'load_balancers' => $this->createLoadBalancer($body),
+            $method === 'GET' && $parts[0] === 'load_balancers' && count($parts) === 2 => isset($this->loadBalancers[(int) $parts[1]])
+                ? Http::response(['load_balancer' => $this->loadBalancers[(int) $parts[1]]])
+                : Http::response(['error' => ['code' => 'not_found', 'message' => 'load balancer not found']], 404),
+            $method === 'DELETE' && $parts[0] === 'load_balancers' && count($parts) === 2 => $this->deleteLoadBalancer((int) $parts[1]),
+            $method === 'POST' && $parts[0] === 'load_balancers' && ($parts[2] ?? null) === 'actions' => $this->loadBalancerAction((int) $parts[1], (string) $parts[3], $body),
             default => Http::response(['error' => ['code' => 'not_found', 'message' => 'not found']], 404),
         };
     }
@@ -344,5 +353,54 @@ final class FakeHetzner
             $image(5, 'ubuntu-24.04', 'ubuntu', '24.04', 'arm'),
             $image(6, 'rocky-9', 'rocky', '9'),
         ];
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function createLoadBalancer(array $body): PromiseInterface
+    {
+        $id = 500 + count($this->loadBalancers) + 1;
+        $this->loadBalancers[$id] = [
+            'id' => $id,
+            'name' => (string) ($body['name'] ?? 'lb'),
+            'public_net' => ['ipv4' => ['ip' => '198.51.100.'.($id % 250)]],
+            'targets' => is_array($body['targets'] ?? null) ? array_values($body['targets']) : [],
+            'services' => is_array($body['services'] ?? null) ? array_values($body['services']) : [],
+            'location' => ['name' => (string) ($body['location'] ?? 'fsn1')],
+        ];
+
+        return Http::response(['load_balancer' => $this->loadBalancers[$id]], 201);
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function loadBalancerAction(int $id, string $action, array $body): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return Http::response(['error' => ['code' => 'not_found', 'message' => 'load balancer not found']], 404);
+        }
+        $targets = (array) ($this->loadBalancers[$id]['targets'] ?? []);
+        if ($action === 'add_target') {
+            $targets[] = $body;
+        } elseif ($action === 'remove_target') {
+            $targets = array_values(array_filter($targets, function (array $t) use ($body) {
+                if (($body['type'] ?? null) === 'server') {
+                    return ($t['type'] ?? null) !== 'server' || (int) ($t['server']['id'] ?? 0) !== (int) ($body['server']['id'] ?? 0);
+                }
+
+                return ($t['type'] ?? null) !== 'ip' || (string) ($t['ip']['ip'] ?? '') !== (string) ($body['ip']['ip'] ?? '');
+            }));
+        }
+        $this->loadBalancers[$id]['targets'] = $targets;
+
+        return Http::response(['action' => ['id' => 9000 + count($this->calls), 'status' => 'success']]);
+    }
+
+    private function deleteLoadBalancer(int $id): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return Http::response(['error' => ['code' => 'not_found', 'message' => 'load balancer not found']], 404);
+        }
+        unset($this->loadBalancers[$id]);
+
+        return Http::response([], 204);
     }
 }

@@ -1,0 +1,355 @@
+<?php
+
+use App\Enums\Plan;
+use App\Models\AppRemote;
+use App\Models\DaemonJob;
+use App\Models\Machine;
+use App\Models\Project;
+use App\Models\ProjectMachine;
+use App\Models\ProjectNode;
+use App\Models\ServiceSample;
+use App\Models\TrafficRollup;
+use App\Models\Workspace;
+use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\Autoscaler;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+
+/** @return array{workspace: Workspace, web: Machine, b: Machine, c: Machine, live: DaemonJob, url: string} */
+function roadmapSetup(array $deployOverrides = []): array
+{
+    config()->set('daemon.commands_enabled', true);
+    config()->set('daemon.scaling_since', '0.1.1-pre.54');
+    config()->set('daemon.multi_server_since', '0.1.1-pre.55');
+    config()->set('daemon.multi_entry_since', '0.1.1-pre.56');
+    config()->set('daemon.compose_scaling_since', '0.1.1-pre.56');
+    config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
+    config()->set('daemon.gateway_secret', 'test-gateway-secret');
+    Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
+
+    $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
+    $mk = function (string $name, string $ip) use ($workspace): Machine {
+        $m = Machine::factory()->for($workspace)->create(['name' => $name, 'ip_address' => $ip]);
+        $m->forceFill([
+            'uid' => (string) Str::uuid(),
+            'last_seen_at' => now(),
+            'daemon_version' => '0.1.1-pre.56',
+            'proxy' => 'caddy',
+            'facts' => ['cpu_cores' => 2, 'memory_bytes' => 4 * 1024 ** 3],
+            'memory_used_mb' => 1000,
+            'inventory' => [
+                'complete' => true,
+                'services' => [
+                    ['key' => 'docker:shop-1', 'name' => 'serveros-shop-aaaaaaaaaaaa', 'status' => 'running'],
+                    ['key' => 'docker:shop-2', 'name' => 'serveros-shop-aaaaaaaaaaaa-c2', 'status' => 'running'],
+                ],
+            ],
+            'inventory_scanned_at' => now(),
+        ])->save();
+
+        return $m;
+    };
+    $web = $mk('web-1', '203.0.113.10');
+    $b = $mk('worker-b', '203.0.113.11');
+    $c = $mk('worker-c', '203.0.113.12');
+
+    $jobSpec = array_merge([
+        'type' => 'deploy',
+        'service' => 'shop',
+        'repo' => 'https://github.com/acme/shop',
+        'commit' => str_repeat('a', 40),
+        'port' => 3000,
+        'domains' => ['shop.example.com'],
+        'health' => ['path' => '/up', 'expected_status' => 200],
+        'limits' => ['cpu_millis' => 1000, 'memory_mb' => 512],
+    ], $deployOverrides);
+
+    $live = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(),
+        'machine_id' => $web->id,
+        'user_id' => $workspace->owner_id,
+        'kind' => 'deploy',
+        'service' => 'shop',
+        'state' => 'succeeded',
+        'log' => [],
+        'result' => ['replicas' => 2, 'port' => 21000, 'commit' => str_repeat('a', 40)],
+        'finished_at' => now()->subHour(),
+        'command' => ['job' => $jobSpec],
+    ]);
+    $live->forceFill(['created_at' => now()->subHour()])->save();
+
+    $web->forceFill(['app_settings' => [
+        'shop' => ['limits' => ['cpus' => 1.0, 'memory_mb' => 512]],
+    ]])->save();
+
+    $project = new Project(['name' => 'Shop']);
+    $project->forceFill(['workspace_id' => $workspace->id])->save();
+    (new ProjectNode(['machine_id' => $web->id, 'name' => 'shop', 'kind' => 'app']))
+        ->forceFill(['project_id' => $project->id])->save();
+    foreach ([[$web, 2], [$b, 3], [$c, 4]] as [$m, $host]) {
+        (new ProjectMachine)->forceFill([
+            'project_id' => $project->id,
+            'machine_id' => $m->id,
+            'host' => $host,
+            'listen_port' => ProjectMachine::FIRST_PORT + $host,
+            'public_key' => base64_encode(str_pad((string) $host, 32, 'm')),
+            'state' => 'up',
+        ])->save();
+    }
+
+    return [
+        'workspace' => $workspace,
+        'web' => $web,
+        'b' => $b,
+        'c' => $c,
+        'live' => $live,
+        'url' => $workspace->url("/machines/{$web->id}/apps/shop/scaling"),
+    ];
+}
+
+function seedSamples(Machine $machine, array $keys, int $now, float $cpu, int $memMb, int $minutes = 11): void
+{
+    $rows = [];
+    for ($ago = $minutes * 60; $ago >= 0; $ago -= 30) {
+        foreach ($keys as $key) {
+            $rows[] = [
+                'machine_id' => $machine->id,
+                'service' => $key,
+                'ts' => $now - $ago,
+                'cpu' => $cpu,
+                'mem_used' => $memMb * 1048576,
+            ];
+        }
+    }
+    ServiceSample::query()->insert($rows);
+}
+
+test('coordinated multi-node rollout stages all nodes before switching traffic together, and aborts safely on failure', function () {
+    $env = roadmapSetup();
+    $web = $env['web'];
+    $b = $env['b'];
+    $c = $env['c'];
+
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'manual', 'replicas' => 4, 'nodes' => [$b->id, $c->id], 'coordinated_rollout' => true],
+        ],
+    ]])->save();
+
+    $rowB = AppRemote::query()->create([
+        'machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id,
+        'release_id' => $env['live']->id, 'replicas' => 1, 'target' => 1, 'ports' => [21001], 'state' => 'serving',
+    ]);
+    $rowC = AppRemote::query()->create([
+        'machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $c->id,
+        'release_id' => $env['live']->id, 'replicas' => 1, 'target' => 1, 'ports' => [21002], 'state' => 'serving',
+    ]);
+
+    // New release deploys on entry machine -> triggers roll() across b and c.
+    $next = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $env['workspace']->owner_id,
+        'kind' => 'deploy', 'service' => 'shop', 'state' => 'succeeded', 'log' => [],
+        'result' => ['replicas' => 2, 'port' => 21010, 'commit' => str_repeat('b', 40)],
+        'finished_at' => now(),
+        'command' => ['job' => [...$env['live']->command['job'], 'commit' => str_repeat('b', 40)]],
+    ]);
+
+    app(AppNodes::class)->jobFinished($next);
+    $rowB->refresh();
+    $rowC->refresh();
+    expect($rowB->state)->toBe('rolling')->and($rowC->state)->toBe('rolling');
+
+    // Node B finishes deploy + expose while Node C is still rolling -> Node B waits in roll_staged (no upstreams pushed yet!).
+    $jobB = DaemonJob::query()->findOrFail($rowB->job_id);
+    $jobB->forceFill(['state' => 'succeeded', 'result' => ['port' => 22001, 'copies' => [], 'commit' => str_repeat('b', 40)]])->save();
+    app(AppNodes::class)->jobFinished($jobB);
+    $rowB->refresh();
+    expect($rowB->state)->toBe('roll_exposing');
+
+    $netB = DaemonJob::query()->findOrFail($rowB->job_id);
+    $netB->forceFill(['state' => 'succeeded'])->save();
+    app(AppNodes::class)->networkFinished($netB, $env['workspace']->owner);
+    $rowB->refresh();
+    expect($rowB->state)->toBe('roll_staged')
+        ->and($rowB->ports)->toBe([21001])
+        ->and($rowB->pending_ports)->toBe([22001])
+        ->and(DaemonJob::query()->where('machine_id', $web->id)->where('kind', 'upstreams')->count())->toBe(0);
+
+    // Node C finishes deploy + expose -> BOTH switch together in one atomic upstreams job!
+    $jobC = DaemonJob::query()->findOrFail($rowC->job_id);
+    $jobC->forceFill(['state' => 'succeeded', 'result' => ['port' => 22002, 'copies' => [], 'commit' => str_repeat('b', 40)]])->save();
+    app(AppNodes::class)->jobFinished($jobC);
+    $rowC->refresh();
+    $netC = DaemonJob::query()->findOrFail($rowC->job_id);
+    $netC->forceFill(['state' => 'succeeded'])->save();
+    app(AppNodes::class)->networkFinished($netC, $env['workspace']->owner);
+
+    $rowB->refresh();
+    $rowC->refresh();
+    expect($rowB->state)->toBe('swapping')
+        ->and($rowC->state)->toBe('swapping')
+        ->and($rowB->ports)->toBe([22001])
+        ->and($rowC->ports)->toBe([22002])
+        ->and($rowB->job_id)->toBe($rowC->job_id)
+        ->and(DaemonJob::query()->where('machine_id', $web->id)->where('kind', 'upstreams')->count())->toBe(1);
+});
+
+test('coordinated rollout aborts cleanly and keeps staged siblings on live release when one node fails', function () {
+    $env = roadmapSetup();
+    $web = $env['web'];
+    $b = $env['b'];
+    $c = $env['c'];
+
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'manual', 'replicas' => 4, 'nodes' => [$b->id, $c->id], 'coordinated_rollout' => true],
+        ],
+    ]])->save();
+
+    $releaseId = (string) Str::uuid();
+    $rowB = AppRemote::query()->create([
+        'machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $b->id,
+        'release_id' => $releaseId, 'replicas' => 1, 'target' => 1, 'ports' => [21001], 'pending_ports' => [22001], 'state' => 'roll_staged',
+    ]);
+    $jobC = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $c->id, 'user_id' => $env['workspace']->owner_id,
+        'kind' => 'deploy', 'service' => 'shop', 'state' => 'failed', 'error' => ['message' => 'Health check timed out'], 'log' => [],
+    ]);
+    $rowC = AppRemote::query()->create([
+        'machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $c->id,
+        'release_id' => $releaseId, 'replicas' => 1, 'target' => 1, 'ports' => [21002], 'job_id' => $jobC->id, 'state' => 'rolling',
+    ]);
+
+    app(AppNodes::class)->jobFinished($jobC);
+    $rowB->refresh();
+    $rowC->refresh();
+
+    expect($rowC->state)->toBe('evicting')
+        ->and($rowB->state)->toBe('serving')
+        ->and($rowB->ports)->toBe([21001])
+        ->and($rowB->pending_ports)->toBeNull()
+        ->and(DaemonJob::query()->where('machine_id', $b->id)->where('kind', 'retire')->exists())->toBeTrue();
+});
+
+test('autoscaler scales up on memory %, RPS/copy, or p95 latency and only scales down when all enabled triggers are cool', function () {
+    $env = roadmapSetup();
+    $web = $env['web'];
+    $now = now()->getTimestamp();
+
+    // 1. Memory trigger fires even when CPU is low (10% CPU, 90% memory vs 75% target).
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 70, 'memory_target' => 75, 'max_step' => 2],
+        ],
+    ]])->save();
+    seedSamples($web, ['docker:shop-1', 'docker:shop-2'], $now, cpu: 5.0, memMb: 460);
+
+    $decision = app(Autoscaler::class)->decide($web, 'shop', $now);
+    expect($decision['action'])->toBe('up')
+        ->and($decision['to'])->toBe(3)
+        ->and($decision['reason']->english())->toContain('Memory averaged');
+
+    // 2. RPS trigger fires when traffic exceeds rps_target (1200 req/min / 60 / 2 copies = 10 RPS/copy vs 6 target).
+    ServiceSample::query()->delete();
+    seedSamples($web, ['docker:shop-1', 'docker:shop-2'], $now, cpu: 5.0, memMb: 120);
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 70, 'rps_target' => 6],
+        ],
+    ]])->save();
+    TrafficRollup::query()->create([
+        'machine_id' => $web->id, 'site' => TrafficRollup::siteOf('shop'),
+        'bucket' => intdiv($now - 60, 60) * 60, 'seconds' => 60, 'requests' => 1200, 'p95_ms' => 45.0,
+    ]);
+
+    $decision = app(Autoscaler::class)->decide($web, 'shop', $now);
+    expect($decision['action'])->toBe('up')
+        ->and($decision['reason']->english())->toContain('Traffic averaged');
+
+    // 3. p95 latency trigger fires when p95 > target.
+    TrafficRollup::query()->delete();
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 70, 'p95_target_ms' => 200],
+        ],
+    ]])->save();
+    TrafficRollup::query()->create([
+        'machine_id' => $web->id, 'site' => TrafficRollup::siteOf('shop'),
+        'bucket' => intdiv($now - 60, 60) * 60, 'seconds' => 60, 'requests' => 120, 'p95_ms' => 350.0,
+    ]);
+
+    $decision = app(Autoscaler::class)->decide($web, 'shop', $now);
+    expect($decision['action'])->toBe('up')
+        ->and($decision['reason']->english())->toContain('p95 response time');
+
+    // 4. Scale-down holds when CPU is cool (5%) but memory is still warm (70% * 2/1 = 140% > 75% * 0.9).
+    ServiceSample::query()->delete();
+    TrafficRollup::query()->delete();
+    seedSamples($web, ['docker:shop-1', 'docker:shop-2'], $now, cpu: 5.0, memMb: 358);
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 70, 'memory_target' => 75],
+        ],
+    ]])->save();
+
+    $decision = app(Autoscaler::class)->decide($web, 'shop', $now);
+    expect($decision['action'])->toBe('hold');
+});
+
+test('read-only volumes allow scaling automatically, while read-write volumes require explicit shared storage confirmation', function () {
+    // Read-only volume -> allowed out of the box.
+    $ro = roadmapSetup(['volumes' => [['name' => 'config', 'path' => '/etc/app', 'read_only' => true]]]);
+    $this->actingAs($ro['workspace']->owner)->putJson($ro['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+    ])->assertOk()->assertJsonPath('setting.replicas', 3);
+
+    // Read-write volume -> refused until shared_storage is explicitly confirmed.
+    $rw = roadmapSetup(['volumes' => [['name' => 'uploads', 'path' => '/data']]]);
+    $this->actingAs($rw['workspace']->owner)->putJson($rw['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+    ])->assertUnprocessable();
+
+    $this->actingAs($rw['workspace']->owner)->putJson($rw['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+        'shared_storage' => true,
+    ])->assertOk()->assertJsonPath('setting.sharedStorage', true);
+
+    $scaleJob = DaemonJob::query()->where('machine_id', $rw['web']->id)->where('kind', 'scale')->latest()->first();
+    expect($scaleJob->command['job']['shared_storage'] ?? null)->toBeTrue();
+});
+
+test('Compose apps allow scaling a chosen stateless service while refusing database services', function () {
+    $env = roadmapSetup(['compose_file' => 'compose.yaml']);
+
+    // Without compose_service -> refused with guidance.
+    $this->actingAs($env['workspace']->owner)->putJson($env['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+    ])->assertUnprocessable();
+
+    // Database service name -> refused.
+    $this->actingAs($env['workspace']->owner)->putJson($env['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+        'compose_service' => 'postgres',
+    ])->assertUnprocessable();
+
+    // Stateless web/API service -> allowed and passed through to the scale job.
+    $this->actingAs($env['workspace']->owner)->putJson($env['url'], [
+        'mode' => 'manual',
+        'replicas' => 3,
+        'compose_service' => 'web',
+    ])->assertOk()->assertJsonPath('setting.composeService', 'web');
+
+    $scaleJob = DaemonJob::query()->where('machine_id', $env['web']->id)->where('kind', 'scale')->latest()->first();
+    expect($scaleJob->command['job']['compose_service'] ?? null)->toBe('web');
+});

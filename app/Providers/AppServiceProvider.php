@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Support\Admin\AdminPages;
 use App\Support\Admin\Impersonation;
 use App\Support\CachedSsrGateway;
+use App\Support\Deploys\LoadBalancing\LoadBalancerProviders;
 use App\Support\Domains\CustomDomains;
 use App\Support\Edition;
 use App\Support\Entitlements\Entitlements;
@@ -73,6 +74,7 @@ class AppServiceProvider extends ServiceProvider
             : new PlanEntitlements);
 
         $this->app->singleton(Extensions::class);
+        $this->app->singleton(LoadBalancerProviders::class);
         $this->app->scoped(StoredGitHubApp::class);
         $this->app->singletonIf(TrialCards::class, NoTrialCards::class);
         $this->app->singletonIf(Billing::class, NoBilling::class);

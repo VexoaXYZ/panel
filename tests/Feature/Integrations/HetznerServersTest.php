@@ -84,7 +84,7 @@ test('servers link to machines by public IPv4 or an address in their IPv6 networ
             ->where('cloudServer.integration.label', 'Acme prod')
             ->where('cloudServer.server.type', 'cx22')
             ->where('cloudServer.server.city', 'Falkenstein')
-            ->where('cloudServer.can', ['servers', 'create_servers', 'resize', 'power', 'snapshots', 'delete_servers']));
+            ->where('cloudServer.can', ['servers', 'create_servers', 'resize', 'power', 'snapshots', 'delete_servers', 'load_balancers']));
     $this->actingAs($workspace->owner)->get($workspace->url("/machines/{$web->id}/settings"))
         ->assertInertia(fn (Assert $page) => $page->where('cloudServer.server.id', '42'));
 });

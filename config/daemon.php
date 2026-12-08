@@ -60,6 +60,12 @@ return [
     // network (elsewhere deploys, the upstreams and retire jobs). Unset
     // until a daemon release carries it.
     'multi_server_since' => env('DAEMON_MULTI_SERVER_SINCE'),
+    // Serving a scaled app's domains from more than one machine (edge proxies,
+    // multi-entry TLS certs / DNS-01). Unset until a daemon release carries it.
+    'multi_entry_since' => env('DAEMON_MULTI_ENTRY_SINCE'),
+    // Scaling a stateless service inside a Compose app (`compose_service` on
+    // scale jobs). Unset until a daemon release carries it.
+    'compose_scaling_since' => env('DAEMON_COMPOSE_SCALING_SINCE'),
     // Keeping a chosen number of backups of each service on the machine
     // (the backup_to job's keep), instead of always 7. Unset until a daemon
     // release carries it: machines keep 7 and the number can't be changed.

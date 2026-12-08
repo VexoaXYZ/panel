@@ -12,7 +12,7 @@ use App\Support\Integrations\Provider;
 use Illuminate\Support\Facades\Cache;
 
 /**
- * @phpstan-type Zone array{id: string, name: string, status: string, account: string|null}
+ * @phpstan-type Zone array{id: string, name: string, status: string, account: string|null, account_id: string|null}
  */
 final class CloudflareProvider extends Provider
 {
@@ -34,7 +34,7 @@ final class CloudflareProvider extends Provider
             new ConnectField(
                 key: 'token',
                 label: self::t('API token'),
-                help: self::t('In Cloudflare, open My Profile › API Tokens and create a custom token with Zone › Zone › Read, Zone › DNS › Edit and Zone › Cache Purge › Purge, for the zones ServerOS may change.'),
+                help: self::t('In Cloudflare, open My Profile › API Tokens and create a custom token with Zone › Zone › Read, Zone › DNS › Edit and Zone › Cache Purge › Purge, for the zones ServerOS may change. Add Account › Load Balancing: Monitors and Pools › Edit and Zone › Load Balancers › Edit to manage Cloudflare Load Balancers too.'),
                 link: 'https://dash.cloudflare.com/profile/api-tokens',
                 linkLabel: self::t('Open Cloudflare API tokens'),
                 placeholder: self::t('Paste the token'),
@@ -45,7 +45,7 @@ final class CloudflareProvider extends Provider
 
     public function capabilities(): array
     {
-        return [Capability::Dns, Capability::PurgeCache];
+        return [Capability::Dns, Capability::PurgeCache, Capability::LoadBalancers];
     }
 
     public function verify(array $credentials): ConnectedAccount
@@ -125,6 +125,7 @@ final class CloudflareProvider extends Provider
                     'name' => strtolower($zone['name']),
                     'status' => (string) ($zone['status'] ?? 'active'),
                     'account' => is_string($zone['account']['name'] ?? null) ? $zone['account']['name'] : null,
+                    'account_id' => is_string($zone['account']['id'] ?? null) ? $zone['account']['id'] : null,
                 ];
             }
         }

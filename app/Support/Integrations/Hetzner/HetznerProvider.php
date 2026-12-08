@@ -7,6 +7,10 @@ use App\Support\Integrations\Capability;
 use App\Support\Integrations\ConnectedAccount;
 use App\Support\Integrations\ConnectField;
 use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
+use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
+use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
+use App\Support\Integrations\LoadBalancers\ProvisionedLoadBalancer;
 use App\Support\Integrations\Provider;
 use App\Support\Integrations\Servers\ActionState;
 use App\Support\Integrations\Servers\ManagesServers;
@@ -22,7 +26,7 @@ use App\Support\Integrations\Servers\SshKey;
 use App\Support\Integrations\Servers\StartedServer;
 use Illuminate\Support\Facades\Cache;
 
-final class HetznerProvider extends Provider implements ManagesServers
+final class HetznerProvider extends Provider implements ManagesLoadBalancers, ManagesServers
 {
     private const array SYSTEMS = ['ubuntu', 'debian'];
 
@@ -55,7 +59,7 @@ final class HetznerProvider extends Provider implements ManagesServers
 
     public function capabilities(): array
     {
-        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers];
+        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers, Capability::LoadBalancers];
     }
 
     public function verify(array $credentials): ConnectedAccount
@@ -383,5 +387,140 @@ final class HetznerProvider extends Provider implements ManagesServers
             diskGb: isset($image['disk_size']) ? (int) $image['disk_size'] : null,
             createdAt: isset($image['created']) ? (string) $image['created'] : null,
         );
+    }
+
+    public function loadBalancerRegions(Integration $integration): array
+    {
+        $rows = $this->client($integration)->all('locations', 'locations');
+
+        return array_values(array_filter(array_map(fn (array $loc) => is_string($loc['name'] ?? null)
+            ? ['id' => $loc['name'], 'name' => trim(((string) ($loc['city'] ?? $loc['name'])).' ('.$loc['name'].')')]
+            : null, $rows)));
+    }
+
+    public function createLoadBalancer(Integration $integration, LoadBalancerSpec $spec): ProvisionedLoadBalancer
+    {
+        $client = $this->client($integration);
+        $service = $this->hetznerService($spec);
+        $body = $client->post('load_balancers', [
+            'name' => $spec->name,
+            'load_balancer_type' => $spec->type ?? 'lb11',
+            'location' => $spec->region,
+            'algorithm' => ['type' => 'round_robin'],
+            'labels' => self::LABELS,
+            'public_interface' => true,
+            'services' => [$service],
+            'targets' => array_map(fn (LoadBalancerTarget $t) => $this->hetznerTarget($t), $spec->targets),
+        ]);
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+        $id = isset($lb['id']) ? (string) $lb['id'] : throw new IntegrationFailed(self::t('Hetzner didn’t say which load balancer it made.'));
+        $ip = is_string($lb['public_net']['ipv4']['ip'] ?? null) ? $lb['public_net']['ipv4']['ip'] : null;
+
+        return new ProvisionedLoadBalancer(id: $id, region: $spec->region, address: $ip);
+    }
+
+    public function syncLoadBalancer(Integration $integration, string $externalId, LoadBalancerSpec $spec, ?string $poolId = null, ?string $monitorId = null, array $meta = []): ProvisionedLoadBalancer
+    {
+        $client = $this->client($integration);
+        try {
+            $body = $client->get('load_balancers/'.rawurlencode($externalId));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason === IntegrationFailed::NOT_FOUND) {
+                return $this->createLoadBalancer($integration, $spec);
+            }
+            throw $e;
+        }
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+        $current = is_array($lb['targets'] ?? null) ? $lb['targets'] : [];
+
+        $keyOf = static function (array $target): ?string {
+            return match ($target['type'] ?? null) {
+                'server' => isset($target['server']['id']) ? 'server:'.$target['server']['id'] : null,
+                'ip' => isset($target['ip']['ip']) ? 'ip:'.$target['ip']['ip'] : null,
+                default => null,
+            };
+        };
+
+        $have = [];
+        foreach ($current as $target) {
+            if (is_array($target) && ($k = $keyOf($target)) !== null) {
+                $have[$k] = $target;
+            }
+        }
+
+        $want = [];
+        foreach ($spec->targets as $target) {
+            $payload = $this->hetznerTarget($target);
+            if (($k = $keyOf($payload)) !== null) {
+                $want[$k] = $payload;
+            }
+        }
+
+        foreach ($want as $k => $payload) {
+            if (! isset($have[$k])) {
+                $client->post('load_balancers/'.rawurlencode($externalId).'/actions/add_target', $payload);
+            }
+        }
+        foreach ($have as $k => $payload) {
+            if (! isset($want[$k])) {
+                $remove = ($payload['type'] ?? null) === 'server'
+                    ? ['type' => 'server', 'server' => ['id' => (int) ($payload['server']['id'] ?? 0)]]
+                    : ['type' => 'ip', 'ip' => ['ip' => (string) ($payload['ip']['ip'] ?? '')]];
+                $client->post('load_balancers/'.rawurlencode($externalId).'/actions/remove_target', $remove);
+            }
+        }
+
+        $ip = is_string($lb['public_net']['ipv4']['ip'] ?? null) ? $lb['public_net']['ipv4']['ip'] : null;
+
+        return new ProvisionedLoadBalancer(id: $externalId, region: $spec->region, address: $ip);
+    }
+
+    public function deleteLoadBalancer(Integration $integration, string $externalId, string $region, ?string $poolId = null, ?string $monitorId = null, array $meta = []): void
+    {
+        try {
+            $this->client($integration)->delete('load_balancers/'.rawurlencode($externalId));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason !== IntegrationFailed::NOT_FOUND) {
+                throw $e;
+            }
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function hetznerService(LoadBalancerSpec $spec): array
+    {
+        $protocol = $spec->protocol === 'tcp' ? 'tcp' : 'http';
+        $health = [
+            'protocol' => $protocol,
+            'port' => $spec->healthPort,
+            'interval' => 15,
+            'timeout' => 10,
+            'retries' => 3,
+        ];
+        if ($protocol === 'http') {
+            $health['http'] = array_filter([
+                'domain' => $spec->hostname,
+                'path' => $spec->healthPath,
+                'status_codes' => ['2??', '3??'],
+            ], fn ($v) => $v !== null);
+        }
+
+        return [
+            'protocol' => $protocol,
+            'listen_port' => $spec->listenPort,
+            'destination_port' => $spec->targetPort,
+            'proxyprotocol' => false,
+            'health_check' => $health,
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function hetznerTarget(LoadBalancerTarget $target): array
+    {
+        if ($target->providerServerId !== null && ctype_digit($target->providerServerId)) {
+            return ['type' => 'server', 'server' => ['id' => (int) $target->providerServerId], 'use_private_ip' => false];
+        }
+
+        return ['type' => 'ip', 'ip' => ['ip' => $target->address]];
     }
 }

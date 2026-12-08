@@ -21,4 +21,6 @@ enum Feature: string
     case StatusPages = 'status_pages';
 
     case Automations = 'automations';
+
+    case LoadBalancing = 'load_balancing';
 }

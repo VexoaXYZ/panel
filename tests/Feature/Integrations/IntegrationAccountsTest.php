@@ -130,7 +130,7 @@ test('the Integrations page shows Hetzner as connectable, then as a real account
             ->where('providers.hetzner.fields.0.key', 'token')
             ->where('providers.hetzner.fields.0.secret', true)
             ->where('providers.hetzner.fields.0.link', 'https://console.hetzner.com/projects')
-            ->has('providers.hetzner.capabilities', 6));
+            ->has('providers.hetzner.capabilities', 7));
     $hetzner = collect(hzIndexProps($workspace)['integrations'])->firstWhere('key', 'hetzner');
     expect($hetzner['action'])->toBe(['label' => 'Connect', 'connect' => 'hetzner'])
         ->and($hetzner['connected'])->toBeFalse();

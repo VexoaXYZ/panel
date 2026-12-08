@@ -11,6 +11,7 @@ use App\Models\ProjectMachine;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use App\Support\Projects\ProjectNetwork;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
@@ -648,6 +649,7 @@ final class AppNodes
             case 'adding':
                 // The entry sends to them now: they count.
                 $row->forceFill(['state' => 'serving', 'job_id' => null])->save();
+                app(AppLoadBalancing::class)->syncIfActive($row->machine, $row->service, $user);
                 $this->follow($row, $user);
                 break;
 
@@ -665,6 +667,7 @@ final class AppNodes
             case 'retiring':
                 $row->forceFill(['state' => 'serving', 'old_ports' => null, 'job_id' => null])->save();
                 $this->offer($project, $row->node, $user);
+                app(AppLoadBalancing::class)->syncIfActive($row->machine, $row->service, $user);
                 $this->follow($row, $user);
                 break;
 
@@ -680,6 +683,7 @@ final class AppNodes
             case 'shrinking':
                 $row->forceFill(['state' => 'serving', 'ports' => $ports, 'replicas' => count($ports), 'job_id' => null])->save();
                 $this->offer($project, $row->node, $user);
+                app(AppLoadBalancing::class)->syncIfActive($row->machine, $row->service, $user);
                 $this->follow($row, $user);
                 break;
 
@@ -688,12 +692,16 @@ final class AppNodes
                 $row->forceFill(['state' => 'failed', 'job_id' => null])->save();
                 $this->stopThere($row, $user);
                 $this->offer($project, $row->node, $user);
+                app(AppLoadBalancing::class)->syncIfActive($row->machine, $row->service, $user);
                 break;
 
             case 'stopping':
+                $entry = $row->machine;
+                $service = $row->service;
                 $node = $row->node;
                 $row->delete();
                 $this->offer($project, $node, $user);
+                app(AppLoadBalancing::class)->syncIfActive($entry, $service, $user);
                 break;
         }
     }
@@ -718,6 +726,9 @@ final class AppNodes
     private function networkFinishedFor(DaemonJob $network, Machine $entry, string $app, User $user): void
     {
         $waiting = [];
+        $coordinated = AppScaling::setting($entry, $app)['coordinatedRollout'];
+        $rollReleaseIds = [];
+
         foreach (AppRemote::query()->where('job_id', $network->id)->where('machine_id', $entry->id)->where('service', $app)
             ->whereIn('state', ['exposing', 'roll_exposing'])->with(['machine', 'node'])->get() as $row) {
             if ($network->state !== 'succeeded') {
@@ -726,12 +737,51 @@ final class AppNodes
                 continue;
             }
             $pending = array_map('intval', $row->pending_ports ?? []);
+            if ($row->state === 'roll_exposing' && $coordinated) {
+                // Stage this node's new release; traffic switches once every rolling node is ready.
+                $row->forceFill(['state' => 'roll_staged', 'pending_ports' => $pending, 'job_id' => null])->save();
+                if (is_string($row->release_id) && $row->release_id !== '') {
+                    $rollReleaseIds[$row->release_id] = true;
+                }
+
+                continue;
+            }
             // Both count once the entry's proxy says it sends to them.
             $row->forceFill($row->state === 'exposing'
                 ? ['state' => 'adding', 'ports' => $pending, 'pending_ports' => null]
                 : ['state' => 'swapping', 'old_ports' => $row->serving(), 'ports' => $pending, 'pending_ports' => null])->save();
             $waiting[] = $row->id;
         }
+
+        // If all rolling nodes for a release are now staged, switch traffic across all of them together.
+        foreach (array_keys($rollReleaseIds) as $releaseId) {
+            $stillRolling = AppRemote::query()
+                ->where('machine_id', $entry->id)
+                ->where('service', $app)
+                ->where('release_id', $releaseId)
+                ->whereIn('state', ['rolling', 'roll_exposing'])
+                ->exists();
+            if ($stillRolling) {
+                continue;
+            }
+            $staged = AppRemote::query()
+                ->where('machine_id', $entry->id)
+                ->where('service', $app)
+                ->where('release_id', $releaseId)
+                ->where('state', 'roll_staged')
+                ->get();
+            foreach ($staged as $stagedRow) {
+                $pending = array_map('intval', $stagedRow->pending_ports ?? []);
+                $stagedRow->forceFill([
+                    'state' => 'swapping',
+                    'old_ports' => $stagedRow->serving(),
+                    'ports' => $pending,
+                    'pending_ports' => null,
+                ])->save();
+                $waiting[] = $stagedRow->id;
+            }
+        }
+
         if ($waiting === []) {
             return;
         }
@@ -879,6 +929,7 @@ final class AppNodes
                     $total = AppScaling::total($row->machine, $row->service);
                     AppScaling::record($row->machine, $row->service, 'hold', $total, $total, $why);
                     if ($user !== null) {
+                        app(AppLoadBalancing::class)->syncIfActive($row->machine, $row->service, $user);
                         try {
                             $this->pushUpstreams($row->machine, $row->service, $user, [$row->id]);
                         } catch (RuntimeException $e) {
@@ -890,7 +941,7 @@ final class AppNodes
 
                 continue;
             }
-            if ($row->state === 'replacing') {
+            if ($row->state === 'replacing' || $row->state === 'roll_staged') {
                 continue;
             }
             // A step whose job is over without a word, or went quiet.
@@ -1332,6 +1383,8 @@ final class AppNodes
      */
     private function fail(AppRemote $row, ScalingReason|string $why, User $user, bool $routed = false): void
     {
+        $wasRolling = in_array($row->state, ['rolling', 'roll_exposing', 'roll_staged'], true);
+        $failedReleaseId = $row->release_id;
         $sentTo = $routed || $row->proxy_owed || $row->serving() !== [] || ($row->old_ports ?? []) !== []
             || in_array($row->state, ['draining', 'removing', 'evicting'], true);
         // The machine's own words, or ours, which the log shows in its reader's language.
@@ -1342,6 +1395,34 @@ final class AppNodes
             'error' => mb_substr(is_string($why) ? $why : $why->english(), 0, 500)])->save();
         $total = AppScaling::total($row->machine, $row->service);
         AppScaling::record($row->machine, $row->service, 'refused', $total, $total, $reason);
+
+        // If a coordinated rollout failed on one node, keep staged siblings on their live release
+        // rather than switching partial traffic to the failed release.
+        if ($wasRolling && is_string($failedReleaseId) && $failedReleaseId !== '') {
+            $staged = AppRemote::query()
+                ->where('machine_id', $row->machine_id)
+                ->where('service', $row->service)
+                ->where('release_id', $failedReleaseId)
+                ->where('state', 'roll_staged')
+                ->with('node')
+                ->get();
+            foreach ($staged as $sibling) {
+                $sibling->forceFill(['state' => 'serving', 'pending_ports' => null, 'job_id' => null])->save();
+                try {
+                    $this->send($sibling->node, $user, 'retire', ['type' => 'retire', 'service' => $sibling->service], $sibling->service);
+                } catch (RuntimeException) {
+                    // Best-effort cleanup of staged release.
+                }
+                AppScaling::record(
+                    $row->machine,
+                    $row->service,
+                    'hold',
+                    $total,
+                    $total,
+                    ScalingReason::of('Coordinated rollout paused on :machine because :failed didn’t stage the new release.', ['machine' => $sibling->node->name, 'failed' => $row->node->name]),
+                );
+            }
+        }
         if ($sentTo) {
             try {
                 // Taken on with the list as `evicting`, stopped once it's applied.

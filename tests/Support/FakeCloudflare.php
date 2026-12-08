@@ -19,11 +19,22 @@ final class FakeCloudflare
 
     public string $account = 'Acme';
 
+    public bool $loadBalancingEnabled = true;
+
     /** @var array<string, array<string, mixed>> */
     public array $zones = [];
 
     /** @var array<string, array<string, array<string, mixed>>> by zone id, then record id */
     public array $records = [];
+
+    /** @var array<string, array<string, mixed>> */
+    public array $lbMonitors = [];
+
+    /** @var array<string, array<string, mixed>> */
+    public array $lbPools = [];
+
+    /** @var array<string, array<string, array<string, mixed>>> by zone id, then lb id */
+    public array $loadBalancers = [];
 
     /** @var list<array{zone: string, hosts: list<string>}> */
     public array $purges = [];
@@ -174,6 +185,8 @@ final class FakeCloudflare
             $method === 'PATCH' && count($parts) === 4 && $parts[2] === 'dns_records' => $this->update($zoneId, $parts[3], $body),
             $method === 'DELETE' && count($parts) === 4 && $parts[2] === 'dns_records' => $this->delete($zoneId, $parts[3]),
             $method === 'POST' && count($parts) === 3 && $parts[2] === 'purge_cache' => $this->purge($zoneId, $body),
+            $parts[0] === 'accounts' && ($parts[2] ?? null) === 'load_balancers' => $this->accountLoadBalancers($method, array_slice($parts, 3), $body, $query),
+            $parts[0] === 'zones' && ($parts[2] ?? null) === 'load_balancers' => $this->zoneLoadBalancers($zoneId, $method, array_slice($parts, 3), $body, $query),
             default => Http::response(self::error(7000, 'No route for that URI'), 404),
         };
     }
@@ -219,6 +232,120 @@ final class FakeCloudflare
         $this->purges[] = ['zone' => $this->zones[$zoneId]['name'], 'hosts' => array_values((array) ($body['hosts'] ?? []))];
 
         return self::ok(['id' => $zoneId]);
+    }
+
+    /**
+     * @param  list<string>  $rest
+     * @param  array<string, mixed>  $body
+     * @param  array<string, string>  $query
+     */
+    private function accountLoadBalancers(string $method, array $rest, array $body, array $query): PromiseInterface
+    {
+        if (! $this->loadBalancingEnabled) {
+            return Http::response(self::error(10000, 'Authentication error: load balancing not permitted'), 403);
+        }
+        $kind = $rest[0] ?? '';
+        $id = $rest[1] ?? null;
+
+        if ($kind === 'monitors') {
+            if ($method === 'GET' && $id === null) {
+                return $this->page(array_values($this->lbMonitors), $query);
+            }
+            if ($method === 'POST' && $id === null) {
+                $newId = 'mon'.str_pad((string) $this->nextRecord++, 6, '0', STR_PAD_LEFT);
+                $this->lbMonitors[$newId] = ['id' => $newId, ...$body];
+
+                return self::ok($this->lbMonitors[$newId]);
+            }
+            if ($method === 'PUT' && $id !== null) {
+                if (! isset($this->lbMonitors[$id])) {
+                    return Http::response(self::error(1002, 'Monitor not found'), 404);
+                }
+                $this->lbMonitors[$id] = ['id' => $id, ...$body];
+
+                return self::ok($this->lbMonitors[$id]);
+            }
+            if ($method === 'DELETE' && $id !== null) {
+                if (! isset($this->lbMonitors[$id])) {
+                    return Http::response(self::error(1002, 'Monitor not found'), 404);
+                }
+                unset($this->lbMonitors[$id]);
+
+                return self::ok(['id' => $id]);
+            }
+        }
+
+        if ($kind === 'pools') {
+            if ($method === 'GET' && $id === null) {
+                return $this->page(array_values($this->lbPools), $query);
+            }
+            if ($method === 'POST' && $id === null) {
+                $newId = 'pool'.str_pad((string) $this->nextRecord++, 6, '0', STR_PAD_LEFT);
+                $this->lbPools[$newId] = ['id' => $newId, ...$body];
+
+                return self::ok($this->lbPools[$newId]);
+            }
+            if ($method === 'PUT' && $id !== null) {
+                if (! isset($this->lbPools[$id])) {
+                    return Http::response(self::error(1002, 'Pool not found'), 404);
+                }
+                $this->lbPools[$id] = ['id' => $id, ...$body];
+
+                return self::ok($this->lbPools[$id]);
+            }
+            if ($method === 'DELETE' && $id !== null) {
+                if (! isset($this->lbPools[$id])) {
+                    return Http::response(self::error(1002, 'Pool not found'), 404);
+                }
+                unset($this->lbPools[$id]);
+
+                return self::ok(['id' => $id]);
+            }
+        }
+
+        return Http::response(self::error(7000, 'No route for that URI'), 404);
+    }
+
+    /**
+     * @param  list<string>  $rest
+     * @param  array<string, mixed>  $body
+     * @param  array<string, string>  $query
+     */
+    private function zoneLoadBalancers(string $zoneId, string $method, array $rest, array $body, array $query): PromiseInterface
+    {
+        if (! $this->loadBalancingEnabled) {
+            return Http::response(self::error(10000, 'Authentication error: load balancing not permitted'), 403);
+        }
+        $this->loadBalancers[$zoneId] ??= [];
+        $id = $rest[0] ?? null;
+
+        if ($method === 'GET' && $id === null) {
+            return $this->page(array_values($this->loadBalancers[$zoneId]), $query);
+        }
+        if ($method === 'POST' && $id === null) {
+            $newId = 'lb'.str_pad((string) $this->nextRecord++, 6, '0', STR_PAD_LEFT);
+            $this->loadBalancers[$zoneId][$newId] = ['id' => $newId, ...$body];
+
+            return self::ok($this->loadBalancers[$zoneId][$newId]);
+        }
+        if ($method === 'PUT' && $id !== null) {
+            if (! isset($this->loadBalancers[$zoneId][$id])) {
+                return Http::response(self::error(1002, 'Load balancer not found'), 404);
+            }
+            $this->loadBalancers[$zoneId][$id] = ['id' => $id, ...$body];
+
+            return self::ok($this->loadBalancers[$zoneId][$id]);
+        }
+        if ($method === 'DELETE' && $id !== null) {
+            if (! isset($this->loadBalancers[$zoneId][$id])) {
+                return Http::response(self::error(1002, 'Load balancer not found'), 404);
+            }
+            unset($this->loadBalancers[$zoneId][$id]);
+
+            return self::ok(['id' => $id]);
+        }
+
+        return Http::response(self::error(7000, 'No route for that URI'), 404);
     }
 
     /**

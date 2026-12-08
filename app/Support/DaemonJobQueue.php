@@ -623,6 +623,22 @@ class DaemonJobQueue
         return is_string($since) && $since !== '' && self::atLeast($machine, $since);
     }
 
+    /** Whether the daemon can serve a scaled app's domains on secondary or edge machines. */
+    public static function canRunMultiEntry(Machine $machine): bool
+    {
+        $since = config('daemon.multi_entry_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon can scale a named service inside a Compose app. */
+    public static function canScaleCompose(Machine $machine): bool
+    {
+        $since = config('daemon.compose_scaling_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
     /** Whether the daemon runs an app as several copies (the scale job). */
     public static function canScale(Machine $machine): bool
     {

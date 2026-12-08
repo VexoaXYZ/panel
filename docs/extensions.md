@@ -325,6 +325,16 @@ $extensions->addModelCasts(Workspace::class, ['ledger_synced_at' => 'datetime'])
 
 The model's `casts()` puts them before its own, so the panel's always win. `Workspace` asks for them; add the call to another model's `casts()` when a package needs it there.
 
+## Load balancer drivers
+
+A package can register its own load balancer driver for scaled apps (such as a managed partner load balancer) without the panel knowing about it:
+
+```php
+$extensions->addLoadBalancerDriver(new MyLoadBalancerDriver);
+```
+
+Extend `App\Support\Deploys\LoadBalancing\LoadBalancerDriver` and return its key, name, description, `available()`, `sync()` and `remove()`. It appears alongside the built-in drivers on every app's Scaling tab.
+
 ## Everything else
 
 Use Laravel's own package tools: `loadMigrationsFrom`, `mergeConfigFrom`, `commands`, and `callAfterResolving(Schedule::class, ...)` for scheduled jobs.

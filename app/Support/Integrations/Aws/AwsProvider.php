@@ -7,6 +7,10 @@ use App\Support\Integrations\Capability;
 use App\Support\Integrations\ConnectedAccount;
 use App\Support\Integrations\ConnectField;
 use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
+use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
+use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
+use App\Support\Integrations\LoadBalancers\ProvisionedLoadBalancer;
 use App\Support\Integrations\Provider;
 use App\Support\Integrations\Servers\ActionState;
 use App\Support\Integrations\Servers\ChoosesRegions;
@@ -15,6 +19,7 @@ use App\Support\Integrations\Servers\ManagesServers;
 use App\Support\Integrations\Servers\NewServer;
 use App\Support\Integrations\Servers\Server;
 use App\Support\Integrations\Servers\ServerImage;
+use App\Support\Integrations\Servers\ServerLocation;
 use App\Support\Integrations\Servers\ServerPlans;
 use App\Support\Integrations\Servers\ServerRules;
 use App\Support\Integrations\Servers\ServerType;
@@ -32,7 +37,7 @@ use LogicException;
  * made to one region. EC2 has no action objects, so changes are followed by
  * watching the instance, and snapshots are EBS snapshots of the root volume.
  */
-final class AwsProvider extends Provider implements ChoosesRegions, ManagesServers
+final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadBalancers, ManagesServers
 {
     public const string SECURITY_GROUP = 'serveros';
 
@@ -81,6 +86,17 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesServe
         'ec2:CreateSnapshot',
         'ec2:DeleteSnapshot',
         'pricing:GetProducts',
+        'elasticloadbalancing:DescribeLoadBalancers',
+        'elasticloadbalancing:CreateLoadBalancer',
+        'elasticloadbalancing:DeleteLoadBalancer',
+        'elasticloadbalancing:DescribeTargetGroups',
+        'elasticloadbalancing:CreateTargetGroup',
+        'elasticloadbalancing:DeleteTargetGroup',
+        'elasticloadbalancing:RegisterTargets',
+        'elasticloadbalancing:DeregisterTargets',
+        'elasticloadbalancing:DescribeTargetHealth',
+        'elasticloadbalancing:CreateListener',
+        'elasticloadbalancing:DeleteListener',
     ];
 
     public function key(): string
@@ -141,7 +157,7 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesServe
 
     public function capabilities(): array
     {
-        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers];
+        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers, Capability::LoadBalancers];
     }
 
     public function describe(Capability $capability): string
@@ -848,5 +864,214 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesServe
             diskGb: $size,
             createdAt: is_string($s['startTime'] ?? null) ? $s['startTime'] : null,
         );
+    }
+
+    public function loadBalancerRegions(Integration $integration): array
+    {
+        return array_map(fn (ServerLocation $loc) => [
+            'id' => $loc->name,
+            'name' => $loc->city.' ('.$loc->name.')',
+        ], $this->regions($integration));
+    }
+
+    public function createLoadBalancer(Integration $integration, LoadBalancerSpec $spec): ProvisionedLoadBalancer
+    {
+        $client = $this->client($integration);
+        $region = $spec->region;
+
+        $vpcs = AwsClient::items($client->ec2($region, 'DescribeVpcs', AwsClient::filters(['is-default' => 'true']))['vpcSet'] ?? null);
+        $vpcId = is_string($vpcs[0]['vpcId'] ?? null) ? $vpcs[0]['vpcId'] : throw new IntegrationFailed(self::t('AWS has no default VPC in :region for a load balancer.', ['region' => AwsRegions::label($region)]));
+
+        $subnets = AwsClient::items($client->ec2($region, 'DescribeSubnets', AwsClient::filters(['vpc-id' => $vpcId, 'default-for-az' => 'true']))['subnetSet'] ?? null);
+        $subnetIds = [];
+        $seenAz = [];
+        foreach ($subnets as $subnet) {
+            $id = is_string($subnet['subnetId'] ?? null) ? $subnet['subnetId'] : null;
+            $az = is_string($subnet['availabilityZone'] ?? null) ? $subnet['availabilityZone'] : null;
+            if ($id !== null && $az !== null && ! isset($seenAz[$az])) {
+                $seenAz[$az] = true;
+                $subnetIds[] = $id;
+            }
+        }
+        $isNetwork = $spec->protocol === 'tcp';
+        if ($subnetIds === [] || (! $isNetwork && count($subnetIds) < 2)) {
+            throw new IntegrationFailed(self::t('AWS needs at least two default subnets in different availability zones in :region to create an Application Load Balancer.', ['region' => AwsRegions::label($region)]));
+        }
+
+        // Target EC2 instance IDs when every target is a linked instance in this region; otherwise use IP targets.
+        $instanceTargets = [];
+        foreach ($spec->targets as $target) {
+            $parsed = $this->awsInstanceIdInRegion($target, $region);
+            if ($parsed !== null) {
+                $instanceTargets[] = $parsed;
+            }
+        }
+        $targetType = count($instanceTargets) === count($spec->targets) && $instanceTargets !== [] ? 'instance' : 'ip';
+        $proto = $isNetwork ? 'TCP' : 'HTTP';
+
+        $tgName = substr(preg_replace('/[^a-zA-Z0-9-]/', '-', $spec->name.'-tg') ?: 'serveros-tg', 0, 32);
+        $tgBody = $client->elb($region, 'CreateTargetGroup', [
+            'Name' => trim($tgName, '-'),
+            'Protocol' => $proto,
+            'Port' => $spec->targetPort,
+            'VpcId' => $vpcId,
+            'TargetType' => $targetType,
+            'HealthCheckProtocol' => $proto,
+            'HealthCheckPort' => (string) $spec->healthPort,
+            ...($isNetwork ? [] : ['HealthCheckPath' => $spec->healthPath]),
+        ]);
+        $tg = AwsClient::items($tgBody['CreateTargetGroupResult']['TargetGroups'] ?? null)[0] ?? [];
+        $tgArn = is_string($tg['TargetGroupArn'] ?? null) ? $tg['TargetGroupArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a target group ARN.'));
+
+        $awsTargets = $this->awsTargetDescriptors($spec->targets, $targetType, $region, $spec->targetPort);
+        if ($awsTargets !== []) {
+            $client->elb($region, 'RegisterTargets', [
+                'TargetGroupArn' => $tgArn,
+                'Targets' => ['member' => $awsTargets],
+            ]);
+        }
+
+        $lbName = substr(trim((string) preg_replace('/[^a-zA-Z0-9-]/', '-', $spec->name), '-') ?: 'serveros-lb', 0, 32);
+        $lbParams = [
+            'Name' => $lbName,
+            'Type' => $isNetwork ? 'network' : 'application',
+            'Scheme' => 'internet-facing',
+            'Subnets' => ['member' => $subnetIds],
+            'Tags' => ['member' => [['Key' => self::TAG, 'Value' => self::TAG_VALUE]]],
+        ];
+        if (! $isNetwork) {
+            $lbParams['SecurityGroups'] = ['member' => [$this->securityGroup($client, $region, $vpcId)]];
+        }
+        $lbBody = $client->elb($region, 'CreateLoadBalancer', $lbParams);
+        $lb = AwsClient::items($lbBody['CreateLoadBalancerResult']['LoadBalancers'] ?? null)[0] ?? [];
+        $lbArn = is_string($lb['LoadBalancerArn'] ?? null) ? $lb['LoadBalancerArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a load balancer ARN.'));
+        $dnsName = is_string($lb['DNSName'] ?? null) ? $lb['DNSName'] : null;
+
+        $listenerBody = $client->elb($region, 'CreateListener', [
+            'LoadBalancerArn' => $lbArn,
+            'Protocol' => $proto,
+            'Port' => $spec->listenPort,
+            'DefaultActions' => ['member' => [['Type' => 'forward', 'TargetGroupArn' => $tgArn]]],
+        ]);
+        $listener = AwsClient::items($listenerBody['CreateListenerResult']['Listeners'] ?? null)[0] ?? [];
+        $listenerArn = is_string($listener['ListenerArn'] ?? null) ? $listener['ListenerArn'] : null;
+
+        return new ProvisionedLoadBalancer(
+            id: $lbArn,
+            region: $region,
+            address: $dnsName,
+            poolId: $tgArn,
+            monitorId: $listenerArn,
+            meta: ['target_type' => $targetType],
+        );
+    }
+
+    public function syncLoadBalancer(Integration $integration, string $externalId, LoadBalancerSpec $spec, ?string $poolId = null, ?string $monitorId = null, array $meta = []): ProvisionedLoadBalancer
+    {
+        if (! is_string($poolId) || $poolId === '') {
+            return $this->createLoadBalancer($integration, $spec);
+        }
+        $client = $this->client($integration);
+        $region = $spec->region;
+        $targetType = ($meta['target_type'] ?? null) === 'instance' ? 'instance' : 'ip';
+
+        try {
+            $lbBody = $client->elb($region, 'DescribeLoadBalancers', ['LoadBalancerArns' => ['member' => [$externalId]]]);
+            $healthBody = $client->elb($region, 'DescribeTargetHealth', ['TargetGroupArn' => $poolId]);
+        } catch (IntegrationFailed $e) {
+            if ($e->reason === IntegrationFailed::NOT_FOUND) {
+                return $this->createLoadBalancer($integration, $spec);
+            }
+            throw $e;
+        }
+
+        $have = [];
+        foreach (AwsClient::items($healthBody['DescribeTargetHealthResult']['TargetHealthDescriptions'] ?? null) as $desc) {
+            $id = is_string($desc['Target']['Id'] ?? null) ? $desc['Target']['Id'] : null;
+            $port = isset($desc['Target']['Port']) ? (int) $desc['Target']['Port'] : $spec->targetPort;
+            if ($id !== null) {
+                $have[$id.':'.$port] = ['Id' => $id, 'Port' => $port];
+            }
+        }
+
+        $want = [];
+        foreach ($this->awsTargetDescriptors($spec->targets, $targetType, $region, $spec->targetPort) as $desc) {
+            $want[$desc['Id'].':'.$desc['Port']] = $desc;
+        }
+
+        $toAdd = array_values(array_diff_key($want, $have));
+        $toRemove = array_values(array_diff_key($have, $want));
+
+        if ($toAdd !== []) {
+            $client->elb($region, 'RegisterTargets', ['TargetGroupArn' => $poolId, 'Targets' => ['member' => $toAdd]]);
+        }
+        if ($toRemove !== []) {
+            $client->elb($region, 'DeregisterTargets', ['TargetGroupArn' => $poolId, 'Targets' => ['member' => $toRemove]]);
+        }
+
+        $lb = AwsClient::items($lbBody['DescribeLoadBalancersResult']['LoadBalancers'] ?? null)[0] ?? [];
+        $dnsName = is_string($lb['DNSName'] ?? null) ? $lb['DNSName'] : null;
+
+        return new ProvisionedLoadBalancer(
+            id: $externalId,
+            region: $region,
+            address: $dnsName,
+            poolId: $poolId,
+            monitorId: $monitorId,
+            meta: ['target_type' => $targetType],
+        );
+    }
+
+    public function deleteLoadBalancer(Integration $integration, string $externalId, string $region, ?string $poolId = null, ?string $monitorId = null, array $meta = []): void
+    {
+        $client = $this->client($integration);
+        $ignore = static function (callable $work): void {
+            try {
+                $work();
+            } catch (IntegrationFailed $e) {
+                if ($e->reason !== IntegrationFailed::NOT_FOUND) {
+                    throw $e;
+                }
+            }
+        };
+
+        if (is_string($monitorId) && $monitorId !== '') {
+            $ignore(fn () => $client->elb($region, 'DeleteListener', ['ListenerArn' => $monitorId]));
+        }
+        $ignore(fn () => $client->elb($region, 'DeleteLoadBalancer', ['LoadBalancerArn' => $externalId]));
+        if (is_string($poolId) && $poolId !== '') {
+            $ignore(fn () => $client->elb($region, 'DeleteTargetGroup', ['TargetGroupArn' => $poolId]));
+        }
+    }
+
+    private function awsInstanceIdInRegion(LoadBalancerTarget $target, string $region): ?string
+    {
+        if (! is_string($target->providerServerId) || ! str_starts_with($target->providerServerId, $region.'_')) {
+            return null;
+        }
+        $id = substr($target->providerServerId, strlen($region) + 1);
+
+        return str_starts_with($id, 'i-') ? $id : null;
+    }
+
+    /**
+     * @param  list<LoadBalancerTarget>  $targets
+     * @return list<array{Id: string, Port: int}>
+     */
+    private function awsTargetDescriptors(array $targets, string $targetType, string $region, int $port): array
+    {
+        $out = [];
+        foreach ($targets as $target) {
+            if ($targetType === 'instance') {
+                $id = $this->awsInstanceIdInRegion($target, $region);
+                if ($id !== null) {
+                    $out[] = ['Id' => $id, 'Port' => $port];
+                }
+            } else {
+                $out[] = ['Id' => $target->address, 'Port' => $port];
+            }
+        }
+
+        return $out;
     }
 }
