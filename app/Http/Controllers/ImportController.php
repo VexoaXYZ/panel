@@ -170,7 +170,9 @@ class ImportController extends Controller
             }
             $credentials = ['bundle' => $contents, 'passphrase' => (string) $data['passphrase']];
         }
-        Imports::readAgain($import, $credentials);
+        if (Imports::readAgain($import, $credentials) === null) {
+            throw ValidationException::withMessages(['import' => __('The domains are switching. Wait for it to finish, then read it again.')]);
+        }
         Activity::record($workspace, 'import.read', $import->label, meta: ['source' => $import->source]);
 
         return back();

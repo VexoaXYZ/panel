@@ -11,6 +11,7 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -57,16 +58,24 @@ class ReadImport implements ShouldQueue
             if (DokploySnapshot::count($snapshot) === 0) {
                 throw new ImportFailed(self::t('Dokploy has no services to import there. Add the key of an owner or admin, who sees every project.'), $import->source === 'api' ? 'api_key' : null);
             }
-            $import->forceFill([
-                'status' => Import::READY,
-                'snapshot' => $snapshot,
-                'version' => $snapshot['version'] === null ? null : mb_substr($snapshot['version'], 0, 40),
-                'error' => null,
-                'error_field' => null,
-                'read_at' => now(),
-                // Not kept once it's read: nothing reads it again, so a key or a passphrase would only sit there.
-                'credentials' => null,
-            ])->save();
+            // Only while it's still reading, under the row's lock a switch takes to start: one stopped meanwhile (imports:tidy)
+            // may be switching now, from what it read before, which this mustn't swap partway.
+            DB::transaction(function () use ($import, $snapshot) {
+                $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+                if ($locked === null || $locked->status !== Import::READING) {
+                    return;
+                }
+                $locked->forceFill([
+                    'status' => Import::READY,
+                    'snapshot' => $snapshot,
+                    'version' => $snapshot['version'] === null ? null : mb_substr($snapshot['version'], 0, 40),
+                    'error' => null,
+                    'error_field' => null,
+                    'read_at' => now(),
+                    // Not kept once it's read: nothing reads it again, so a key or a passphrase would only sit there.
+                    'credentials' => null,
+                ])->save();
+            });
         } catch (ImportFailed $e) {
             self::stop($import, $e->getMessage(), $e->field);
         } catch (\Throwable $e) {

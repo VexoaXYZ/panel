@@ -6682,6 +6682,7 @@
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "Warten Sie, bis die Daten kopiert sind und ServerOS die Datenbank-Container von Dokploy wieder freigegeben hat, und verwerfen Sie den Import dann.",
     "Wait until it’s read, then change it.": "Warte, bis es gelesen ist, und ändere es dann.",
     "Wait until it’s read, then move it.": "Warten Sie, bis es gelesen ist, und verschieben Sie es dann.",
+    "Wait until it’s read, then switch.": "Warte, bis es gelesen ist, und stelle dann um.",
     "Waiting": "Wartet",
     "Waiting for :machine to pick it up…": "Warten, bis :machine es übernimmt…",
     "Waiting for :machine to start…": "Warten, bis :machine startet…",

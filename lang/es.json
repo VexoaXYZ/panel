@@ -6682,6 +6682,7 @@
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "Espera a que se copien sus datos y ServerOS libere los contenedores de base de datos de Dokploy, y luego descártala.",
     "Wait until it’s read, then change it.": "Espera a que se lea y luego cámbialo.",
     "Wait until it’s read, then move it.": "Espera a que se lea y luego muévelo.",
+    "Wait until it’s read, then switch.": "Espera a que se lea y luego cambia.",
     "Waiting": "Esperando",
     "Waiting for :machine to pick it up…": "Esperando a que :machine lo recoja…",
     "Waiting for :machine to start…": "Esperando a que :machine empiece…",

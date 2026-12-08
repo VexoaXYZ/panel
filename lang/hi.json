@@ -6682,6 +6682,7 @@
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "इसका डेटा कॉपी होने और ServerOS के Dokploy के डेटाबेस कंटेनर छोड़ने तक रुकें, फिर इसे हटाएँ।",
     "Wait until it’s read, then change it.": "इसके पढ़े जाने तक रुकें, फिर इसे बदलें।",
     "Wait until it’s read, then move it.": "इसके पढ़े जाने तक रुकें, फिर इसे ले जाएँ।",
+    "Wait until it’s read, then switch.": "इसके पढ़े जाने तक रुकें, फिर स्विच करें।",
     "Waiting": "इंतज़ार",
     "Waiting for :machine to pick it up…": ":machine के इसे उठाने का इंतज़ार है…",
     "Waiting for :machine to start…": ":machine के शुरू करने का इंतज़ार है…",

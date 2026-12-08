@@ -655,6 +655,27 @@ test('a read again of an import made long ago counts as reading from when it sta
         ->assertSessionHasErrors(['machine' => 'Wait until it’s read, then change it.']);
 });
 
+test('a read stopped as it ran doesn’t put what it found over an import that may be switching from what it read before', function () {
+    $workspace = Workspace::factory()->create();
+    $snapshot = DokploySnapshot::make([]);
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com',
+        'status' => Import::READING, 'snapshot' => $snapshot, 'read_at' => now()->subHour(), 'credentials' => ['url' => 'https://dokploy.example.com', 'key' => 'dk_good']]);
+    // While Dokploy answers, imports:tidy says the read stopped, and a switch starts from what it read before.
+    Http::fake(function ($request) use ($import) {
+        if (str_contains((string) $request->url(), '/api/project.all')) {
+            Import::query()->whereKey($import->id)->update(['status' => Import::READY, 'switch_state' => 'preparing']);
+        }
+
+        return null;
+    });
+    fakeDokployApi();
+
+    (new ReadImport($import->id))->handle();
+
+    expect($import->fresh())->status->toBe(Import::READY)->switch_state->toBe('preparing')->snapshot->toBe($snapshot)
+        ->and($import->fresh()->read_at->lt(now()->subMinutes(59)))->toBeTrue();
+});
+
 test('a read that finished isn’t marked stopped by a late word that it took too long', function () {
     $workspace = Workspace::factory()->create();
     $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READING]);

@@ -6682,6 +6682,7 @@
     "Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.": "请等到数据复制完成、ServerOS 已释放 Dokploy 的数据库容器后，再放弃此导入。",
     "Wait until it’s read, then change it.": "请等待读取完成后再更改。",
     "Wait until it’s read, then move it.": "请等它读取完成后再移动。",
+    "Wait until it’s read, then switch.": "请等它读取完成后再进行切换。",
     "Waiting": "等待中",
     "Waiting for :machine to pick it up…": "正在等待 :machine 接收…",
     "Waiting for :machine to start…": "正在等待 :machine 开始…",
