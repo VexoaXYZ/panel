@@ -1920,6 +1920,181 @@ test('handing back is refused while other apps on the machine have domains on Se
     expect($import->fresh()->handoff_state)->toBe('restoring');
 });
 
+/** Another app on the machine, not the import's, given a domain on ServerOS's proxy. */
+function handoffOtherApp(Machine $machine): DaemonJob
+{
+    $machine->refresh()->forceFill(['inventory' => ['services' => [...$machine->inventory['services'],
+        ['key' => 'docker:b1', 'name' => 'serveros-blog-1', 'status' => 'running', 'details' => ['compose_project' => 'serveros-blog']]]]])->save();
+
+    return DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $machine->workspace->owner_id, 'kind' => 'deploy', 'service' => 'blog',
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'blog', 'image' => 'ghost', 'domains' => ['blog.example.com'], 'port' => 2368]]]);
+}
+
+/** How many hand backs (starting Traefik again) were sent to the machine. */
+function handoffRestoresSent(): int
+{
+    return collect(dokployHandoffJobsSent())->filter(fn (array $job) => is_string($job['files']['compose.yaml'] ?? null)
+        && str_contains(composeInterpolated((string) (Yaml::parse($job['files']['compose.yaml'])['services']['handoff']['command'][2] ?? '')), 'docker start dokploy-traefik'))->count();
+}
+
+/*
+ * Each way a handoff goes back by itself. Each drives the import to just before it, gives another app a domain on ServerOS's
+ * proxy when $other says so, then sets it off, and says what went wrong in words that hold either way, or null.
+ */
+dataset('handoff goes back by itself', [
+    'the stop failed' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+        $other && handoffOtherApp($machine);
+        DaemonJob::query()->whereKey($import->fresh()->handoff_job_id)->update(['error' => json_encode(['message' => 'health check failed'])]);
+        finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+
+        return 'Couldn’t stop Dokploy’s Traefik: health check failed';
+    }],
+    'something changed before the apps went' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+        $other && handoffOtherApp($machine);
+        $machine->refresh()->forceFill(['proxy' => 'none'])->save();
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+
+        return 'old-box is set to use no reverse proxy. Choose one for it first, and that one takes the ports.';
+    }],
+    'something changed while the apps went' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        handoffStopped($workspace, $import);
+        finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+        finishHandoffJob(ImportItem::query()->where('service', 'edge')->sole()->handoff_job_id, 'succeeded');
+        foreach (range(1, 2) as $step) {
+            finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+        }
+        $other && handoffOtherApp($machine);
+        $machine->refresh()->forceFill(['proxy' => 'none'])->save();
+        finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+
+        return 'old-box is set to use no reverse proxy. Choose one for it first, and that one takes the ports.';
+    }],
+    'an app didn’t take its domains' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        handoffStopped($workspace, $import);
+        $other && handoffOtherApp($machine);
+        DaemonJob::query()->whereKey(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id)->update(['error' => json_encode(['message' => 'image not found'])]);
+        finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'failed');
+
+        return "These apps didn’t take their domains:\nadmin: Not tried: the app before it didn’t get ServerOS’s proxy going.\nstorefront: image not found\nedge: Not tried: the app before it didn’t get ServerOS’s proxy going.";
+    }],
+    'the check couldn’t be sent' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        handoffStopped($workspace, $import);
+        finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+        finishHandoffJob(ImportItem::query()->where('service', 'edge')->sole()->handoff_job_id, 'succeeded');
+        foreach (range(1, 2) as $step) {
+            finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+        }
+        $other && handoffOtherApp($machine);
+        // The gateway refuses the check, and only the check.
+        Http::swap(new Factory);
+        Http::fake(['127.0.0.1:8090/*' => fn (GatewayRequest $request) => str_contains((string) (json_decode($request->body(), true)['command']['job']['files']['compose.yaml'] ?? ''), 'unserved')
+            ? Http::response([], 404) : Http::response(['queued' => true], 202)]);
+        finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+
+        return 'The daemon disconnected before the job could be queued.';
+    }],
+    'a domain didn’t answer' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        handoffVerifying($workspace, $import);
+        $other && handoffOtherApp($machine);
+        DaemonJob::query()->whereKey($import->fresh()->handoff_job_id)->update(['error' => json_encode(['message' => 'health check failed', 'output_tail' => [
+            "serveros-dokploy-handoff-{$import->id}-handoff-1: unserved shop.example.com certificate",
+        ]])]);
+        finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+
+        return "These domains didn’t answer from ServerOS’s proxy:\nshop.example.com: no valid certificate over HTTPS";
+    }],
+    'a step stalled' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        handoffStopped($workspace, $import);
+        $other && handoffOtherApp($machine);
+        DaemonJob::query()->whereKey(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id)
+            ->update(['state' => 'running', 'created_at' => now()->subHour(), 'updated_at' => now()->subHour()]);
+        Import::query()->whereKey($import->id)->update(['updated_at' => now()->subMinutes(10)]);
+        test()->artisan('imports:watch-handoffs')->assertSuccessful();
+        // It's said to have gone back only when it did.
+        expect(Activity::query()->where('action', 'import.handoff_stalled')->exists())->toBe(! $other);
+
+        return 'It stalled partway.';
+    }],
+    'a hand back that didn’t finish is tried again' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handed_at' => now()->subHour(),
+            'handoff_note' => 'Couldn’t give the ports back to Dokploy’s Traefik: gave up after 150s',
+            'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => [], 'restores' => 1]), 'updated_at' => now()->subHour()]);
+        $other && handoffOtherApp($machine);
+        test()->artisan('imports:watch-handoffs')->assertSuccessful();
+
+        return 'Couldn’t give the ports back to Dokploy’s Traefik: gave up after 150s';
+    }],
+    'the machine is back' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        Import::query()->whereKey($import->id)->update(['handoff_state' => 'awaiting', 'handoff_job_id' => null, 'handed_at' => now()->subHour(),
+            'handoff_note' => 'old-box went offline while the ports were handed over. Dokploy’s Traefik gets them back as soon as it’s back.',
+            'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => []])]);
+        $other && handoffOtherApp($machine);
+        app(DokployHandoff::class)->machineBack($machine->fresh());
+
+        return null;
+    }],
+    'a stop went out after the handoff was taken over' => [function (Workspace $workspace, Machine $machine, Import $import, bool $other): ?string {
+        test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+        // While the stop is on its way, a hand back takes the handoff over and finishes, and another app gets a domain.
+        Http::swap(new Factory);
+        Http::fake(['127.0.0.1:8090/*' => function (GatewayRequest $request) use ($import, $machine, $other) {
+            if (str_contains((string) (json_decode($request->body(), true)['command']['job']['files']['compose.yaml'] ?? ''), 'sha256sum')) {
+                Import::query()->whereKey($import->id)->update(['handoff_state' => 'restored', 'handed_at' => null, 'updated_at' => now()->addMinute()]);
+                $other && handoffOtherApp($machine);
+            }
+
+            return Http::response(['queued' => true], 202);
+        }]);
+        finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
+
+        return null;
+    }],
+]);
+
+test('a handoff that goes back by itself leaves the ports with ServerOS’s proxy while other apps have domains on it, and says so', function (Closure $path) {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $cause = $path($workspace, $machine, $import, true);
+    $kept = 'Other apps on old-box have domains on ServerOS’s proxy now: blog.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.';
+
+    // Traefik isn't started, so ServerOS's proxy keeps the ports and the other app's domain stays online.
+    expect(handoffRestoresSent())->toBe(0)
+        ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe(trim(($cause ?? '')."\n".$kept))
+        ->and($import->fresh()->handoff_facts['settled'] ?? null)->toBeTrue()
+        ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.handoff_failed')->sole()))
+        ->toContain('couldn’t hand ports 80 and 443 over for the import from https://dokploy.example.com')
+        // Hand back stays open, for once those domains are dealt with.
+        ->and(app(DokployHandoff::class)->givesBack($import->fresh()))->toBeTrue();
+
+    // The watchdog doesn't try it again by itself, however long it waits.
+    Import::query()->whereKey($import->id)->update(['updated_at' => now()->subHours(2)]);
+    $machine->refresh()->forceFill(['last_seen_at' => now()])->save();
+    test()->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(handoffRestoresSent())->toBe(0)
+        ->and($import->fresh()->handoff_state)->toBe('failed');
+
+    // Nor once they're taken off their apps: a person hands back, and then it goes.
+    DaemonJob::query()->where('service', 'blog')->delete();
+    test()->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(handoffRestoresSent())->toBe(0);
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect(handoffRestoresSent())->toBe(1)
+        ->and($import->fresh()->handoff_state)->toBe('restoring');
+})->with('handoff goes back by itself');
+
+test('a handoff that goes back by itself gives Traefik the ports again when no other app has a domain on ServerOS’s proxy', function (Closure $path) {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $path($workspace, $machine, $import, false);
+
+    expect(handoffRestoresSent())->toBe(1)
+        ->and($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($import->fresh()->handoff_note ?? '')->not->toContain('Other apps on');
+})->with('handoff goes back by itself');
+
 test('Traefik restarts as it did before the handoff once it has the ports back', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true', 'restart_policy' => 'unless-stopped']]]]])->save();

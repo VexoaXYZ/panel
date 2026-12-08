@@ -53,7 +53,10 @@ use Throwable;
  * goes back: another one-off container stops ServerOS's proxy and starts
  * Traefik, restarting as it did before, and checks Traefik has the ports.
  * Handing back does the same, then puts the switched apps back on Dokploy's
- * network, where Traefik's routes reach them. A handoff that stalls once
+ * network, where Traefik's routes reach them. Unless other apps on the
+ * machine have domains on ServerOS's proxy by then, which Traefik has no
+ * route for: the proxy keeps the ports, and the handoff ends failed, saying
+ * which, for a person to deal with and hand back. A handoff that stalls once
  * Traefik may be stopped is handed back by the watchdog
  * (imports:watch-handoffs), or as soon as the machine is back when it went
  * offline, and a hand back that didn't finish is tried again. The watchdog
@@ -667,6 +670,37 @@ final class DokployHandoff
         return array_values(array_unique($domains));
     }
 
+    /**
+     * Why the ports stay with ServerOS's proxy rather than go back to Traefik.
+     *
+     * @param  list<string>  $others  other apps' domains on the proxy
+     */
+    private static function keptNote(Machine $machine, array $others): string
+    {
+        return self::t('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
+    }
+
+    /**
+     * Ends a hand back, before anything is sent, with ServerOS's proxy keeping
+     * the ports: failed, and still counted as handed over, so Hand back stays
+     * open. The watchdog doesn't try again by itself: a person hands back
+     * once those domains are dealt with.
+     *
+     * @param  Builder<Import>  $row  the import, while it's still as it was when this was decided
+     * @return bool whether it was this call that ended it
+     */
+    private function keepPorts(Builder $row, Import $import, Machine $machine, string $note): bool
+    {
+        $kept = $row->update(['handoff_state' => 'failed', 'handoff_note' => $note,
+            'handoff_facts' => self::encodeFacts([...self::facts($import), 'settled' => true]), 'updated_at' => now()]) === 1;
+        $import->refresh();
+        if ($kept) {
+            Activity::system($import->workspace_id, 'import.handoff_failed', $import->label, $machine);
+        }
+
+        return $kept;
+    }
+
     /** One of the handoff's jobs finished. */
     public function jobFinished(DaemonJob $job): void
     {
@@ -758,7 +792,8 @@ final class DokployHandoff
             if (! $ok || $user === null) {
                 // It may have stopped Traefik before it failed: start it again.
                 if ($this->record($import, $job, 'freeing', ['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now()])) {
-                    $this->restore($import, $user ?? $import->user, __('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]));
+                    $note = self::t('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]);
+                    $this->restore($import, $user ?? $import->user, $note, $note);
                 }
 
                 return;
@@ -791,7 +826,8 @@ final class DokployHandoff
             $unserved = self::unserved($job);
             $why = $unserved === [] ? $why : implode("\n", array_map(fn (string $domain, string $reason) => "{$domain}: {$reason}", array_keys($unserved), $unserved));
             if ($this->record($import, $job, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user ?? $import->user, __("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\n:domains", ['domains' => $why]));
+                $this->restore($import, $user ?? $import->user, self::t("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\n:domains", ['domains' => $why]),
+                    self::t("These domains didn’t answer from ServerOS’s proxy:\n:domains", ['domains' => $why]));
             }
 
             return;
@@ -1074,8 +1110,11 @@ final class DokployHandoff
         if (! $this->claim($import, [], 'restoring', true, set: ['handoff_note' => $note])) {
             return false;
         }
-        Activity::system($import->workspace_id, 'import.handoff_stalled', $import->label, $machine);
-        $this->restore($import, $user, $note);
+        // Said only when it goes back: other apps' domains on ServerOS's proxy keep it there.
+        if ($this->otherDomains($import, $machine) === []) {
+            Activity::system($import->workspace_id, 'import.handoff_stalled', $import->label, $machine);
+        }
+        $this->restore($import, $user, $note, self::t('It stalled partway.'));
 
         return true;
     }
@@ -1084,9 +1123,10 @@ final class DokployHandoff
      * Tries again, by itself, a hand back that didn't finish once Traefik may
      * have stopped: a minute after the first, then less often, up to six
      * times. Only while the handoff is still this import's as it was when it
-     * failed, the machine can take it, and no other app has a domain on
-     * ServerOS's proxy that handing back would take offline. Not when the
-     * last try said something serves the ports all the same.
+     * failed, and the machine can take it. Not when the last try said
+     * something serves the ports all the same. Nor when another app has a
+     * domain on ServerOS's proxy that handing back would take offline: it
+     * says so, and stops trying by itself.
      */
     private function retry(Import $import, Machine $machine, User $user): bool
     {
@@ -1102,8 +1142,10 @@ final class DokployHandoff
             // Offline, or unable to take it: tried once it can.
             return false;
         }
-        if ($this->otherDomains($import, $machine) !== []) {
-            return false;
+        // Handing back would take other apps' domains offline: it stops here, saying so, and a person hands back.
+        if (($others = $this->otherDomains($import, $machine)) !== []) {
+            return $this->keepPorts(Import::query()->whereKey($import->id)->where('handoff_state', 'failed')->whereNotNull('handed_at'),
+                $import, $machine, trim($import->handoff_note."\n".self::keptNote($machine, $others)));
         }
         // The last step's container is being removed: the restore waits a minute rather than run beside it.
         if ($this->removing($machine, self::HELPER_PREFIX.$import->id)) {
@@ -1242,7 +1284,7 @@ final class DokployHandoff
         // Something changed since it was checked (an app redeployed differently, say): Traefik gets the ports back.
         if ($plan['problems'] !== []) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user, implode("\n", $plan['problems']));
+                $this->restore($import, $user, implode("\n", $plan['problems']), implode("\n", $plan['problems']));
             }
 
             return;
@@ -1453,7 +1495,7 @@ final class DokployHandoff
         // Something changed since it was checked, so it may not serve everything it should: back to Traefik.
         if ($failed->isEmpty() && $plan['problems'] !== []) {
             if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user, implode("\n", $plan['problems']));
+                $this->restore($import, $user, implode("\n", $plan['problems']), implode("\n", $plan['problems']));
             }
 
             return;
@@ -1468,7 +1510,8 @@ final class DokployHandoff
         }
         $why = $failed->map(fn (ImportItem $item) => "{$item->service}: {$item->handoff_note}")->implode("\n");
         if ($this->record($import, null, 'routing', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-            $this->restore($import, $user, __("These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps", ['apps' => $why]));
+            $this->restore($import, $user, self::t("These apps didn’t take their domains, so Dokploy’s Traefik has the ports again:\n:apps", ['apps' => $why]),
+                self::t("These apps didn’t take their domains:\n:apps", ['apps' => $why]));
         }
     }
 
@@ -1492,7 +1535,7 @@ final class DokployHandoff
             $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::verifyCommand($checks, self::STEP_SECONDS['verify'] - 30), 'verify'));
         } catch (RuntimeException $e) {
             if ($this->record($import, null, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user, $e->getMessage());
+                $this->restore($import, $user, $e->getMessage(), $e->getMessage());
             }
 
             return;
@@ -1583,8 +1626,15 @@ final class DokployHandoff
      * Stops ServerOS's proxy and starts Traefik again, restarting as it did
      * before. Returns why it couldn't be sent, if it couldn't. A machine
      * that's offline gets it once it's back.
+     *
+     * Not while other apps on the machine have domains on ServerOS's proxy:
+     * Traefik has no route for them, so they'd go offline. The proxy keeps
+     * the ports, and the handoff ends failed, saying which domains and what
+     * to do, still counted as handed over so Hand back stays open.
+     *
+     * @param  string|null  $cause  what went wrong, in words that hold whether or not Traefik gets the ports back: said instead of $why when it doesn't
      */
-    private function restore(Import $import, ?User $user, ?string $why): ?string
+    private function restore(Import $import, ?User $user, ?string $why, ?string $cause = null): ?string
     {
         try {
             // Found here, so a machine that can't take it (gone, or its daemon too old) ends failed, with Hand back still open.
@@ -1592,6 +1642,12 @@ final class DokployHandoff
             $unit = self::UNITS[$machine->proxy ?? 'caddy'] ?? 'caddy';
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
+            }
+            if (($others = $this->otherDomains($import, $machine)) !== []) {
+                $kept = self::keptNote($machine, $others);
+                $this->keepPorts($this->waiting($import), $import, $machine, trim(($cause ?? '')."\n".$kept));
+
+                return $kept;
             }
             $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], self::proxyWas($import), $this->reach($import, $machine)), 'restore', host: true));
         } catch (RuntimeException $e) {
