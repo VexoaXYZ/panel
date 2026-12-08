@@ -837,7 +837,7 @@ class DaemonJobQueue
             // Asked of every job however it's sent (queued, retried, or released after waiting), so none can take a switched app
             // away from its domains, nor give a domain to an app whose database is copying.
             $job = is_array($command['job'] ?? null) ? $command['job'] : [];
-            if (($refused = DokploySwitch::refusal($machine, $record->kind, $job) ?? DokployData::refusal($machine, $record->kind, $job)) !== null) {
+            if (($refused = DokploySwitch::refusal($machine, $record->kind, $job, $record->id) ?? DokployData::refusal($machine, $record->kind, $job)) !== null) {
                 throw new RuntimeException($refused);
             }
             $command = $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command)));

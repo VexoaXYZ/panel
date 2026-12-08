@@ -113,12 +113,14 @@ final class Placement
         return $taken;
     }
 
-    public static function latestDeploy(Machine $machine, string $name): ?DaemonJob
+    /** The app's latest deploy, besides $except (one being sent, which is queued already). */
+    public static function latestDeploy(Machine $machine, string $name, ?string $except = null): ?DaemonJob
     {
         $jobs = DaemonJob::query()
             ->where('machine_id', $machine->id)
             ->where('kind', 'deploy')
             ->where('service', $name)
+            ->when($except !== null, fn ($q) => $q->whereKeyNot($except))
             ->whereIn('state', ['queued', 'running', 'succeeded'])
             ->latest()
             ->limit(20)

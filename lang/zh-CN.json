@@ -186,6 +186,7 @@
     ":app serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.": ":app 正在为从 Dokploy 切换过来的域名提供服务，而之前的版本不在 Dokploy 的网络上，因此现在不能回滚。请先在导入中把域名切换回去。",
     ":app serves domains switched from Dokploy, so it can’t be removed now. Switch the domains back on the import first.": ":app 正在为从 Dokploy 切换过来的域名提供服务，因此现在不能移除。请先在导入中把域名切换回去。",
     ":app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.": ":app 正在为从 Dokploy 切换过来的域名提供服务，因此必须留在 Dokploy 的网络上。请先在导入中把域名切换回去。",
+    ":app serves domains switched from Dokploy, which Traefik reaches on port :port, and this deploy moves it off that port. Switch the domains back on the import first, then switch them again once it’s deployed.": ":app 正在为从 Dokploy 切换过来的域名提供服务，Traefik 通过端口 :port 访问它，而这次部署会让它离开该端口。请先在导入中把域名切换回去，部署完成后再重新切换。",
     ":app’s copies on :machine are still being taken out of its proxy. Try again in a moment.": ":app 在 :machine 上的副本仍在从其代理中移除。请稍后再试。",
     ":app’s copies on :machine are still changing.": ":app 在 :machine 上的副本仍在变更中。",
     ":app’s proxy on :machine is being changed. Try again in a moment.": ":app 在 :machine 上的代理正在变更。请稍后再试。",
