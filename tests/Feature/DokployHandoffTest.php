@@ -12,6 +12,7 @@ use App\Models\Machine;
 use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Notifications\MonitorAlert;
 use App\Support\Activity\ActivityLine;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppVersions;
@@ -29,6 +30,7 @@ use Illuminate\Encryption\Encrypter;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
 
@@ -3149,4 +3151,45 @@ test('an agent names the machine to hand the ports over, or back', function () {
     expect($import->fresh()->handoff_state)->toBeNull()
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([])
         ->and(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->firstWhere('name', 'hand_over_import_ports')['inputSchema']['required'])->toBe(['import', 'confirm']);
+});
+
+test('the workspace hears when the watchdog stops trying to hand the ports back by itself', function () {
+    Notification::fake();
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $tries = function (int $restores) use ($import, $machine) {
+        Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handed_at' => now()->subHours(2),
+            'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => [], 'restores' => $restores]), 'updated_at' => now()->subHour()]);
+        $machine->forceFill(['last_seen_at' => now()])->save();
+        test()->artisan('imports:watch-handoffs')->assertSuccessful();
+    };
+    $heard = fn () => Notification::assertSentTo($workspace->owner, MonitorAlert::class, fn (MonitorAlert $alert) => $alert->subject === 'Dokploy’s Traefik may not have ports 80 and 443 on old-box'
+        && $alert->lines === [
+            'ServerOS tried 6 times to hand the ports back for the import from https://dokploy.example.com, and has stopped trying by itself.',
+            'Check the sites still answer. Then open the import and Hand back to try again, or start Dokploy’s Traefik container on the machine.',
+        ] && $alert->bad && $alert->url === $workspace->url("/imports/{$import->id}"));
+
+    // A try before the last that doesn't finish says nothing: the watchdog tries again.
+    $tries(4);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    expect($import->fresh()->handoff_state)->toBe('failed');
+    Notification::assertNothingSent();
+
+    // The last one: it stops, and says so.
+    $tries(5);
+    expect($import->fresh()->handoff_note)->toBe('The hand back didn’t finish, so ServerOS is trying again by itself (6 of 6).');
+    finishHandoffJob($import->fresh()->handoff_job_id, 'failed');
+    expect($import->fresh()->handoff_note)->toEndWith('ServerOS tried 6 times by itself, and has stopped. Hand back to try again.');
+    $heard();
+    // Once: nothing tries again after it.
+    $this->travel(2)->hours();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    Notification::assertSentToTimes($workspace->owner, MonitorAlert::class, 1);
+
+    // A last try that can't even be sent says so too.
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => Http::response([], 404)]);
+    $tries(5);
+    expect($import->fresh()->handoff_state)->toBe('failed');
+    Notification::assertSentToTimes($workspace->owner, MonitorAlert::class, 2);
 });

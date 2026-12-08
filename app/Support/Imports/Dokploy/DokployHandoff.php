@@ -15,6 +15,7 @@ use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\SiteSwitches;
 use App\Support\Domains\DomainResolver;
 use App\Support\Integrations\Servers\CloudServers;
+use App\Support\Monitors\MonitorAlerts;
 use App\Support\Projects\Placement;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
@@ -814,6 +815,9 @@ final class DokployHandoff
             if ($recorded) {
                 Activity::system($import->workspace_id, $ok ? 'import.handed_back' : 'import.handoff_failed', $import->label, $import->machine);
             }
+            if ($recorded && ! $ok && ! $settled) {
+                $this->gaveUp($import);
+            }
             // Traefik has the ports again: the apps it routes to go back on its network, where its routes reach them.
             if ($recorded && $ok) {
                 $this->rejoin($import->refresh(), $user, null);
@@ -1554,8 +1558,11 @@ final class DokployHandoff
             $offline = $machine !== null && $user !== null && $machine->workspace_id === $import->workspace_id && ! $machine->isOnline();
             $said = $offline ? self::t(':machine is offline. Dokploy’s Traefik gets the ports back as soon as it’s back.', ['machine' => $machine->name]) : $e->getMessage();
             $note = trim(($why ?? '')."\n".$said);
-            $this->waiting($import)->update(['handoff_state' => $offline ? 'awaiting' : 'failed', 'handoff_note' => $offline ? $note : self::failedNote($import, $note, false), 'updated_at' => now()]);
+            $failed = $this->waiting($import)->update(['handoff_state' => $offline ? 'awaiting' : 'failed', 'handoff_note' => $offline ? $note : self::failedNote($import, $note, false), 'updated_at' => now()]) === 1 && ! $offline;
             $import->refresh();
+            if ($failed) {
+                $this->gaveUp($import);
+            }
 
             return $e->getMessage();
         }
@@ -2599,6 +2606,27 @@ final class DokployHandoff
     private static function said(DaemonJob $job, string $line): bool
     {
         return in_array($line, self::lines($job), true);
+    }
+
+    /**
+     * Tells the workspace, once, when the watchdog's last try at a hand back
+     * didn't finish either: nothing tries again by itself after it, and
+     * Dokploy's Traefik may not have the ports.
+     */
+    private function gaveUp(Import $import): void
+    {
+        $machine = $import->machine;
+        // Only the watchdog's tries count up to it, and it only tries on a machine that's there.
+        if (self::facts($import)['restores'] < count(self::RETRY_AFTER) || $machine === null) {
+            return;
+        }
+        $workspace = $import->workspace;
+        rescue(fn () => app(MonitorAlerts::class)->notify($workspace, 'import.handoff_failed',
+            self::t('Dokploy’s Traefik may not have ports 80 and 443 on :machine', ['machine' => $machine->name]), [
+                self::t('ServerOS tried :tries times to hand the ports back for the import from :import, and has stopped trying by itself.', ['tries' => (string) count(self::RETRY_AFTER), 'import' => $import->label]),
+                self::t('Check the sites still answer. Then open the import and Hand back to try again, or start Dokploy’s Traefik container on the machine.'),
+            ], $workspace->url("/imports/{$import->id}"), true, self::t('Open the import'),
+            ['machine' => ['id' => $machine->id, 'name' => $machine->name], 'import' => $import->id]));
     }
 
     /**
