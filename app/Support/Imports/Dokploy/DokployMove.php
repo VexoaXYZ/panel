@@ -42,7 +42,7 @@ use Symfony\Component\Yaml\Yaml;
  * the domains switch. Databases are made empty with Dokploy's credentials,
  * and apps are pointed at them; their data moves in a later step.
  *
- * Each step is an ImportItem, so a second run skips what's done and tries
+ * Each step is an ImportItem, so a second move skips what's done and tries
  * again what failed. A service that can't move fails on its own, and the
  * rest go on.
  *
@@ -91,9 +91,14 @@ final class DokployMove
      * Compose apps move only when $compose says whoever asked may run what a
      * Compose file can (the page, or an MCP key allowed to run commands).
      *
-     * @return array{started: int, more: bool}
+     * A run that goes on from where the last one stopped gets that service's
+     * key as $from, and skips what's before it: those were tried in this move
+     * already, and what failed waits for the next move, so it can't take every
+     * run's time and keep the services after it from ever moving.
+     *
+     * @return array{started: int, next: string|null} next: the service the next run goes on from, when there's more
      */
-    public function run(Import $import, User $user, ?float $until = null, bool $compose = false): array
+    public function run(Import $import, User $user, ?float $until = null, bool $compose = false, ?string $from = null): array
     {
         $machine = $import->machine;
         $snapshot = $import->snapshot;
@@ -113,7 +118,7 @@ final class DokployMove
         // project read after its own.
         $this->plan($snapshot, $machine, $rows, $items);
         $started = 0;
-        $more = false;
+        $next = null;
         $touched = [];
 
         $services = [];
@@ -130,8 +135,22 @@ final class DokployMove
         // Every project's databases first, so an app never goes out before the database it's pointed at.
         usort($services, fn (array $a, array $b) => (int) ! isset(self::DATABASES[$a[3]['kind']]) <=> (int) ! isset(self::DATABASES[$b[3]['kind']]));
 
+        // A service that's gone since (the import was read again) can't be gone on from, so the run starts at the top.
+        if (! in_array($from, array_map(fn (array $s) => "{$s[3]['kind']}:{$s[3]['id']}", $services), true)) {
+            $from = null;
+        }
+
         foreach ($services as [$source, $project, $environment, $service]) {
             $key = "{$service['kind']}:{$service['id']}";
+            if ($from !== null && $key !== $from) {
+                // Tried earlier in this move. A database that failed then isn't going out, so the apps keep Dokploy's name for it.
+                if (isset($this->planned[$key])) {
+                    unset($this->moved[$service['appName']]);
+                }
+
+                continue;
+            }
+            $from = null;
             $row = $rows[$key] ?? null;
             $item = $items[$key] ?? null;
             if ($row === null || $row['state'] !== DokployPreview::READY || in_array($item?->state, [ImportItem::DEPLOYING, ImportItem::DONE], true)) {
@@ -148,7 +167,7 @@ final class DokployMove
                 continue;
             }
             if ($until !== null && microtime(true) >= $until) {
-                $more = true;
+                $next = $key;
                 break;
             }
             $before = $item?->job?->command['job']['port'] ?? null;
@@ -183,7 +202,7 @@ final class DokployMove
         }
         $import->forceFill(['moved_at' => now()])->save();
 
-        return ['started' => $started, 'more' => $more];
+        return ['started' => $started, 'next' => $next];
     }
 
     /**
