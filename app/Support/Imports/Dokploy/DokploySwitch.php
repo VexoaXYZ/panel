@@ -95,6 +95,9 @@ final class DokploySwitch
             throw new RuntimeException($this->copyFirst($import, $plan['copy']));
         }
         $targets = $plan['targets'];
+        if (($drops = $this->dropsLive($import, $targets, $plan['held'])) !== null) {
+            throw new RuntimeException($drops);
+        }
         if ($targets === []) {
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
@@ -569,6 +572,27 @@ final class DokploySwitch
         return $this->kept($import)
             ? self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace)
             : self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace);
+    }
+
+    /**
+     * Why a switch would send apps whose domains are on ServerOS now back to
+     * Dokploy, or null. The new route file holds only what switches, so an
+     * app held this time would go back to Dokploy's copy, and its databases,
+     * which don't have what was written to ServerOS's since. That's refused
+     * rather than asked: nothing it could ask makes those writes safe.
+     *
+     * @param  list<Target>  $targets
+     * @param  array<string, string>  $held  by item key
+     */
+    private function dropsLive(Import $import, array $targets, array $held): ?string
+    {
+        $lines = [];
+        foreach ($import->items()->where('routed', true)->whereKeyNot(array_map(fn (array $t) => $t['item']->id, $targets))->orderBy('id')->get() as $item) {
+            $lines[] = ($item->service ?? $item->key).': '.($held[$item->key] ?? __('ServerOS finds no domain of it to switch now.'));
+        }
+
+        return $lines === [] ? null
+            : __('Nothing switched. These apps have domains on ServerOS now, and switching again would send them back to Dokploy, whose databases don’t have what was written since. Switch back first, or fix what holds them:')."\n".implode("\n", $lines);
     }
 
     /** How recent a database's copy has to be for its apps to switch, in minutes. */
@@ -1084,6 +1108,10 @@ final class DokploySwitch
             $held = array_diff_key($wholeHeld, $snapshotHeld);
         } while (count($candidates) !== $before);
 
+        // What Traefik shows, or the snapshot read again since the switch began, can hold an app that's switched now.
+        if (($drops = $this->dropsLive($import, array_values($candidates), [...$snapshotHeld, ...$held])) !== null) {
+            $failures[] = $drops;
+        }
         foreach ($candidates as $target) {
             if (($dns[$target['domains'][0]['alias']][0] ?? 'none') === 'none') {
                 $failures[] = __(':name isn’t on Dokploy’s network, so Traefik can’t reach it. Nothing switched.', ['name' => $target['domains'][0]['alias']]);
