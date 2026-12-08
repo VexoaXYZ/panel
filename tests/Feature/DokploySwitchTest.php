@@ -344,12 +344,12 @@ test('switching is off unless it’s turned on: no route, API endpoint, tool or 
 
     $key = mcpKey($workspace);
     expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->not->toContain('switch_import_domains')
-        ->and(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id])['error'])->toBeTrue();
+        ->and(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box'])['error'])->toBeTrue();
 
     $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
     [, $api] = McpToken::issueKey($workspace, $owner, 'CI', Scopes::ALL, McpToken::API);
-    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch")->assertNotFound();
-    $this->withHeader('Authorization', "Bearer {$api}")->postJson('/api/v1/tools/switch_import_domains', ['import' => $import->id])->assertNotFound();
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch", ['confirm' => 'old-box'])->assertNotFound();
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson('/api/v1/tools/switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box'])->assertNotFound();
     expect(collect($this->withHeader('Authorization', "Bearer {$api}")->getJson('/api/v1/tools')->json('data'))->pluck('name'))->not->toContain('switch_import_domains')
         ->and($this->getJson('/api/v1/openapi.json')->json('paths'))->not->toHaveKey('/imports/{import}/switch')
         ->and(dokploySwitchJobsSent())->toBe([])
@@ -360,7 +360,7 @@ test('switching is off unless it’s turned on: no route, API endpoint, tool or 
     $this->actingAs($owner)->get($workspace->url()."/imports/{$import->id}")
         ->assertInertia(fn ($page) => $page->where('switches', true)->where('switchable', 2));
     expect($this->getJson('/api/v1/openapi.json')->json('paths'))->toHaveKey('/imports/{import}/switch');
-    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch")->assertOk();
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch", ['confirm' => 'old-box'])->assertOk();
     expect($import->fresh()->switch_state)->toBe('preparing');
 });
 
@@ -480,12 +480,12 @@ test('a switch back that finishes after its machine moves to another workspace t
 test('an agent switches domains only with a key that may run commands', function () {
     [$workspace, , $import] = dokploySwitchImport();
 
-    $writeOnly = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE]), 'switch_import_domains', ['import' => $import->id]);
+    $writeOnly = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE]), 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box']);
     expect($writeOnly['error'])->toBeTrue()
         ->and($writeOnly['text'])->toContain('can’t run commands')
         ->and(dokploySwitchJobsSent())->toBe([]);
 
-    $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'switch_import_domains', ['import' => $import->id]);
+    $commands = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]), 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box']);
     expect($commands['error'])->toBeFalse()
         ->and($commands['data']['domains'])->toBe(['shop.example.com', 'edge.example.com']);
 });
@@ -495,6 +495,43 @@ test('switching back says that what ServerOS’s databases took while the domain
     expect((string) file_get_contents(resource_path('js/pages/workspace/ImportShow.vue')))->toContain("Then the moved apps go back to the network they had. {$lost}")
         ->and(app(SwitchImportDomains::class)->description())->toContain("back on the network it had (on Dokploy’s network, Dokploy’s services answer to their names). {$lost}")
         ->and(app(SwitchImportDomains::class)->inputSchema()['properties']['back']['description'])->toContain('Anything written to ServerOS’s databases while they were switched is lost.');
+});
+
+test('an agent switches domains, and back, only once it passes the machine’s name to confirm', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $key = mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]);
+
+    $none = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id]);
+    expect($none['error'])->toBeTrue()
+        ->and($none['text'])->toContain('Check with the person first, then call again with confirm set to the machine’s name exactly: “old-box”.');
+    $wrong = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'confirm' => 'new-box']);
+    expect($wrong['error'])->toBeTrue()
+        ->and($wrong['text'])->toContain('confirm doesn’t match')
+        ->and(dokploySwitchJobsSent())->toBe([])
+        ->and($import->fresh()->switch_state)->toBeNull()
+        ->and(app(SwitchImportDomains::class)->inputSchema()['required'])->toBe(['import', 'confirm']);
+    // Nor through the API's endpoint for it.
+    $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
+    [, $api] = McpToken::issueKey($workspace, $workspace->owner, 'CI', Scopes::ALL, McpToken::API);
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch")->assertUnprocessable()
+        ->assertJsonPath('error.message', 'The moved apps’ domains go to ServerOS’s copies on old-box, and their databases take the writes from then on. Check with the person first, then call again with confirm set to the machine’s name exactly: “old-box”.');
+    expect(dokploySwitchJobsSent())->toBe([]);
+
+    expect(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'confirm' => ' old-box '])['error'])->toBeFalse();
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    $sent = count(dokploySwitchJobsSent());
+
+    // Switching back says what's lost, and waits for the name too.
+    $back = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'back' => true]);
+    expect($back['error'])->toBeTrue()
+        ->and($back['text'])->toContain('anything written to ServerOS’s databases on old-box while they were switched is lost')
+        ->and(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh()->switch_state)->toBe('switched');
+    expect(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'back' => true, 'confirm' => 'old-box'])['error'])->toBeFalse()
+        ->and($import->fresh()->switch_state)->toBe('reverting')
+        ->and(collect(dokploySwitchJobsSent())->last()['command'])->toBe(DokploySwitch::revertCommand());
 });
 
 test('apps that join straight away start the routes once, after the last of them', function () {
