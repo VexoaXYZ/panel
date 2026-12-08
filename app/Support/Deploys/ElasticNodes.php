@@ -474,7 +474,7 @@ final class ElasticNodes
         /** @var array<string, array{0: int, 1: string}> $targets */
         $targets = [];
 
-        foreach (AppElasticNode::query()->whereIn('state', AppElasticNode::ACTIVE)->get(['machine_id', 'service']) as $row) {
+        foreach (AppElasticNode::query()->whereNotNull('machine_id')->whereIn('state', AppElasticNode::ACTIVE)->get(['machine_id', 'service']) as $row) {
             $targets[$row->machine_id.'|'.$row->service] = [$row->machine_id, $row->service];
         }
 
@@ -487,6 +487,18 @@ final class ElasticNodes
                     }
                 }
             });
+
+        // Workers whose app's machine went while their server couldn't be
+        // deleted: the provider is asked again until it's gone.
+        foreach (AppElasticNode::query()->whereNull('machine_id')->whereIn('state', AppElasticNode::ACTIVE)->with(['integration', 'node'])->get() as $orphan) {
+            try {
+                if ($this->deleteOrphan($orphan)) {
+                    $totals['terminated']++;
+                }
+            } catch (Throwable $e) {
+                report($e);
+            }
+        }
 
         foreach ($targets as [$machineId, $app]) {
             $entry = Machine::query()->with('workspace.owner')->find($machineId);
@@ -774,8 +786,43 @@ final class ElasticNodes
     }
 
     /**
+     * Deletes the cloud server of a worker whose app's machine is gone. The
+     * worker machine goes with it unless something else runs there now.
+     */
+    private function deleteOrphan(AppElasticNode $row): bool
+    {
+        $integration = $row->integration;
+        $manager = CloudServers::manager($integration);
+        if ($manager === null) {
+            return false;
+        }
+        try {
+            $manager->delete($integration, $row->server_id);
+        } catch (IntegrationFailed $e) {
+            if ($e->reason !== IntegrationFailed::NOT_FOUND) {
+                $row->forceFill(['state' => AppElasticNode::CLEANUP_PENDING, 'error' => mb_substr($e->getMessage(), 0, 500)])->save();
+
+                return false;
+            }
+        }
+        IntegrationServer::query()->where('integration_id', $integration->id)->where('server_id', $row->server_id)->delete();
+        $node = $row->node;
+        if ($node !== null && $node->workspace_id === $integration->workspace_id
+            && ! AppRemote::query()->where('node_machine_id', $node->id)->where(fn ($q) => $q->where('replicas', '>', 0)->orWhereIn('state', AppRemote::BUSY))->exists()
+            && ! ProjectNode::query()->where('machine_id', $node->id)->exists()
+            && (is_array($node->app_settings) ? $node->app_settings : []) === []) {
+            $node->delete();
+        }
+        $row->forceFill(['state' => AppElasticNode::TERMINATED, 'node_machine_id' => null, 'error' => null, 'terminated_at' => now()])->save();
+
+        return true;
+    }
+
+    /**
      * Called when a Machine is being deleted so its elastic cloud servers are
-     * terminated instead of orphaned by cascade delete.
+     * terminated instead of orphaned. A server the provider won't delete now
+     * keeps its row as cleanup_pending: the row outlives the machine (its
+     * machine_id goes null) and reconcileAll() asks again.
      */
     public function machineDeleting(Machine $machine): void
     {

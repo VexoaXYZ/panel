@@ -7,6 +7,7 @@ use App\Support\Integrations\Capability;
 use App\Support\Integrations\ConnectedAccount;
 use App\Support\Integrations\ConnectField;
 use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\LoadBalancers\LoadBalancerLeftBehind;
 use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
 use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
 use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
@@ -92,6 +93,7 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
         'elasticloadbalancing:AddTags',
         'elasticloadbalancing:DescribeTargetGroups',
         'elasticloadbalancing:CreateTargetGroup',
+        'elasticloadbalancing:ModifyTargetGroup',
         'elasticloadbalancing:DeleteTargetGroup',
         'elasticloadbalancing:RegisterTargets',
         'elasticloadbalancing:DeregisterTargets',
@@ -911,51 +913,64 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
         $proto = $isNetwork ? 'TCP' : 'HTTP';
 
         $tgName = substr(preg_replace('/[^a-zA-Z0-9-]/', '-', $spec->name.'-tg') ?: 'serveros-tg', 0, 32);
-        $tgBody = $client->elb($region, 'CreateTargetGroup', [
-            'Name' => trim($tgName, '-'),
-            'Protocol' => $proto,
-            'Port' => $spec->targetPort,
-            'VpcId' => $vpcId,
-            'TargetType' => $targetType,
-            'HealthCheckProtocol' => $proto,
-            'HealthCheckPort' => (string) $spec->healthPort,
-            ...($isNetwork ? [] : ['HealthCheckPath' => $spec->healthPath]),
-        ]);
-        $tg = AwsClient::items($tgBody['CreateTargetGroupResult']['TargetGroups'] ?? null)[0] ?? [];
-        $tgArn = is_string($tg['TargetGroupArn'] ?? null) ? $tg['TargetGroupArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a target group ARN.'));
-
-        $awsTargets = $this->awsTargetDescriptors($spec->targets, $targetType, $region, $spec->targetPort);
-        if ($awsTargets !== []) {
-            $client->elb($region, 'RegisterTargets', [
-                'TargetGroupArn' => $tgArn,
-                'Targets' => ['member' => $awsTargets],
-            ]);
-        }
-
         $lbName = substr(trim((string) preg_replace('/[^a-zA-Z0-9-]/', '-', $spec->name), '-') ?: 'serveros-lb', 0, 32);
-        $lbParams = [
-            'Name' => $lbName,
-            'Type' => $isNetwork ? 'network' : 'application',
-            'Scheme' => 'internet-facing',
-            'Subnets' => ['member' => $subnetIds],
-            'Tags' => ['member' => [['Key' => self::TAG, 'Value' => self::TAG_VALUE]]],
-        ];
-        if (! $isNetwork) {
-            $lbParams['SecurityGroups'] = ['member' => [$this->securityGroup($client, $region, $vpcId)]];
-        }
-        $lbBody = $client->elb($region, 'CreateLoadBalancer', $lbParams);
-        $lb = AwsClient::items($lbBody['CreateLoadBalancerResult']['LoadBalancers'] ?? null)[0] ?? [];
-        $lbArn = is_string($lb['LoadBalancerArn'] ?? null) ? $lb['LoadBalancerArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a load balancer ARN.'));
-        $dnsName = is_string($lb['DNSName'] ?? null) ? $lb['DNSName'] : null;
+        $securityGroup = $isNetwork ? null : $this->securityGroup($client, $region, $vpcId);
+        $tgArn = null;
+        $lbArn = null;
 
-        $listenerBody = $client->elb($region, 'CreateListener', [
-            'LoadBalancerArn' => $lbArn,
-            'Protocol' => $proto,
-            'Port' => $spec->listenPort,
-            'DefaultActions' => ['member' => [['Type' => 'forward', 'TargetGroupArn' => $tgArn]]],
-        ]);
-        $listener = AwsClient::items($listenerBody['CreateListenerResult']['Listeners'] ?? null)[0] ?? [];
-        $listenerArn = is_string($listener['ListenerArn'] ?? null) ? $listener['ListenerArn'] : null;
+        // Four calls make one load balancer: if a later one fails, what the
+        // earlier ones made is deleted again, or, when even that fails,
+        // handed back (LoadBalancerLeftBehind) so it's never forgotten.
+        try {
+            $tgBody = $client->elb($region, 'CreateTargetGroup', [
+                'Name' => trim($tgName, '-'),
+                'Protocol' => $proto,
+                'Port' => $spec->targetPort,
+                'VpcId' => $vpcId,
+                'TargetType' => $targetType,
+                'HealthCheckProtocol' => $proto,
+                'HealthCheckPort' => (string) $spec->healthPort,
+                ...($isNetwork ? [] : ['HealthCheckPath' => $spec->healthPath]),
+            ]);
+            $tg = AwsClient::items($tgBody['CreateTargetGroupResult']['TargetGroups'] ?? null)[0] ?? [];
+            $tgArn = is_string($tg['TargetGroupArn'] ?? null) ? $tg['TargetGroupArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a target group ARN.'));
+
+            $awsTargets = $this->awsTargetDescriptors($spec->targets, $targetType, $region, $spec->targetPort);
+            if ($awsTargets !== []) {
+                $client->elb($region, 'RegisterTargets', [
+                    'TargetGroupArn' => $tgArn,
+                    'Targets' => ['member' => $awsTargets],
+                ]);
+            }
+
+            $lbParams = [
+                'Name' => $lbName,
+                'Type' => $isNetwork ? 'network' : 'application',
+                'Scheme' => 'internet-facing',
+                'Subnets' => ['member' => $subnetIds],
+                'Tags' => ['member' => [['Key' => self::TAG, 'Value' => self::TAG_VALUE]]],
+            ];
+            if ($securityGroup !== null) {
+                $lbParams['SecurityGroups'] = ['member' => [$securityGroup]];
+            }
+            $lbBody = $client->elb($region, 'CreateLoadBalancer', $lbParams);
+            $lb = AwsClient::items($lbBody['CreateLoadBalancerResult']['LoadBalancers'] ?? null)[0] ?? [];
+            $lbArn = is_string($lb['LoadBalancerArn'] ?? null) ? $lb['LoadBalancerArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a load balancer ARN.'));
+            $dnsName = is_string($lb['DNSName'] ?? null) ? $lb['DNSName'] : null;
+
+            $listenerBody = $client->elb($region, 'CreateListener', [
+                'LoadBalancerArn' => $lbArn,
+                'Protocol' => $proto,
+                'Port' => $spec->listenPort,
+                'DefaultActions' => ['member' => [['Type' => 'forward', 'TargetGroupArn' => $tgArn]]],
+            ]);
+            $listener = AwsClient::items($listenerBody['CreateListenerResult']['Listeners'] ?? null)[0] ?? [];
+            $listenerArn = is_string($listener['ListenerArn'] ?? null) ? $listener['ListenerArn'] : throw new IntegrationFailed(self::t('AWS didn’t return a listener ARN.'));
+        } catch (IntegrationFailed $e) {
+            $this->undoCreate($integration, $region, $lbArn, $tgArn, $e);
+
+            throw $e;
+        }
 
         return new ProvisionedLoadBalancer(
             id: $lbArn,
@@ -963,8 +978,26 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
             address: $dnsName,
             poolId: $tgArn,
             monitorId: $listenerArn,
-            meta: ['target_type' => $targetType],
+            meta: ['target_type' => $targetType, 'health_path' => $isNetwork ? null : $spec->healthPath],
         );
+    }
+
+    /**
+     * Deletes what a failed createLoadBalancer() made. What can't be deleted
+     * is thrown back with the failure, for the panel to keep and retry.
+     *
+     * @throws LoadBalancerLeftBehind
+     */
+    private function undoCreate(Integration $integration, string $region, ?string $lbArn, ?string $tgArn, IntegrationFailed $failure): void
+    {
+        if ($lbArn === null && $tgArn === null) {
+            return;
+        }
+        try {
+            $this->deleteLoadBalancer($integration, $lbArn ?? '', $region, $tgArn);
+        } catch (IntegrationFailed) {
+            throw new LoadBalancerLeftBehind($failure, new ProvisionedLoadBalancer(id: $lbArn ?? '', region: $region, address: null, poolId: $tgArn));
+        }
     }
 
     public function syncLoadBalancer(Integration $integration, string $externalId, LoadBalancerSpec $spec, ?string $poolId = null, ?string $monitorId = null, array $meta = []): ProvisionedLoadBalancer
@@ -1009,6 +1042,11 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
         if ($toRemove !== []) {
             $client->elb($region, 'DeregisterTargets', ['TargetGroupArn' => $poolId, 'Targets' => ['member' => $toRemove]]);
         }
+        // The deploy's health check moved: the target group checks the new path.
+        $healthPath = $spec->protocol === 'tcp' ? null : $spec->healthPath;
+        if ($healthPath !== null && ($meta['health_path'] ?? null) !== $healthPath) {
+            $client->elb($region, 'ModifyTargetGroup', ['TargetGroupArn' => $poolId, 'HealthCheckPath' => $healthPath]);
+        }
 
         $lb = AwsClient::items($lbBody['DescribeLoadBalancersResult']['LoadBalancers'] ?? null)[0] ?? [];
         $dnsName = is_string($lb['DNSName'] ?? null) ? $lb['DNSName'] : null;
@@ -1019,7 +1057,7 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
             address: $dnsName,
             poolId: $poolId,
             monitorId: $monitorId,
-            meta: ['target_type' => $targetType],
+            meta: ['target_type' => $targetType, 'health_path' => $healthPath],
         );
     }
 
@@ -1039,7 +1077,9 @@ final class AwsProvider extends Provider implements ChoosesRegions, ManagesLoadB
         if (is_string($monitorId) && $monitorId !== '') {
             $ignore(fn () => $client->elb($region, 'DeleteListener', ['ListenerArn' => $monitorId]));
         }
-        $ignore(fn () => $client->elb($region, 'DeleteLoadBalancer', ['LoadBalancerArn' => $externalId]));
+        if ($externalId !== '') {
+            $ignore(fn () => $client->elb($region, 'DeleteLoadBalancer', ['LoadBalancerArn' => $externalId]));
+        }
         if (is_string($poolId) && $poolId !== '') {
             $ignore(fn () => $client->elb($region, 'DeleteTargetGroup', ['TargetGroupArn' => $poolId]));
         }

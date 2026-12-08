@@ -10,7 +10,9 @@ return new class extends Migration
     {
         Schema::create('app_elastic_nodes', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('machine_id')->constrained('machines')->cascadeOnDelete();
+            // Kept (machine_id null) when the app's machine goes while its
+            // cloud server can't be deleted yet, so the retry isn't lost.
+            $table->foreignId('machine_id')->nullable()->constrained('machines')->nullOnDelete();
             $table->string('service', 120);
             $table->foreignId('integration_id')->constrained('integrations')->cascadeOnDelete();
             $table->foreignId('integration_operation_id')->nullable()->constrained('integration_operations')->nullOnDelete();

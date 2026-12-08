@@ -16,7 +16,10 @@ return new class extends Migration
     {
         Schema::create('app_load_balancers', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('machine_id')->constrained()->cascadeOnDelete();
+            // Kept (machine_id null) when its machine goes while a removal is
+            // still failing, so billed resources are never forgotten.
+            $table->foreignId('machine_id')->nullable()->constrained()->nullOnDelete();
+            $table->foreignId('workspace_id')->nullable()->constrained()->cascadeOnDelete();
             $table->string('service', 255);
             $table->string('driver', 60)->default('entry_proxy');
             $table->string('mode', 40)->nullable();

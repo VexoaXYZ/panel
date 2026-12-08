@@ -11,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * A cloud server provisioned automatically for an app's elastic scaling pool.
  *
  * @property int $id
- * @property int $machine_id
+ * @property int|null $machine_id null once the app's machine is gone and only its cleanup is left
  * @property string $service
  * @property int $integration_id
  * @property int|null $integration_operation_id
@@ -29,7 +29,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property CarbonImmutable|null $terminated_at
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
- * @property-read Machine $machine
+ * @property-read Machine|null $machine
  * @property-read Machine|null $node
  * @property-read Integration $integration
  * @property-read IntegrationOperation|null $operation

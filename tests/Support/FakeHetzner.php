@@ -21,6 +21,8 @@ final class FakeHetzner
     /** @var array<int, array<string, mixed>> */
     public array $loadBalancers = [];
 
+    private int $loadBalancersMade = 0;
+
     /** @var array<int, array{status: string, polls: int, error: string|null, then?: callable}> */
     public array $actions = [];
 
@@ -358,7 +360,7 @@ final class FakeHetzner
     /** @param  array<string, mixed>  $body */
     private function createLoadBalancer(array $body): PromiseInterface
     {
-        $id = 500 + count($this->loadBalancers) + 1;
+        $id = 500 + ++$this->loadBalancersMade;
         $this->loadBalancers[$id] = [
             'id' => $id,
             'name' => (string) ($body['name'] ?? 'lb'),
@@ -380,6 +382,13 @@ final class FakeHetzner
         $targets = (array) ($this->loadBalancers[$id]['targets'] ?? []);
         if ($action === 'add_target') {
             $targets[] = $body;
+        } elseif ($action === 'add_service') {
+            $this->loadBalancers[$id]['services'][] = $body;
+        } elseif ($action === 'update_service') {
+            $this->loadBalancers[$id]['services'] = array_map(
+                fn (array $service) => (int) ($service['listen_port'] ?? 0) === (int) ($body['listen_port'] ?? -1) ? [...$service, ...$body] : $service,
+                (array) ($this->loadBalancers[$id]['services'] ?? []),
+            );
         } elseif ($action === 'remove_target') {
             $targets = array_values(array_filter($targets, function (array $t) use ($body) {
                 if (($body['type'] ?? null) === 'server') {

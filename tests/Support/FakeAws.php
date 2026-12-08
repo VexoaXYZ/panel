@@ -149,6 +149,11 @@ final class FakeAws
     /** @var array<string, list<array{Id: string, Port: int}>> by target group arn */
     public array $registeredTargets = [];
 
+    private int $elbMade = 0;
+
+    /** @var array<string, int> ELB actions to fail, and how many more times */
+    public array $failElb = [];
+
     public function elasticIp(string $region, string $ip, ?string $instanceId): self
     {
         $this->addresses[$region][] = ['publicIp' => $ip, 'allocationId' => 'eipalloc-0fa'.count($this->addresses[$region] ?? []), 'domain' => 'vpc', 'instanceId' => $instanceId];
@@ -769,11 +774,16 @@ final class FakeAws
         $this->loadBalancers[$region] ??= [];
         $this->targetGroups[$region] ??= [];
         $this->listeners[$region] ??= [];
+        if (($this->failElb[$action] ?? 0) > 0) {
+            $this->failElb[$action]--;
+
+            return $this->error('elasticloadbalancing', 400, 'ValidationError', 'Simulated failure of '.$action);
+        }
 
         if ($action === 'CreateTargetGroup') {
             $name = (string) ($params['Name'] ?? 'serveros-tg');
-            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':targetgroup/{$name}/".substr(md5($name.count($this->targetGroups[$region])), 0, 16);
-            $this->targetGroups[$region][$arn] = ['TargetGroupArn' => $arn, 'TargetGroupName' => $name, 'TargetType' => (string) ($params['TargetType'] ?? 'ip')];
+            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':targetgroup/{$name}/".substr(md5($name.++$this->elbMade), 0, 16);
+            $this->targetGroups[$region][$arn] = ['TargetGroupArn' => $arn, 'TargetGroupName' => $name, 'TargetType' => (string) ($params['TargetType'] ?? 'ip'), 'HealthCheckPath' => (string) ($params['HealthCheckPath'] ?? '')];
             $this->registeredTargets[$arn] = [];
 
             return Http::response(self::xml('CreateTargetGroupResponse', ['CreateTargetGroupResult' => ['TargetGroups' => ['member' => $this->targetGroups[$region][$arn]]]], $ns), 200, ['Content-Type' => 'text/xml']);
@@ -792,6 +802,16 @@ final class FakeAws
             }
 
             return Http::response(self::xml('RegisterTargetsResponse', ['RegisterTargetsResult' => []], $ns), 200, ['Content-Type' => 'text/xml']);
+        }
+
+        if ($action === 'ModifyTargetGroup') {
+            $arn = (string) ($params['TargetGroupArn'] ?? '');
+            if (! isset($this->targetGroups[$region][$arn])) {
+                return $this->error('elasticloadbalancing', 400, 'TargetGroupNotFound', 'Target group not found');
+            }
+            $this->targetGroups[$region][$arn]['HealthCheckPath'] = (string) ($params['HealthCheckPath'] ?? $this->targetGroups[$region][$arn]['HealthCheckPath']);
+
+            return Http::response(self::xml('ModifyTargetGroupResponse', ['ModifyTargetGroupResult' => ['TargetGroups' => ['member' => $this->targetGroups[$region][$arn]]]], $ns), 200, ['Content-Type' => 'text/xml']);
         }
 
         if ($action === 'DeregisterTargets') {
@@ -822,7 +842,7 @@ final class FakeAws
 
         if ($action === 'CreateLoadBalancer') {
             $name = (string) ($params['Name'] ?? 'serveros-lb');
-            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':loadbalancer/app/{$name}/".substr(md5($name.count($this->loadBalancers[$region])), 0, 16);
+            $arn = "arn:aws:elasticloadbalancing:{$region}:'.self::ACCOUNT.':loadbalancer/app/{$name}/".substr(md5($name.++$this->elbMade), 0, 16);
             $dns = "{$name}-123456.{$region}.elb.amazonaws.com";
             $this->loadBalancers[$region][$arn] = ['LoadBalancerArn' => $arn, 'LoadBalancerName' => $name, 'DNSName' => $dns, 'Type' => (string) ($params['Type'] ?? 'application')];
 

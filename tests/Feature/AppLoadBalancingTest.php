@@ -493,6 +493,25 @@ function lbEdgeJob(Machine $edge): ?DaemonJob
         ?? $jobs->sortByDesc(fn (DaemonJob $job) => $job->created_at?->getTimestamp())->first();
 }
 
+/** @return array{0: FakeHetzner, 1: Integration} */
+function lbHetzner(array $env, Closure $fake): array
+{
+    $hetzner = new FakeHetzner;
+    Http::preventStrayRequests();
+    Http::fake([
+        'api.hetzner.cloud/*' => fn (HttpRequest $r) => $hetzner->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    $integration = lbIntegration($env['workspace'], 'hetzner', ['token' => FakeHetzner::TOKEN]);
+    $fake($env['workspace']->owner)->putJson($env['lbUrl'], [
+        'driver' => 'cloud_lb',
+        'integration_id' => $integration->id,
+        'region' => 'fsn1',
+    ])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::ACTIVE);
+
+    return [$hetzner, $integration];
+}
+
 test('an entry deploy with every copy on the entry sends its new ports to the edge proxies', function () {
     $env = lbSetup();
     AppRemote::query()->delete();
@@ -545,5 +564,154 @@ test('a machine switching versions keeps its old copies until every edge proxy h
     app(AppNodes::class)->jobFinished($edgeJob->fresh());
     expect($row->fresh()->state)->toBe('retiring')
         ->and(DaemonJob::query()->where('machine_id', $env['b']->id)->where('kind', 'retire')->exists())->toBeTrue();
+});
+
+test('a failed cloud load balancer sync keeps the IDs of the load balancer it bills for', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $before = AppLoadBalancer::query()->firstOrFail();
+    expect($before->external_id)->not->toBeNull();
+
+    // Every origin stops reporting: nothing to send to, so the sync fails.
+    Machine::query()->whereKey([$env['web']->id, $env['b']->id])->update(['last_seen_at' => now()->subHour()]);
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+
+    $after = $before->fresh();
+    expect($after->external_id)->toBe($before->external_id)
+        ->and($after->integration_id)->toBe($before->integration_id)
+        ->and($after->region)->toBe('fsn1')
+        ->and($hetzner->loadBalancers)->toHaveCount(1);
+});
+
+test('switching drivers stops when the old cloud load balancer cannot be deleted', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+    $hetzner->failNext('DELETE', 'load_balancers/'.$row->external_id, 403);
+
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'entry_proxy'])
+        ->assertUnprocessable()->assertJsonValidationErrors('driver');
+
+    expect($row->fresh()->driver)->toBe('cloud_lb')
+        ->and($row->fresh()->external_id)->toBe($row->external_id)
+        ->and($hetzner->loadBalancers)->toHaveCount(1)
+        ->and(AppLoadBalancing::setting($env['web']->fresh(), 'shop')['driver'])->toBe('cloud_lb');
+
+    // Once the provider answers, the switch goes through and the old one is deleted.
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'entry_proxy'])->assertOk();
+    expect($hetzner->loadBalancers)->toBeEmpty();
+});
+
+test('an AWS load balancer that fails part way is undone, or kept to delete later when undoing fails', function () {
+    $env = lbSetup(fakeGateway: false);
+    $aws = new FakeAws;
+    Http::preventStrayRequests();
+    Http::fake([
+        '*.amazonaws.com*' => fn (HttpRequest $r) => $aws->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    $awsInt = lbIntegration($env['workspace'], 'aws', ['access_key_id' => FakeAws::KEY_ID, 'secret_access_key' => FakeAws::SECRET, 'region' => 'us-east-1']);
+    $save = fn () => $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloud_lb', 'integration_id' => $awsInt->id, 'region' => 'us-east-1'])->assertOk();
+
+    // The listener fails: the load balancer and target group made before it are deleted again.
+    $aws->failElb = ['CreateListener' => 1];
+    $save()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+    expect($aws->loadBalancers['us-east-1'])->toBeEmpty()
+        ->and($aws->targetGroups['us-east-1'])->toBeEmpty();
+
+    // The listener fails and so does undoing: what's left is saved, not forgotten.
+    $aws->failElb = ['CreateListener' => 1, 'DeleteLoadBalancer' => 1];
+    $save()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
+    $row = AppLoadBalancer::query()->firstOrFail();
+    $leftLb = array_key_first($aws->loadBalancers['us-east-1']);
+    expect($leftLb)->not->toBeNull()
+        ->and($row->external_id)->toBe($leftLb)
+        ->and($row->pool_id)->toBe(array_key_first($aws->targetGroups['us-east-1']))
+        ->and($row->config['partial'] ?? null)->toBeTrue();
+
+    // The next sync deletes it and makes a whole one.
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::ACTIVE);
+    expect($aws->loadBalancers['us-east-1'])->toHaveCount(1)->not->toHaveKey($leftLb)
+        ->and($aws->targetGroups['us-east-1'])->toHaveCount(1)
+        ->and($aws->listeners['us-east-1'])->toHaveCount(1)
+        ->and($row->fresh()->config['partial'] ?? null)->toBeNull();
+});
+
+test('a load balancer whose machine is deleted while its removal fails is kept and removed later', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+    $hetzner->failNext('DELETE', 'load_balancers/'.$row->external_id, 403);
+
+    $env['web']->delete();
+
+    $kept = AppLoadBalancer::query()->find($row->id);
+    expect($kept)->not->toBeNull()
+        ->and($kept->machine_id)->toBeNull()
+        ->and($kept->workspace_id)->toBe($env['workspace']->id)
+        ->and($kept->state)->toBe(AppLoadBalancer::REMOVING)
+        ->and($hetzner->loadBalancers)->toHaveCount(1);
+
+    expect(app(AppLoadBalancing::class)->retryRemovals())->toBe(1)
+        ->and($hetzner->loadBalancers)->toBeEmpty()
+        ->and(AppLoadBalancer::query()->find($row->id))->toBeNull();
+});
+
+test('a failed removal carries on at the next sync instead of handing its resources to the default driver', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+    $hetzner->failNext('DELETE', 'load_balancers/'.$row->external_id, 403);
+
+    // Scaling goes off: its load balancer setting goes, but the provider refuses the delete.
+    AppScaling::changeSettings($env['web'], 'shop', function (array $settings) {
+        unset($settings['scaling']);
+
+        return $settings;
+    });
+    app(AppLoadBalancing::class)->remove($env['web'], 'shop', $env['workspace']->owner);
+    expect($row->fresh()->state)->toBe(AppLoadBalancer::REMOVING)
+        ->and($row->fresh()->external_id)->toBe($row->external_id);
+
+    app(AppLoadBalancing::class)->syncIfActive($env['web']->fresh(), 'shop', $env['workspace']->owner);
+
+    expect($hetzner->loadBalancers)->toBeEmpty()
+        ->and(AppLoadBalancer::query()->find($row->id))->toBeNull();
+});
+
+test('cloud load balancers follow protocol and health check changes', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner, $integration] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $first = (int) AppLoadBalancer::query()->firstOrFail()->external_id;
+    expect($hetzner->loadBalancers[$first]['services'][0]['health_check']['http']['path'])->toBe('/up');
+
+    // The deploy's health check moves: the service checks the new path.
+    $live = DaemonJob::query()->where('machine_id', $env['web']->id)->where('kind', 'deploy')->firstOrFail();
+    $live->forceFill(['command' => ['job' => [...$live->command['job'], 'health' => ['path' => '/healthz', 'expected_status' => 200]]]])->save();
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk();
+    expect($hetzner->loadBalancers[$first]['services'][0]['health_check']['http']['path'])->toBe('/healthz');
+
+    // HTTP to TCP: a TCP service on 443 replaces the HTTP one on 80.
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloud_lb', 'integration_id' => $integration->id, 'region' => 'fsn1', 'protocol' => 'tcp'])
+        ->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::ACTIVE);
+    $lb = array_values($hetzner->loadBalancers);
+    expect($lb)->toHaveCount(1)
+        ->and($hetzner->loadBalancers)->not->toHaveKey($first)
+        ->and($lb[0]['services'][0]['protocol'])->toBe('tcp')
+        ->and($lb[0]['services'][0]['listen_port'])->toBe(443);
+
+    // AWS too: the target group's health check path follows the deploy.
+    $aws = new FakeAws;
+    Http::fake([
+        '*.amazonaws.com*' => fn (HttpRequest $r) => $aws->handle($r),
+        'api.hetzner.cloud/*' => fn (HttpRequest $r) => $hetzner->handle($r),
+        '127.0.0.1:8090/*' => Http::response(['queued' => true], 202),
+    ]);
+    $awsInt = lbIntegration($env['workspace'], 'aws', ['access_key_id' => FakeAws::KEY_ID, 'secret_access_key' => FakeAws::SECRET, 'region' => 'us-east-1']);
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'cloud_lb', 'integration_id' => $awsInt->id, 'region' => 'us-east-1', 'protocol' => 'http'])
+        ->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::ACTIVE);
+    $live->forceFill(['command' => ['job' => [...$live->command['job'], 'health' => ['path' => '/ready', 'expected_status' => 200]]]])->save();
+    $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk();
+    expect(array_values($aws->targetGroups['us-east-1'])[0]['HealthCheckPath'])->toBe('/ready');
 });
 

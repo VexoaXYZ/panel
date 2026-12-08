@@ -11,7 +11,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * Load balancing state for one app across its serving machines.
  *
  * @property int $id
- * @property int $machine_id
+ * @property int|null $machine_id null once its machine is gone and only its cleanup is left
+ * @property int|null $workspace_id
  * @property string $service
  * @property string $driver
  * @property string|null $mode
@@ -30,7 +31,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property CarbonImmutable|null $synced_at
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
- * @property-read Machine $machine
+ * @property-read Machine|null $machine
+ * @property-read Workspace|null $workspace
  * @property-read Integration|null $integration
  */
 #[Hidden(['secrets'])]
@@ -65,6 +67,12 @@ class AppLoadBalancer extends Model
     public function machine(): BelongsTo
     {
         return $this->belongsTo(Machine::class);
+    }
+
+    /** @return BelongsTo<Workspace, $this> */
+    public function workspace(): BelongsTo
+    {
+        return $this->belongsTo(Workspace::class);
     }
 
     /** @return BelongsTo<Integration, $this> */

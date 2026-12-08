@@ -470,6 +470,20 @@ final class HetznerProvider extends Provider implements ManagesLoadBalancers, Ma
             }
         }
 
+        // The service follows the spec too: its health check path, domain
+        // and protocol change with the deploy and the load balancer setting.
+        $want = $this->hetznerService($spec);
+        $have = collect(is_array($lb['services'] ?? null) ? $lb['services'] : [])
+            ->first(fn ($service) => is_array($service) && (int) ($service['listen_port'] ?? 0) === $spec->listenPort);
+        if (! is_array($have)) {
+            $client->post('load_balancers/'.rawurlencode($externalId).'/actions/add_service', $want);
+        } elseif (($have['protocol'] ?? null) !== $want['protocol'] || (int) ($have['destination_port'] ?? 0) !== $want['destination_port']
+            || ($have['health_check']['protocol'] ?? null) !== $want['health_check']['protocol']
+            || ($have['health_check']['http']['path'] ?? null) !== ($want['health_check']['http']['path'] ?? null)
+            || ($have['health_check']['http']['domain'] ?? null) !== ($want['health_check']['http']['domain'] ?? null)) {
+            $client->post('load_balancers/'.rawurlencode($externalId).'/actions/update_service', $want);
+        }
+
         $ip = is_string($lb['public_net']['ipv4']['ip'] ?? null) ? $lb['public_net']['ipv4']['ip'] : null;
 
         return new ProvisionedLoadBalancer(id: $externalId, region: $spec->region, address: $ip);
@@ -486,7 +500,7 @@ final class HetznerProvider extends Provider implements ManagesLoadBalancers, Ma
         }
     }
 
-    /** @return array<string, mixed> */
+    /** @return array{protocol: string, listen_port: int, destination_port: int, proxyprotocol: bool, health_check: array{protocol: string, port: int, interval: int, timeout: int, retries: int, http?: array<string, mixed>}} */
     private function hetznerService(LoadBalancerSpec $spec): array
     {
         $protocol = $spec->protocol === 'tcp' ? 'tcp' : 'http';

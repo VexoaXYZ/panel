@@ -181,8 +181,17 @@ final class AppLoadBalancing
         try {
             $synced = $lock->block(20, function () use ($entry, $app, $driver, $data, $cert, $key, $user): AppLoadBalancer {
                 $existing = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
-                if ($existing !== null && $existing->driver !== $driver->key()) {
-                    $this->teardownRow($existing, $entry, $app, $user);
+                // The old driver's resources go first. While they can't, the
+                // row keeps pointing at them and the switch waits: replacing
+                // it would forget a load balancer that's still billed.
+                $leaving = $existing !== null && ($existing->driver !== $driver->key() || $existing->state === AppLoadBalancer::REMOVING);
+                if ($leaving && ! $this->teardownRow($existing, $entry, $app, $user)) {
+                    throw ValidationException::withMessages(['driver' => __('The current load balancer couldn’t be removed, so it wasn’t switched: :error', [
+                        'error' => $existing->error ?? __('the provider didn’t answer.'),
+                    ])]);
+                }
+                if ($leaving && $existing->state === AppLoadBalancer::REMOVING) {
+                    $existing->forceFill(['state' => AppLoadBalancer::IDLE])->save();
                 }
 
                 $before = self::setting($entry, $app);
@@ -328,25 +337,68 @@ final class AppLoadBalancing
                 if ($row === null) {
                     return;
                 }
-                if ($this->teardownRow($row, $entry, $app, $user)) {
-                    $row->delete();
-                } else {
-                    $row->forceFill(['state' => AppLoadBalancer::REMOVING])->save();
-                }
+                $this->removeRow($row, $entry, $app, $user);
             });
         } catch (LockTimeoutException) {
-            // Another sync holds the lock; next cleanup attempt will remove it.
+            // Another sync holds the lock: mark it so the next sync, or
+            // retryRemovals(), carries on taking it down.
+            AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->update(['state' => AppLoadBalancer::REMOVING]);
         }
     }
 
-    /** Called from Machine::deleting to tear down external LBs instead of orphaning them. */
+    /**
+     * Called from Machine::deleting to tear down external LBs instead of
+     * orphaning them. A load balancer that can't be removed now keeps its
+     * row (it outlives the machine, see retryRemovals()), so what it still
+     * bills for is never forgotten.
+     */
     public function machineDeleting(Machine $machine): void
     {
         $actor = $machine->workspace?->owner;
         $rows = AppLoadBalancer::query()->where('machine_id', $machine->id)->get();
         foreach ($rows as $row) {
-            $this->teardownRow($row, $machine, $row->service, $actor);
+            $this->removeRow($row, $machine, $row->service, $actor);
         }
+    }
+
+    /**
+     * Carries on taking down load balancers whose removal failed: those of
+     * apps whose scaling was turned off or removed, and those whose machine
+     * has gone since. Run every minute with the autoscaler.
+     */
+    public function retryRemovals(): int
+    {
+        $done = 0;
+        foreach (AppLoadBalancer::query()->where('state', AppLoadBalancer::REMOVING)->with(['machine', 'workspace.owner'])->get() as $row) {
+            try {
+                if ($row->machine !== null) {
+                    $this->remove($row->machine, $row->service, $row->machine->workspace?->owner);
+                } else {
+                    // Its machine is gone: a stand-in in its workspace is
+                    // enough for the drivers to find and delete what's left.
+                    $standIn = (new Machine)->forceFill(['workspace_id' => $row->workspace_id, 'name' => $row->service]);
+                    $this->removeRow($row, $standIn, $row->service, $row->workspace?->owner);
+                }
+                $done += AppLoadBalancer::query()->whereKey($row->id)->exists() ? 0 : 1;
+            } catch (Throwable $e) {
+                report($e);
+            }
+        }
+
+        return $done;
+    }
+
+    /** Takes a row's resources down, and the row with them once that's confirmed. */
+    private function removeRow(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): bool
+    {
+        if ($this->teardownRow($row, $entry, $app, $user)) {
+            $row->delete();
+
+            return true;
+        }
+        $row->forceFill(['state' => AppLoadBalancer::REMOVING, 'workspace_id' => $row->workspace_id ?? $entry->workspace_id])->save();
+
+        return false;
     }
 
     /**
@@ -451,11 +503,25 @@ final class AppLoadBalancing
 
     private function syncNow(Machine $entry, string $app, ?User $user): AppLoadBalancer
     {
+        $this->sent = [];
         $setting = self::setting($entry, $app);
         $driver = $this->providers->get($setting['driver']) ?? app(EntryProxyDriver::class);
         $origins = $this->origins($entry, $app);
 
         $row = AppLoadBalancer::query()->firstOrNew(['machine_id' => $entry->id, 'service' => $app]);
+
+        // A removal that failed carries on before anything else: a normal
+        // sync would hand its resources to whatever driver is set now.
+        if ($row->exists && $row->state === AppLoadBalancer::REMOVING) {
+            if (! $this->removeRow($row, $entry, $app, $user)) {
+                return $row;
+            }
+            if (! self::active($entry, $app)) {
+                return new AppLoadBalancer(['machine_id' => $entry->id, 'service' => $app, 'driver' => $driver->key()]);
+            }
+            $row = new AppLoadBalancer(['machine_id' => $entry->id, 'service' => $app]);
+        }
+        $row->workspace_id ??= $entry->workspace_id;
 
         // Enforce workspace entitlement on explicit and automatic syncs too (entry_proxy is always free).
         if ($driver->key() !== EntryProxyDriver::KEY && ! $entry->workspace->hasFeature(Feature::LoadBalancing)) {
@@ -504,15 +570,20 @@ final class AppLoadBalancing
             return $row;
         }
 
+        // A failed sync proves nothing about what exists at the provider: the
+        // resources saved before (and any made before it failed) are kept
+        // until a sync replaces them or a removal confirms they're gone.
+        $failed = $result->state === AppLoadBalancer::FAILED;
+        $keep = fn (?string $new, ?string $old): ?string => $failed && ($new === null || $new === '') ? $old : $new;
         $row->forceFill([
-            'mode' => $result->mode,
-            'integration_id' => $result->integrationId,
-            'external_id' => $result->externalId,
-            'pool_id' => $result->poolId,
-            'monitor_id' => $result->monitorId,
-            'region' => $result->region,
+            'mode' => $failed ? ($result->mode ?? $row->mode) : $result->mode,
+            'integration_id' => $failed ? ($result->integrationId ?? $row->integration_id) : $result->integrationId,
+            'external_id' => $keep($result->externalId, $row->external_id),
+            'pool_id' => $keep($result->poolId, $row->pool_id),
+            'monitor_id' => $keep($result->monitorId, $row->monitor_id),
+            'region' => $keep($result->region, $row->region),
             'hostname' => $result->hostname,
-            'address' => $result->address,
+            'address' => $keep($result->address, $row->address),
             'origins' => array_map(fn (LoadBalancerOrigin $o) => $o->toArray(), $origins),
             'config' => $result->config !== [] ? $result->config : $row->config,
             'state' => $result->state,
@@ -609,6 +680,7 @@ final class AppLoadBalancing
             $driver->remove($row, $entry, $app, $user);
         } catch (Throwable $e) {
             report($e);
+            $row->forceFill(['error' => mb_substr($e->getMessage(), 0, 500)])->save();
 
             return false;
         }

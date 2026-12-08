@@ -11,6 +11,7 @@ use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\DeployRequest;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\IntegrationProviders;
+use App\Support\Integrations\LoadBalancers\LoadBalancerLeftBehind;
 use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
 use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
 use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
@@ -117,12 +118,20 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
 
         $spec = $this->buildSpec($entry, $app, $region, $targets, $config);
 
-        // If switching cloud accounts or regions, delete the previous load balancer first so it is never orphaned.
+        // If switching cloud accounts, regions or protocols (HTTP on 80 and
+        // TCP on 443 are different listeners, and on AWS different kinds of
+        // load balancer), or if a create failed part way, delete what's
+        // there first so it is never orphaned, then create it anew.
+        $provisionedProtocol = is_string($config['provisioned_protocol'] ?? null) ? $config['provisioned_protocol'] : null;
         $sameResource = is_string($lb->external_id) && $lb->external_id !== ''
             && $lb->integration_id === $integration->id
-            && ($lb->region === null || $lb->region === '' || $lb->region === $region);
-        if (! $sameResource && is_string($lb->external_id) && $lb->external_id !== '' && $lb->integration !== null) {
+            && ($lb->region === null || $lb->region === '' || $lb->region === $region)
+            && ($provisionedProtocol === null || $provisionedProtocol === $spec->protocol)
+            && ! ($config['partial'] ?? false);
+        if (! $sameResource && self::holds($lb) && $lb->integration !== null) {
             $this->remove($lb, $entry, $app, $user);
+            $lb->forceFill(['external_id' => null, 'pool_id' => null, 'monitor_id' => null])->save();
+            unset($config['partial'], $config['provider_meta']);
         }
 
         try {
@@ -130,6 +139,19 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
             $provisioned = $sameResource
                 ? $provider->syncLoadBalancer($integration, (string) $lb->external_id, $spec, $lb->pool_id, $lb->monitor_id, $providerMeta)
                 : $provider->createLoadBalancer($integration, $spec);
+        } catch (LoadBalancerLeftBehind $e) {
+            // Kept so the next sync, or its removal, deletes it.
+            return new LoadBalancerSyncResult(
+                state: AppLoadBalancer::FAILED,
+                mode: $integration->provider,
+                integrationId: $integration->id,
+                externalId: $e->left->id !== '' ? $e->left->id : null,
+                poolId: $e->left->poolId,
+                monitorId: $e->left->monitorId,
+                region: $e->left->region,
+                error: $e->getMessage(),
+                config: [...$config, 'partial' => true],
+            );
         } catch (IntegrationFailed $e) {
             return new LoadBalancerSyncResult(
                 state: AppLoadBalancer::FAILED,
@@ -170,13 +192,21 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
                 'provider' => $integration->provider,
                 'region' => $provisioned->region,
                 'provider_meta' => $provisioned->meta,
+                'provisioned_protocol' => $spec->protocol,
+                'partial' => null,
             ],
         );
     }
 
+    /** Whether the row names anything at the provider: a load balancer, or what a failed create left. */
+    private static function holds(AppLoadBalancer $lb): bool
+    {
+        return (is_string($lb->external_id) && $lb->external_id !== '') || (is_string($lb->pool_id) && $lb->pool_id !== '');
+    }
+
     public function remove(AppLoadBalancer $lb, Machine $entry, string $app, ?User $user = null): void
     {
-        if (! is_string($lb->external_id) || $lb->external_id === '' || $lb->integration === null) {
+        if (! self::holds($lb) || $lb->integration === null) {
             return;
         }
         if ($lb->integration->workspace_id !== $entry->workspace_id) {
@@ -191,7 +221,7 @@ final class CloudLoadBalancerDriver extends LoadBalancerDriver
         $providerMeta = is_array($config['provider_meta'] ?? null) ? $config['provider_meta'] : [];
 
         try {
-            $provider->deleteLoadBalancer($lb->integration, $lb->external_id, $region, $lb->pool_id, $lb->monitor_id, $providerMeta);
+            $provider->deleteLoadBalancer($lb->integration, (string) $lb->external_id, $region, $lb->pool_id, $lb->monitor_id, $providerMeta);
         } catch (IntegrationFailed $e) {
             if ($e->reason !== IntegrationFailed::NOT_FOUND) {
                 throw $e;

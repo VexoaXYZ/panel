@@ -526,3 +526,28 @@ test('elastic workers protect against cross-workspace transfers, shared workload
     expect($movedRow->fresh()->state)->toBe(AppElasticNode::TERMINATED)
         ->and($movedRow->fresh()->node_machine_id)->toBeNull();
 });
+
+test('deleting the app’s machine while a worker’s server can’t be deleted keeps the worker to delete later', function () {
+    [$workspace, $entry, $project, $integration, $hetzner] = elasticApp();
+    $hetzner->server(42, 'sos-api-abc123', '203.0.113.42');
+    $worker = Machine::factory()->for($workspace)->create(['name' => 'sos-api-abc123', 'last_seen_at' => now(), 'daemon_version' => '0.9.0']);
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id, 'node_machine_id' => $worker->id,
+        'server_id' => '42', 'name' => $worker->name, 'location' => 'fsn1', 'server_type' => 'cx22', 'state' => AppElasticNode::READY,
+    ]);
+    $hetzner->failNext('DELETE', 'servers/42', 403);
+
+    $entry->delete();
+
+    $kept = AppElasticNode::query()->find($row->id);
+    expect($kept)->not->toBeNull()
+        ->and($kept->machine_id)->toBeNull()
+        ->and($kept->state)->toBe(AppElasticNode::CLEANUP_PENDING)
+        ->and($hetzner->servers)->toHaveKey(42);
+
+    $done = app(ElasticNodes::class)->reconcileAll();
+    expect($done['terminated'])->toBe(1)
+        ->and($kept->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($hetzner->servers)->not->toHaveKey(42)
+        ->and(Machine::query()->find($worker->id))->toBeNull();
+});

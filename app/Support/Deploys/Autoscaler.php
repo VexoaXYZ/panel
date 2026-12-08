@@ -11,6 +11,7 @@ use App\Models\ServiceSample;
 use App\Models\TrafficRollup;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use Carbon\CarbonImmutable;
 use RuntimeException;
 use Throwable;
@@ -893,6 +894,12 @@ final class Autoscaler
         // Copies on machines that stopped reporting stop being sent requests.
         try {
             app(AppNodes::class)->checkNodes();
+        } catch (Throwable $e) {
+            report($e);
+        }
+        // Load balancers whose removal failed are taken down again.
+        try {
+            app(AppLoadBalancing::class)->retryRemovals();
         } catch (Throwable $e) {
             report($e);
         }
