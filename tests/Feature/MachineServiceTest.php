@@ -200,10 +200,13 @@ test('the console needs two-factor on the account and a fresh code to unlock', f
 });
 
 /** @return array{0: Passkey, 1: OpenSSLAsymmetricKey} */
-function realPasskey(User $user, string $rawId): array
+function realPasskey(User $user, string $rawId, ?OpenSSLAsymmetricKey $key = null): array
 {
-    $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+    $key ??= openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
     $ec = openssl_pkey_get_details($key)['ec'];
+    // OpenSSL drops a coordinate's leading zero bytes (about one key in 128); COSE wants all 32.
+    $ec['x'] = str_pad($ec['x'], 32, "\0", STR_PAD_LEFT);
+    $ec['y'] = str_pad($ec['y'], 32, "\0", STR_PAD_LEFT);
     $cose = (string) MapObject::create()
         ->add(UnsignedIntegerObject::create(1), UnsignedIntegerObject::create(2))
         ->add(UnsignedIntegerObject::create(3), NegativeIntegerObject::create(-7))
@@ -239,6 +242,28 @@ function signedAssertion(OpenSSLAsymmetricKey $key, string $rawId, string $chall
         ],
     ]];
 }
+
+test('a passkey whose key has a coordinate starting with a zero byte unlocks the console too', function () {
+    // One P-256 key in about 128 has x or y under 2^248, which OpenSSL gives back shorter than 32 bytes: find one.
+    $key = null;
+    for ($i = 0; $i < 5000 && $key === null; $i++) {
+        $candidate = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $ec = openssl_pkey_get_details($candidate)['ec'];
+        if (strlen($ec['x']) < 32 || strlen($ec['y']) < 32) {
+            $key = $candidate;
+        }
+    }
+    expect($key)->not->toBeNull();
+
+    [$workspace, , $url] = serviceMachine();
+    $owner = $workspace->owner;
+    $origin = 'https://'.$workspace->host();
+    realPasskey($owner, 'short-key', $key);
+    $challenge = $this->actingAs($owner)->getJson($origin.'/passkeys/confirm/options')->assertOk()->json('options.challenge');
+
+    $this->actingAs($owner)->postJson($workspace->url().'/console/unlock/passkey', signedAssertion($key, 'short-key', $challenge, $origin))
+        ->assertOk()->assertJsonStructure(['unlockedUntil']);
+});
 
 test('a passkey unlocks the console for someone without an authenticator app', function () {
     [$workspace, , $url] = serviceMachine();
