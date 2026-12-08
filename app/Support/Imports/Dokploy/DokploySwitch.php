@@ -1137,7 +1137,7 @@ final class DokploySwitch
                 }
             }
             foreach ($candidates as $key => $target) {
-                $why = $this->traefikHold($target, $routers, $dns, $switching, $others);
+                $why = $this->traefikHold($import, $target, $routers, $dns, $switching, $others);
                 if ($why !== null) {
                     $held[$key] = $why;
                     unset($candidates[$key]);
@@ -1205,7 +1205,7 @@ final class DokploySwitch
      * @param  array<string, array<string, array{key: string, route: Route}>>  $switching
      * @param  array<string, list<array{path: string, route: string}>>  $others  collects the routes that belong to nothing switching
      */
-    private function traefikHold(array $target, array|false $routers, array $dns, array $switching, array &$others): ?string
+    private function traefikHold(Import $import, array $target, array|false $routers, array $dns, array $switching, array &$others): ?string
     {
         foreach ($target['domains'] as $route) {
             $host = $route['host'];
@@ -1214,7 +1214,7 @@ final class DokploySwitch
             }
             foreach ($routers as $router) {
                 // A router with a warning still serves; only a disabled one doesn't.
-                if (! is_array($router) || ($router['provider'] ?? null) === 'internal' || str_starts_with((string) ($router['name'] ?? ''), 'serveros-import-')
+                if (! is_array($router) || ($router['provider'] ?? null) === 'internal' || self::ownRoute($import, $router)
                     || ($router['status'] ?? 'enabled') === 'disabled') {
                     continue;
                 }
@@ -1276,6 +1276,23 @@ final class DokploySwitch
         }
 
         return null;
+    }
+
+    /**
+     * Whether a router Traefik shows is one this import's route file has,
+     * as routes() names them: an HTTP router from the file provider, named
+     * for this import, a run and a domain, that sends to the service of the
+     * same name. Anything else named like it (a container's label, another
+     * import's file, a TCP router) is weighed like any other route, since a
+     * login or rule on it would be lost under ServerOS's routes.
+     *
+     * @param  array<mixed>  $router
+     */
+    private static function ownRoute(Import $import, array $router): bool
+    {
+        return ($router['provider'] ?? null) === 'file' && ! ($router['tcp'] ?? false)
+            && preg_match('/^(serveros-import-'.$import->id.'-[a-z0-9]{6}-\d+)-(?:web|websecure)@file$/', (string) ($router['name'] ?? ''), $m) === 1
+            && in_array($router['service'] ?? null, [$m[1], "{$m[1]}@file"], true);
     }
 
     /**

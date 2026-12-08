@@ -1301,6 +1301,61 @@ test('a route Traefik has that isn’t held to hosts keeps every domain on Dokpl
     'a TCP route for any name on the HTTPS entry point' => ['tcp', ['name' => 'all-tls@file', 'provider' => 'file', 'rule' => 'HostSNI(`*`)', 'entryPoints' => ['websecure'], 'status' => 'enabled']],
 ]);
 
+/**
+ * The routers Traefik shows for the routes a switch wrote, by host, as its
+ * API lists a file's routes.
+ *
+ * @return array<string, list<array<string, mixed>>>
+ */
+function dokploySwitchOwnRouters(string $routes): array
+{
+    $routers = [];
+    foreach (Yaml::parse($routes)['http']['routers'] as $name => $router) {
+        preg_match('/Host\(`([^`]+)`\)/', $router['rule'], $m);
+        $routers[$m[1]][] = [...$router, 'name' => "{$name}@file", 'provider' => 'file', 'status' => 'enabled'];
+    }
+
+    return $routers;
+}
+
+test('a second switch looks past the routes this import’s file has in Traefik, and switches again', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $own = dokploySwitchOwnRouters(collect(dokploySwitchJobsSent())->last()['env']['ROUTES']);
+    expect($own)->toHaveKeys(['shop.example.com', 'edge.example.com']);
+
+    $this->travel(1)->minutes();
+    Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    finishSwitchCheck($import, fn (array $said) => array_merge_recursive($said, ['routers' => $own]));
+
+    expect($import->fresh()->switch_state)->toBe('switching')
+        ->and(collect(dokploySwitchJobsSent())->last()['env']['ROUTES'])->toContain('shop.example.com')->toContain('edge.example.com')
+        ->and(ImportItem::query()->where('route_state', 'held')->count())->toBe(0);
+});
+
+test('a route named like ServerOS’s that isn’t in this import’s file is weighed like any other', function (array $router) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    // {id} is this import's id, {other} another import's.
+    $router = json_decode(strtr(json_encode($router), ['{id}' => (string) $import->id, '{other}' => (string) ($import->id + 1)]), true);
+    finishSwitchCheck($import, function (array $said) use ($router) {
+        $said['routers']['shop.example.com'][] = $router;
+
+        return $said;
+    });
+
+    expect(collect(dokploySwitchJobsSent())->last()['env']['ROUTES'])->toContain('edge.example.com')->not->toContain('shop.example.com')
+        ->and(ImportItem::query()->where('key', 'application:store')->sole())->route_state->toBe('held')
+        ->route_note->toBe("Stays on Dokploy when the domains switch: Traefik has another route for shop.example.com ({$router['name']}).");
+})->with([
+    'a container’s route with a login on /admin' => [['name' => 'serveros-import-1-x@docker', 'provider' => 'docker', 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/admin`)', 'priority' => 46, 'entryPoints' => ['websecure'], 'middlewares' => ['admin-auth@docker'], 'status' => 'enabled']],
+    'a container’s route with this import’s own name and a login on /admin' => [['name' => 'serveros-import-{id}-abc123-1-websecure@docker', 'provider' => 'docker', 'rule' => 'Host(`shop.example.com`) && PathPrefix(`/admin`)', 'priority' => 46, 'entryPoints' => ['websecure'], 'service' => 'serveros-import-{id}-abc123-1', 'middlewares' => ['admin-auth@docker'], 'status' => 'enabled']],
+    'another import’s route in its own file' => [['name' => 'serveros-import-{other}-abc123-1-websecure@file', 'provider' => 'file', 'rule' => 'Host(`shop.example.com`)', 'priority' => 1000001, 'entryPoints' => ['websecure'], 'service' => 'serveros-import-{other}-abc123-1', 'tls' => ['certResolver' => 'letsencrypt'], 'status' => 'enabled']],
+]);
+
 test('Dokploy’s usual routes for its own page and other domains, and routes held to other hosts or ports, let the domains switch', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);
