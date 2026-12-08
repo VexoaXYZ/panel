@@ -8,7 +8,7 @@ use App\Models\Workspace;
 
 class SelfHostedEntitlements implements Entitlements
 {
-    public const array FREE_FEATURES = [Feature::StaffRoles, Feature::CustomRoles, Feature::Sso, Feature::Scim, Feature::StatusPages, Feature::Automations, Feature::LoadBalancing];
+    public const array FREE_FEATURES = [Feature::StaffRoles, Feature::CustomRoles, Feature::Sso, Feature::Scim, Feature::StatusPages, Feature::Automations, Feature::LoadBalancing, Feature::ElasticScaling];
 
     public function active(Workspace $workspace): bool
     {

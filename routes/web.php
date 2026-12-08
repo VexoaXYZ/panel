@@ -462,6 +462,10 @@ Route::domain(Dashboard::host())
         Route::get('machines/{machine}/apps/{service}/scaling', [AppScalingController::class, 'show'])->middleware('throttle:120,1')->name('workspace.apps.scaling.show');
         Route::put('machines/{machine}/apps/{service}/scaling/load-balancer', [AppScalingController::class, 'updateLoadBalancer'])->middleware('throttle:20,1')->name('workspace.apps.scaling.lb.update');
         Route::post('machines/{machine}/apps/{service}/scaling/load-balancer/sync', [AppScalingController::class, 'syncLoadBalancer'])->middleware('throttle:20,1')->name('workspace.apps.scaling.lb.sync');
+        Route::put('machines/{machine}/apps/{service}/scaling/elastic', [AppScalingController::class, 'updateElastic'])->middleware('throttle:20,1')->name('workspace.apps.scaling.elastic.update');
+        Route::post('machines/{machine}/apps/{service}/scaling/elastic/provision', [AppScalingController::class, 'provisionElastic'])->middleware('throttle:10,1')->name('workspace.apps.scaling.elastic.provision');
+        Route::delete('machines/{machine}/apps/{service}/scaling/elastic/{elasticNode}', [AppScalingController::class, 'terminateElastic'])->middleware('throttle:20,1')->name('workspace.apps.scaling.elastic.terminate');
+        Route::get('machines/{machine}/apps/{service}/scaling/elastic/options/{integration}', [AppScalingController::class, 'elasticOptions'])->middleware('throttle:60,1')->name('workspace.apps.scaling.elastic.options');
         Route::get('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'variables'])->middleware('throttle:60,1')->name('workspace.apps.variables');
         Route::put('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'updateVariables'])->middleware('throttle:20,1')->name('workspace.apps.variables.update');
         Route::put('machines/{machine}/apps/{service}/build', [AppDeployController::class, 'build'])->middleware('throttle:20,1')->name('workspace.apps.build');

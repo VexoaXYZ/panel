@@ -2,6 +2,8 @@
 import { useMediaQuery } from '@vueuse/core';
 import { trans } from 'laravel-vue-i18n';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import AppElasticNodes from '@/components/apps/AppElasticNodes.vue';
+import type { ElasticProps } from '@/components/apps/AppElasticNodes.vue';
 import AppLoadBalancer from '@/components/apps/AppLoadBalancer.vue';
 import type { LoadBalancerProps } from '@/components/apps/AppLoadBalancer.vue';
 import { fieldErrors, sendJson } from '@/components/apps/appTypes';
@@ -76,6 +78,7 @@ type Scaling = {
     canScaleCompose: boolean;
     composeServices: string[];
     loadBalancer?: LoadBalancerProps;
+    elastic?: ElasticProps;
     max: number;
     events: ScalingEvent[];
     here: number;
@@ -381,6 +384,14 @@ const showBalancer = computed(
         !!state.value?.loadBalancer &&
         (state.value.setting.mode !== 'off' ||
             state.value.loadBalancer.state !== 'idle'),
+);
+
+const showElastic = computed(
+    () =>
+        !!state.value?.elastic &&
+        (state.value.setting.mode !== 'off' ||
+            state.value.elastic.setting.enabled ||
+            state.value.elastic.nodes.length > 0),
 );
 
 function copies(n: number): string {
@@ -1030,6 +1041,16 @@ function eventStatus(event: ScalingEvent): {
         :can-manage="canManage"
         :online="online"
         :load-balancer="state.loadBalancer"
+        @updated="balancerUpdated"
+    />
+
+    <AppElasticNodes
+        v-if="showElastic && state?.elastic"
+        :service="service"
+        :machine-id="machineId"
+        :can-manage="canManage"
+        :online="online"
+        :elastic="state.elastic"
         @updated="balancerUpdated"
     />
 

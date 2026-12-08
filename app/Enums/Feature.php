@@ -23,4 +23,6 @@ enum Feature: string
     case Automations = 'automations';
 
     case LoadBalancing = 'load_balancing';
+
+    case ElasticScaling = 'elastic_scaling';
 }

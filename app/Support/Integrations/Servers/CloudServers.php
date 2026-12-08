@@ -7,11 +7,13 @@ use App\Models\Integration;
 use App\Models\IntegrationOperation;
 use App\Models\IntegrationServer;
 use App\Models\Machine;
+use App\Support\Deploys\ElasticNodes;
 use App\Support\Integrations\Capability;
 use App\Support\Integrations\IntegrationFailed;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\IpUtils;
+use Throwable;
 
 /**
  * The servers in connected cloud accounts, and the machines they are.
@@ -156,6 +158,11 @@ final class CloudServers
                 ->whereIn('state', IntegrationOperation::ACTIVE)
                 ->get()
                 ->each(fn (IntegrationOperation $op) => ServerOperations::finish($op, ['machine_id' => $machine->id]));
+            try {
+                app(ElasticNodes::class)->onMachineClaimed($made, $machine);
+            } catch (Throwable $e) {
+                report($e);
+            }
 
             return;
         }

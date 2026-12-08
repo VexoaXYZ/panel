@@ -846,14 +846,43 @@ final class Autoscaler
         if ($plan !== null && $fits === 0 && $plan['waiting'] !== []) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: copies on :machine failed, so it waits before starting more there.', ['machine' => $plan['waiting'][0]]), 'metrics' => $metrics];
         }
-        if ($spread && $fits === 0) {
-            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: none of its machines has the memory for another copy.'), 'metrics' => $metrics];
+        $needsCloudCapacity = ($spread && $fits === 0) || ($fits !== null && $to - $from > $fits);
+        $elasticOutcome = null;
+        if ($needsCloudCapacity && ElasticNodes::enabled($machine, $app)) {
+            $actorId = AppScaling::setting($machine, $app)['userId'];
+            $actor = ($actorId !== null ? User::query()->find($actorId) : null) ?? $machine->workspace->owner;
+            if ($actor !== null) {
+                $elasticOutcome = app(ElasticNodes::class)->ensureCapacity($machine, $app, $actor, $reason->translated());
+            }
+        }
+        if ($fits === 0) {
+            if ($elasticOutcome !== null && $elasticOutcome['node'] !== null) {
+                $msg = $elasticOutcome['created']
+                    ? 'Started a new cloud worker (:name) for more copies.'
+                    : 'Waiting for cloud worker :name to finish joining for more copies.';
+
+                return [
+                    'action' => 'hold',
+                    'from' => $from,
+                    'to' => $from,
+                    'reason' => $reason->then($msg, ['name' => $elasticOutcome['node']->name]),
+                    'metrics' => [...($metrics ?? []), 'elastic_node' => $elasticOutcome['node']->name],
+                ];
+            }
+            if ($elasticOutcome !== null && $elasticOutcome['reason'] !== null) {
+                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then($elasticOutcome['reason']), 'metrics' => $metrics];
+            }
+            if ($spread) {
+                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: none of its machines has the memory for another copy.'), 'metrics' => $metrics];
+            }
+
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: :machine hasn’t the memory for another copy (about :mb MB).', ['machine' => $machine->name, 'mb' => (int) AppScaling::perCopyMb($machine, $app, $keys)]), 'metrics' => $metrics];
         }
         if ($fits !== null && $to - $from > $fits) {
-            if ($fits === 0) {
-                return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason->then('Holding steady: :machine hasn’t the memory for another copy (about :mb MB).', ['machine' => $machine->name, 'mb' => (int) AppScaling::perCopyMb($machine, $app, $keys)]), 'metrics' => $metrics];
-            }
             $reason = $reason->then('Only :count more fit in :machine’s memory.', ['count' => $fits, 'machine' => $machine->name]);
+            if ($elasticOutcome !== null && $elasticOutcome['node'] !== null && $elasticOutcome['created']) {
+                $reason = $reason->then('Started cloud worker :name for the rest.', ['name' => $elasticOutcome['node']->name]);
+            }
             $to = $from + $fits;
         }
 
@@ -875,6 +904,12 @@ final class Autoscaler
         // Copies on machines that stopped reporting stop being sent requests.
         try {
             app(AppNodes::class)->checkNodes();
+        } catch (Throwable $e) {
+            report($e);
+        }
+        // Advance elastic cloud workers (join WireGuard, warm standby, idle teardown).
+        try {
+            app(ElasticNodes::class)->reconcileAll();
         } catch (Throwable $e) {
             report($e);
         }

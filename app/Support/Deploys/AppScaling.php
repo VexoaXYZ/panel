@@ -1012,6 +1012,7 @@ final class AppScaling
             'user_id' => $data['mode'] !== 'off' ? $user->id : null,
             'nodes' => $nodes === [] ? null : $nodes,
             'lb' => is_array($settings[$app]['scaling']['lb'] ?? null) ? $settings[$app]['scaling']['lb'] : null,
+            'elastic' => is_array($settings[$app]['scaling']['elastic'] ?? null) ? $settings[$app]['scaling']['elastic'] : null,
         ], fn ($v) => $v !== null);
         if ($data['mode'] === 'off') {
             unset($settings[$app]['scaling']);
@@ -1110,6 +1111,7 @@ final class AppScaling
             // Copies on other machines, once a daemon release runs them.
             ...(filled(config('daemon.multi_server_since')) ? self::nodeProps($machine, $app, $setting) : []),
             'loadBalancer' => app(AppLoadBalancing::class)->props($machine, $app),
+            'elastic' => app(ElasticNodes::class)->props($machine, $app),
             'changing' => AppNodes::busy($machine, $app),
             'seen' => count($keys),
             'unavailable' => self::unavailable($machine, $app, $spec),

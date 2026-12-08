@@ -32,7 +32,7 @@ class PlanEntitlements implements Entitlements
             Feature::OwnLogStorage => $plan->hasOwnLogStorage(),
             Feature::FleetStatusPage => $plan->hasFleetStatusPage(),
             Feature::StatusPages, Feature::Automations => in_array($plan, [Plan::Pro, Plan::Business], true),
-            Feature::LoadBalancing => true,
+            Feature::LoadBalancing, Feature::ElasticScaling => true,
         };
     }
 
