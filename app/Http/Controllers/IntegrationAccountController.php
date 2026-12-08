@@ -23,6 +23,8 @@ use App\Support\Integrations\IntegrationCatalogue;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\IntegrationProviders;
 use App\Support\Integrations\KeepsCredentials;
+use App\Support\Integrations\Netbird\NetbirdDevices;
+use App\Support\Integrations\Netbird\NetbirdProvider;
 use App\Support\Integrations\Provider;
 use App\Support\Integrations\Servers\ChoosesRegions;
 use App\Support\Integrations\Servers\CloudRegions;
@@ -80,6 +82,7 @@ class IntegrationAccountController extends Controller
             'projects' => $provider instanceof HostsRepositories ? Inertia::defer(fn () => $provider->projects($integration)) : null,
             'regions' => $provider instanceof ChoosesRegions ? Inertia::defer(fn () => CloudRegions::props($integration, $provider)) : null,
             'tailscale' => $provider instanceof TailscaleProvider ? Inertia::defer(fn () => app(TailscaleDevices::class)->accountProps($integration)) : null,
+            'netbird' => $provider instanceof NetbirdProvider ? Inertia::defer(fn () => app(NetbirdDevices::class)->accountProps($integration)) : null,
             'dockerHub' => $provider instanceof DockerHubProvider ? Inertia::defer(fn () => app(DockerHubApps::class)->accountProps($integration)) : null,
             'account' => $provider instanceof HasAccountPage ? Inertia::defer(fn () => $provider->accountPage($integration)) : null,
             'operations' => $integration->operations()->latest('id')->limit(8)->get()

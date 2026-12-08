@@ -480,6 +480,7 @@ Route::domain(Dashboard::host())
         Route::post('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purge'])->middleware('throttle:10,1')->name('workspace.apps.purge');
         Route::put('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purgeSetting'])->middleware('throttle:20,1')->name('workspace.apps.purge.setting');
         Route::post('console/unlock', [ConsoleLockController::class, 'unlock'])->middleware('throttle:5,1')->name('workspace.console.unlock');
+        Route::post('console/unlock/passkey', [ConsoleLockController::class, 'passkey'])->middleware('throttle:5,1')->name('workspace.console.unlock.passkey');
         Route::post('console/lock', [ConsoleLockController::class, 'lock'])->name('workspace.console.lock');
         Route::post('machines/{machine}/files', [MachineFileController::class, 'store'])->middleware('throttle:120,1')->name('workspace.machines.files.store');
         Route::get('machines/{machine}/files/{job}', [MachineFileController::class, 'show'])->middleware('throttle:600,1')->name('workspace.machines.files.show');

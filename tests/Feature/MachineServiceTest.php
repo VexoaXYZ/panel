@@ -9,12 +9,24 @@ use App\Models\McpToolCall;
 use App\Models\ServiceSample;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Models\WorkspaceDomain;
 use App\Support\ConsoleLock;
+use App\Support\Domains\CustomDomains;
+use CBOR\ByteStringObject;
+use CBOR\MapObject;
+use CBOR\NegativeIntegerObject;
+use CBOR\UnsignedIntegerObject;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
+use Laravel\Passkeys\Passkey;
+use Laravel\Passkeys\Support\WebAuthn;
+use ParagonIE\ConstantTime\Base64UrlSafe;
+use Symfony\Component\Uid\Uuid;
+use Webauthn\CredentialRecord;
+use Webauthn\TrustPath\EmptyTrustPath;
 
 /** @return array{0: Workspace, 1: Machine, 2: string} */
 function serviceMachine(): array
@@ -185,6 +197,123 @@ test('the console needs two-factor on the account and a fresh code to unlock', f
     $this->actingAs($owner)->postJson($unlock, ['code' => '123456'])->assertOk();
     $this->actingAs($owner)->postJson($workspace->url().'/console/lock')->assertOk();
     $exec()->assertStatus(423);
+});
+
+/** @return array{0: Passkey, 1: OpenSSLAsymmetricKey} */
+function realPasskey(User $user, string $rawId): array
+{
+    $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+    $ec = openssl_pkey_get_details($key)['ec'];
+    $cose = (string) MapObject::create()
+        ->add(UnsignedIntegerObject::create(1), UnsignedIntegerObject::create(2))
+        ->add(UnsignedIntegerObject::create(3), NegativeIntegerObject::create(-7))
+        ->add(NegativeIntegerObject::create(-1), UnsignedIntegerObject::create(1))
+        ->add(NegativeIntegerObject::create(-2), ByteStringObject::create($ec['x']))
+        ->add(NegativeIntegerObject::create(-3), ByteStringObject::create($ec['y']));
+    $record = CredentialRecord::create($rawId, 'public-key', [], 'none', EmptyTrustPath::create(), Uuid::fromString('00000000-0000-0000-0000-000000000000'), $cose, (string) $user->id, 0);
+
+    $passkey = Passkey::query()->forceCreate([
+        'user_id' => $user->id,
+        'name' => 'Laptop',
+        'credential_id' => Base64UrlSafe::encodeUnpadded($rawId),
+        'credential' => json_decode(WebAuthn::toJson($record), true),
+    ]);
+
+    return [$passkey, $key];
+}
+
+function signedAssertion(OpenSSLAsymmetricKey $key, string $rawId, string $challenge, string $origin, int $counter = 1): array
+{
+    $clientData = (string) json_encode(['type' => 'webauthn.get', 'challenge' => $challenge, 'origin' => $origin, 'crossOrigin' => false], JSON_UNESCAPED_SLASHES);
+    $authData = hash('sha256', 'serveros.test', true).chr(0x05).pack('N', $counter);
+    openssl_sign($authData.hash('sha256', $clientData, true), $signature, $key, OPENSSL_ALGO_SHA256);
+
+    return ['credential' => [
+        'id' => Base64UrlSafe::encodeUnpadded($rawId),
+        'rawId' => Base64UrlSafe::encodeUnpadded($rawId),
+        'type' => 'public-key',
+        'response' => [
+            'clientDataJSON' => Base64UrlSafe::encodeUnpadded($clientData),
+            'authenticatorData' => Base64UrlSafe::encodeUnpadded($authData),
+            'signature' => Base64UrlSafe::encodeUnpadded($signature),
+        ],
+    ]];
+}
+
+test('a passkey unlocks the console for someone without an authenticator app', function () {
+    [$workspace, , $url] = serviceMachine();
+    $owner = $workspace->owner;
+    $exec = fn () => $this->actingAs($owner)->postJson($url.'docker:abc123def456/actions', ['action' => 'exec', 'command' => 'redis-cli ping']);
+    $unlock = $workspace->url().'/console/unlock/passkey';
+    $origin = 'https://'.$workspace->host();
+    $challenge = fn () => $this->actingAs($owner)->getJson($origin.'/passkeys/confirm/options')->assertOk()->json('options.challenge');
+    [, $key] = realPasskey($owner, 'owner-laptop');
+
+    $exec()->assertStatus(423)->assertJson(['code' => 'console_locked']);
+    $this->actingAs($owner)->postJson($workspace->url().'/console/unlock', ['code' => '123456'])->assertUnprocessable();
+    $this->actingAs($owner)->postJson($unlock, signedAssertion($key, 'owner-laptop', 'no-challenge-asked-for', $origin))->assertUnprocessable();
+
+    $this->actingAs($owner)->postJson($unlock, signedAssertion($key, 'owner-laptop', $challenge(), 'https://evil.test'))
+        ->assertUnprocessable()->assertJsonValidationErrors(['credential' => 'That passkey didn’t work. Try again.']);
+    $exec()->assertStatus(423);
+
+    $good = signedAssertion($key, 'owner-laptop', $challenge(), $origin);
+    $this->actingAs($owner)->postJson($unlock, $good)->assertOk()->assertJsonStructure(['unlockedUntil']);
+    $exec()->assertAccepted();
+    expect(Activity::query()->where('action', 'console.unlock')->latest('id')->first()->meta)->toMatchArray(['via' => 'passkey']);
+
+    $this->actingAs($owner)->postJson($workspace->url().'/console/lock')->assertOk();
+    $challenge();
+    $this->actingAs($owner)->postJson($unlock, $good)->assertUnprocessable()->assertJsonValidationErrors('credential');
+    $exec()->assertStatus(423);
+
+    $this->actingAs($owner)->postJson($unlock, signedAssertion($key, 'owner-laptop', $challenge(), $origin, counter: 2))->assertOk();
+    $this->travel(ConsoleLock::MINUTES + 1)->minutes();
+    Machine::query()->latest('id')->first()->forceFill(['last_seen_at' => now()])->save();
+    $exec()->assertStatus(423);
+});
+
+test('someone else’s passkey doesn’t unlock your console', function () {
+    [$workspace, , $url] = serviceMachine();
+    $owner = $workspace->owner;
+    $origin = 'https://'.$workspace->host();
+    realPasskey($owner, 'owner-laptop');
+    [, $theirs] = realPasskey(User::factory()->create(), 'their-laptop');
+
+    $challenge = $this->actingAs($owner)->getJson($origin.'/passkeys/confirm/options')->json('options.challenge');
+    $this->actingAs($owner)->postJson($workspace->url().'/console/unlock/passkey', signedAssertion($theirs, 'their-laptop', $challenge, $origin))
+        ->assertUnprocessable()->assertJsonValidationErrors('credential');
+    $this->actingAs($owner)->postJson($url.'docker:abc123def456/actions', ['action' => 'exec', 'command' => 'id'])->assertStatus(423);
+});
+
+test('on a workspace’s own domain a passkey can’t unlock the console, so two-factor setup is still asked for', function () {
+    [$workspace, $machine] = serviceMachine();
+    $owner = $workspace->owner;
+    [, $key] = realPasskey($owner, 'owner-laptop');
+    WorkspaceDomain::query()->forceCreate(['workspace_id' => $workspace->id, 'purpose' => WorkspaceDomain::DASHBOARD, 'hostname' => 'ops.acme.test', 'state' => 'active']);
+    CustomDomains::forget();
+    $custom = 'https://ops.acme.test';
+
+    $this->actingAs($owner)->get($custom.'/machines/'.$machine->id)->assertOk()->assertInertia(fn (Assert $page) => $page
+        ->where('consoleLock.twoFactorEnabled', false)
+        ->where('consoleLock.passkey', false));
+    $this->actingAs($owner)->postJson($custom.'/machines/'.$machine->id.'/services/docker:abc123def456/actions', ['action' => 'exec', 'command' => 'id'])
+        ->assertForbidden()->assertJson(['code' => 'two_factor_required']);
+
+    $challenge = $this->actingAs($owner)->getJson($custom.'/passkeys/confirm/options')->json('options.challenge');
+    $this->actingAs($owner)->postJson($custom.'/console/unlock/passkey', signedAssertion($key, 'owner-laptop', (string) $challenge, $custom))
+        ->assertForbidden()->assertJson(['code' => 'passkey_unavailable']);
+});
+
+test('only people who manage machines can unlock the console with a passkey', function () {
+    [$workspace] = serviceMachine();
+    $viewer = User::factory()->create();
+    $workspace->members()->attach($viewer, ['role' => 'viewer']);
+    [, $key] = realPasskey($viewer, 'viewer-laptop');
+    $origin = 'https://'.$workspace->host();
+
+    $challenge = $this->actingAs($viewer)->getJson($origin.'/passkeys/confirm/options')->json('options.challenge');
+    $this->actingAs($viewer)->postJson($workspace->url().'/console/unlock/passkey', signedAssertion($key, 'viewer-laptop', $challenge, $origin))->assertForbidden();
 });
 
 test('repairing queues the job for adopted containers only, and goes in the activity', function () {

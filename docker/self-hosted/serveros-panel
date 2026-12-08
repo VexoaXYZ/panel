@@ -271,7 +271,9 @@ case "$command" in
     schedule) schedule ;;
     setup-code) compose exec -T web php artisan install:code "$@" ;;
     domain) domain "$@" ;;
-    artisan) compose exec web php artisan "$@" ;;
+    artisan)
+        # With something piped in (a password, say) there's no terminal to give it.
+        if [ -t 0 ] && [ -t 1 ]; then compose exec web php artisan "$@"; else compose exec -T web php artisan "$@"; fi ;;
     restart) compose restart ;;
     stop) compose stop ;;
     start) compose up -d ;;

@@ -24,6 +24,7 @@ use App\Support\Deploys\HostControl;
 use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\GitLab\GitLabRepositories;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Integrations\Sentry\SentryReleases;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -540,6 +541,48 @@ class DaemonJobQueue
         return $command;
     }
 
+    /**
+     * A deploy's settings that point at a secret in OpenBao (bao://…) leave
+     * its env and go as `secrets`: one single-use token per secret, asked
+     * for as the job is sent and never stored. The machine unwraps them, so
+     * the values never pass through here.
+     *
+     * @param  array<string, mixed>  $command
+     * @return array<string, mixed>
+     *
+     * @throws RuntimeException
+     */
+    private function withSecrets(Machine $machine, array $command): array
+    {
+        // With no OpenBao connected, bao:// is only text: nothing to fetch, so a plain value that starts with it isn't refused.
+        if (($command['job']['type'] ?? null) !== 'deploy' || ! SecretReferences::usedBy($machine->workspace)) {
+            return $command;
+        }
+        $command['job'] = SecretReferences::outOfBuild((array) $command['job']);
+        $env = (array) ($command['job']['env'] ?? []);
+        if (SecretReferences::in($env) === []) {
+            return $command;
+        }
+        if (! self::canFetchSecrets($machine)) {
+            throw new RuntimeException('This machine’s daemon can’t fetch secrets from OpenBao yet. Update it, then deploy again.');
+        }
+        ['env' => $env, 'secrets' => $secrets] = (new SecretReferences)->forDeploy($machine->workspace, $env);
+        $command['job']['env'] = $env;
+        $command['job']['secrets'] = $secrets;
+
+        return $command;
+    }
+
+    /**
+     * Whether the daemon fetches a deploy's secret settings from OpenBao
+     * itself: it says so in its hello. One that doesn't would ignore
+     * `secrets` and deploy without those settings.
+     */
+    public static function canFetchSecrets(Machine $machine): bool
+    {
+        return $machine->deploy_secrets;
+    }
+
     public static function canFetchPrivate(Machine $machine): bool
     {
         return self::atLeast($machine, (string) config('daemon.repo_token_since'));
@@ -775,7 +818,11 @@ class DaemonJobQueue
         }
 
         try {
-            $this->gateway->dispatch($machine, $record->id, $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command))));
+            $command = $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command)));
+            // OpenBao's one-time tokens last, right before the job goes: one minted for a deploy refused above would never be used.
+            // withMaps again, so settings that were all references still go as an empty map.
+            $command = self::withMaps($this->withSecrets($machine, $command));
+            $this->gateway->dispatch($machine, $record->id, $command);
         } catch (RuntimeException $e) {
             $record->forceFill([
                 'state' => 'refused',

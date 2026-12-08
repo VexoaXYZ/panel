@@ -70,7 +70,7 @@ test('the page lists the whole catalogue by category, with nothing connected in 
         ->assertOk()
         ->assertInertia(fn (Assert $page) => $page
             ->component('workspace/Integrations')
-            ->has('integrations', 27)
+            ->has('integrations', 28)
             ->has('categories', 4)
             ->where('categories.0.key', 'developer')
             ->where('categories.3.icon', 'sparkle-fill')
@@ -82,8 +82,10 @@ test('the page lists the whole catalogue by category, with nothing connected in 
 
     $items = integrationsByKey($workspace);
     expect(collect($items)->where('connected', true))->toBeEmpty()
-        ->and(collect($items)->countBy('category')->all())->toBe(['developer' => 6, 'communication' => 6, 'cloud' => 9, 'ai' => 6])
+        ->and(collect($items)->countBy('category')->all())->toBe(['developer' => 6, 'communication' => 6, 'cloud' => 10, 'ai' => 6])
         ->and($items['teams']['initials'])->toBe('MT')
+        ->and($items['netbird']['logo'])->toBe('netbird')
+        ->and($items['netbird']['initials'])->toBeNull()
         ->and($items['openrouter']['logo'])->toBe('openrouter')
         ->and($items['slack']['action'])->toBe(['label' => 'Connect', 'alerts' => true])
         ->and($items['docker-hub']['action'])->toBe(['label' => 'Connect', 'connect' => 'docker-hub'])

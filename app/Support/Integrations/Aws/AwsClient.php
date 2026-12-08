@@ -288,7 +288,7 @@ final class AwsClient extends ProviderClient
         };
     }
 
-    protected function retryable(Throwable $e, ?string $method): bool
+    protected function retryable(?Throwable $e, ?string $method): bool
     {
         if (! $e instanceof RequestException) {
             return $this->call['retry'] && $e instanceof ConnectionException;

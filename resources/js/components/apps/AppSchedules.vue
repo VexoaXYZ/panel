@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue';
 import type { AppDeploy, Schedule } from '@/components/apps/appTypes';
 import { fieldErrors, rowStatus, sendJson } from '@/components/apps/appTypes';
 import DashButton from '@/components/dash/DashButton.vue';
+import ConsolePasskeyUnlock from '@/components/machines/ConsolePasskeyUnlock.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
 import DashUnitField from '@/components/dash/DashUnitField.vue';
 import DashTable from '@/components/dash/DashTable.vue';
@@ -42,6 +43,8 @@ const props = defineProps<{
     running: boolean;
     consoleLock: {
         twoFactorEnabled: boolean;
+        authenticator: boolean;
+        passkey: boolean;
         unlockedUntil: string | null;
         minutes: number;
     };
@@ -152,19 +155,21 @@ async function unlock(): Promise<void> {
 
             return;
         }
-        emit('unlocked');
-        if (retry) {
-            const pendingList = retry;
-            const errors = await put(pendingList);
-            if (errors === null) {
-                editOpen.value = false;
-                toast.success(trans('Scheduled commands saved.'));
-            }
-        }
+        await saveAfterUnlock();
     } catch (cause) {
         unlockError.value = errorMessage(cause);
     } finally {
         unlocking.value = false;
+    }
+}
+
+async function saveAfterUnlock(): Promise<void> {
+    emit('unlocked');
+    if (!retry) return;
+    const errors = await put(retry);
+    if (errors === null) {
+        editOpen.value = false;
+        toast.success(trans('Scheduled commands saved.'));
     }
 }
 
@@ -561,34 +566,46 @@ const unavailable = computed(() => props.deploy.schedulesUnavailable);
             >
                 <p class="text-[13px]/5 text-fg-secondary">
                     {{
-                        $t(
-                            'Unlock the console to save this. Enter the 6-digit code from your authenticator app. It stays unlocked for :minutes minutes on this device.',
-                            { minutes: String(consoleLock.minutes) },
-                        )
+                        consoleLock.authenticator
+                            ? $t(
+                                  'Unlock the console to save this. Enter the 6-digit code from your authenticator app. It stays unlocked for :minutes minutes on this device.',
+                                  { minutes: String(consoleLock.minutes) },
+                              )
+                            : $t(
+                                  'Unlock the console to save this. Confirm it’s you with your passkey. It stays unlocked for :minutes minutes on this device.',
+                                  { minutes: String(consoleLock.minutes) },
+                              )
                     }}
                 </p>
-                <InputOTP
-                    v-model="unlockCode"
-                    :maxlength="6"
-                    :disabled="unlocking"
-                    autofocus
-                    @complete="unlock"
-                >
-                    <InputOTPGroup>
-                        <InputOTPSlot
-                            v-for="index in 6"
-                            :key="index"
-                            :index="index - 1"
-                        />
-                    </InputOTPGroup>
-                </InputOTP>
-                <p
-                    v-if="unlockError"
-                    class="text-[12px]/4 text-status-down"
-                    role="alert"
-                >
-                    {{ unlockError }}
-                </p>
+                <template v-if="consoleLock.authenticator">
+                    <InputOTP
+                        v-model="unlockCode"
+                        :maxlength="6"
+                        :disabled="unlocking"
+                        autofocus
+                        @complete="unlock"
+                    >
+                        <InputOTPGroup>
+                            <InputOTPSlot
+                                v-for="index in 6"
+                                :key="index"
+                                :index="index - 1"
+                            />
+                        </InputOTPGroup>
+                    </InputOTP>
+                    <p
+                        v-if="unlockError"
+                        class="text-[12px]/4 text-status-down"
+                        role="alert"
+                    >
+                        {{ unlockError }}
+                    </p>
+                </template>
+                <ConsolePasskeyUnlock
+                    v-if="consoleLock.passkey"
+                    :primary="!consoleLock.authenticator"
+                    @unlocked="saveAfterUnlock"
+                />
                 <div class="flex justify-end gap-2 self-stretch">
                     <DashButton
                         size="sm"
@@ -596,6 +613,7 @@ const unavailable = computed(() => props.deploy.schedulesUnavailable);
                         @click="needs = null"
                     />
                     <DashButton
+                        v-if="consoleLock.authenticator"
                         size="sm"
                         type="submit"
                         variant="primary"

@@ -24,8 +24,8 @@
 # that's moved upstream can't change what gets built. Dependabot raises a
 # pull request when a tag moves (.github/dependabot.yml).
 
-FROM composer:2@sha256:50ea4d33fdcde1adb0f045547295faa1548b33872e5f789dae5b02ce2fb5de93 AS composer
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS node
+FROM composer:2@sha256:5b2137f112f939a92788ceb5e55f54859d9dbf467a44037cf7760bdda949f365 AS composer
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
 
 # The gateway (serveros-gateway) from the daemon's public repository, at
 # the release tag the panel is tested with, which must still be the commit

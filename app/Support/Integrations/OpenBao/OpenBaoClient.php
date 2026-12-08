@@ -5,6 +5,8 @@ namespace App\Support\Integrations\OpenBao;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\PinnedAddress;
 use App\Support\Integrations\ProviderClient;
+use ArrayObject;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
@@ -23,11 +25,45 @@ final class OpenBaoClient extends ProviderClient
     /** OpenBao's own words for the last failed response, null when its body had none. */
     private ?string $said = null;
 
+    /** @param  ArrayObject<string, array<string, mixed>>|null  $pinned  the host's lookup, shared by the clients made from one quick() */
     public function __construct(
         private readonly string $address,
         #[\SensitiveParameter] private readonly string $token = '',
         private readonly ?string $namespace = null,
+        private readonly int $wrapTtl = 0,
+        private readonly bool $quick = false,
+        private readonly ?float $deadline = null,
+        private readonly ?ArrayObject $pinned = null,
     ) {}
+
+    /** How long a deploy waits for OpenBao, in seconds, once, before it's refused: see quick(). */
+    public const int QUICK_TIMEOUT = 5;
+
+    /** How long a deploy waits for OpenBao in all, in seconds, however many secrets it reads: see quick(). */
+    public const int DEADLINE = 20;
+
+    /**
+     * The same client, asking once with a short timeout. For a deploy being
+     * sent: an OpenBao that takes the connection and never answers then
+     * holds the request for seconds, not the minute three tries can take.
+     *
+     * Every call it and the clients made from it make (the sign-in, each
+     * wrapped read, giving the token back) shares one deadline, $within
+     * seconds from now: each waits at most what's left of it, and none is
+     * made once it has passed. Many secrets then can't hold the request for
+     * minutes, and the first token is still fresh when the job goes.
+     *
+     * The host is looked up once for all of them, before the first call, and
+     * every call is pinned to that answer (PinnedAddress). No lookup is
+     * started once the deadline has passed, and one that ends after it
+     * refuses the deploy before anything is sent. PHP's lookups take no
+     * timeout, so a lookup already under way is bounded only by the
+     * system's resolver (the timeout and attempts in resolv.conf).
+     */
+    public function quick(int $within = self::DEADLINE): self
+    {
+        return new self($this->address, $this->token, $this->namespace, $this->wrapTtl, true, self::now() + $within, new ArrayObject);
+    }
 
     /** The address as it's kept, from what was typed (a /v1 on the end is dropped). */
     public static function normalise(?string $url): ?string
@@ -64,7 +100,7 @@ final class OpenBaoClient extends ProviderClient
      */
     public function login(string $roleId, #[\SensitiveParameter] string $secretId, string $path = 'approle'): array
     {
-        $bare = new self($this->address, '', $this->namespace);
+        $bare = new self($this->address, '', $this->namespace, 0, $this->quick, $this->deadline, $this->pinned);
         try {
             $auth = $bare->post('auth/'.$path.'/login', ['role_id' => $roleId, 'secret_id' => $secretId])['auth'] ?? null;
         } catch (IntegrationFailed $e) {
@@ -142,7 +178,43 @@ final class OpenBaoClient extends ProviderClient
 
     public function withToken(#[\SensitiveParameter] string $token): self
     {
-        return new self($this->address, $token, $this->namespace);
+        return new self($this->address, $token, $this->namespace, 0, $this->quick, $this->deadline, $this->pinned);
+    }
+
+    /**
+     * Reads a secret wrapped: OpenBao keeps the answer and gives a
+     * single-use token for it that runs out after $ttl seconds, so the
+     * values never come here. Whoever unwraps the token gets them, once.
+     * Also says when it runs out, in Unix seconds (wrap_info's creation_time
+     * plus its ttl), or null when OpenBao didn't say.
+     *
+     * @param  string  $path  the API path, like secret/data/shop
+     * @return array{token: string, expires_at: int|null}
+     *
+     * @throws IntegrationFailed
+     */
+    public function wrapped(string $path, int $ttl): array
+    {
+        $answer = (new self($this->address, $this->token, $this->namespace, max(1, $ttl), $this->quick, $this->deadline, $this->pinned))->get($path);
+        $info = $answer['wrap_info'] ?? null;
+        $token = is_array($info) ? ($info['token'] ?? null) : null;
+        // A proxy that drops X-Vault-Wrap-TTL gets the plain secret here instead: it's refused, never kept, logged or put in the message.
+        if (! is_string($token) || $token === '') {
+            throw new IntegrationFailed($this->t('OpenBao answered without a one-time token for the secret. Check nothing between ServerOS and OpenBao drops the X-Vault-Wrap-TTL header.'), IntegrationFailed::UNAVAILABLE);
+        }
+        $created = $info['creation_time'] ?? null;
+        $lasts = $info['ttl'] ?? null;
+        $expires = null;
+        if (is_string($created) && is_int($lasts) && $lasts > 0) {
+            try {
+                // RFC 3339, with up to nine digits of a second: only whole seconds are needed.
+                $expires = CarbonImmutable::parse(preg_replace('/(\.\d{6})\d+/', '$1', $created) ?? $created)->getTimestamp() + $lasts;
+            } catch (Throwable) {
+                $expires = null;
+            }
+        }
+
+        return ['token' => $token, 'expires_at' => $expires];
     }
 
     protected function baseUrl(): string
@@ -161,6 +233,7 @@ final class OpenBaoClient extends ProviderClient
             'User-Agent' => 'ServerOS',
             'X-Vault-Token' => $this->token,
             'X-Vault-Namespace' => (string) $this->namespace,
+            'X-Vault-Wrap-TTL' => $this->wrapTtl > 0 ? (string) $this->wrapTtl : '',
         ], fn (string $value) => $value !== '');
     }
 
@@ -187,11 +260,70 @@ final class OpenBaoClient extends ProviderClient
 
     protected function request(): PendingRequest
     {
-        return parent::request()->withOptions(PinnedAddress::options($this->address));
+        if (! $this->quick) {
+            return parent::request()->withOptions(PinnedAddress::options($this->address));
+        }
+        // The deadline before the host is looked up, and again after: a slow lookup counts too.
+        $this->timeLeft();
+        $options = $this->pinnedOptions();
+        $wait = min(self::QUICK_TIMEOUT, $this->timeLeft());
+
+        return parent::request()->withOptions($options)->timeout($wait)->connectTimeout($wait)->retry(1, 0, throw: false);
+    }
+
+    /**
+     * Seconds left before the deadline, to the millisecond, or QUICK_TIMEOUT
+     * when there's none.
+     *
+     * @throws IntegrationFailed once it has passed
+     */
+    private function timeLeft(): float
+    {
+        if ($this->deadline === null) {
+            return self::QUICK_TIMEOUT;
+        }
+        $left = round($this->deadline - self::now(), 3);
+        if ($left <= 0) {
+            throw $this->late();
+        }
+
+        return $left;
+    }
+
+    /**
+     * PinnedAddress's options for the address, looked up once and kept for
+     * every client made from the same quick() one, so a deploy waits on one
+     * lookup however many calls it makes.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws IntegrationFailed
+     */
+    private function pinnedOptions(): array
+    {
+        if ($this->pinned === null) {
+            return PinnedAddress::options($this->address);
+        }
+        if (! $this->pinned->offsetExists('options')) {
+            $this->pinned->offsetSet('options', PinnedAddress::options($this->address));
+        }
+
+        return $this->pinned->offsetGet('options');
+    }
+
+    private function late(): IntegrationFailed
+    {
+        return new IntegrationFailed($this->t('OpenBao took longer than :seconds seconds in all to answer for this deploy. Check it’s answering quickly, then deploy again.', ['seconds' => self::DEADLINE]), IntegrationFailed::UNAVAILABLE);
+    }
+
+    /** Now in Unix seconds, to the millisecond, from the app's clock so tests can move it. */
+    private static function now(): float
+    {
+        return CarbonImmutable::now()->getTimestampMs() / 1000;
     }
 
     // A certificate problem is kept to be said in words, and not tried again: it won't fix itself in a second.
-    protected function retryable(Throwable $e, ?string $method): bool
+    protected function retryable(?Throwable $e, ?string $method): bool
     {
         if ($e instanceof ConnectionException) {
             $this->transportError = $e->getMessage();
@@ -208,9 +340,12 @@ final class OpenBaoClient extends ProviderClient
         try {
             return parent::send($method, $path, $options);
         } catch (IntegrationFailed $e) {
-            throw $e->reason === IntegrationFailed::UNAVAILABLE && $e->status === null && $this->transportError !== null && self::untrusted($this->transportError)
-                ? new IntegrationFailed($this->t('ServerOS doesn’t trust the certificate at :host. Use an address whose certificate is from a public authority, like Let’s Encrypt, and names that host.', ['host' => PinnedAddress::host($this->address)]), IntegrationFailed::INVALID, null, 'url')
-                : $e;
+            throw match (true) {
+                $e->reason === IntegrationFailed::UNAVAILABLE && $e->status === null && $this->transportError !== null && self::untrusted($this->transportError) => new IntegrationFailed($this->t('ServerOS doesn’t trust the certificate at :host. Use an address whose certificate is from a public authority, like Let’s Encrypt, and names that host.', ['host' => PinnedAddress::host($this->address)]), IntegrationFailed::INVALID, null, 'url'),
+                // A call cut short by the deadline says so, not that OpenBao couldn't be reached.
+                $e->reason === IntegrationFailed::UNAVAILABLE && $e->status === null && $this->deadline !== null && self::now() >= $this->deadline => $this->late(),
+                default => $e,
+            };
         } finally {
             $this->transportError = null;
         }

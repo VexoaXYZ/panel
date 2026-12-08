@@ -27,6 +27,8 @@ import GitLabProjects from '@/components/integrations/GitLabProjects.vue';
 import type { GitLabProject } from '@/components/integrations/GitLabProjects.vue';
 import type { TailscaleAccount } from '@/components/integrations/tailscale';
 import TailscaleDevices from '@/components/integrations/TailscaleDevices.vue';
+import type { NetbirdAccount } from '@/components/integrations/netbird';
+import NetbirdPeers from '@/components/integrations/NetbirdPeers.vue';
 import GrafanaAccount from '@/components/integrations/GrafanaAccount.vue';
 import type { GrafanaAccount as GrafanaAccountProps } from '@/components/integrations/grafana';
 import N8nAccount from '@/components/integrations/N8nAccount.vue';
@@ -102,6 +104,7 @@ const props = defineProps<{
     projects?: GitLabProject[] | null;
     regions?: { list: CloudRegion[]; error: string | null } | null;
     tailscale?: TailscaleAccount | null;
+    netbird?: NetbirdAccount | null;
     dockerHub?: DockerHubAccount | null;
     operations: Operation[];
     routing?: PagerDutyRouting | LinearRouting | null;
@@ -556,6 +559,8 @@ const fieldClass =
                     :integration-id="integration.id"
                     :disabled="failing"
                 />
+
+                <NetbirdPeers v-if="netbird !== null" :account="netbird" />
 
                 <DockerHubAccountTrays
                     v-if="dockerHub !== null"

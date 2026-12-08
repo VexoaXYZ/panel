@@ -37,6 +37,7 @@ use Illuminate\Support\Facades\Storage;
  * @property string|null $uid
  * @property string|null $certificate_serial
  * @property string|null $daemon_version
+ * @property bool $deploy_secrets its daemon said in its last hello that deploys can carry `secrets` (OpenBao one-time tokens)
  * @property string|null $proxy caddy, nginx, apache, traefik or none: what serves its app domains
  * @property CarbonImmutable|null $last_seen_at
  * @property CarbonImmutable|null $connected_at when the daemon last said hello (connected)
@@ -137,6 +138,7 @@ class Machine extends Model
             'disconnected_at' => 'datetime',
             'inventory_scanned_at' => 'datetime',
             'facts' => 'array',
+            'deploy_secrets' => 'boolean',
             'inventory' => 'array',
             'service_labels' => 'array',
             'app_settings' => 'array',
