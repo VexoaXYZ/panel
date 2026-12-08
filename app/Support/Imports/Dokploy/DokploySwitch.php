@@ -1847,11 +1847,14 @@ final class DokploySwitch
      * The port a switched app's routes reach it on that a deploy moves it
      * off, or null. Traefik's routes go to the port each domain had at the
      * switch (Dokploy's, or else the app's own), and nothing writes them
-     * again after a deploy, so a deploy that says the app, or a Compose
-     * app's service with a domain, listens on other ports now would leave
-     * the domain answering 502. One that says nothing of its ports (a
-     * Compose service without expose or ports, or no port) can't be told
-     * apart from one that keeps them, so it goes ahead.
+     * again after a deploy, so a deploy that moves the app off that port
+     * would leave the domain answering 502. An app's port is the one it's
+     * reached on, so a new one moves it. A Compose service listens on what
+     * its program opens, which neither expose (a note) nor ports (what the
+     * machine publishes) has to name, and Traefik reaches it over Dokploy's
+     * network all the same. So only a port the machine published to the
+     * routed one before and publishes to another now says it moved; a list
+     * that just doesn't name the routed port goes ahead.
      *
      * @param  array<string, mixed>  $job
      */
@@ -1865,15 +1868,30 @@ final class DokploySwitch
         $before = Placement::latestDeploy($machine, (string) $item->service, $id)?->command['job'] ?? null;
         $before = is_array($before) ? $before : [];
         foreach (self::enabled($service['domains']) as $domain) {
-            $web = $service['kind'] === 'compose' ? $domain['service'] : null;
-            $port = $domain['port'] ?? ($web === null ? ($before['port'] ?? null) : null);
-            if (($service['kind'] === 'compose' && ! is_string($web)) || ! is_int($port)) {
+            if ($service['kind'] !== 'compose') {
+                $port = $domain['port'] ?? ($before['port'] ?? null);
+                $now = $job['port'] ?? null;
+                if (is_int($port) && is_int($now) && $now !== $port && $now !== ($before['port'] ?? null)) {
+                    return $port;
+                }
+
                 continue;
             }
-            $was = self::listens($before, $web);
-            $now = self::listens($job, $web);
-            if ($now !== $was && $now !== [] && ! in_array(true, array_map(fn (array $r) => $r[0] <= $port && $port <= $r[1], $now), true)) {
-                return $port;
+            $web = $domain['service'];
+            $port = $domain['port'];
+            if (! is_string($web) || ! is_int($port)) {
+                continue;
+            }
+            $covers = fn (array $m) => $m['from'] <= $port && $port <= $m['to'];
+            $now = self::mappings($job, $web);
+            if (array_filter($now, $covers) !== []) {
+                continue;
+            }
+            $published = array_filter(array_column($now, 'published'));
+            foreach (self::mappings($before, $web) as $was) {
+                if ($was['published'] !== null && $covers($was) && in_array($was['published'], $published, true)) {
+                    return $port;
+                }
             }
         }
 
@@ -1881,18 +1899,16 @@ final class DokploySwitch
     }
 
     /**
-     * The ports a deploy says an app listens on in its container, as
-     * ranges: its port, or a Compose service's expose and the container's
-     * side of its ports.
+     * What a Compose service's expose and ports say of the container's
+     * ports, as ranges, each with the machine's side it's published on
+     * ("127.0.0.1:8080/tcp"), or null for expose or a port published on
+     * whatever the machine picks.
      *
      * @param  array<string, mixed>  $spec
-     * @return list<array{0: int, 1: int}>
+     * @return list<array{from: int, to: int, published: string|null}>
      */
-    private static function listens(array $spec, ?string $web): array
+    private static function mappings(array $spec, string $web): array
     {
-        if ($web === null) {
-            return is_int($spec['port'] ?? null) ? [[$spec['port'], $spec['port']]] : [];
-        }
         $file = $spec['files']['compose.yaml'] ?? null;
         try {
             $compose = is_string($file) ? Yaml::parse($file) : null;
@@ -1903,18 +1919,27 @@ final class DokploySwitch
         if (! is_array($definition)) {
             return [];
         }
-        $ranges = [];
-        foreach ([...(array) ($definition['expose'] ?? []), ...(array) ($definition['ports'] ?? [])] as $entry) {
-            // 3000, "3000/tcp", "8080:3000", "127.0.0.1:8080:3000-3001", or {target: 3000}.
-            $target = is_array($entry) ? ($entry['target'] ?? null) : $entry;
-            $parts = explode(':', explode('/', (string) (is_scalar($target) ? $target : ''))[0]);
-            if (preg_match('/^(\d+)(?:-(\d+))?$/', trim((string) end($parts)), $m) === 1) {
-                $ranges[] = [(int) $m[1], (int) ($m[2] ?? $m[1])];
+        $found = [];
+        foreach ([...array_map(fn ($e) => [$e, false], (array) ($definition['expose'] ?? [])), ...array_map(fn ($e) => [$e, true], (array) ($definition['ports'] ?? []))] as [$entry, $port]) {
+            // 3000, "3000/tcp", "8080:3000", "127.0.0.1:8080:3000-3001/udp", or {target: 3000, published: 8080, host_ip: 127.0.0.1}.
+            if (is_array($entry)) {
+                $target = is_scalar($entry['target'] ?? null) ? (string) $entry['target'] : '';
+                $machine = is_scalar($entry['published'] ?? null) ? (string) $entry['published'] : '';
+                $machine = $machine === '' ? '' : (is_string($entry['host_ip'] ?? null) ? "{$entry['host_ip']}:" : '').$machine;
+                $protocol = is_string($entry['protocol'] ?? null) ? $entry['protocol'] : 'tcp';
+            } else {
+                [$mapping, $protocol] = [...explode('/', is_scalar($entry) ? (string) $entry : '', 2), 'tcp'];
+                $parts = explode(':', $mapping);
+                $target = (string) array_pop($parts);
+                $machine = implode(':', $parts);
+            }
+            if (preg_match('/^(\d+)(?:-(\d+))?$/', trim($target), $m) === 1) {
+                $machine = preg_replace('/^0\.0\.0\.0:/', '', trim($machine));
+                $found[] = ['from' => (int) $m[1], 'to' => (int) ($m[2] ?? $m[1]), 'published' => $port && $machine !== '' ? strtolower("{$machine}/{$protocol}") : null];
             }
         }
-        sort($ranges);
 
-        return array_values(array_unique($ranges, SORT_REGULAR));
+        return $found;
     }
 
     /**
