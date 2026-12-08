@@ -1098,7 +1098,8 @@ final class DokployHandoff
         try {
             // Run when Traefik's answer comes, so the machine may have gone, or left the workspace, since the handoff began.
             $machine = $this->machine($import);
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::stopCommand($checked, self::facts($import)['restart']), 'stop'));
+            $unit = self::UNITS[$machine->proxy ?? 'caddy'] ?? 'caddy';
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::stopCommand($checked, self::facts($import)['restart'], $unit, self::proxyWas($import)), 'stop', host: true));
         } catch (RuntimeException $e) {
             // The gateway may have taken it before its answer was lost, so Traefik may stop yet: it stays counted as handed over,
             // and Hand back (harmless if it didn't stop) puts it back.
@@ -1122,15 +1123,34 @@ final class DokployHandoff
     }
 
     /**
-     * Checks Traefik routes what was checked and restarts as recorded, then
-     * sets it not to restart, and stops it.
+     * Notes on the machine how its proxy is, as systemd says: whether it
+     * starts with the machine, then whether it runs ("enabled inactive",
+     * say, or "none none" when it isn't installed). Exits when it can't.
      */
-    public static function stopCommand(string $checked, string $restart): string
+    public static function noteProxy(string $unit, string $was): string
+    {
+        $host = 'nsenter -t 1 -m -u -i -n -p systemctl';
+
+        return "{ e=\$({$host} is-enabled {$unit} 2>/dev/null); a=\$({$host} is-active {$unit} 2>/dev/null);"
+            ." echo \"\${e:-none} \${a:-none}\" > {$was} || { echo ".escapeshellarg(self::t('ServerOS couldn’t note how the machine’s proxy was, so Dokploy’s Traefik wasn’t stopped.')).'; exit 1; }; }';
+    }
+
+    /**
+     * Notes on the machine how its proxy was, for a hand back to put back:
+     * whether it starts with the machine, and whether it runs. Then checks
+     * Traefik routes what was checked and restarts as recorded, sets it not
+     * to restart, and stops it. Nothing stops when the note can't be left.
+     *
+     * @param  string  $was  where the note goes, as the step's container sees the machine
+     */
+    public static function stopCommand(string $checked, string $restart, string $unit, string $was): string
     {
         $traefik = self::TRAEFIK;
         $policy = explode(':', $restart)[0];
 
         return implode(' && ', [
+            // First, before anything here changes it.
+            self::noteProxy($unit, $was),
             // Only on the routes that were checked: one Traefik loaded since (a new app's) would go down with it unchecked.
             '[ "$(docker exec '.$traefik.' sh -c \''.self::routesCommand().'\' | tr -d \' \t\r\n\' | sha256sum | cut -c1-64)" = "'.$checked.'" ] || { echo "Dokploy’s Traefik has routes it didn’t have when they were checked, so it wasn’t stopped. Hand over the ports again to check them again."; exit 3; }',
             // As a hand back puts it back: changed since, a hand back would put back what it was then.
@@ -1513,7 +1533,7 @@ final class DokployHandoff
             if ($user === null) {
                 throw new RuntimeException(__('Nobody to run it as.'));
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], $this->reach($import, $machine)), 'restore', host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], self::proxyWas($import), $this->reach($import, $machine)), 'restore', host: true));
         } catch (RuntimeException $e) {
             $machine = $import->machine;
             // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
@@ -1575,13 +1595,22 @@ final class DokployHandoff
      * all of that still holds five seconds later, so a Traefik that starts
      * and then exits isn't taken for one that has them.
      *
+     * The proxy goes back to how the stop noted it was ($was): it's stopped
+     * for Traefik either way, and kept from starting with the machine only
+     * when it didn't before (or wasn't installed). One that was running
+     * starts again once Traefik has the ports, so it can't take them. With
+     * no note, the handoff never got as far as the stop, so nothing it did
+     * changed the proxy: it's only stopped. When Traefik can't take the
+     * ports, the proxy keeps them, and starts with the machine too.
+     *
      * The apps in $reach go back on Traefik's network first, under the names
      * its routes use, so their domains answer as soon as it has the ports.
      * The deploys that keep them there follow once it does.
      *
+     * @param  string  $was  where the stop noted how the proxy was, as the step's container sees the machine
      * @param  list<array{labels: list<string>, alias: string}>  $reach
      */
-    public static function restoreCommand(string $unit, string $restart, array $reach = []): string
+    public static function restoreCommand(string $unit, string $restart, string $was, array $reach = []): string
     {
         $host = 'nsenter -t 1 -m -u -i -n -p systemctl';
         $traefik = self::TRAEFIK;
@@ -1602,11 +1631,15 @@ final class DokployHandoff
             "docker inspect {$traefik} >/dev/null 2>&1 || { echo ".escapeshellarg(self::t('Dokploy’s Traefik container is gone, so ServerOS’s proxy keeps the ports.'))."; ! {$host} is-active --quiet {$unit} || {$settled}; exit 1; }",
             ...array_map(fn (array $app) => 'for c in $(docker ps -q'.implode('', array_map(fn (string $label) => ' --filter '.escapeshellarg("label={$label}"), $app['labels'])).'); do'
                 .' docker network connect --alias '.escapeshellarg($app['alias']).' '.DokploySwitch::NETWORK.' "$c" 2>/dev/null || true; done', $reach),
-            "{$host} disable --now {$unit} 2>/dev/null || true",
+            "was=\$(cat {$was} 2>/dev/null)",
+            "case \"\$was\" in disabled\\ *|none\\ *|not-found\\ *) {$host} disable --now {$unit} 2>/dev/null || true;; *) {$host} stop {$unit} 2>/dev/null || true;; esac",
             "if docker update --restart={$restart} {$traefik} && docker start {$traefik}; then",
             '  for i in $(seq 1 15); do',
             // Asked again a few seconds on: one that answered once and then stopped goes the way of one that never started.
-            "    if {$holds}; then sleep 5; if {$holds}; then exit 0; fi; break; fi",
+            "    if {$holds}; then sleep 5; if {$holds}; then",
+            "      case \"\$was\" in *\\ active|*\\ reloading) {$host} start {$unit} 2>/dev/null || true;; esac",
+            '      exit 0',
+            '    fi; break; fi',
             '    sleep 2',
             '  done',
             'fi',
@@ -1623,6 +1656,12 @@ final class DokployHandoff
             '[ -z "$ok" ] || '.$settled,
             'exit 1',
         ]);
+    }
+
+    /** Where the stop notes how the machine's proxy was before the handoff, as the steps' containers see the machine. */
+    private static function proxyWas(Import $import): string
+    {
+        return '/marks/proxy-'.$import->id;
     }
 
     /** @return Builder<Import> the import, while it's restoring with no restore linked yet */
@@ -1734,11 +1773,13 @@ final class DokployHandoff
 
     /**
      * Removes each step's container once its step is done: left on the
-     * machine with its Docker socket (and, after a hand back, privileged in
-     * its process space), it could be started again from the services list,
-     * outside the handoff. Only that container: it has no data, and nothing
-     * else is touched. Never while its handoff is partway, when the next
-     * step may go out at any moment, nor while a step of it runs.
+     * machine with its Docker socket (and, after the stop or a hand back,
+     * privileged in its process space), it could be started again from the
+     * services list, outside the handoff. Only that container: it has no
+     * data, and nothing else is touched, not even an app of someone's own
+     * named like one where no handoff runs. Never while its handoff is
+     * partway, when the next step may go out at any moment, nor while a
+     * step of it runs.
      *
      * @return int how many removals it sent
      */

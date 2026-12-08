@@ -207,7 +207,7 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(dokployRouters())]);
     $free = collect(dokployHandoffJobsSent())->last();
     $helper = Yaml::parse($free['files']['compose.yaml'])['services']['handoff'];
-    $stop = DokployHandoff::stopCommand(DokployHandoff::fingerprint(traefikAnswer(dokployRouters())), 'always');
+    $stop = DokployHandoff::stopCommand(DokployHandoff::fingerprint(traefikAnswer(dokployRouters())), 'always', 'caddy', "/marks/proxy-{$import->id}");
     expect($free)->toMatchArray(['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'compose_file' => 'compose.yaml', 'port' => 47100])
         // The Docker socket, and where each step leaves its mark on the machine, so it never runs twice.
         ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock', '/var/lib/serveros-dokploy-handoff:/marks'])
@@ -216,13 +216,15 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
         ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step($stop, 47100, 120, stepMark($helper), required: true))
         ->and($free['health'])->toMatchArray(['path' => '/', 'expected_status' => 200, 'start_period_secs' => 120, 'retries' => 1])
         // Only on the routes that were checked: their fingerprint, compared with Traefik's answer right before it stops.
-        ->and($stop)->toStartWith('[ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routesCommand().'\'')
+        // First it notes how the machine's proxy is, for a hand back to put back, before anything changes it.
+        ->and($stop)->toStartWith(DokployHandoff::noteProxy('caddy', "/marks/proxy-{$import->id}").' && [ "$(docker exec dokploy-traefik sh -c \''.DokployHandoff::routesCommand().'\'')
         ->and($stop)->toContain('= "'.DokployHandoff::fingerprint(traefikAnswer(dokployRouters())).'" ] || {')
         // And only while it restarts as it did when it was checked, which a hand back puts back.
         ->and($stop)->toContain('[ "$(docker inspect -f \'{{.HostConfig.RestartPolicy.Name}}\' dokploy-traefik)" = "always" ] || {')
         ->and($stop)->toEndWith('&& docker update --restart=no dokploy-traefik && docker stop -t 10 dokploy-traefik && [ "$(docker inspect -f \'{{.State.Running}}\' dokploy-traefik)" = false ]')
         ->and($import->fresh()->handoff_facts)->toBe(['restart' => 'always', 'dashboard' => ['dokploy.example.com']])
-        ->and($helper)->not->toHaveKey('privileged')
+        // It asks systemd on the machine, through the machine's first process, as a hand back does.
+        ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
         // It holds no data: nothing to snapshot before it runs, or again.
         ->and($free['snapshot_before'])->toBeFalse()
         ->and($import->fresh()->handoff_state)->toBe('freeing');
@@ -316,7 +318,7 @@ test('an app that doesn’t take its domains gives the ports back to Dokploy’s
     $helper = Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'];
     expect($restore['service'])->toBe("dokploy-handoff-{$import->id}")
         ->and($helper)->toMatchArray(['pid' => 'host', 'privileged' => true])
-        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always'), $restore['port'], 165, stepMark($helper)))
+        ->and(composeInterpolated($helper['command'][2]))->toBe(DokployHandoff::step(DokployHandoff::restoreCommand('caddy', 'always', "/marks/proxy-{$import->id}"), $restore['port'], 165, stepMark($helper)))
         ->and($import->fresh()->handoff_state)->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toContain('storefront: Port 80 is taken by docker-proxy. The reverse proxy was left as it is.')
         ->and($import->fresh()->handoff_note)->toContain('edge: Not tried: the app before it didn’t get ServerOS’s proxy going.')
@@ -1105,11 +1107,17 @@ function stepMark(array $helper): string
     return $m[1] ?? '';
 }
 
-/** @param  list<array{labels: list<string>, alias: string}>  $reach */
-function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true, bool $active = false, bool $enables = true, array $reach = []): array
+/**
+ * @param  list<array{labels: list<string>, alias: string}>  $reach
+ * @param  string|null  $was  what the stop noted of the proxy before the handoff, or null when it noted nothing
+ */
+function runRestoreScript(string $mode, string $restart = 'always', bool $unit = true, bool $active = false, bool $enables = true, array $reach = [], ?string $was = 'disabled inactive'): array
 {
     $dir = sys_get_temp_dir().'/restore-'.Str::random(8);
     mkdir("{$dir}/bin", 0777, true);
+    if ($was !== null) {
+        file_put_contents("{$dir}/was", $was."\n");
+    }
     $bins = [
         'docker' => <<<'SH'
             #!/bin/sh
@@ -1147,7 +1155,7 @@ function runRestoreScript(string $mode, string $restart = 'always', bool $unit =
     touch("{$dir}/calls");
     // As the machine's shell gets it: through the Compose file the step is deployed with.
     exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' CALLS='.escapeshellarg("{$dir}/calls").' MODE='.escapeshellarg($mode).' UNIT='.($unit ? '1' : '0').' ACTIVE='.($active ? '1' : '0').' ENABLES='.($enables ? '1' : '0')
-        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart, $reach)))).' 2>&1', $out, $code);
+        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::restoreCommand('caddy', $restart, "{$dir}/was", $reach)))).' 2>&1', $out, $code);
     $calls = array_values(array_filter(explode("\n", (string) file_get_contents("{$dir}/calls"))));
     exec('rm -rf '.escapeshellarg($dir));
 
@@ -3042,4 +3050,63 @@ test('a step’s name is the handoff’s only on a machine an import uses, or wh
     expect(app(DokployHandoff::class)->tidy($other))->toBe(0)
         ->and(app(DokployHandoff::class)->tidy($machine))->toBe(1)
         ->and(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->pluck('service')->values()->all())->toBe(['docker:h1']);
+});
+
+/**
+ * Runs the stop's note of the proxy against a stand-in systemctl, as the
+ * machine's shell gets it, then whatever follows it.
+ *
+ * @return array{code: int, output: string, note: string|null}
+ */
+function runProxyNote(string $enabled, string $active, bool $writable = true): array
+{
+    $dir = sys_get_temp_dir().'/note-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    // Not installed: is-enabled says nothing on stdout, as older systemd does.
+    file_put_contents("{$dir}/bin/nsenter", "#!/bin/sh\ncase \"\$*\" in *is-enabled*) [ -n \"\$EN\" ] && echo \"\$EN\"; [ \"\$EN\" = enabled ];; *is-active*) echo \"\$AC\"; [ \"\$AC\" = active ];; esac\n");
+    chmod("{$dir}/bin/nsenter", 0755);
+    $note = $writable ? "{$dir}/was" : "{$dir}/missing/was";
+    exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' EN='.escapeshellarg($enabled).' AC='.escapeshellarg($active)
+        .' sh -c '.escapeshellarg(composeInterpolated(DokployHandoff::composeCommand(DokployHandoff::noteProxy('caddy', $note).' && echo next'))).' 2>&1', $out, $code);
+    $was = is_file($note) ? (string) file_get_contents($note) : null;
+    exec('rm -rf '.escapeshellarg($dir));
+
+    return ['code' => $code, 'output' => implode("\n", $out), 'note' => $was];
+}
+
+test('the stop notes how the machine’s proxy is before it changes anything, and stops nothing when it can’t', function () {
+    expect(runProxyNote('enabled', 'failed'))->toBe(['code' => 0, 'output' => 'next', 'note' => "enabled failed\n"])
+        ->and(runProxyNote('disabled', 'inactive')['note'])->toBe("disabled inactive\n")
+        ->and(runProxyNote('', 'inactive')['note'])->toBe("none inactive\n");
+    // Nowhere to note it: the stop goes no further.
+    expect(runProxyNote('enabled', 'active', writable: false))
+        ->toMatchArray(['code' => 1, 'note' => null])
+        ->and(runProxyNote('enabled', 'active', writable: false)['output'])->toEndWith('ServerOS couldn’t note how the machine’s proxy was, so Dokploy’s Traefik wasn’t stopped.');
+});
+
+test('a hand back puts the machine’s proxy back as it was before the handoff', function () {
+    $systemctl = 'nsenter -t 1 -m -u -i -n -p systemctl';
+    $touched = fn (array $run) => array_values(array_filter($run['calls'], fn (string $call) => preg_match('/systemctl (disable|enable|stop|start) /', $call) === 1));
+    [$disable, $stop, $start, $enable] = ["{$systemctl} disable --now caddy", "{$systemctl} stop caddy", "{$systemctl} start caddy", "{$systemctl} enable --now caddy"];
+
+    // Not installed before, or not starting with the machine: it's stopped, and doesn't start with the machine again.
+    foreach (['none none', 'not-found inactive', 'disabled inactive'] as $was) {
+        $run = runRestoreScript('ok', was: $was);
+        expect($run['code'])->toBe(0)->and($touched($run))->toBe([$disable]);
+    }
+    // Starting with the machine (failing while Traefik had the ports, say): only stopped for Traefik, so it still does.
+    expect($touched(runRestoreScript('ok', was: 'enabled failed')))->toBe([$stop])
+        ->and($touched(runRestoreScript('ok', was: 'enabled inactive')))->toBe([$stop]);
+    // Running beside Traefik: started again, once Traefik has the ports, so it can't take them.
+    $running = runRestoreScript('ok', was: 'enabled active');
+    expect($running['code'])->toBe(0)
+        ->and($touched($running))->toBe([$stop, $start])
+        ->and(array_slice($running['calls'], -3))->toBe(['docker inspect -f {{.State.Running}} dokploy-traefik', "{$systemctl} is-active --quiet caddy", $start])
+        ->and($touched(runRestoreScript('ok', was: 'disabled active')))->toBe([$disable, $start]);
+    // No note: the handoff never got as far as the stop, so it changed nothing about the proxy, which is only stopped.
+    expect($touched(runRestoreScript('ok', was: null)))->toBe([$stop]);
+
+    // Traefik can't take the ports: the proxy keeps them, and starts with the machine, however it was.
+    expect($touched(runRestoreScript('down', was: 'enabled active')))->toBe([$stop, $enable])
+        ->and($touched(runRestoreScript('down', was: 'disabled inactive')))->toBe([$disable, $enable]);
 });

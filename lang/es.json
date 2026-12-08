@@ -5359,6 +5359,7 @@
     "ServerOS connects from here. Let it through your firewall on the port above.": "ServerOS se conecta desde aquí. Déjala pasar en tu firewall por el puerto de arriba.",
     "ServerOS couldn’t check Traefik’s routes.": "ServerOS no pudo comprobar las rutas de Traefik.",
     "ServerOS couldn’t make the project :name: :why": "ServerOS no pudo crear el proyecto :name: :why",
+    "ServerOS couldn’t note how the machine’s proxy was, so Dokploy’s Traefik wasn’t stopped.": "ServerOS no pudo anotar cómo estaba el proxy de la máquina, así que el Traefik de Dokploy no se detuvo.",
     "ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.": "ServerOS no pudo llegar a Dokploy en esa dirección. Comprueba que es correcta y que este panel puede alcanzarla.",
     "ServerOS couldn’t read it": "ServerOS no pudo leerlo",
     "ServerOS couldn’t read its Compose file.": "ServerOS no pudo leer su archivo Compose.",

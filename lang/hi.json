@@ -5359,6 +5359,7 @@
     "ServerOS connects from here. Let it through your firewall on the port above.": "ServerOS यहीं से कनेक्ट होता है। अपने फ़ायरवॉल में ऊपर वाले पोर्ट पर इसे अनुमति दें।",
     "ServerOS couldn’t check Traefik’s routes.": "ServerOS Traefik के रूट जाँच नहीं सका।",
     "ServerOS couldn’t make the project :name: :why": "ServerOS प्रोजेक्ट :name नहीं बना सका: :why",
+    "ServerOS couldn’t note how the machine’s proxy was, so Dokploy’s Traefik wasn’t stopped.": "ServerOS यह दर्ज नहीं कर सका कि मशीन का प्रॉक्सी किस हाल में था, इसलिए Dokploy का Traefik रोका नहीं गया।",
     "ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.": "ServerOS उस पते पर Dokploy तक नहीं पहुँच सका। देखें कि पता सही है और यह पैनल वहाँ पहुँच सकता है।",
     "ServerOS couldn’t read it": "ServerOS इसे पढ़ नहीं सका",
     "ServerOS couldn’t read its Compose file.": "ServerOS इसकी Compose फ़ाइल नहीं पढ़ सका।",

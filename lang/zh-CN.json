@@ -5359,6 +5359,7 @@
     "ServerOS connects from here. Let it through your firewall on the port above.": "ServerOS 从此处连接。请在防火墙上放行上方端口。",
     "ServerOS couldn’t check Traefik’s routes.": "ServerOS 无法检查 Traefik 的路由。",
     "ServerOS couldn’t make the project :name: :why": "ServerOS 无法创建项目 :name：:why",
+    "ServerOS couldn’t note how the machine’s proxy was, so Dokploy’s Traefik wasn’t stopped.": "ServerOS 无法记录机器代理原来的状态，因此没有停止 Dokploy 的 Traefik。",
     "ServerOS couldn’t reach Dokploy at that address. Check it’s right and that this panel can reach it.": "ServerOS 无法通过该地址访问 Dokploy。请检查地址是否正确，以及此面板能否访问它。",
     "ServerOS couldn’t read it": "ServerOS 无法读取",
     "ServerOS couldn’t read its Compose file.": "ServerOS 无法读取它的 Compose 文件。",
