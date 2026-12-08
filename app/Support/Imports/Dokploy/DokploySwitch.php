@@ -186,23 +186,24 @@ final class DokploySwitch
      * Takes ServerOS's routes out from inside Traefik's container, adopting
      * it first when ServerOS doesn't manage it, as a switch does: Dokploy
      * may have started a new container since the switch (an update, a
-     * restart of its stack), or ServerOS let the old one go. When the
-     * machine's last scan has no Traefik (one taken while Dokploy swapped
-     * the container, say) and domains are switched, the machine is asked to
-     * look again first, unless it just did ($looked). The scan's or the
-     * adopt's word carries the switch back on (jobFinished()).
+     * restart of its stack), or ServerOS let the old one go. While domains
+     * are, or may be, switched, the machine scans again first, unless it
+     * just did ($looked): a scan from before may name a container that's
+     * gone, or none, when it was taken while Dokploy swapped them, and the
+     * machine doesn't always scan again by itself. The scan's or the adopt's
+     * word carries the switch back on (jobFinished()).
      */
     private function revert(Import $import, User $user, Machine $machine, bool $adopted = false, bool $looked = false): void
     {
         $traefik = self::traefik($machine);
         // Only while routes are, or may be, in Traefik: with none there, nothing waits on it.
-        if ($traefik === null && ! $adopted && ! $looked && $this->kept($import)) {
+        if (! $adopted && ! $looked && $this->kept($import)) {
             if (! self::owns($import, $machine)) {
                 throw new RuntimeException(self::movedAway($machine));
             }
-            // A scan of its own, not one already on its way, which may have looked before Traefik was back.
+            // A scan of its own, not one already on its way, which may have looked before the click.
             $job = $this->queue->queue($machine, $user, 'discover', ['type' => 'discover'], null, 120);
-            $import->forceFill(['switch_state' => 'reverting', 'switch_job_id' => $job->id, 'switch_note' => __('Dokploy’s Traefik isn’t in :machine’s last scan, so ServerOS is looking again.', ['machine' => $machine->name])])->save();
+            $import->forceFill(['switch_state' => 'reverting', 'switch_job_id' => $job->id, 'switch_note' => __('Looking for Dokploy’s Traefik on :machine first.', ['machine' => $machine->name])])->save();
             $this->settle($job);
 
             return;
@@ -382,7 +383,7 @@ final class DokploySwitch
         match ($import->switch_state) {
             'checking' => $this->checked($import, $job, $user, $ok, $output, $note),
             'switching', 'settling' => $this->written($import, $job, $user, $output, $note),
-            'reverting' => $this->reverted($import, $job, $ok, $note),
+            'reverting' => $this->reverted($import, $job, $ok, $output, $note),
             default => null,
         };
     }
@@ -1445,17 +1446,16 @@ final class DokploySwitch
         }
     }
 
-    private function reverted(Import $import, DaemonJob $job, bool $ok, ?string $note): void
+    /** @param  list<string>  $output */
+    private function reverted(Import $import, DaemonJob $job, bool $ok, array $output, ?string $note): void
     {
         // A revert that didn't run leaves domains that were on ServerOS there.
         if (! $ok) {
-            $recorded = $this->record($import, $job, 'reverting', ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $note]);
-            $user = $job->user ?? $import->user;
-            if ($recorded && $job->state !== 'succeeded' && $import->machine !== null && $user !== null && self::owns($import, $import->machine)) {
-                // The machine couldn't run it, so the container its last scan named may be gone: a fresh scan
-                // lets Switch back find the one Dokploy runs now.
-                $this->queue->rescan($import->machine, $user);
+            // Docker's word that the container went (Dokploy started a new Traefik since the scan): Switch back scans again first.
+            if (preg_match('/no such container/i', implode("\n", [...$output, (string) ($job->error['message'] ?? '')])) === 1) {
+                $note = __('Dokploy’s Traefik changed on :machine as ServerOS switched back, so nothing changed. Switch back again: it looks for the new one first.', ['machine' => (string) $import->machine?->name]);
             }
+            $this->record($import, $job, 'reverting', ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $note]);
 
             return;
         }
