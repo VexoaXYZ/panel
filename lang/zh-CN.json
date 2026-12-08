@@ -1924,6 +1924,7 @@
     "Counting :count sites. Each app’s Traffic tab shows its visits.": "正在统计 :count 个站点。每个应用的“流量”标签页会显示其访问量。",
     "Counting…": "正在统计…",
     "Counts are from the dump: Dokploy keeps taking writes.": "计数来自转储：Dokploy 仍在接收写入。",
+    "Counts are mongorestore’s, of the documents it read from the dump: Dokploy keeps taking writes.": "计数来自 mongorestore，是它从转储中读取的文档数：Dokploy 仍在接收写入。",
     "Counts visits to the sites ServerOS runs on :name from the proxy’s access logs. Visitor IPs never leave the machine.": "根据代理的访问日志统计 ServerOS 在 :name 上运行的站点访问量。访客 IP 不会离开这台机器。",
     "Counts visits to the sites on :name from their access logs: the apps ServerOS runs, and the sites your own web servers serve, whose logs ServerOS only reads. Visitor IPs never leave the machine.": "根据访问日志统计 :name 上站点的访问量：包括 ServerOS 运行的应用，以及你自己的 Web 服务器所服务的站点（ServerOS 仅读取其日志）。访客 IP 不会离开这台机器。",
     "Covered": "已覆盖",

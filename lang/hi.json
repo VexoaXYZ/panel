@@ -1924,6 +1924,7 @@
     "Counting :count sites. Each app’s Traffic tab shows its visits.": ":count साइटें गिनी जा रही हैं। हर ऐप का ट्रैफ़िक टैब उसकी विज़िट दिखाता है।",
     "Counting…": "गिन रहे हैं…",
     "Counts are from the dump: Dokploy keeps taking writes.": "गिनती डंप से है: Dokploy लिखना जारी रखता है।",
+    "Counts are mongorestore’s, of the documents it read from the dump: Dokploy keeps taking writes.": "गिनती mongorestore की है, उन दस्तावेज़ों की जो उसने डंप से पढ़े: Dokploy लिखना जारी रखता है।",
     "Counts visits to the sites ServerOS runs on :name from the proxy’s access logs. Visitor IPs never leave the machine.": ":name पर ServerOS की चलाई साइटों की विज़िट प्रॉक्सी के एक्सेस लॉग से गिनता है। विज़िटर के IP कभी मशीन से बाहर नहीं जाते।",
     "Counts visits to the sites on :name from their access logs: the apps ServerOS runs, and the sites your own web servers serve, whose logs ServerOS only reads. Visitor IPs never leave the machine.": ":name पर साइटों की विज़िट उनके एक्सेस लॉग से गिनता है: ServerOS के चलाए ऐप, और आपके अपने वेब सर्वर की सर्व की गई साइटें, जिनके लॉग ServerOS सिर्फ़ पढ़ता है। विज़िटर के IP कभी मशीन से बाहर नहीं जाते।",
     "Covered": "कवर",

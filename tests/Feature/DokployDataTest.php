@@ -192,7 +192,7 @@ test('a copy’s note says its counts are the dump’s, and how far MySQL’s an
     'Postgres' => ['postgres:pg', 'serveros-copy rows 4', 'Rows match in 4 tables. Counts are from the dump: Dokploy keeps taking writes.'],
     'MySQL' => ['mysql:my', 'serveros-copy rows 4', 'Rows match in 4 tables. Counts are from the dump: Dokploy keeps taking writes. Only InnoDB tables are dumped at a single moment.'],
     'MariaDB' => ['mariadb:gone', 'serveros-copy rows 1', 'Rows match in 1 table. Counts are from the dump: Dokploy keeps taking writes. Only InnoDB tables are dumped at a single moment.'],
-    'MongoDB' => ['mongo:mg', 'serveros-copy rows 2', 'Documents match in 2 collections. Counts are from the dump: Dokploy keeps taking writes. Each collection is dumped at its own moment.'],
+    'MongoDB' => ['mongo:mg', 'serveros-copy rows 2', 'Documents match in 2 collections. Counts are mongorestore’s, of the documents it read from the dump: Dokploy keeps taking writes. Each collection is dumped at its own moment.'],
 ]);
 
 test('a container ServerOS already managed copies straight away, isn’t let go of after, and copying again replaces the data', function () {

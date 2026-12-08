@@ -1924,6 +1924,7 @@
     "Counting :count sites. Each app’s Traffic tab shows its visits.": "Contando :count sitios. La pestaña Tráfico de cada app muestra sus visitas.",
     "Counting…": "Contando…",
     "Counts are from the dump: Dokploy keeps taking writes.": "Los recuentos son del volcado: Dokploy sigue recibiendo escrituras.",
+    "Counts are mongorestore’s, of the documents it read from the dump: Dokploy keeps taking writes.": "Los recuentos son los de mongorestore, de los documentos que leyó del volcado: Dokploy sigue recibiendo escrituras.",
     "Counts visits to the sites ServerOS runs on :name from the proxy’s access logs. Visitor IPs never leave the machine.": "Cuenta las visitas a los sitios que ServerOS ejecuta en :name a partir de los logs de acceso del proxy. Las IP de los visitantes nunca salen de la máquina.",
     "Counts visits to the sites on :name from their access logs: the apps ServerOS runs, and the sites your own web servers serve, whose logs ServerOS only reads. Visitor IPs never leave the machine.": "Cuenta las visitas a los sitios de :name a partir de sus logs de acceso: las apps que ejecuta ServerOS y los sitios que sirven tus propios servidores web, cuyos logs ServerOS solo lee. Las IP de los visitantes nunca salen de la máquina.",
     "Covered": "Cubiertas",
