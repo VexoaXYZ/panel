@@ -12,6 +12,7 @@ final readonly class LoadBalancerSyncResult
 {
     /**
      * @param  array<string, mixed>  $config  merged into app_load_balancers.config
+     * @param  list<string>  $jobs  proxy jobs (DaemonJob ids) the sync sent, which a roll waits for
      */
     public function __construct(
         public string $state = AppLoadBalancer::ACTIVE,
@@ -25,5 +26,6 @@ final readonly class LoadBalancerSyncResult
         public ?string $address = null,
         public ?string $error = null,
         public array $config = [],
+        public array $jobs = [],
     ) {}
 }

@@ -15,6 +15,8 @@ use App\Models\ProjectMachine;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use App\Support\Deploys\LoadBalancing\CloudflareLoadBalancerDriver;
 use App\Support\Deploys\LoadBalancing\LoadBalancerDriver;
@@ -22,7 +24,9 @@ use App\Support\Deploys\LoadBalancing\LoadBalancerSyncResult;
 use App\Support\Entitlements\Entitlements;
 use App\Support\Extensions\Extensions;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Tests\Support\FakeAws;
 use Tests\Support\FakeCloudflare;
@@ -462,3 +466,84 @@ test('Extensions can register a custom load balancer driver (for partner provide
     expect($redacted['origin_ca_key'])->toBe('[hidden]')
         ->and($redacted['origin_ca_cert'])->toBe('[hidden]');
 });
+
+/** A finished job, as the gateway reports it. */
+function lbJob(Machine $machine, string $kind, array $job, array $result = [], string $state = 'succeeded'): DaemonJob
+{
+    return DaemonJob::query()->create([
+        'id' => (string) Str::uuid(),
+        'machine_id' => $machine->id,
+        'user_id' => $machine->workspace->owner_id,
+        'kind' => $kind,
+        'service' => 'shop',
+        'state' => $state,
+        'log' => [],
+        'command' => ['job' => $job],
+        'result' => $result,
+        'finished_at' => now(),
+    ]);
+}
+
+/** The edge's newest list: one still on its way first. */
+function lbEdgeJob(Machine $edge): ?DaemonJob
+{
+    $jobs = DaemonJob::query()->where('machine_id', $edge->id)->where('kind', 'upstreams')->get();
+
+    return $jobs->where('state', 'queued')->sortByDesc(fn (DaemonJob $job) => $job->created_at?->getTimestamp())->first()
+        ?? $jobs->sortByDesc(fn (DaemonJob $job) => $job->created_at?->getTimestamp())->first();
+}
+
+test('an entry deploy with every copy on the entry sends its new ports to the edge proxies', function () {
+    $env = lbSetup();
+    AppRemote::query()->delete();
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id]])->assertOk();
+    $prefix = $env['project']->prefix();
+    expect(lbEdgeJob($env['edge'])->command['job']['remote'])->toBe(["{$prefix}.2:21000"]);
+
+    $live = DaemonJob::query()->where('machine_id', $env['web']->id)->where('kind', 'deploy')->first();
+    DaemonJob::query()->where('kind', 'upstreams')->update(['state' => 'succeeded']);
+    $deploy = lbJob($env['web'], 'deploy', $live->command['job'], ['replicas' => 1, 'port' => 22000, 'commit' => str_repeat('a', 40)]);
+    app(AppNodes::class)->jobFinished($deploy);
+
+    expect(lbEdgeJob($env['edge'])->command['job']['remote'])->toBe(["{$prefix}.2:22000"]);
+});
+
+test('the entry ports load balancers send to include a scale finished after the live deploy', function () {
+    $env = lbSetup();
+    expect(AppLoadBalancing::entryPorts($env['web'], 'shop'))->toBe([21000]);
+
+    $this->travel(1)->minutes();
+    lbJob($env['web'], 'scale', ['type' => 'scale', 'service' => 'shop', 'replicas' => 3], ['replicas' => 3, 'port' => 21000, 'copies' => [['port' => 21005], ['port' => 21006]]]);
+    expect(AppLoadBalancing::entryPorts($env['web'], 'shop'))->toBe([21000, 21005, 21006]);
+
+    // A scale of copies on another machine says nothing about the entry's.
+    $this->travel(1)->minutes();
+    lbJob($env['web'], 'scale', ['type' => 'scale', 'service' => 'shop', 'replicas' => 1, 'elsewhere' => true], ['replicas' => 1, 'port' => 29999]);
+    expect(AppLoadBalancing::entryPorts($env['web'], 'shop'))->toBe([21000, 21005, 21006]);
+});
+
+test('a machine switching versions keeps its old copies until every edge proxy has moved to the new ones', function () {
+    $env = lbSetup();
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id]])->assertOk();
+    DaemonJob::query()->where('kind', 'upstreams')->update(['state' => 'succeeded']);
+    $prefix = $env['project']->prefix();
+
+    $row = AppRemote::query()->where('node_machine_id', $env['b']->id)->firstOrFail();
+    $entryList = lbJob($env['web'], 'upstreams', ['type' => 'upstreams', 'service' => 'shop', 'remote' => ["{$prefix}.3:21011", "{$prefix}.3:21012"]]);
+    $row->forceFill(['state' => 'swapping', 'ports' => [21011, 21012], 'old_ports' => [21001, 21002], 'job_id' => $entryList->id])->save();
+
+    // The entry's proxy moved: the edge is told, and the old copies wait for it.
+    app(AppNodes::class)->jobFinished($entryList);
+    $edgeJob = lbEdgeJob($env['edge']);
+    expect($row->fresh()->state)->toBe('unrouting')
+        ->and($edgeJob->command['job']['remote'])->toContain("{$prefix}.3:21011", "{$prefix}.3:21012")
+        ->and($edgeJob->command['job']['remote'])->not->toContain("{$prefix}.3:21001")
+        ->and(DaemonJob::query()->where('machine_id', $env['b']->id)->where('kind', 'retire')->exists())->toBeFalse();
+
+    // Once the edge says it took the list, the old version goes.
+    DaemonJob::query()->where('kind', 'upstreams')->where('machine_id', '!=', $env['web']->id)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    app(AppNodes::class)->jobFinished($edgeJob->fresh());
+    expect($row->fresh()->state)->toBe('retiring')
+        ->and(DaemonJob::query()->where('machine_id', $env['b']->id)->where('kind', 'retire')->exists())->toBeTrue();
+});
+

@@ -540,9 +540,18 @@ final class AppNodes
     {
         /** @var array<string, array{0: Machine, 1: string}> $apps */
         $apps = [];
-        // Edge/multi-entry upstreams jobs are owned by load balancing, never entry-proxy replay.
+        // Edge/multi-entry upstreams jobs are owned by load balancing, never
+        // entry-proxy replay: they only let an old version waiting on them go.
         if ($job->kind === 'upstreams' && ($job->command['job']['edge'] ?? false) === true) {
+            $this->proxiesFinished($job);
+
             return;
+        }
+        // The app's own machine runs other ports now: edge proxies and load
+        // balancers that send to its copies directly follow, rows or not.
+        if (in_array($job->kind, ['deploy', 'rollback', 'scale'], true) && $job->state === 'succeeded' && is_string($job->service)
+            && ! ($job->command['job']['elsewhere'] ?? false) && ($owner = $this->userFor($job)) !== null) {
+            app(AppLoadBalancing::class)->syncIfActive($job->machine, $job->service, $owner);
         }
         // The app's own machine deployed, rolled back, or took a list.
         if (in_array($job->kind, ['deploy', 'rollback', 'upstreams'], true) && is_string($job->service) && ! ($job->command['job']['elsewhere'] ?? false)
@@ -668,9 +677,16 @@ final class AppNodes
                 break;
 
             case 'swapping':
-                // The entry sends to the new version now: the old one goes.
-                $retire = $this->send($row->node, $user, 'retire', ['type' => 'retire', 'service' => $row->service], $row->service);
-                $row->forceFill(['state' => 'retiring', 'job_id' => $retire->id])->save();
+                // The entry sends to the new version now. Edge proxies and
+                // machines serving the domains themselves may still send to
+                // the old one: they move over first, and it goes once each
+                // has said so (proxiesFinished()).
+                $told = app(AppLoadBalancing::class)->routeRoll($row->machine, $row->service, $user);
+                if ($told !== []) {
+                    $row->forceFill(['state' => 'unrouting', 'job_id' => $told[array_key_last($told)]])->save();
+                    break;
+                }
+                $this->retire($row, $user);
                 break;
 
             case 'retiring':
@@ -712,6 +728,52 @@ final class AppNodes
                 $this->offer($project, $node, $user);
                 app(AppLoadBalancing::class)->syncIfActive($entry, $service, $user);
                 break;
+        }
+    }
+
+    /** The old version of a machine's copies goes: nothing sends to it any more. */
+    private function retire(AppRemote $row, User $user): void
+    {
+        $retire = $this->send($row->node, $user, 'retire', ['type' => 'retire', 'service' => $row->service], $row->service);
+        $row->forceFill(['state' => 'retiring', 'job_id' => $retire->id])->save();
+    }
+
+    /**
+     * An edge proxy, or a machine serving the app's domains itself, took a
+     * new list of copies. Copies whose old version waits for every such
+     * proxy to move over (`unrouting`) are retired once none is still on
+     * its way. A proxy that failed to take it is left to the next sync: the
+     * old version can't be kept forever.
+     */
+    private function proxiesFinished(DaemonJob $job): void
+    {
+        if (! is_string($job->service)) {
+            return;
+        }
+        $rows = AppRemote::query()->where('service', $job->service)->where('state', 'unrouting')->with(['machine', 'node'])->get();
+        foreach ($rows->unique(fn (AppRemote $row) => $row->machine_id) as $first) {
+            $entry = $first->machine;
+            $user = $this->userFor($job);
+            if ($user === null) {
+                continue;
+            }
+            try {
+                self::locked($entry, $job->service, function () use ($entry, $job, $user) {
+                    if (AppLoadBalancing::routing($entry, (string) $job->service)) {
+                        return;
+                    }
+                    foreach (AppRemote::query()->where('machine_id', $entry->id)->where('service', $job->service)->where('state', 'unrouting')->with(['machine', 'node'])->get() as $row) {
+                        try {
+                            $this->retire($row, $user);
+                        } catch (RuntimeException $e) {
+                            $this->fail($row, $e->getMessage(), $user);
+                        }
+                    }
+                }, min(self::INGEST_WAIT, self::$lockWait));
+            } catch (LockTimeoutException $e) {
+                // checkNodes() finds it waiting and retires it.
+                report($e);
+            }
         }
     }
 
@@ -986,7 +1048,15 @@ final class AppNodes
                 $stuck = $job === null
                     ? $row->updated_at === null || $row->updated_at->lt(now()->subMinutes(10))
                     : (! $job->isActive() && $job->updated_at?->lt(now()->subMinutes(2))) || $job->isStale();
-                if ($stuck && $row->state === 'evicting') {
+                if ($stuck && $row->state === 'unrouting') {
+                    // A proxy never said it moved over: the old version can't wait forever.
+                    try {
+                        $this->retire($row, $user);
+                    } catch (RuntimeException $e) {
+                        $this->fail($row, $e->getMessage(), $user);
+                    }
+                    $changed++;
+                } elseif ($stuck && $row->state === 'evicting') {
                     // The proxy may still send to them: they keep running
                     // until it says it doesn't.
                     $row->forceFill(['state' => 'failed', 'job_id' => null, 'proxy_owed' => true])->save();

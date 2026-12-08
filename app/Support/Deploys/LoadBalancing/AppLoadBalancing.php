@@ -6,6 +6,7 @@ use App\Enums\Feature;
 use App\Models\Activity;
 use App\Models\AppLoadBalancer;
 use App\Models\AppRemote;
+use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\ProjectMachine;
 use App\Models\User;
@@ -32,6 +33,12 @@ use Throwable;
  */
 final class AppLoadBalancing
 {
+    /** Remote copy states whose machine serves the app's domains itself. */
+    private const array SERVING = ['serving', 'swapping', 'unrouting', 'retiring'];
+
+    /** @var list<string> proxy jobs the last sync sent */
+    private array $sent = [];
+
     public function __construct(
         private readonly LoadBalancerProviders $providers,
     ) {}
@@ -250,11 +257,17 @@ final class AppLoadBalancing
         }
     }
 
+    /** Whether the app has a non-default load balancer configured, or one still being taken down. */
+    private static function active(Machine $entry, string $app): bool
+    {
+        return self::setting($entry, $app)['driver'] !== EntryProxyDriver::KEY
+            || AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->exists();
+    }
+
     /** Syncs only when the app has a non-default load balancer configured. */
     public function syncIfActive(Machine $entry, string $app, ?User $user = null): void
     {
-        $setting = self::setting($entry, $app);
-        if ($setting['driver'] === EntryProxyDriver::KEY && ! AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->exists()) {
+        if (! self::active($entry, $app)) {
             return;
         }
         try {
@@ -262,6 +275,47 @@ final class AppLoadBalancing
         } catch (Throwable $e) {
             report($e);
         }
+    }
+
+    /**
+     * A machine's copies switched to a new version: every proxy that sends
+     * to them directly (edge proxies, machines serving the domains
+     * themselves) is told the new ports. Returns the jobs sent, which the
+     * old version waits for before it goes; none when nothing else sends
+     * to it.
+     *
+     * @return list<string>
+     */
+    public function routeRoll(Machine $entry, string $app, ?User $user = null): array
+    {
+        if (! self::active($entry, $app)) {
+            return [];
+        }
+        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        try {
+            return $lock->block(20, function () use ($entry, $app, $user): array {
+                $this->syncNow($entry, $app, $user);
+
+                return $this->sent;
+            });
+        } catch (LockTimeoutException) {
+            return [];
+        } catch (Throwable $e) {
+            report($e);
+
+            return [];
+        }
+    }
+
+    /**
+     * Whether a proxy job load balancing sent for the app (edge proxies,
+     * machines serving its domains themselves) is still on its way.
+     */
+    public static function routing(Machine $entry, string $app): bool
+    {
+        return DaemonJob::query()->where('service', $app)->where('kind', 'upstreams')->where('machine_id', '!=', $entry->id)
+            ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
+            ->contains(fn (DaemonJob $job) => ($job->command['job']['edge'] ?? false) === true && ! $job->isStale());
     }
 
     /** Tears down external load balancer resources and removes the tracking row when confirmed. */
@@ -434,10 +488,11 @@ final class AppLoadBalancing
             // When a driver sends public traffic directly to secondary machines, ensure
             // their reverse proxies are configured to serve the app's domains + TLS + site policy.
             if ($driver->needsMultiEntry()) {
-                $this->syncMultiEntryNodes($row, $entry, $app, $user);
+                $this->sent = [...$this->sent, ...$this->syncMultiEntryNodes($row, $entry, $app, $user)];
             }
 
             $result = $driver->sync($row, $entry, $app, $origins, $user);
+            $this->sent = [...$this->sent, ...$result->jobs];
         } catch (Throwable $e) {
             report($e);
             $row->forceFill([
@@ -472,24 +527,27 @@ final class AppLoadBalancing
      * Configures secondary machines running copies of the app to also serve its
      * domains over HTTPS/HTTP directly (using DNS-01, Origin CA, or Tunnel TLS).
      */
-    private function syncMultiEntryNodes(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): void
+    /** @return list<string> the jobs sent */
+    private function syncMultiEntryNodes(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): array
     {
         $actor = $user ?? $entry->workspace?->owner;
         if ($actor === null) {
-            return;
+            return [];
         }
         $spec = AppDeploys::spec($entry, $app) ?? [];
         $domains = DeployRequest::plainDomains(array_values(array_filter((array) ($spec['domains'] ?? []), 'is_string')));
         if ($domains === []) {
-            return;
+            return [];
         }
+        $sent = [];
         $tls = self::originTlsPayload($row, $entry, $app);
         $siteOptions = SiteSwitches::job($app, SiteSwitches::stored($entry, $app))['options'];
         $queue = app(DaemonJobQueue::class);
 
         foreach (AppNodes::rows($entry, $app) as $remote) {
             $node = $remote->node;
-            if ($remote->state !== 'serving' || $remote->replicas < 1 || ! $node->isReporting() || ! DaemonJobQueue::canRunMultiEntry($node)) {
+            // A machine switching versions serves the new one already.
+            if (! in_array($remote->state, self::SERVING, true) || $remote->replicas < 1 || ! $node->isReporting() || ! DaemonJobQueue::canRunMultiEntry($node)) {
                 continue;
             }
             if ($queue->unavailable($node, 'upstreams') !== null) {
@@ -500,7 +558,7 @@ final class AppLoadBalancing
                 continue;
             }
             try {
-                $queue->queue($node, $actor, 'upstreams', [
+                $sent[] = $queue->queue($node, $actor, 'upstreams', [
                     'type' => 'upstreams',
                     'service' => $app,
                     'edge' => true,
@@ -509,29 +567,36 @@ final class AppLoadBalancing
                     'health' => $spec['health'] ?? null,
                     'options' => $siteOptions,
                     ...$tls['job'],
-                ], $app, 180, trigger: AppNodes::TRIGGER, audit: false, secretEnv: $tls['secretEnv']);
+                ], $app, 180, trigger: AppNodes::TRIGGER, audit: false, secretEnv: $tls['secretEnv'])->id;
             } catch (RuntimeException $e) {
                 report($e);
             }
         }
+
+        return $sent;
     }
 
-    /** @return list<int> */
+    /**
+     * The local ports the entry's own copies answer on now: from its live
+     * deploy or rollback, or from a scale of that release that finished
+     * after it (scales add and remove copies without a new release).
+     *
+     * @return list<int>
+     */
     public static function entryPorts(Machine $entry, string $app): array
     {
-        $job = AppNodes::liveJob($entry, $app);
-        $result = is_array($job?->result) ? $job->result : [];
-        $ports = [];
-        if (is_int($result['port'] ?? null) && $result['port'] > 1023) {
-            $ports[] = $result['port'];
+        $live = AppNodes::liveJob($entry, $app);
+        if ($live === null) {
+            return [];
         }
-        foreach ((array) ($result['copies'] ?? []) as $copy) {
-            if (is_array($copy) && is_int($copy['port'] ?? null) && $copy['port'] > 1023) {
-                $ports[] = $copy['port'];
-            }
-        }
+        $liveAt = $live->finished_at ?? $live->created_at;
+        $scale = DaemonJob::query()->where('machine_id', $entry->id)->where('service', $app)->where('kind', 'scale')
+            ->where('state', 'succeeded')->when($liveAt !== null, fn ($query) => $query->where('finished_at', '>=', $liveAt))
+            ->orderByDesc('finished_at')->orderByDesc('created_at')->limit(20)->get()
+            ->first(fn (DaemonJob $job) => ! ($job->command['job']['elsewhere'] ?? false) && is_array($job->result));
+        $result = is_array($scale?->result) ? $scale->result : (is_array($live->result) ? $live->result : []);
 
-        return array_values(array_unique($ports));
+        return array_values(array_unique(array_filter(AppNodes::portsOf($result), fn (int $port) => $port > 1023)));
     }
 
     private function teardownRow(AppLoadBalancer $row, Machine $entry, string $app, ?User $user): bool

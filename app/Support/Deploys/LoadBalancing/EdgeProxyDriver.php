@@ -140,6 +140,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
         }
 
         $synced = [];
+        $jobs = [];
         $addresses = [];
         $errors = [];
         $upstreamsCount = 0;
@@ -199,7 +200,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
             ];
 
             try {
-                $this->queue->queue($edge, $actor, 'upstreams', $job, $app, 180, trigger: AppNodes::TRIGGER, audit: false, secretEnv: $tls['secretEnv']);
+                $jobs[] = $this->queue->queue($edge, $actor, 'upstreams', $job, $app, 180, trigger: AppNodes::TRIGGER, audit: false, secretEnv: $tls['secretEnv'])->id;
                 $synced[] = $edge->id;
                 if ($edge->ip_address !== '') {
                     $addresses[] = $edge->ip_address;
@@ -227,6 +228,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 'synced_edge_nodes' => $synced,
                 'upstreams_count' => $upstreamsCount,
             ],
+            jobs: $jobs,
         );
     }
 
