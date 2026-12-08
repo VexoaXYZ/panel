@@ -3002,3 +3002,44 @@ test('a take-over of Traefik whose word never comes is settled by the watchdog, 
         ->and($import->fresh()->switch_adopted)->toBeTrue()
         ->and(collect(dokployHandoffJobsSent())->last())->toMatchArray(['type' => 'unadopt', 'service' => 'docker:tr1']);
 });
+
+test('a step’s name is the handoff’s only on a machine an import uses, or where a handoff sent one', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
+    $other = Machine::factory()->for($workspace)->create(['name' => 'new-box']);
+    $other->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.53', 'facts' => ['docker_version' => '28.5.0']])->save();
+    $named = "dokploy-handoff-{$import->id}";
+    $spec = fn (string $service) => ['type' => 'deploy', 'service' => $service, 'repo' => 'https://github.com/acme/shop', 'port' => 80, 'domains' => [], 'commit' => str_repeat('d', 40)];
+    $queue = app(DaemonJobQueue::class);
+
+    // On a machine no import uses, it's anyone's: an app named so deploys, and is retried and rolled back like any other.
+    $mine = $queue->deploy($other, $workspace->owner, $spec($named));
+    expect(collect(dokployHandoffJobsSent())->pluck('service')->all())->toBe([$named]);
+    $mine->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    expect($mine->fresh()->isRetryable())->toBeTrue();
+    $this->actingAs($workspace->owner)->postJson($workspace->url()."/machines/{$other->id}/jobs/{$mine->id}/retry")->assertSuccessful();
+    DaemonJob::query()->where('machine_id', $other->id)->update(['state' => 'succeeded', 'finished_at' => now()]);
+    expect(AppVersions::for($other, $named))->not->toBe([]);
+    // So is the name of an import that isn't on the machine, on the import's machine.
+    $queue->deploy($machine, $workspace->owner, $spec('dokploy-handoff-'.($import->id + 1)));
+    expect(collect(dokployHandoffJobsSent())->pluck('service')->all())->toBe([$named, $named, 'dokploy-handoff-'.($import->id + 1)]);
+
+    // On the import's machine, its step's name is the handoff's.
+    expect(fn () => $queue->deploy($machine, $workspace->owner, $spec($named)))->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.');
+
+    // And stays so once the import is discarded, where its handoff sent a step.
+    $step = $queue->deployHandoffStep($machine, $workspace->owner, $spec($named));
+    $step->forceFill(['state' => 'failed', 'finished_at' => now()])->save();
+    $import->items()->delete();
+    $import->delete();
+    expect($step->fresh()->isRetryable())->toBeFalse()
+        ->and(fn () => $queue->deploy($machine, $workspace->owner, $spec($named)))->toThrow(RuntimeException::class, 'This step belongs to a Dokploy import’s handoff.');
+
+    // Only a step's container is tidied away, never an app of someone's own named so.
+    $container = fn (string $key) => ['key' => $key, 'name' => "serveros-{$named}-web-1", 'status' => 'running', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$named}"]];
+    $other->forceFill(['inventory' => ['services' => [$container('docker:m1')]]])->save();
+    $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'], $container('docker:h1')]]])->save();
+    expect(app(DokployHandoff::class)->tidy($other))->toBe(0)
+        ->and(app(DokployHandoff::class)->tidy($machine))->toBe(1)
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'service_remove')->pluck('service')->values()->all())->toBe(['docker:h1']);
+});

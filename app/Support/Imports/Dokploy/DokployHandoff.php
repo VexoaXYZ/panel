@@ -78,6 +78,9 @@ final class DokployHandoff
     /** The one-off containers' service names start with it. */
     public const HELPER_PREFIX = 'dokploy-handoff-';
 
+    /** What a handoff's one-off step is sent as, so it's known for one once its import is discarded. */
+    public const STEP_TRIGGER = 'dokploy-handoff';
+
     /** Dokploy's Traefik container. */
     public const TRAEFIK = 'dokploy-traefik';
 
@@ -154,6 +157,23 @@ final class DokployHandoff
     public static function enabled(): bool
     {
         return (bool) config('imports.dokploy.handoff');
+    }
+
+    /**
+     * Whether a service of this name on the machine is a handoff's one-off
+     * step, which only the handoff sends: named for an import on the
+     * machine, or sent there by a handoff before (whose import may have been
+     * discarded since). Anywhere else, the name is anyone's.
+     */
+    public static function isStep(Machine|int $machine, ?string $service): bool
+    {
+        if ($service === null || preg_match('/^'.preg_quote(self::HELPER_PREFIX, '/').'(\d+)$/', $service, $m) !== 1) {
+            return false;
+        }
+        $machine = $machine instanceof Machine ? $machine->id : $machine;
+
+        return Import::query()->whereKey((int) $m[1])->where('machine_id', $machine)->exists()
+            || DaemonJob::query()->where('machine_id', $machine)->where('kind', 'deploy')->where('service', $service)->where('trigger', self::STEP_TRIGGER)->exists();
     }
 
     /**
@@ -618,7 +638,7 @@ final class DokployHandoff
         $ours = $import->items()->whereNotNull('service')->pluck('service')->all();
         $domains = [];
         foreach (Placement::taken($machine)['services'] as $app) {
-            if (in_array($app, $ours, true) || str_starts_with($app, self::HELPER_PREFIX)) {
+            if (in_array($app, $ours, true) || self::isStep($machine, $app)) {
                 continue;
             }
             foreach ((array) (Placement::latestDeploy($machine, $app)?->command['job']['domains'] ?? []) as $domain) {
@@ -1777,7 +1797,9 @@ final class DokployHandoff
         $found = [];
         foreach ((array) ($machine->inventory['services'] ?? []) as $service) {
             $project = is_array($service) ? (string) ($service['details']['compose_project'] ?? '') : '';
-            if (preg_match('/^serveros-('.preg_quote(self::HELPER_PREFIX, '/').'(\d+))$/', $project, $m) === 1 && is_string($service['key'] ?? null) && str_starts_with($service['key'], 'docker:')) {
+            // Only a step's: an app of someone's own named so, where no handoff runs, is theirs.
+            if (preg_match('/^serveros-('.preg_quote(self::HELPER_PREFIX, '/').'(\d+))$/', $project, $m) === 1 && is_string($service['key'] ?? null) && str_starts_with($service['key'], 'docker:')
+                && self::isStep($machine, $m[1])) {
                 $found[] = ['key' => $service['key'], 'service' => $m[1], 'import' => (int) $m[2]];
             }
         }

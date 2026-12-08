@@ -36,7 +36,7 @@ class DaemonJobController extends Controller
         $this->authorizeJob($workspace, $machine, $job);
 
         // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
-        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+        if (DokployHandoff::isStep($machine, $job->service)) {
             return response()->json(['error' => 'This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.'], 422);
         }
         if (! $job->isRetryable()) {

@@ -118,7 +118,7 @@ class DaemonJob extends Model
     public function isRetryable(): bool
     {
         // A Dokploy handoff's one-off step only goes out from the handoff, so nothing offers to send it again.
-        return $this->kind === 'deploy' && $this->command !== null && ! str_starts_with((string) $this->service, DokployHandoff::HELPER_PREFIX);
+        return $this->kind === 'deploy' && $this->command !== null && ! DokployHandoff::isStep($this->machine_id, $this->service);
     }
 
     /** @return BelongsTo<Machine, $this> */

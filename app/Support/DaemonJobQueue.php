@@ -132,7 +132,7 @@ class DaemonJobQueue
      */
     public function deploy(Machine $machine, User $user, array $job, bool $hold = false, ?string $trigger = null, bool $noCache = false, array $meta = [], ?bool $snapshot = null): DaemonJob
     {
-        self::refuseHandoffStep((string) ($job['service'] ?? ''), $this->handoffStep);
+        self::refuseHandoffStep($machine, (string) ($job['service'] ?? ''), $this->handoffStep);
         $job = SentryReleases::withRelease($machine, AppScaling::forJob($machine, AppLimits::forJob($machine, $job)));
         // Building from scratch is for the one deploy that asks for it: the
         // next deploy copies this spec, so it's never left in.
@@ -168,16 +168,16 @@ class DaemonJobQueue
     {
         $this->handoffStep = true;
         try {
-            return $this->deploy($machine, $user, $job, snapshot: false);
+            return $this->deploy($machine, $user, $job, trigger: DokployHandoff::STEP_TRIGGER, snapshot: false);
         } finally {
             $this->handoffStep = false;
         }
     }
 
     /** @throws RuntimeException */
-    private static function refuseHandoffStep(?string $service, bool $sentByHandoff): void
+    private static function refuseHandoffStep(Machine $machine, ?string $service, bool $sentByHandoff): void
     {
-        if (! $sentByHandoff && str_starts_with((string) $service, DokployHandoff::HELPER_PREFIX)) {
+        if (! $sentByHandoff && DokployHandoff::isStep($machine, $service)) {
             throw new RuntimeException('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
         }
     }
@@ -233,7 +233,7 @@ class DaemonJobQueue
         }
         // Every deploy comes through here, whichever way it was sent.
         if ($kind === 'deploy') {
-            self::refuseHandoffStep($service, $this->handoffStep);
+            self::refuseHandoffStep($machine, $service, $this->handoffStep);
         }
         if ($hold && $secretEnv !== []) {
             throw new RuntimeException('A job with secrets is sent straight away, never held.');
@@ -456,7 +456,7 @@ class DaemonJobQueue
         $command = $job->command ?? throw new RuntimeException('This deploy can’t be retried.');
         // A handoff's one-off step only runs as part of the handoff, which checks Traefik first. Here, so a workflow's redeploy
         // and any other caller are refused too.
-        self::refuseHandoffStep($job->service, false);
+        self::refuseHandoffStep($job->machine, $job->service, false);
         if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []))) !== null
             || ($reason = AppNodes::copyRefusal($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->service)) !== null) {
             throw new RuntimeException($reason);

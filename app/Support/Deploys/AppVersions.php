@@ -21,7 +21,7 @@ final class AppVersions
     public static function for(Machine $machine, string $app): array
     {
         // A Dokploy handoff's one-off steps aren't versions of anything: going back to one (the stop) would stop Traefik.
-        if (self::handoffStep($app)) {
+        if (DokployHandoff::isStep($machine, $app)) {
             return [];
         }
         $deploys = DaemonJob::query()
@@ -62,11 +62,6 @@ final class AppVersions
         return $versions;
     }
 
-    private static function handoffStep(string $app): bool
-    {
-        return str_starts_with($app, DokployHandoff::HELPER_PREFIX);
-    }
-
     private static function isCompose(DaemonJob $deploy): bool
     {
         return filled($deploy->command['job']['compose_file'] ?? null);
@@ -98,7 +93,7 @@ final class AppVersions
     /** @throws RuntimeException */
     public function rollback(Machine $machine, User $user, string $app, string $commit, bool $withData): DaemonJob
     {
-        if (self::handoffStep($app)) {
+        if (DokployHandoff::isStep($machine, $app)) {
             throw new RuntimeException('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
         }
         $version = collect(self::for($machine, $app))->first(fn (array $v) => $v['commit'] === $commit);

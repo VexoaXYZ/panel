@@ -56,7 +56,7 @@ final class RetryJob extends Tool
             throw new ToolError("Only deploys can be retried. This is a {$job->kind} job: do the action again instead.");
         }
         // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
-        if (str_starts_with((string) $job->service, DokployHandoff::HELPER_PREFIX)) {
+        if (DokployHandoff::isStep($job->machine_id, $job->service)) {
             throw new ToolError('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
         }
         if (! $job->isRetryable()) {
