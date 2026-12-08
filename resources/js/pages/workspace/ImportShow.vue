@@ -970,7 +970,7 @@ function discard(): void {
                         {{
                             confirmingSwitch === 'back'
                                 ? $t(
-                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away. Then the moved apps go back to the network they had.',
+                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away. Then the moved apps go back to the network they had. Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it.',
                                   )
                                 : $t(
                                       'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each copy answers before and after, and if one doesn’t, the domains stay where they were. Copy the data again first: Dokploy’s apps took writes until now. Apps Traefik does more for, like basic auth or redirects, stay on Dokploy, and their rows say why.',
