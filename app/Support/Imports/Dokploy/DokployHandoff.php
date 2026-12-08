@@ -149,6 +149,9 @@ final class DokployHandoff
         'nip.io', 'sslip.io', 'duckdns.org',
     ];
 
+    /** Dokploy's redirect to HTTPS, in its file settings: the one middleware ServerOS's proxy does the same as, once it's checked. */
+    private const REDIRECT = 'redirect-to-https@file';
+
     /** The logins ServerOS's proxy takes: the daemon refuses any other username. */
     private const LOGIN_USER = '/^[A-Za-z0-9._@-]{1,64}$/';
 
@@ -2185,8 +2188,9 @@ final class DokployHandoff
      * wouldn't: certificates it doesn't get over ports 80 and 443 (a DNS
      * challenge, a wildcard, or one Traefik was given), TLS options (client
      * certificates, TLS versions, ciphers) other than Traefik's defaults,
-     * and middlewares on their routers other than the HTTPS redirect and the
-     * basic auth login that's carried over (forward auth or an IP allow list
+     * and middlewares on their routers other than Dokploy's HTTPS redirect
+     * (in its file settings, as Dokploy writes it) and the basic auth login
+     * that's carried over (Dokploy's too) (forward auth or an IP allow list
      * would leave the app open). A login is carried over only to the app it
      * belongs to: a router sending its domains to one app with another app's
      * login would leave the first open. And Dokploy's own page, if it has a
@@ -2199,7 +2203,8 @@ final class DokployHandoff
         $sections = self::sections($output);
         $routers = isset($sections['http']) ? self::json($sections['http']) : null;
         $backends = isset($sections['services']) ? self::backends($sections['services']) : null;
-        if ($routers === null || $backends === null || ! isset($sections['resolvers'], $sections['tlsoptions'])) {
+        $redirect = isset($sections['middlewares']) ? self::dokployRedirect($sections['middlewares']) : null;
+        if ($routers === null || $backends === null || $redirect === null || ! isset($sections['resolvers'], $sections['tlsoptions'])) {
             return null;
         }
         $resolvers = self::resolvers($sections['resolvers']);
@@ -2237,17 +2242,24 @@ final class DokployHandoff
             // The app Traefik sends them to: only its own login goes with it to ServerOS's proxy.
             $app = $appOf($router);
             foreach ((array) ($router['middlewares'] ?? []) as $middleware) {
-                $short = explode('@', (string) $middleware)[0];
-                if ($short === 'redirect-to-https') {
+                $middleware = (string) $middleware;
+                // Only Dokploy's own redirect, in its file settings, as Dokploy writes it: a middleware of another provider
+                // (a container's labels) may be named so and do anything, an IP allow list or a sign-in, say.
+                if ($middleware === self::REDIRECT) {
+                    if (! $redirect) {
+                        $problems[] = self::t(':domains: the router :name uses :middleware, which Traefik’s settings have changed from Dokploy’s redirect to HTTPS. ServerOS’s proxy wouldn’t carry that over, so the app could be left open or answer differently. Put it back in Dokploy, or take it off, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => $middleware]);
+                    }
+
                     continue;
                 }
-                $owner = preg_match('/^auth-(.+)$/', $short, $m) === 1 && ($logins[$m[1]] ?? false) ? $m[1] : null;
+                // A login is Dokploy's when it's in its file settings: a container's labels may name anything so.
+                $owner = preg_match('/^auth-(.+)@file$/', $middleware, $m) === 1 && ($logins[$m[1]] ?? false) ? $m[1] : null;
                 if ($owner !== null && $owner === $app) {
                     continue;
                 }
                 $problems[] = $owner !== null && $app !== null
                     ? self::t(':domains: the router :name sends them to :app with the login of :other. ServerOS’s proxy gives each app only its own login, so :app would be left open. Give :app a login of its own in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'app' => $names[$app] ?? $app, 'other' => $names[$owner] ?? $owner])
-                    : self::t(':domains: the router :name uses :middleware, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => (string) $middleware]);
+                    : self::t(':domains: the router :name uses :middleware, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.', ['domains' => $domains, 'name' => $name, 'middleware' => $middleware]);
             }
             $tls = $router['tls'] ?? null;
             if (! is_array($tls)) {
@@ -2276,6 +2288,24 @@ final class DokployHandoff
         }
 
         return ['problems' => array_values(array_unique($problems)), 'dashboard' => array_values(array_unique($dashboard))];
+    }
+
+    /**
+     * Whether Dokploy's redirect to HTTPS is what Dokploy writes in its file
+     * settings: a redirect of the scheme to https, and nothing else. Null
+     * when the answer isn't Traefik's.
+     */
+    private static function dokployRedirect(string $text): ?bool
+    {
+        $found = json_decode(trim($text), true);
+        if (! is_array($found)) {
+            return null;
+        }
+        $scheme = $found['redirectScheme'] ?? null;
+
+        return ($found['name'] ?? null) === self::REDIRECT && is_array($scheme) && ($scheme['scheme'] ?? null) === 'https'
+            && array_diff(array_keys($scheme), ['scheme', 'permanent']) === []
+            && array_diff(array_keys($found), ['redirectScheme', 'status', 'usedBy', 'name', 'provider', 'type']) === [];
     }
 
     /**
@@ -2421,6 +2451,7 @@ final class DokployHandoff
     /**
      * Traefik's answer, by part: "http:", "tcp:" and "udp:", each with its
      * routers, "services:", where its HTTP routers send them,
+     * "middlewares:", what Dokploy's redirect to HTTPS is set to do,
      * "tlsoptions:", the TLS options its file settings define, and
      * "resolvers:", how it gets certificates.
      *
@@ -2428,10 +2459,10 @@ final class DokployHandoff
      */
     private static function sections(string $output): array
     {
-        $parts = preg_split('/^(http|tcp|udp|services|tlsoptions|resolvers):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
+        $parts = preg_split('/^(http|tcp|udp|services|middlewares|tlsoptions|resolvers):\s*$/m', $output, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [];
         $sections = [];
         for ($i = 0; $i + 1 < count($parts); $i++) {
-            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services', 'tlsoptions', 'resolvers'], true)) {
+            if (in_array($parts[$i], ['http', 'tcp', 'udp', 'services', 'middlewares', 'tlsoptions', 'resolvers'], true)) {
                 $sections[$parts[$i]] = $parts[++$i];
             }
         }
@@ -2480,7 +2511,8 @@ final class DokployHandoff
 
     /**
      * Asks Traefik's API, in its container, for every router it has (HTTP,
-     * TCP and UDP), and where its HTTP routers send them; then the names of
+     * TCP and UDP), where its HTTP routers send them, and what Dokploy's
+     * redirect to HTTPS does; then the names of
      * the TLS options sets in Dokploy's file settings (the API doesn't say
      * what a set does, and a changed "default" applies to every router that
      * names none); then its settings for how it gets certificates. Only the
@@ -2491,6 +2523,8 @@ final class DokployHandoff
     public static function routersCommand(): string
     {
         return self::apiCommand(['http' => 'http/routers', 'tcp' => 'tcp/routers', 'udp' => 'udp/routers', 'services' => 'http/services'])
+            // That one alone: another's settings may hold secrets (a login's hashes, a header's token). One Traefik doesn't have says {}.
+            .' && echo "middlewares:" && { wget -q -T 10 -O /tmp/serveros-traefik.json "http://127.0.0.1:8080/api/http/middlewares/'.self::REDIRECT.'" && sed "s/,/, /g" /tmp/serveros-traefik.json || echo "{}"; } && echo'
             .' && echo "tlsoptions:" && { find '.self::DYNAMIC.' -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" \) -exec awk \''.self::TLS_OPTIONS_AWK.'\' {} \; 2>/dev/null; true; }'
             .' && echo "resolvers:" && { awk \''.self::RESOLVERS_AWK.'\' /etc/traefik/traefik.yml 2>/dev/null; true; }';
     }

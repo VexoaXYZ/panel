@@ -142,15 +142,30 @@ function finishHandoffJob(string $id, string $state, array $result = [], array $
 
 /**
  * Traefik's whole answer, as the check prints it: its HTTP routers, then TCP and UDP ones, then where its HTTP routers send them,
- * then the TLS options its file settings define (none unless given), then its certificate resolvers (Dokploy's own, over
- * HTTP, unless given).
+ * then Dokploy's redirect to HTTPS (as Dokploy writes it unless given), then the TLS options its file settings define (none
+ * unless given), then its certificate resolvers (Dokploy's own, over HTTP, unless given).
  */
-function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null, ?string $resolvers = null, string $tlsoptions = ''): string
+function traefikAnswer(string $http, string $tcp = '[]', string $udp = '[]', ?string $services = null, ?string $resolvers = null, string $tlsoptions = '', ?string $middlewares = null): string
 {
     $services ??= dokployServices();
     $resolvers ??= "resolver letsencrypt\nresolver letsencrypt http\n";
+    $middlewares ??= dokployRedirect();
 
-    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\ntlsoptions:\n{$tlsoptions}\nresolvers:\n{$resolvers}";
+    return "http:\n{$http}\ntcp:\n{$tcp}\nudp:\n{$udp}\nservices:\n{$services}\nmiddlewares:\n{$middlewares}\ntlsoptions:\n{$tlsoptions}\nresolvers:\n{$resolvers}";
+}
+
+/**
+ * Dokploy's redirect to HTTPS as Traefik's API says it, from the middlewares.yml Dokploy writes, with any of it changed,
+ * spaced after each comma as the check prints it.
+ *
+ * @param  array<string, mixed>  $changed
+ */
+function dokployRedirect(array $changed = []): string
+{
+    return str_replace(',', ', ', (string) json_encode([
+        'redirectScheme' => ['scheme' => 'https', 'permanent' => true], 'status' => 'enabled', 'usedBy' => ['shop-storefront-1-router-1@file'],
+        'name' => 'redirect-to-https@file', 'provider' => 'file', 'type' => 'redirectscheme', ...$changed,
+    ]));
 }
 
 /**
@@ -744,7 +759,7 @@ test('Traefik’s answer, coming through the daemon’s gateway, moves the hando
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff");
 
     $this->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', [
-        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'tlsoptions:', 'resolvers:', 'resolver letsencrypt', 'resolver letsencrypt http'], 'result' => ['exit_code' => 0]]]],
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $import->fresh()->handoff_job_id, 'state' => 'succeeded', 'log' => ['http:', dokployRouters(), 'tcp:', '[]', 'udp:', '[]', 'services:', dokployServices(), 'middlewares:', dokployRedirect(), 'tlsoptions:', 'resolvers:', 'resolver letsencrypt', 'resolver letsencrypt http'], 'result' => ['exit_code' => 0]]]],
     ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 
     expect($import->fresh()->handoff_state)->toBe('freeing');
@@ -1669,6 +1684,93 @@ test('a middleware ServerOS’s proxy wouldn’t carry over stops the handoff, b
             // A login only counts as carried over for the app whose login ServerOS has.
             'edge.example.com: the router shop-edge-1-web-router@docker uses auth-shop-edge-1@file, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.',
         ]);
+});
+
+test('only Dokploy’s own redirect to HTTPS, as Dokploy writes it, is left to ServerOS’s proxy: one named so by another provider, or changed, stops the handoff', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $handoff = app(DokployHandoff::class);
+    $routers = json_decode(dokployRouters(), true);
+    $routers[2]['middlewares'] = ['redirect-to-https@file'];
+    $problems = function (?string $redirect = null) use ($handoff, $import, &$routers) {
+        return $handoff->traefikProblems($import, traefikAnswer(json_encode($routers), middlewares: $redirect))['problems'];
+    };
+
+    // Dokploy's own, in its file settings, redirecting to https as Dokploy writes it.
+    expect($problems())->toBe([])
+        ->and($problems(dokployRedirect(['redirectScheme' => ['scheme' => 'https']])))->toBe([]);
+
+    // The same name from a container's labels may be anything (an IP allow list, a sign-in): it isn't Dokploy's.
+    $routers[4]['middlewares'] = ['redirect-to-https@docker'];
+    expect($problems())->toBe([
+        'edge.example.com: the router shop-edge-1-web-router@docker uses redirect-to-https@docker, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.',
+    ]);
+    $routers[4]['middlewares'] = [];
+
+    // Dokploy's, changed in Traefik's settings to do something else, or not there at all.
+    $changed = 'shop.example.com: the router shop-storefront-1-router-websecure@file uses redirect-to-https@file, which Traefik’s settings have changed from Dokploy’s redirect to HTTPS. ServerOS’s proxy wouldn’t carry that over, so the app could be left open or answer differently. Put it back in Dokploy, or take it off, then hand over again.';
+    $allowList = str_replace(',', ', ', (string) json_encode(['ipAllowList' => ['sourceRange' => ['10.0.0.0/8']], 'status' => 'enabled', 'name' => 'redirect-to-https@file', 'provider' => 'file', 'type' => 'ipallowlist']));
+    expect($problems($allowList))->toBe([$changed])
+        ->and($problems(dokployRedirect(['redirectScheme' => ['scheme' => 'https', 'port' => '8443']])))->toBe([$changed])
+        ->and($problems(dokployRedirect(['redirectScheme' => ['scheme' => 'http']])))->toBe([$changed])
+        ->and($problems(dokployRedirect(['ipAllowList' => ['sourceRange' => ['10.0.0.0/8']]])))->toBe([$changed])
+        ->and($problems('{}'))->toBe([$changed]);
+
+    // An answer without it, or with something else there, isn't all of it.
+    $answer = traefikAnswer(json_encode($routers));
+    expect($handoff->traefikProblems($import, (string) preg_replace('/^middlewares:\n.*\n/m', '', $answer)))->toBeNull()
+        ->and($handoff->traefikProblems($import, traefikAnswer(json_encode($routers), middlewares: 'wget: server returned error')))->toBeNull();
+
+    // On the machine: Traefik isn't stopped, and nothing is deployed.
+    $routers[4]['middlewares'] = ['redirect-to-https@docker'];
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff")->assertSessionHasNoErrors();
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded', ['exit_code' => 0], [traefikAnswer(json_encode($routers))]);
+    expect($import->fresh())->handoff_state->toBe('failed')->handed_at->toBeNull()
+        ->and($import->fresh()->handoff_note)->toContain('uses redirect-to-https@docker')
+        ->and(collect(dokployHandoffJobsSent())->where('type', 'deploy')->all())->toBe([]);
+});
+
+test('a login is carried over only from Dokploy’s file settings: a container’s middleware named like one stops the handoff', function () {
+    [, , $import] = dokployHandoffImport();
+    $routers = json_decode(dokployRouters(), true);
+    $routers[3]['middlewares'] = ['auth-shop-admin-1@docker'];
+
+    expect(app(DokployHandoff::class)->traefikProblems($import, traefikAnswer(json_encode($routers)))['problems'])->toBe([
+        'admin.example.com: the router shop-admin-1-router@file uses auth-shop-admin-1@docker, which ServerOS’s proxy wouldn’t carry over, so the app could be left open or answer differently. Take it off in Dokploy, then hand over again.',
+    ]);
+});
+
+test('the check reads Dokploy’s redirect to HTTPS from Traefik by its name alone, and says {} when Traefik has none', function () {
+    [, , $import] = dokployHandoffImport();
+    $dir = sys_get_temp_dir().'/redirect-'.Str::random(8);
+    mkdir("{$dir}/bin", 0777, true);
+    mkdir("{$dir}/dynamic", 0777, true);
+    $routers = json_decode(dokployRouters(), true);
+    $routers[2]['middlewares'] = ['redirect-to-https@file'];
+    file_put_contents("{$dir}/routers.json", json_encode($routers));
+    file_put_contents("{$dir}/services.json", dokployServices());
+    file_put_contents("{$dir}/redirect.json", str_replace(', ', ',', dokployRedirect()));
+    file_put_contents("{$dir}/bin/wget", "#!/bin/sh\nfor a; do url=\"\$a\"; done\necho \"\$url\" >> {$dir}/asked\ncase \"\$url\" in\n  */api/http/routers*) cat {$dir}/routers.json ;;\n  */api/http/services*) cat {$dir}/services.json ;;\n  */api/http/middlewares/*) [ -f {$dir}/redirect.json ] || exit 1; cat {$dir}/redirect.json ;;\n  *) printf '[]' ;;\nesac > /tmp/serveros-traefik.json\n");
+    chmod("{$dir}/bin/wget", 0755);
+    $command = str_replace('/etc/dokploy/traefik/dynamic', "{$dir}/dynamic", DokployHandoff::routersCommand());
+    $run = function () use ($dir, $command) {
+        exec('env PATH='.escapeshellarg("{$dir}/bin:".getenv('PATH')).' sh -c '.escapeshellarg($command).' 2>&1', $out, $code);
+
+        return [$code, implode("\n", array_map('trim', $out))];
+    };
+
+    [$code, $output] = $run();
+    $asked = file("{$dir}/asked", FILE_IGNORE_NEW_LINES);
+    expect($code)->toBe(0)
+        ->and($asked)->toContain('http://127.0.0.1:8080/api/http/middlewares/redirect-to-https@file')
+        ->and(collect($asked)->filter(fn (string $url) => str_contains($url, 'middlewares'))->count())->toBe(1)
+        ->and(app(DokployHandoff::class)->traefikProblems($import, $output)['problems'])->toBe([]);
+
+    // Traefik has none of that name: the check still finishes, and the router using it stops the handoff.
+    unlink("{$dir}/redirect.json");
+    [$code, $output] = $run();
+    exec('rm -rf '.escapeshellarg($dir));
+    expect($code)->toBe(0)
+        ->and(app(DokployHandoff::class)->traefikProblems($import, $output)['problems'])->toHaveCount(1)->each->toContain('which Traefik’s settings have changed from Dokploy’s redirect to HTTPS');
 });
 
 test('what only fails once Traefik has stopped is checked before: logins the daemon refuses, and redirects', function () {
