@@ -1381,6 +1381,55 @@ test('a switch that fails again keeps the domains switched before', function () 
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.switch_failed')->sole()))->toContain('(the domains switched before stay on ServerOS)');
 });
 
+test('switching again is refused when it would send an app whose domains are on ServerOS back to Dokploy, and says why each is held', function (Closure $hold, string $why) {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $hold($import);
+    $sent = count(dokploySwitchJobsSent());
+
+    $this->travel(1)->minutes();
+    Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => "Nothing switched. These apps have domains on ServerOS now, and switching again would send them back to Dokploy, whose databases don’t have what was written since. Switch back first, or fix what holds them:\nstorefront: {$why}"]);
+
+    // Nothing is sent, and both stay on ServerOS.
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh()->switch_state)->toBe('switched')
+        ->and(ImportItem::query()->where('routed', true)->pluck('service')->sort()->values()->all())->toBe(['edge', 'storefront']);
+
+    // Nor through an agent.
+    $call = mcpCall($workspace, mcpKey($workspace), 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box']);
+    expect($call['error'])->toBeTrue()->and($call['text'])->toContain("storefront: {$why}")
+        ->and(count(dokploySwitchJobsSent()))->toBe($sent);
+})->with([
+    'basic auth added in Dokploy' => [fn (Import $import) => dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'security' => 1]), 'Stays on Dokploy when the domains switch: it has basic auth there.'],
+    'env that names one of Dokploy’s services' => [fn (Import $import) => dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'env' => ['REDIS_URL' => 'redis://dokploy-redis:6379']]), 'Stays on Dokploy when the domains switch: REDIS_URL in its env names dokploy-redis, which on Dokploy’s network leads to Dokploy’s own service.'],
+    'its domain turned off in Dokploy' => [fn (Import $import) => dokploySwitchService($import, 'storefront', fn (array $s) => [...$s, 'domains' => array_map(fn (array $d) => [...$d, 'enabled' => false], $s['domains'])]), 'ServerOS finds no domain of it to switch now.'],
+]);
+
+test('a second switch whose check finds an app on ServerOS now has to stay on Dokploy writes nothing, and keeps it switched', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+
+    $this->travel(1)->minutes();
+    Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    $sent = count(dokploySwitchJobsSent());
+    // Since the switch began, Traefik has a middleware on the storefront's route.
+    finishSwitchCheck($import, function (array $said) {
+        $said['routers']['shop.example.com'][1]['middlewares'] = ['admin-auth@file'];
+
+        return $said;
+    });
+
+    expect(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and($import->fresh()->switch_state)->toBe('switched')
+        ->and($import->fresh()->switch_note)->toBe("Nothing switched. These apps have domains on ServerOS now, and switching again would send them back to Dokploy, whose databases don’t have what was written since. Switch back first, or fix what holds them:\nstorefront: Stays on Dokploy when the domains switch: Traefik runs middlewares for shop.example.com (admin-auth@file).")
+        ->and(ImportItem::query()->where('routed', true)->pluck('service')->sort()->values()->all())->toBe(['edge', 'storefront']);
+});
+
 test('while its domains are switched, a moved app can’t roll back, leave Dokploy’s network or be removed, nor can Traefik', function () {
     [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);
