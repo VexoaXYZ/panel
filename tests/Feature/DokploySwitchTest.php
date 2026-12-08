@@ -2446,3 +2446,43 @@ test('a switched import keeps what it read past a month, and isn’t read again 
         ->toContain('The domains are switching')
         ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull();
 });
+
+test('a switch doesn’t start while the import is being read again, nor from what it read before a read that finished as it looked', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    $import->forceFill(['status' => Import::READING, 'read_at' => now()->subHour()])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'Wait until it’s read, then switch.']);
+    expect(mcpCall($workspace, mcpKey($workspace), 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box'])['text'])
+        ->toContain('Wait until it’s read, then switch.');
+
+    // A read again starts after the switch made its plan, before it claimed the import.
+    $import->forceFill(['status' => Import::READY])->save();
+    $seen = $import->fresh();
+    Import::query()->whereKey($import->id)->update(['status' => Import::READING]);
+    expect(fn () => app(DokploySwitch::class)->start($seen, $workspace->owner))->toThrow(RuntimeException::class, 'Wait until it’s read, then switch.');
+
+    // Or finishes then, with a new snapshot the plan wasn't made from.
+    Import::query()->whereKey($import->id)->update(['status' => Import::READY, 'read_at' => now()]);
+    expect(fn () => app(DokploySwitch::class)->start($seen, $workspace->owner))->toThrow(RuntimeException::class, 'Wait until it’s read, then switch.')
+        ->and($import->fresh()->switch_state)->toBeNull()
+        ->and($import->items()->whereNotNull('route_state')->exists())->toBeFalse()
+        ->and(dokploySwitchJobsSent())->toBe([]);
+
+    // Read, it switches.
+    expect(app(DokploySwitch::class)->start($import->fresh(), $workspace->owner))->not->toBe([])
+        ->and($import->fresh()->switch_state)->toBe('checking');
+});
+
+test('an import isn’t read again once a switch has claimed it, even one that began after the page looked', function (string $state) {
+    [, , $import] = dokploySwitchImport();
+    $import->forceFill(['read_at' => now()->subHour()])->save();
+    $seen = $import->fresh();
+    // The switch, or the switch back, claims it after the read's own check.
+    Import::query()->whereKey($import->id)->update(['switch_state' => $state]);
+
+    expect(Imports::readAgain($seen, ['url' => 'https://dokploy.example.com', 'key' => 'dk_good']))->toBeNull()
+        ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull()
+        ->and($import->fresh()->read_at->lt(now()->subMinutes(59)))->toBeTrue();
+})->with(['preparing', 'switching', 'reverting']);

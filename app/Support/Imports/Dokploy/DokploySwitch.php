@@ -90,6 +90,10 @@ final class DokploySwitch
         if (in_array($import->switch_state, self::BUSY, true) && ! $stale) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
         }
+        // What it read says which apps to join and route: a read underway would swap it partway through.
+        if ($import->status !== Import::READY) {
+            throw new RuntimeException(__('Wait until it’s read, then switch.'));
+        }
         $plan = $this->plan($import, $machine);
         if ($plan['copy'] !== []) {
             throw new RuntimeException($this->copyFirst($import, $plan['copy']));
@@ -102,10 +106,14 @@ final class DokploySwitch
             throw new RuntimeException(__('No moved app has a domain to switch. Move them first, or check the notes on each.'));
         }
         $joining = array_values(array_filter($targets, fn (array $t) => ! $t['joined']));
-        // Holding the import's row: a data copy can't start between the check and the claim, and
+        // Holding the import's row: a data copy, or a read, can't start between the check and the claim, and
         // a deploy of an earlier try, finishing late, waits until its app is no longer marked with it.
         $claimed = DB::transaction(function () use ($import, $stale, $targets, $joining) {
-            Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            // Read again since the plan above (Imports::readAgain() takes this lock too): it was made from what it read before.
+            if ($locked === null || $locked->status !== Import::READY || $locked->getRawOriginal('read_at') !== $import->getRawOriginal('read_at')) {
+                throw new RuntimeException(__('Wait until it’s read, then switch.'));
+            }
             if (DokployData::copying($import)) {
                 throw new RuntimeException(__('A database’s data is still copying. Wait for it to finish, then switch.'));
             }

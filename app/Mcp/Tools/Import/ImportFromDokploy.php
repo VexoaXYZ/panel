@@ -106,7 +106,8 @@ final class ImportFromDokploy extends Tool
             throw new ToolError('An import is still being read. Wait for it to finish (get_import), then read it again.');
         }
         $url = DokployApi::normalise($import->label) ?? throw new ToolError('ServerOS can’t read that address again. Import it again with import_from_dokploy and its address.');
-        $import = Imports::readAgain($import, ['url' => $url, 'key' => $key]);
+        $import = Imports::readAgain($import, ['url' => $url, 'key' => $key])
+            ?? throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
         $context->record('import.read', $import->label, null, ['source' => 'api']);
 
         return [
