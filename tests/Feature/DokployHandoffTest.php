@@ -451,7 +451,7 @@ test('an agent hands the ports over, and back, and its key needs to change thing
     expect($readOnly['error'])->toBeTrue();
 
     $key = mcpKey($workspace);
-    $over = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id]);
+    $over = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box']);
     expect($over['error'])->toBeFalse()
         ->and($over['data']['domains'])->toBe(['shop.example.com', 'edge.example.com', 'admin.example.com'])
         ->and($over['data']['import']['handoff']['state'])->toBe('checking')
@@ -461,10 +461,10 @@ test('an agent hands the ports over, and back, and its key needs to change thing
         ->and($over['text'])->not->toContain('opensesame1');
 
     // Back while Traefik is still being asked stops the check, which hadn't changed anything; then there's nothing to hand back.
-    $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box', 'back' => true]);
     expect($back['error'])->toBeFalse()
         ->and($back['data']['import']['handoff']['state'])->toBe('restored');
-    $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    $back = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box', 'back' => true]);
     expect($back['error'])->toBeTrue()->and($back['text'])->toContain('nothing to hand back');
 });
 
@@ -479,7 +479,7 @@ test('a handoff step can reach Docker on the machine, so it goes out only for wh
         ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull();
 
     // An agent's key that may run commands hands back: the restore is a helper HostControl sees, sent as the key allows.
-    $back = mcpCall($workspace, mcpKey($workspace), 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    $back = mcpCall($workspace, mcpKey($workspace), 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box', 'back' => true]);
     $restore = collect(dokployHandoffJobsSent())->sole();
     expect($back['error'])->toBeFalse()
         ->and($restore['service'])->toBe("dokploy-handoff-{$import->id}")
@@ -1444,7 +1444,7 @@ test('an offline machine gets nothing, handing over or back', function () {
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
 
     // An agent is refused the same way.
-    $back = mcpCall($workspace, mcpKey($workspace), 'hand_over_import_ports', ['import' => $import->id, 'back' => true]);
+    $back = mcpCall($workspace, mcpKey($workspace), 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box', 'back' => true]);
     expect($back['error'])->toBeTrue()->and($back['text'])->toContain('old-box is offline')
         ->and(collect(dokployHandoffJobsSent())->all())->toBe([]);
 });
@@ -3134,4 +3134,19 @@ test('a machine can’t be removed or moved to another workspace while an import
     $import->forceFill(['handoff_state' => 'failed', 'handed_at' => null])->save();
     $this->actingAs($workspace->owner)->delete($workspace->url()."/machines/{$machine->id}")->assertRedirect()->assertInertiaFlash('toast.type', 'success');
     expect($machine->fresh())->toBeNull();
+});
+
+test('an agent names the machine to hand the ports over, or back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $key = mcpKey($workspace);
+
+    foreach ([[], ['back' => true]] as $back) {
+        $none = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, ...$back]);
+        expect($none['error'])->toBeTrue()->and($none['text'])->toContain('call again with confirm set to the machine’s name exactly: “old-box”');
+        $wrong = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'new-box', ...$back]);
+        expect($wrong['error'])->toBeTrue()->and($wrong['text'])->toContain('confirm doesn’t match');
+    }
+    expect($import->fresh()->handoff_state)->toBeNull()
+        ->and(collect(dokployHandoffJobsSent())->all())->toBe([])
+        ->and(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->firstWhere('name', 'hand_over_import_ports')['inputSchema']['required'])->toBe(['import', 'confirm']);
 });
