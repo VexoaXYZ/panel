@@ -173,6 +173,15 @@ function dokploySwitchJoined(Import $import): void
     }
 }
 
+/** Finishes the fresh scan a switch back asks for first, with the machine's inventory as it is now. */
+function dokploySwitchLooked(Import $import): void
+{
+    $job = DaemonJob::query()->find($import->fresh()->switch_job_id);
+    if ($job !== null && $job->kind === 'discover' && $job->isActive()) {
+        finishSwitchJob($job->id, 'succeeded');
+    }
+}
+
 /** Switches the import's domains all the way, as a machine where everything answers would. */
 function dokploySwitchAll(Workspace $workspace, Import $import): void
 {
@@ -272,6 +281,8 @@ test('a domain that doesn’t answer through Traefik leaves them all on Dokploy,
         ->and(ImportItem::query()->where('routed', true)->exists())->toBeFalse();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     $back = collect(dokploySwitchJobsSent())->last();
     expect($back['command'])->toContain('rm -f "$FILE"')->and($import->fresh()->switch_state)->toBe('reverting');
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
@@ -460,6 +471,7 @@ test('a switch back that finishes after its machine moves to another workspace t
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
     $import->forceFill(['switch_adopted' => true])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     $sent = count(dokploySwitchJobsSent());
     $machine->forceFill(['workspace_id' => Workspace::factory()->create()->id])->save();
 
@@ -530,8 +542,9 @@ test('an agent switches domains, and back, only once it passes the machine’s n
         ->and(count(dokploySwitchJobsSent()))->toBe($sent)
         ->and($import->fresh()->switch_state)->toBe('switched');
     expect(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'back' => true, 'confirm' => 'old-box'])['error'])->toBeFalse()
-        ->and($import->fresh()->switch_state)->toBe('reverting')
-        ->and(collect(dokploySwitchJobsSent())->last()['command'])->toBe(DokploySwitch::revertCommand());
+        ->and($import->fresh()->switch_state)->toBe('reverting');
+    dokploySwitchLooked($import);
+    expect(collect(dokploySwitchJobsSent())->last()['command'])->toBe(DokploySwitch::revertCommand());
 });
 
 test('apps that join straight away start the routes once, after the last of them', function () {
@@ -584,6 +597,7 @@ test('a switch stuck partway can be started again or switched back once its job 
     // The machine kept reporting in meanwhile.
     Machine::query()->whereKey($import->machine_id)->update(['last_seen_at' => now()]);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     expect($import->fresh()->switch_state)->toBe('reverting')
         ->and($import->fresh()->switch_job_id)->not->toBe($job->id);
     // Word of the old job, coming late, changes nothing.
@@ -618,6 +632,7 @@ test('a switch whose job the machine never answers counts as stuck once the job�
     expect(Imports::present($import->fresh())['switch']['stale'])->toBeTrue();
     // So the page stops waiting on it, and it can be switched back.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     expect($import->fresh()->switch_state)->toBe('reverting');
 });
 
@@ -694,7 +709,8 @@ test('an adopt or a switch from a stuck switch, finishing as it’s switched bac
     expect($once)->toBeFalse()
         ->and($after->switch_state)->toBe('reverting')
         ->and($after->switch_job_id)->not->toBe($old->id)
-        ->and(collect(dokploySwitchJobsSent())->pluck('command')->filter()->values()->all())->toBe([DokploySwitch::revertCommand()])
+        // The switch back's fresh scan, and nothing from the old job.
+        ->and(dokploySwitchJobsSent())->toBe([['type' => 'discover']])
         ->and(Activity::query()->where('action', 'import.switched')->exists())->toBeFalse();
 })->with([
     'an adopt' => ['adopt', 'adopting'],
@@ -706,6 +722,8 @@ test('a switch back that doesn’t run leaves the domains switched', function ()
     $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'failed', [], ['sh: can’t remove the file']);
     expect($import->fresh()->switch_state)->toBe('switched')
         ->and($import->fresh()->switch_note)->toContain('can’t remove the file');
@@ -1036,6 +1054,8 @@ test('a stuck switch taken over counts as switched until a switch back says its 
         ->assertInertia(fn ($page) => $page->where('summary.switch.stale', true));
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     expect($import->fresh()->switched_at)->not->toBeNull();
 
     // The switch back doesn't run: the routes may still be there, so it stays switched.
@@ -1046,6 +1066,7 @@ test('a stuck switch taken over counts as switched until a switch back says its 
 
     // Once one does, it's clear.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['Dokploy serves every domain again.']);
     expect($import->fresh())->switch_state->toBe('reverted')->switched_at->toBeNull();
     $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
@@ -1126,6 +1147,7 @@ test('a stopped switch whose machine can’t be asked counts as switched until i
 
     $machine->forceFill(['inventory' => ['services' => [['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]]]])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     expect($import->fresh()->switch_state)->toBe('reverting');
 });
 
@@ -1520,6 +1542,7 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
 
     // Switched back, it's the app's own again.
     $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $queue->queue($machine, $owner, 'rollback', ['type' => 'rollback', 'service' => 'storefront', 'release' => 'cccccccccccc', 'restore' => []], 'storefront');
     expect(DaemonJob::query()->where('kind', 'rollback')->where('state', 'queued')->exists())->toBeTrue();
@@ -1556,6 +1579,8 @@ test('switching back lets Dokploy’s Traefik go when a switch adopted it, once 
     $other = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api', 'label' => 'other', 'status' => Import::READY, 'switch_state' => 'switched', 'switched_at' => now()]);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect($import->fresh()->switch_state)->toBe('reverted')
         ->and(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->all())->toBe([])
@@ -1563,6 +1588,7 @@ test('switching back lets Dokploy’s Traefik go when a switch adopted it, once 
 
     // Once that one's switched back too, Traefik is Dokploy's alone again.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$other->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($other);
     finishSwitchJob($other->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->values()->all())->toBe([['type' => 'unadopt', 'service' => 'docker:tr1']])
         // Until the machine says it let go.
@@ -1623,11 +1649,13 @@ test('switching back puts each app the switch joined to Dokploy’s network back
     $sent = count(dokploySwitchJobsSent());
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
-    // Nothing leaves before the routes are out.
-    expect(count(dokploySwitchJobsSent()))->toBe($sent + 1);
+
+    dokploySwitchLooked($import);
+    // Nothing leaves before the routes are out: a fresh scan, then the revert.
+    expect(count(dokploySwitchJobsSent()))->toBe($sent + 2);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
 
-    $deploys = collect(dokploySwitchJobsSent())->slice($sent + 1)->keyBy('service');
+    $deploys = collect(dokploySwitchJobsSent())->slice($sent + 2)->keyBy('service');
     expect($deploys->keys()->all())->toBe(['storefront', 'edge'])
         ->and($deploys['storefront']['network'] ?? null)->toBe($network)
         ->and($deploys['storefront'])->toMatchArray(['image' => 'nginx', 'port' => 3000])
@@ -1686,6 +1714,7 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
     finishSwitchCheck($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     // Both on their way off Dokploy's network: the page keeps looking until they're done.
     $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
@@ -1711,6 +1740,7 @@ test('an app that couldn’t leave Dokploy’s network says so, and switching ba
     // Once it runs, the app leaves this time.
     $import->machine->forceFill(['inventory' => $traefik])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $again = collect(dokploySwitchJobsSent())->last();
     expect($again)->toMatchArray(['type' => 'deploy', 'service' => 'storefront', 'network' => 'serveros']);
@@ -1731,6 +1761,7 @@ test('an import switched back isn’t discarded until ServerOS lets go of Traefi
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
     $import->forceFill(['switch_adopted' => true])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $discard = fn () => $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}");
     $traefik = 'ServerOS hasn’t let go of Dokploy’s Traefik yet. It does once no domains on the machine are switched. Discard it after that.';
@@ -1755,6 +1786,7 @@ test('an import switched back isn’t discarded until ServerOS lets go of Traefi
 
     // Switched back again, it leaves, and the import goes.
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     finishSwitchJob(ImportItem::query()->where('service', 'storefront')->sole()->route_job_id, 'succeeded');
     $discard()->assertRedirect();
@@ -1795,8 +1827,10 @@ test('apps that were on Dokploy’s network before the switch stay there when it
     $sent = count(dokploySwitchJobsSent());
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
-    expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe(['service_exec']);
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe(['discover', 'service_exec']);
 });
 
 test('switching back adopts Traefik first when ServerOS doesn’t manage it, as when Dokploy started a new one, and takes the routes out there', function (string $key, bool $adopted) {
@@ -1814,7 +1848,9 @@ test('switching back adopts Traefik first when ServerOS doesn’t manage it, as 
     $sent = count(dokploySwitchJobsSent());
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
-    expect(collect(dokploySwitchJobsSent())->slice($sent)->values()->all())->toBe([['type' => 'adopt', 'service' => $key, 'dry_run' => false]])
+
+    dokploySwitchLooked($import);
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->values()->all())->toBe([['type' => 'discover'], ['type' => 'adopt', 'service' => $key, 'dry_run' => false]])
         ->and($import->fresh()->switch_state)->toBe('reverting');
 
     // As the machine reports it once adopted: the route file is taken out from inside it.
@@ -1854,34 +1890,39 @@ function dokploySwitchScanned(Machine $machine, string $job, array $services): v
     ]], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
 }
 
-test('a switch back whose machine’s last scan has no Traefik asks the machine to look again, and takes the routes out of the one it finds', function (bool $managed, array $types) {
+test('a switch back doesn’t trust a scan from before: the machine scans again, and the routes come out of the Traefik it finds', function (array $before, bool $managed, array $types) {
     [$workspace, $machine, $import] = dokploySwitchedWithoutTraefik();
+    $machine->forceFill(['inventory' => ['services' => $before]])->save();
+    $sent = count(dokploySwitchJobsSent());
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
     $scan = DaemonJob::query()->findOrFail($import->fresh()->switch_job_id);
     expect($scan->kind)->toBe('discover')
-        ->and(collect(dokploySwitchJobsSent())->last())->toBe(['type' => 'discover'])
+        ->and(collect(dokploySwitchJobsSent())->slice($sent)->values()->all())->toBe([['type' => 'discover']])
         ->and($import->fresh())->switch_state->toBe('reverting')
-        ->and($import->fresh()->switch_note)->toBe('Dokploy’s Traefik isn’t in old-box’s last scan, so ServerOS is looking again.');
+        ->and($import->fresh()->switch_note)->toBe('Looking for Dokploy’s Traefik on old-box first.');
 
     // Dokploy started a new container; the daemon carries an adoption over by its name, or it's Dokploy's alone.
-    $sent = count(dokploySwitchJobsSent());
     dokploySwitchScanned($machine, $scan->id, [['key' => 'docker:tr2', 'name' => 'dokploy-traefik', 'kind' => 'docker', 'status' => 'running', 'details' => $managed ? ['managed' => 'true'] : []]]);
-    expect(collect(dokploySwitchJobsSent())->slice($sent)->pluck('type')->all())->toBe($types)
+    expect(collect(dokploySwitchJobsSent())->slice($sent + 1)->pluck('type')->all())->toBe($types)
         ->and($import->fresh()->switch_state)->toBe('reverting');
     if (! $managed) {
         finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
     }
     $revert = collect(dokploySwitchJobsSent())->last();
     expect($revert)->toMatchArray(['type' => 'service_exec', 'service' => 'docker:tr2', 'command' => DokploySwitch::revertCommand()])
-        ->and($import->fresh()->switch_note)->toBeNull();
+        ->and($import->fresh()->switch_note)->toBeNull()
+        // Nothing is sent to the container the old scan named.
+        ->and(collect(dokploySwitchJobsSent())->slice($sent)->where('service', 'docker:tr1')->all())->toBe([]);
 
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect($import->fresh())->switch_state->toBe('reverted')->switched_at->toBeNull()
         ->and(ImportItem::query()->where('routed', true)->exists())->toBeFalse();
 })->with([
-    'adopted still' => [true, ['service_exec']],
-    'Dokploy’s alone' => [false, ['adopt']],
+    'no Traefik, adopted still' => [[], true, ['service_exec']],
+    'no Traefik, Dokploy’s alone' => [[], false, ['adopt']],
+    'the old container, adopted still' => [[['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]], true, ['service_exec']],
+    'the old container, Dokploy’s alone' => [[['key' => 'docker:tr1', 'name' => 'dokploy-traefik', 'status' => 'running', 'details' => ['managed' => 'true']]], false, ['adopt']],
 ]);
 
 test('a switch back whose fresh scan still has no Traefik says it isn’t running, and keeps the domains switched', function () {
@@ -1913,19 +1954,27 @@ test('a switch back’s scan the machine never answers counts as stuck once its 
         ->and(DaemonJob::query()->findOrFail($import->fresh()->switch_job_id)->kind)->toBe('discover');
 });
 
-test('a switch back the machine couldn’t run asks it for a fresh scan, so the next one finds the Traefik Dokploy runs now', function () {
+test('a switch back whose Traefik container went as it ran says plainly that Traefik changed, and the next one scans first', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
+    ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['routed' => true]);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
-    finishSwitchJob($import->fresh()->switch_job_id, 'failed', [], ['No such container: tr1']);
+    dokploySwitchLooked($import);
+    // As the machine answers when the container is gone: docker exec runs, and fails.
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 1], ['Error response from daemon: No such container: tr1']);
 
-    expect($import->fresh()->switch_state)->toBe('switched')
-        ->and(collect(dokploySwitchJobsSent())->last())->toBe(['type' => 'discover']);
+    expect($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()
+        ->and($import->fresh()->switch_note)->toBe('Dokploy’s Traefik changed on old-box as ServerOS switched back, so nothing changed. Switch back again: it looks for the new one first.')
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2);
 
-    // One the machine ran and that failed there (a file it couldn't remove) needs no scan.
+    $sent = count(dokploySwitchJobsSent());
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect(collect(dokploySwitchJobsSent())->slice($sent)->values()->all())->toBe([['type' => 'discover']]);
+
+    // Any other failure says what the machine said.
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 1], ['ServerOS couldn’t remove the file.']);
-    expect(collect(dokploySwitchJobsSent())->where('type', 'discover')->count())->toBe(1);
+    expect($import->fresh()->switch_note)->toBe('ServerOS couldn’t remove the file.');
 });
 
 test('a switch back whose adopt of Traefik fails leaves the domains switched, and can be tried again', function () {
@@ -1934,6 +1983,8 @@ test('a switch back whose adopt of Traefik fails leaves the domains switched, an
     ImportItem::query()->whereIn('service', ['storefront', 'edge'])->update(['routed' => true]);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     $adopt = DaemonJob::query()->findOrFail($import->fresh()->switch_job_id);
     expect($adopt->kind)->toBe('adopt');
     finishSwitchJob($adopt->id, 'failed');
@@ -1944,6 +1995,8 @@ test('a switch back whose adopt of Traefik fails leaves the domains switched, an
         ->and(ImportItem::query()->where('routed', true)->count())->toBe(2);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     expect(collect(dokploySwitchJobsSent())->where('type', 'adopt')->count())->toBe(2);
 });
 
@@ -1953,6 +2006,8 @@ test('a Traefik adopted before any switch stays adopted after switching back', f
     dokploySwitchAll($workspace, $import);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+
+    dokploySwitchLooked($import);
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     expect($import->fresh()->switch_state)->toBe('reverted')
         ->and(collect(dokploySwitchJobsSent())->where('type', 'unadopt')->all())->toBe([]);
@@ -2331,6 +2386,7 @@ test('a switch back that can’t remove the route file fails, and keeps the doma
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
     $import->forceFill(['switch_adopted' => true])->save();
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
     $sent = count(dokploySwitchJobsSent());
 
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => $run['code']], explode("\n", $run['out']));
