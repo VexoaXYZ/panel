@@ -247,11 +247,9 @@ final class ElasticNodes
         }
 
         try {
-            $fresh = $entry->fresh() ?? $entry;
-            $settings = $fresh->app_settings ?? [];
-            $settings[$app] = is_array($settings[$app] ?? null) ? $settings[$app] : [];
-            $settings[$app]['scaling'] = is_array($settings[$app]['scaling'] ?? null) ? $settings[$app]['scaling'] : ['mode' => 'off'];
-            $settings[$app]['scaling']['elastic'] = array_filter([
+            // Merged under the machine row's lock: load balancer saves write
+            // the same settings under a lock of their own.
+            $elastic = array_filter([
                 'enabled' => $enabled,
                 'integration_id' => $integrationId,
                 'location' => $location,
@@ -262,7 +260,12 @@ final class ElasticNodes
                 'idle_minutes' => $idleMinutes,
                 'hourly_cap' => $hourlyCap,
             ], fn ($v) => $v !== null);
-            $fresh->forceFill(['app_settings' => $settings])->save();
+            AppScaling::changeSettings($entry, $app, function (array $settings) use ($elastic) {
+                $settings['scaling'] = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : ['mode' => 'off'];
+                $settings['scaling']['elastic'] = $elastic;
+
+                return $settings;
+            });
         } finally {
             $lock->release();
         }
@@ -1093,31 +1096,13 @@ final class ElasticNodes
     /** Caller already holds `AppScaling::lock($entry, $app)`. */
     private function ensureListedInScalingNodes(Machine $entry, string $app, int $nodeId): void
     {
-        $fresh = $entry->fresh() ?? $entry;
-        $settings = $fresh->app_settings ?? [];
-        $nodes = is_array($settings[$app]['scaling']['nodes'] ?? null) ? array_map('intval', $settings[$app]['scaling']['nodes']) : [];
-        if (in_array($nodeId, $nodes, true)) {
-            return;
-        }
-        $settings[$app]['scaling']['nodes'] = array_values(array_unique([...$nodes, $nodeId]));
-        $fresh->forceFill(['app_settings' => $settings])->save();
+        self::listNode($entry, $app, $nodeId, true);
     }
 
     /** Caller already holds `AppScaling::lock($entry, $app)`. */
     private function unlistedFromScalingNodes(Machine $entry, string $app, int $nodeId): void
     {
-        $fresh = $entry->fresh() ?? $entry;
-        $settings = $fresh->app_settings ?? [];
-        if (! is_array($settings[$app]['scaling']['nodes'] ?? null)) {
-            return;
-        }
-        $nodes = array_values(array_filter(array_map('intval', $settings[$app]['scaling']['nodes']), fn (int $id) => $id !== $nodeId));
-        if ($nodes === []) {
-            unset($settings[$app]['scaling']['nodes']);
-        } else {
-            $settings[$app]['scaling']['nodes'] = $nodes;
-        }
-        $fresh->forceFill(['app_settings' => $settings])->save();
+        self::listNode($entry, $app, $nodeId, false);
     }
 
     private function addToScalingNodes(Machine $entry, string $app, int $nodeId): void
@@ -1129,12 +1114,7 @@ final class ElasticNodes
             return;
         }
         try {
-            $fresh = $entry->fresh() ?? $entry;
-            $settings = $fresh->app_settings ?? [];
-            $nodes = is_array($settings[$app]['scaling']['nodes'] ?? null) ? $settings[$app]['scaling']['nodes'] : [];
-            $nodes = array_values(array_unique(array_map('intval', [...$nodes, $nodeId])));
-            $settings[$app]['scaling']['nodes'] = $nodes;
-            $fresh->forceFill(['app_settings' => $settings])->save();
+            self::listNode($entry, $app, $nodeId, true);
         } finally {
             $lock->release();
         }
@@ -1149,21 +1129,40 @@ final class ElasticNodes
             return;
         }
         try {
-            $fresh = $entry->fresh() ?? $entry;
-            $settings = $fresh->app_settings ?? [];
-            if (! is_array($settings[$app]['scaling']['nodes'] ?? null)) {
-                return;
-            }
-            $nodes = array_values(array_filter(array_map('intval', $settings[$app]['scaling']['nodes']), fn (int $id) => $id !== $nodeId));
-            if ($nodes === []) {
-                unset($settings[$app]['scaling']['nodes']);
-            } else {
-                $settings[$app]['scaling']['nodes'] = $nodes;
-            }
-            $fresh->forceFill(['app_settings' => $settings])->save();
+            self::listNode($entry, $app, $nodeId, false);
         } finally {
             $lock->release();
         }
+    }
+
+    /**
+     * Adds a worker to, or takes it off, the app's `scaling.nodes`, merged
+     * under the machine row's lock so no other setting is written back stale.
+     */
+    private static function listNode(Machine $entry, string $app, int $nodeId, bool $listed): void
+    {
+        AppScaling::changeSettings($entry, $app, function (array $settings) use ($nodeId, $listed) {
+            $nodes = is_array($settings['scaling']['nodes'] ?? null) ? array_map('intval', $settings['scaling']['nodes']) : [];
+            if ($listed) {
+                if (in_array($nodeId, $nodes, true)) {
+                    return $settings;
+                }
+                $settings['scaling']['nodes'] = array_values(array_unique([...$nodes, $nodeId]));
+
+                return $settings;
+            }
+            if (! is_array($settings['scaling']['nodes'] ?? null)) {
+                return $settings;
+            }
+            $nodes = array_values(array_filter($nodes, fn (int $id) => $id !== $nodeId));
+            if ($nodes === []) {
+                unset($settings['scaling']['nodes']);
+            } else {
+                $settings['scaling']['nodes'] = $nodes;
+            }
+
+            return $settings;
+        });
     }
 
     /**

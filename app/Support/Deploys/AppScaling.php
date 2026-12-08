@@ -993,9 +993,7 @@ final class AppScaling
             }
         }
 
-        $old = $machine->app_settings;
-        $settings = $machine->app_settings ?? [];
-        $settings[$app] = $settings[$app] ?? [];
+        $old = is_array($machine->app_settings[$app]['scaling'] ?? null) ? $machine->app_settings[$app]['scaling'] : null;
         $memoryTarget = array_key_exists('memory_target', $data) ? ($data['memory_target'] === null ? null : (int) $data['memory_target']) : $before['memoryTarget'];
         $rpsTarget = array_key_exists('rps_target', $data) ? ($data['rps_target'] === null ? null : (int) $data['rps_target']) : $before['rpsTarget'];
         $p95TargetMs = array_key_exists('p95_target_ms', $data) ? ($data['p95_target_ms'] === null ? null : (int) $data['p95_target_ms']) : $before['p95TargetMs'];
@@ -1004,7 +1002,7 @@ final class AppScaling
         $maxStep = array_key_exists('max_step', $data) && $data['max_step'] !== null ? (int) $data['max_step'] : $before['maxStep'];
         $coordinatedRollout = array_key_exists('coordinated_rollout', $data) ? (bool) $data['coordinated_rollout'] : $before['coordinatedRollout'];
 
-        $settings[$app]['scaling'] = array_filter([
+        $scaling = array_filter([
             'mode' => $data['mode'],
             'replicas' => $data['mode'] === 'manual' ? (int) $data['replicas'] : null,
             'min' => $data['mode'] === 'auto' ? (int) $data['min'] : ($before['mode'] === 'auto' ? $before['min'] : null),
@@ -1023,14 +1021,28 @@ final class AppScaling
             // and starting again copies that stopped.
             'user_id' => $data['mode'] !== 'off' ? $user->id : null,
             'nodes' => $nodes === [] ? null : $nodes,
-            'lb' => is_array($settings[$app]['scaling']['lb'] ?? null) ? $settings[$app]['scaling']['lb'] : null,
-            'elastic' => is_array($settings[$app]['scaling']['elastic'] ?? null) ? $settings[$app]['scaling']['elastic'] : null,
         ], fn ($v) => $v !== null);
+        // Written under the machine row's lock, keeping the load balancer
+        // and cloud worker settings as they are in the database then: they
+        // have their own writers, which may have saved since this was read.
+        self::changeSettings($machine, $app, function (array $settings) use ($scaling, $data) {
+            if ($data['mode'] === 'off') {
+                unset($settings['scaling']);
+
+                return $settings;
+            }
+            $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
+            $settings['scaling'] = array_filter([
+                ...$scaling,
+                'lb' => is_array($current['lb'] ?? null) ? $current['lb'] : null,
+                'elastic' => is_array($current['elastic'] ?? null) ? $current['elastic'] : null,
+            ], fn ($v) => $v !== null);
+
+            return $settings;
+        });
         if ($data['mode'] === 'off') {
-            unset($settings[$app]['scaling']);
             app(AppLoadBalancing::class)->remove($machine, $app, $user);
         }
-        $machine->forceFill(['app_settings' => $settings])->save();
         // New machines join the project's network.
         if ($moved && ($project = AppNodes::project($machine, $app)) !== null) {
             app(ProjectNetwork::class)->sync($project, $user);
@@ -1050,7 +1062,24 @@ final class AppScaling
             try {
                 $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
             } catch (RuntimeException $e) {
-                $machine->forceFill(['app_settings' => $old])->save();
+                // Back to the scaling it had, keeping what other writers saved.
+                self::changeSettings($machine, $app, function (array $settings) use ($old) {
+                    $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
+                    $restored = $old === null ? [] : $old;
+                    foreach (['lb', 'elastic'] as $key) {
+                        unset($restored[$key]);
+                        if (is_array($current[$key] ?? null)) {
+                            $restored[$key] = $current[$key];
+                        }
+                    }
+                    if ($restored === []) {
+                        unset($settings['scaling']);
+                    } else {
+                        $settings['scaling'] = $restored;
+                    }
+
+                    return $settings;
+                });
                 $fail($e->getMessage());
             }
         } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {

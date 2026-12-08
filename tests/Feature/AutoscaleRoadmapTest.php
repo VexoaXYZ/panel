@@ -11,6 +11,7 @@ use App\Models\ServiceSample;
 use App\Models\TrafficRollup;
 use App\Models\Workspace;
 use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -400,4 +401,24 @@ test('autoscaler at 1 copy with memory and RPS targets never throws DivisionByZe
     expect($decision)->not->toBeNull()
         ->and($decision['action'])->toBe('hold')
         ->and($decision['from'])->toBe(1);
+});
+
+test('a scaling save keeps load balancer settings saved after it read the machine', function () {
+    $env = roadmapSetup();
+    $stale = $env['web']->fresh();
+
+    // A load balancer save commits in between.
+    AppScaling::changeSettings($env['web']->fresh(), 'shop', function (array $settings) {
+        $settings['scaling'] = [...($settings['scaling'] ?? []), 'lb' => ['driver' => 'external']];
+
+        return $settings;
+    });
+
+    $save = new ReflectionMethod(AppScaling::class, 'save');
+    $save->invoke(app(AppScaling::class), $stale, 'shop', ['mode' => 'manual', 'replicas' => AppScaling::total($stale, 'shop')], $env['workspace']->owner);
+
+    $settings = $env['web']->fresh()->app_settings['shop'];
+    expect($settings['scaling']['lb']['driver'] ?? null)->toBe('external')
+        ->and($settings['scaling']['mode'])->toBe('manual')
+        ->and($settings['limits'])->toBe(['cpus' => 1, 'memory_mb' => 512]);
 });

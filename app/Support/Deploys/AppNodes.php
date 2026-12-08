@@ -1323,12 +1323,12 @@ final class AppNodes
      */
     public function takeAway(Machine $entry, string $app, User $user, bool $unpick = false): void
     {
-        if ($unpick) {
-            $settings = $entry->app_settings ?? [];
-            if (isset($settings[$app]['scaling']['nodes'])) {
-                unset($settings[$app]['scaling']['nodes']);
-                $entry->forceFill(['app_settings' => $settings])->save();
-            }
+        if ($unpick && isset($entry->app_settings[$app]['scaling']['nodes'])) {
+            AppScaling::changeSettings($entry, $app, function (array $settings) {
+                unset($settings['scaling']['nodes']);
+
+                return $settings;
+            });
         }
         $this->remove(self::rows($entry, $app), $entry, $app, $user);
     }
@@ -1450,26 +1450,27 @@ final class AppNodes
             report($e);
         }
 
+        // Each app's list is changed under the machine row's lock, so other
+        // settings saved meanwhile (load balancing, cloud workers) stay.
         $unpick = function (Machine $owner, ?int $id) {
-            $settings = $owner->app_settings ?? [];
-            $changed = false;
-            foreach ($settings as $app => $setting) {
-                $nodes = $setting['scaling']['nodes'] ?? null;
-                if (! is_array($nodes)) {
+            foreach ($owner->app_settings ?? [] as $app => $setting) {
+                if (! is_array($setting['scaling']['nodes'] ?? null)) {
                     continue;
                 }
-                $left = $id === null ? [] : array_values(array_diff($nodes, [$id]));
-                if ($left !== $nodes) {
-                    $changed = true;
-                    if ($left === []) {
-                        unset($settings[$app]['scaling']['nodes']);
-                    } else {
-                        $settings[$app]['scaling']['nodes'] = $left;
+                AppScaling::changeSettings($owner, (string) $app, function (array $settings) use ($id) {
+                    $nodes = $settings['scaling']['nodes'] ?? null;
+                    if (! is_array($nodes)) {
+                        return $settings;
                     }
-                }
-            }
-            if ($changed) {
-                $owner->forceFill(['app_settings' => $settings])->save();
+                    $left = $id === null ? [] : array_values(array_diff($nodes, [$id]));
+                    if ($left === []) {
+                        unset($settings['scaling']['nodes']);
+                    } else {
+                        $settings['scaling']['nodes'] = $left;
+                    }
+
+                    return $settings;
+                });
             }
         };
         // The machines it picked are in the workspace it leaves.
