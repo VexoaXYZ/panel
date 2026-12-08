@@ -1913,6 +1913,21 @@ test('a switch back’s scan the machine never answers counts as stuck once its 
         ->and(DaemonJob::query()->findOrFail($import->fresh()->switch_job_id)->kind)->toBe('discover');
 });
 
+test('a switch back the machine couldn’t run asks it for a fresh scan, so the next one finds the Traefik Dokploy runs now', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'failed', [], ['No such container: tr1']);
+
+    expect($import->fresh()->switch_state)->toBe('switched')
+        ->and(collect(dokploySwitchJobsSent())->last())->toBe(['type' => 'discover']);
+
+    // One the machine ran and that failed there (a file it couldn't remove) needs no scan.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 1], ['ServerOS couldn’t remove the file.']);
+    expect(collect(dokploySwitchJobsSent())->where('type', 'discover')->count())->toBe(1);
+});
+
 test('a switch back whose adopt of Traefik fails leaves the domains switched, and can be tried again', function () {
     [$workspace, $machine, $import] = dokploySwitchImport();
     $import->forceFill(['switch_state' => 'switched', 'switched_at' => now()])->save();

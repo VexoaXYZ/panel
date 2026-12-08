@@ -1449,7 +1449,13 @@ final class DokploySwitch
     {
         // A revert that didn't run leaves domains that were on ServerOS there.
         if (! $ok) {
-            $this->record($import, $job, 'reverting', ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $note]);
+            $recorded = $this->record($import, $job, 'reverting', ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $note]);
+            $user = $job->user ?? $import->user;
+            if ($recorded && $job->state !== 'succeeded' && $import->machine !== null && $user !== null && self::owns($import, $import->machine)) {
+                // The machine couldn't run it, so the container its last scan named may be gone: a fresh scan
+                // lets Switch back find the one Dokploy runs now.
+                $this->queue->rescan($import->machine, $user);
+            }
 
             return;
         }
