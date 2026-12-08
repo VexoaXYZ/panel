@@ -1866,7 +1866,8 @@ final class DokploySwitch
                     if (! $handedOver && ! self::keepsNetwork($import, $item, $job)) {
                         return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
                     }
-                    if (! $handedOver && ($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
+                    // Kept once handed over too: a hand back puts the app back behind Traefik's routes, which still name that port.
+                    if (($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
                         return __(':app serves domains switched from Dokploy, which Traefik reaches on port :port, and this deploy moves it off that port. Switch the domains back on the import first, then switch them again once it’s deployed.', ['app' => $app, 'port' => (string) $port]);
                     }
                     $reached = isset($services[$item->key]) ? self::reaches($services[$item->key], $job, self::dokployNames($services)) : null;
