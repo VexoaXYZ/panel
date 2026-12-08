@@ -1,6 +1,7 @@
 <?php
 
 use App\Actions\Machines\MoveMachines;
+use App\Http\Middleware\ThrottlePerRoute;
 use App\Models\Activity;
 use App\Models\Backup;
 use App\Models\BackupDestination;
@@ -8,11 +9,15 @@ use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\Activity\ActivityLine;
 use App\Support\Backups\BackupRunner;
 use App\Support\Backups\S3Probe;
 use App\Support\Monitors\HostResolver;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\Request as GatewayRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 
@@ -426,6 +431,18 @@ function finishedBackup(Machine $machine, string $snapshot, array $extra = []): 
     return $backup;
 }
 
+/** A backup run from the panel that the daemon finished, as it ran it (with the number to keep, when it can take one). */
+function backedUp(Workspace $workspace, Machine $machine, string $base, string $snapshot, string $state = 'succeeded'): Backup
+{
+    test()->actingAs($workspace->owner)->postJson($base."/machines/{$machine->id}/backups/run")->assertAccepted();
+    $backup = Backup::query()->where('machine_id', $machine->id)->where('state', 'queued')->latest('id')->firstOrFail();
+    ingestJob($machine, DaemonJob::query()->findOrFail($backup->daemon_job_id), $state === 'succeeded'
+        ? ['state' => 'succeeded', 'result' => ['snapshot' => $snapshot]]
+        : ['state' => 'failed', 'error' => ['phase' => 'upload', 'message' => 'upload failed']]);
+
+    return $backup->fresh();
+}
+
 test('a backup keeps the snapshot the daemon took, so it can be restored', function () {
     [$workspace, $machine, $base] = backupWorkspace();
     $machine->forceFill(['backup_destination_id' => s3Destination($workspace)->id])->save();
@@ -498,6 +515,401 @@ test('only the backups still kept on the machine can be restored', function () {
 
     $failed = $machine->backups()->create(['service' => 'docker:mc', 'service_name' => 'serveros-mc-mc-1', 'trigger' => 'manual', 'state' => 'failed']);
     $this->actingAs($workspace->owner)->postJson($base."/backups/{$failed->id}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertStatus(409);
+});
+
+test('while no daemon release can keep another number, the page doesn’t offer one and a request says it can’t be chosen yet', function () {
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.53'])->save();
+
+    expect($machine->fresh()->backup_keep)->toBe(7);
+    $this->actingAs($workspace->owner)->get($base.'/backups')
+        ->assertInertia(fn (Assert $page) => $page->where('keepReleased', false)->where('machines.0.keep', 7)->where('machines.0.canChooseKeep', false)->etc());
+
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 14])
+        ->assertSessionHasErrors(['keep' => 'game-box keeps the last 7 backups of each service. The number can’t be chosen yet.']);
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 7])
+        ->assertSessionHasNoErrors();
+    expect($machine->fresh()->backup_keep)->toBe(7);
+
+    $this->actingAs($workspace->owner)->postJson($base."/machines/{$machine->id}/backups/run")->assertAccepted();
+    expect(commandsSent()[0]['command']['job'])->not->toHaveKey('keep');
+
+    // A number saved while the daemon could take it isn't the one in force now.
+    $machine->forceFill(['backup_keep' => 14])->save();
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 7])
+        ->assertSessionHasNoErrors();
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 14])
+        ->assertSessionHasErrors('keep');
+    expect($machine->fresh()->backup_keep)->toBe(14);
+});
+
+test('once a daemon release can, a machine on an older daemon is told to update it', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.55'])->save();
+
+    $this->actingAs($workspace->owner)->get($base.'/backups')
+        ->assertInertia(fn (Assert $page) => $page->where('keepReleased', true)->where('machines.0.keep', 7)->where('machines.0.canChooseKeep', false)->etc());
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 14])
+        ->assertSessionHasErrors(['keep' => 'game-box keeps the last 7 backups of each service. Update its daemon to choose a different number.']);
+    expect($machine->fresh()->backup_keep)->toBe(7);
+});
+
+test('the oldest backup a machine keeps can’t be restored on a daemon whose pre-restore snapshot would remove it', function () {
+    [$workspace, $machine, $base] = backupWorkspace();
+    $kept = array_map(fn (int $i) => finishedBackup($machine, "snap-{$i}"), range(1, 7));
+
+    $this->actingAs($workspace->owner)->get($base.'/backups/history')
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('history.5.cannotRestore', null)
+            ->where('history.6.cannotRestore', fn (string $why) => str_contains($why, 'oldest backup game-box keeps'))
+            ->etc());
+
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$kept[0]->id}/restore", ['confirm' => 'serveros-mc-mc-1'])
+        ->assertStatus(409)->assertJsonPath('error', 'It’s the oldest backup game-box keeps of this service, and the snapshot taken just before a restore would remove it first. Restore a newer one.');
+    expect(commandsSent())->toBe([]);
+
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$kept[1]->id}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertAccepted();
+    expect(commandsSent()[0]['command']['job'])->toMatchArray(['type' => 'restore', 'snapshot' => 'snap-2'])
+        ->and(commandsSent()[0]['command']['job'])->not->toHaveKey('keep');
+
+});
+
+test('keeping more never offers backups the machine already removed, even after a second raise', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.60'])->save();
+    $ids = array_map(fn (int $i) => finishedBackup($machine, "snap-{$i}")->id, range(1, 10));
+    $kept = fn () => BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc');
+    $keep = fn (int $n) => $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => $n])->assertSessionHasNoErrors();
+    expect($kept())->toBe(array_reverse(array_slice($ids, 3)));
+
+    // 7 were kept; going to 10, then 14, removes nothing more but brings
+    // back none of the 3 already removed.
+    $keep(10);
+    $keep(14);
+    expect($machine->fresh()->backup_kept_from)->toBe(['docker:mc' => $ids[3]])
+        ->and($kept())->toBe(array_reverse(array_slice($ids, 3)));
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$ids[2]}/restore", ['confirm' => 'serveros-mc-mc-1'])
+        ->assertStatus(409)->assertJsonPath('error', fn (string $e) => str_contains($e, 'no longer kept on game-box'));
+
+    // New backups fill the higher number, up to 14.
+    $new = [...array_map(fn (int $i) => finishedBackup($machine, "new-{$i}")->id, range(1, 8)), backedUp($workspace, $machine, $base, 'new-9')->id];
+    expect($kept())->toBe(array_reverse([...array_slice($ids, 5), ...$new]));
+
+    // Lowering then raising again before a backup prunes is safe too: it
+    // counts what the lower number left.
+    $keep(3);
+    $keep(14);
+    expect($kept())->toBe(array_reverse(array_slice($new, 6)));
+});
+
+test('a machine keeps fewer only once each service has backed up on a daemon that was sent the number', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.55'])->save();
+
+    // Before the update: one good backup, then six whose uploads failed. The
+    // old daemon counted all seven, and the new one can't tell them apart.
+    $good = backedUp($workspace, $machine, $base, 'good');
+    foreach (range(1, 6) as $i) {
+        expect(backedUp($workspace, $machine, $base, "failed-{$i}", 'failed')->keep)->toBeNull();
+    }
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60'])->save();
+    $restorable = fn () => app(BackupRunner::class)->cannotRestore($good->fresh());
+    expect($restorable())->toBeNull();
+
+    $why = 'Back up serveros-mc-mc-1 once more before game-box keeps fewer. Its daemon can’t tell failed uploads from before its update apart from good ones, so a lower number now could remove the only backup that worked.';
+    $keep = fn (int $n) => $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => $n]);
+    $keep(3)->assertSessionHasErrors(['keep' => $why]);
+    $this->actingAs($workspace->owner)->get($base.'/backups')
+        ->assertInertia(fn (Assert $page) => $page->where('machines.0.cannotKeepFewer', $why)->etc());
+
+    // Keeping more is still fine, and keeping fewer than that isn't.
+    $keep(14)->assertSessionHasNoErrors();
+    $keep(10)->assertSessionHasErrors(['keep' => $why]);
+
+    // A failed upload on the new daemon doesn't count, so it doesn't help.
+    expect(backedUp($workspace, $machine, $base, 'failed', 'failed')->keep)->toBe(14);
+    $keep(3)->assertSessionHasErrors(['keep' => $why]);
+
+    // At 14 the machine still has all 8 that count, the good one included.
+    $new = backedUp($workspace, $machine, $base, 'new');
+    expect($restorable())->toBeNull();
+    $this->actingAs($workspace->owner)->get($base.'/backups')
+        ->assertInertia(fn (Assert $page) => $page->where('machines.0.cannotKeepFewer', null)->etc());
+
+    // At 3 it keeps the new one and the two newest failed uploads, so the
+    // good one is no longer offered: the daemon removes it at its next prune.
+    $keep(3)->assertSessionHasNoErrors();
+    expect($machine->fresh()->backup_keep)->toBe(3)
+        ->and(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe([$new->id])
+        ->and($restorable())->toContain('no longer kept on game-box');
+});
+
+/** Runs a backup from the panel and has the machine answer its job with $payload. */
+function backupAnswered(Workspace $workspace, Machine $machine, string $base, array $payload): Backup
+{
+    test()->actingAs($workspace->owner)->postJson($base."/machines/{$machine->id}/backups/run")->assertAccepted();
+    $backup = Backup::query()->where('machine_id', $machine->id)->where('state', 'queued')->latest('id')->firstOrFail();
+    ingestJob($machine, DaemonJob::query()->findOrFail($backup->daemon_job_id), $payload);
+
+    return $backup->fresh();
+}
+
+test('a refused run, or one that failed before its snapshot, takes no place', function () {
+    $this->withoutMiddleware(ThrottlePerRoute::class);
+    [$workspace, $machine, $base] = backupWorkspace();
+    $machine->forceFill(['backup_destination_id' => s3Destination($workspace)->id])->save();
+    $good = backedUp($workspace, $machine, $base, 'good');
+    $restorable = fn () => app(BackupRunner::class)->cannotRestore($good->fresh());
+
+    foreach (range(1, 7) as $i) {
+        expect(backupAnswered($workspace, $machine, $base, ['state' => 'refused', 'error' => ['phase' => 'busy', 'message' => 'another job is running']]))
+            ->state->toBe('failed')->failed_after_snapshot->toBeFalse();
+    }
+    foreach (['backup', 'prepare', 'disk', 'dump', 'checksum'] as $phase) {
+        expect(backupAnswered($workspace, $machine, $base, ['state' => 'failed', 'error' => ['phase' => $phase, 'message' => 'it broke']]))
+            ->failed_after_snapshot->toBeFalse();
+    }
+    expect($restorable())->toBeNull();
+
+    // A failed upload did leave a snapshot, which the daemon counts: six of
+    // them fill the places ahead of the good one.
+    foreach (range(1, 6) as $i) {
+        expect(backedUp($workspace, $machine, $base, "failed-{$i}", 'failed')->failed_after_snapshot)->toBeTrue();
+    }
+    expect($restorable())->toContain('oldest backup game-box keeps');
+});
+
+test('the migration marks the failed runs from before that may have left a snapshot', function () {
+    [$workspace, $machine, $base] = backupWorkspace();
+    $machine->forceFill(['backup_destination_id' => s3Destination($workspace)->id])->save();
+    $upload = backedUp($workspace, $machine, $base, 'a', 'failed');
+    $refused = backupAnswered($workspace, $machine, $base, ['state' => 'refused', 'error' => ['phase' => 'busy', 'message' => 'busy']]);
+    $early = backupAnswered($workspace, $machine, $base, ['state' => 'failed', 'error' => ['phase' => 'prepare', 'message' => 'no space']]);
+    $timedOut = backupAnswered($workspace, $machine, $base, ['state' => 'timed_out']);
+    $gone = backedUp($workspace, $machine, $base, 'b', 'failed');
+    DaemonJob::query()->whereKey($gone->daemon_job_id)->delete();
+
+    Schema::table('backups', fn (Blueprint $table) => $table->dropColumn('failed_after_snapshot'));
+    (require base_path('database/migrations/2026_12_31_010900_add_failed_after_snapshot_to_backups.php'))->up();
+
+    expect(Backup::query()->whereIn('id', [$upload->id, $refused->id, $early->id, $timedOut->id, $gone->id])->orderBy('id')->pluck('failed_after_snapshot')->all())
+        ->toBe([true, false, false, true, true]);
+});
+
+test('a restore queued before keeping more offers what its own prune left, and its snapshot', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60', 'backup_keep' => 2])->save();
+    $a = finishedBackup($machine, 'a');
+    $b = finishedBackup($machine, 'b');
+
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$a->id}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertAccepted();
+    $job = DaemonJob::query()->findOrFail($a->fresh()->restore_job_id);
+    expect($job->command['job']['keep'])->toBe(2);
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['schedule' => 'off', 'keep' => 14])->assertSessionHasNoErrors();
+
+    // daemon#49 prunes when it takes the pre-restore snapshot, while that one
+    // is still marked restore-unfinished and doesn't count: with keep 2, A and
+    // B stay. A restore that works only removes the mark and prunes nothing,
+    // so the machine has all three, and the next prune keeps 14.
+    ingestJob($machine, $job, ['state' => 'running']);
+    ingestJob($machine, $job, ['state' => 'succeeded', 'result' => ['restored' => 'a', 'pre_restore_snapshot' => 'p']]);
+
+    $p = Backup::query()->where('trigger', 'pre-restore')->sole();
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe([$p->id, $b->id, $a->id])
+        ->and(app(BackupRunner::class)->cannotRestore($a->fresh()))->toBeNull();
+});
+
+test('a restore on a daemon that wasn’t sent the number counts its snapshot at once', function () {
+    [$workspace, $machine, $base] = backupWorkspace();
+    $kept = array_map(fn (int $i) => finishedBackup($machine, "snap-{$i}")->id, range(1, 7));
+
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$kept[1]}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertAccepted();
+    $job = DaemonJob::query()->findOrFail(Backup::query()->findOrFail($kept[1])->restore_job_id);
+    expect($job->command['job'])->not->toHaveKey('keep');
+
+    // That daemon counts the pre-restore snapshot as soon as it's taken and
+    // keeps 7, leaving out the one restored: the oldest goes.
+    ingestJob($machine, $job, ['state' => 'running']);
+    ingestJob($machine, $job, ['state' => 'succeeded', 'result' => ['restored' => 'snap-2', 'pre_restore_snapshot' => 'p']]);
+
+    $p = Backup::query()->where('trigger', 'pre-restore')->sole();
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe([$p->id, ...array_reverse(array_slice($kept, 1))])
+        ->and(app(BackupRunner::class)->cannotRestore(Backup::query()->findOrFail($kept[0])))->toContain('no longer kept on game-box')
+        ->and(app(BackupRunner::class)->cannotRestore(Backup::query()->findOrFail($kept[1])))->toContain('oldest backup game-box keeps');
+});
+
+test('a failed upload on a daemon that wasn’t sent the number takes one of the places kept', function () {
+    [$workspace, $machine, $base] = backupWorkspace();
+    $machine->forceFill(['backup_destination_id' => s3Destination($workspace)->id])->save();
+    $good = array_map(fn (int $i) => backedUp($workspace, $machine, $base, "good-{$i}")->id, range(1, 6));
+    backedUp($workspace, $machine, $base, 'failed', 'failed');
+    // One the panel couldn't even send to the machine never took a place.
+    $machine->backups()->create(['service' => 'docker:mc', 'service_name' => 'serveros-mc-mc-1', 'trigger' => 'manual', 'state' => 'failed']);
+
+    // 7 places: the failed upload and the 6 good ones. The oldest of those
+    // goes with the snapshot taken before a restore.
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe(array_reverse($good))
+        ->and(app(BackupRunner::class)->cannotRestore(Backup::query()->findOrFail($good[0])))->toContain('oldest backup game-box keeps')
+        ->and(app(BackupRunner::class)->cannotRestore(Backup::query()->findOrFail($good[1])))->toBeNull();
+
+    backedUp($workspace, $machine, $base, 'good-7');
+    expect(app(BackupRunner::class)->cannotRestore(Backup::query()->findOrFail($good[0])))->toContain('no longer kept on game-box');
+});
+
+test('remembering where a service’s backups start never drops another service’s', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [, $machine] = backupWorkspace();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60'])->save();
+    $first = finishedBackup($machine, 'snap-1');
+    finishedBackup($machine, 'snap-2');
+
+    // Loaded before another request saved a place for a different service.
+    $stale = $machine->fresh();
+    DB::table('machines')->where('id', $machine->id)->update(['backup_kept_from' => json_encode(['docker:db' => 42])]);
+    BackupRunner::keep($stale, 14);
+
+    expect($machine->fresh()->backup_kept_from)->toBe(['docker:db' => 42, 'docker:mc' => $first->id])
+        ->and($stale->backup_kept_from)->toBe(['docker:db' => 42, 'docker:mc' => $first->id])
+        ->and($stale->isDirty('backup_kept_from'))->toBeFalse();
+});
+
+test('a backup queued before keeping more still prunes to the number it was sent', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.60', 'backup_keep' => 3])->save();
+    $ids = array_map(fn (int $i) => finishedBackup($machine, "snap-{$i}")->id, range(1, 3));
+
+    $this->actingAs($workspace->owner)->postJson($base."/machines/{$machine->id}/backups/run")->assertAccepted();
+    $running = Backup::query()->where('state', 'queued')->sole();
+    expect(commandsSent()[0]['command']['job'])->toMatchArray(['keep' => 3]);
+
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 14])
+        ->assertSessionHasNoErrors();
+    ingestJob($machine, DaemonJob::query()->findOrFail($running->daemon_job_id), ['state' => 'succeeded', 'result' => ['snapshot' => 'snap-4']]);
+
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe([$running->id, $ids[2], $ids[1]]);
+});
+
+test('History reloaded after the number kept changes says which backups can still be restored', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.60'])->save();
+    array_map(fn (int $i) => finishedBackup($machine, "snap-{$i}"), range(1, 4));
+    backedUp($workspace, $machine, $base, 'snap-5');
+
+    $version = (string) $this->actingAs($workspace->owner)->get($base.'/backups')->viewData('page')['version'];
+    $reload = function () use ($workspace, $base, $version) {
+        return $this->actingAs($workspace->owner)
+            ->withHeaders(['X-Inertia' => 'true', 'X-Inertia-Version' => $version, 'X-Inertia-Partial-Component' => 'workspace/Backups', 'X-Inertia-Partial-Data' => 'machines,destinations,summary,history'])
+            ->get($base.'/backups')
+            ->assertOk();
+    };
+    expect(collect($reload()->json('props.history'))->pluck('cannotRestore')->filter()->all())->toBe([]);
+
+    $this->flushHeaders()->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 3])
+        ->assertSessionHasNoErrors();
+    expect(collect($reload()->json('props.history'))->map(fn (array $b) => $b['cannotRestore'] === null)->all())->toBe([true, true, true, false, false]);
+});
+
+test('only people who manage machines change how many backups are kept', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.60'])->save();
+    $viewer = User::factory()->create();
+    $workspace->members()->attach($viewer, ['role' => 'viewer']);
+
+    $this->actingAs($viewer)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'off', 'keep' => 30])
+        ->assertForbidden();
+    expect($machine->fresh()->backup_keep)->toBe(7);
+});
+
+test('a daemon that can keeps the number chosen, which decides what can still be restored', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $destination = s3Destination($workspace);
+    $machine->forceFill(['backup_destination_id' => $destination->id, 'daemon_version' => '0.1.1-pre.60'])->save();
+
+    foreach ([0, 1, 91, 'all'] as $wrong) {
+        $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => $wrong])
+            ->assertSessionHasErrors('keep');
+    }
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'daily', 'keep' => 3])
+        ->assertSessionHasNoErrors();
+    $activity = Activity::query()->where('action', 'backups.schedule')->latest('id')->first();
+    expect($machine->fresh()->backup_keep)->toBe(3)
+        ->and($activity->meta)->toMatchArray(['schedule' => 'daily', 'keep' => 3, 'keptBefore' => 7])
+        ->and(ActivityLine::describe($activity, false)['after'])->toBe('to daily to R2, keeping the last 3');
+    app()->setLocale('zh-CN');
+    expect(ActivityLine::describe($activity, false)['after'])->toBe('改为 每天，目标为 R2，保留最近 3 个');
+    $manual = (new Activity)->forceFill(['action' => 'backups.schedule', 'subject' => 'game-box', 'meta' => ['schedule' => 'off', 'keep' => 3]]);
+    app()->setLocale('es');
+    expect(ActivityLine::describe($manual, false)['after'])->toBe('a solo manual, conservando las últimas 3');
+    app()->setLocale('en');
+    expect(ActivityLine::describe($manual, false)['after'])->toBe('to manual only, keeping the last 3');
+
+    $this->actingAs($workspace->owner)->put($base."/machines/{$machine->id}/backups", ['destination_id' => $destination->id, 'schedule' => 'weekly'])
+        ->assertSessionHasNoErrors();
+    expect($machine->fresh()->only(['backup_schedule', 'backup_keep']))->toBe(['backup_schedule' => 'weekly', 'backup_keep' => 3])
+        ->and(Activity::query()->where('action', 'backups.schedule')->latest('id')->first()->meta)->not->toHaveKey('keep');
+
+    $this->actingAs($workspace->owner)->postJson($base."/machines/{$machine->id}/backups/run")->assertAccepted();
+    expect(commandsSent()[0]['command']['job'])->toMatchArray(['type' => 'backup_to', 'service' => 'docker:mc', 'keep' => 3]);
+
+    Backup::query()->delete();
+    $old = finishedBackup($machine, 'old');
+    $kept = array_map(fn (int $i) => finishedBackup($machine, "new-{$i}"), range(1, 3));
+
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$old->id}/restore", ['confirm' => 'serveros-mc-mc-1'])
+        ->assertStatus(409)->assertJsonPath('error', fn (string $e) => str_contains($e, 'which keeps the last 3 per service'));
+    $this->actingAs($workspace->owner)->postJson($base."/backups/{$kept[0]->id}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertAccepted();
+    expect(collect(commandsSent())->last()['command']['job'])->toMatchArray(['type' => 'restore', 'snapshot' => 'new-1', 'keep' => 3]);
+
+    $this->actingAs($workspace->owner)->get($base.'/backups')
+        ->assertInertia(fn (Assert $page) => $page->where('machines.0.keep', 3)->where('machines.0.canChooseKeep', true)->etc());
+});
+
+test('a failed restore’s pre-restore snapshot never counts, so retrying it still finds the backup', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine, $base] = backupWorkspace();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60', 'backup_keep' => 2])->save();
+    $a = finishedBackup($machine, 'a');
+    $b = finishedBackup($machine, 'b');
+    $restoreA = function () use ($workspace, $base, $a) {
+        $this->actingAs($workspace->owner)->postJson($base."/backups/{$a->id}/restore", ['confirm' => 'serveros-mc-mc-1'])->assertAccepted();
+
+        return DaemonJob::query()->findOrFail($a->fresh()->restore_job_id);
+    };
+
+    // The daemon keeps a failed restore's snapshot but leaves it uncounted,
+    // and the panel doesn't list it, so A stays one of the 2 kept.
+    foreach (['pre-1', 'pre-2'] as $pre) {
+        ingestJob($machine, $restoreA(), ['state' => 'failed', 'error' => ['phase' => 'restore', 'message' => "import failed; the data from before the restore is in pre-restore snapshot {$pre}"]]);
+        expect(Backup::query()->where('trigger', 'pre-restore')->exists())->toBeFalse()
+            ->and(app(BackupRunner::class)->cannotRestore($a->fresh()))->toBeNull();
+    }
+
+    $retry = $restoreA();
+    ingestJob($machine, $retry, ['state' => 'running']);
+    ingestJob($machine, $retry, ['state' => 'succeeded', 'result' => ['restored' => 'a', 'pre_restore_snapshot' => 'pre-3']]);
+    expect(collect(commandsSent())->pluck('command.job')->all())->each->toMatchArray(['type' => 'restore', 'snapshot' => 'a', 'keep' => 2]);
+
+    // Only the restore that worked counts: its snapshot and B are the 2 kept.
+    $undo = Backup::query()->where('trigger', 'pre-restore')->sole();
+    expect($undo->snapshot)->toBe('pre-3')
+        ->and(BackupRunner::keptOnMachine($machine->fresh(), 'docker:mc'))->toBe([$undo->id, $b->id])
+        ->and(app(BackupRunner::class)->cannotRestore($b->fresh()))->toBeNull()
+        ->and(app(BackupRunner::class)->cannotRestore($a->fresh()))->toContain('no longer kept on game-box');
 });
 
 test('a restore the machine can’t find says why, in the activity too', function () {

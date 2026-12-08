@@ -229,7 +229,7 @@ final class ProxmoxClient extends ProviderClient
         return null;
     }
 
-    protected function retryable(Throwable $e, ?string $method): bool
+    protected function retryable(?Throwable $e, ?string $method): bool
     {
         if ($e instanceof ConnectionException) {
             $this->transportError = $e->getMessage();

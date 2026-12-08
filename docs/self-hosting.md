@@ -88,6 +88,35 @@ Then open `https://panel.example.com`, enter the code, and go through the steps:
 5. **Your account and first workspace.** You're the owner of the install. Your account doesn't need its email checked, so you can sign in before email is set up.
 6. **Finish.** You land in your workspace, on a short welcome: what you run, what your machines collect, and the command to connect your first one. There's no plan step.
 
+#### Setting it up from a script
+
+A server template, or anything else that installs ServerOS with nobody at a browser, can do the web installer's part with one command once the install script has finished:
+
+```sh
+printf '%s' "$PASSWORD" | serveros-panel artisan install:owner --email=you@example.com --name="Your Name"
+```
+
+It makes the owner's account and their first workspace (named after them, or `--workspace="Acme"`), and the install is set up: the address sends people to sign in, not to the installer. Email stays as `.env` has it, so set it up there (see [Email](#email)) or later.
+
+The password is read from standard input, so it never shows in the process list. One line ending at its end is dropped, so `echo` works too. It's held to the same rules as the panel's own forms: 12 to 128 characters, with upper and lower case letters, a number and a symbol, and not one found in a known data leak.
+
+What it exits with tells a script what happened:
+
+| Exit | Meaning                                                                                |
+| ---- | -------------------------------------------------------------------------------------- |
+| `0`  | The owner and workspace are made.                                                      |
+| `1`  | Something else is wrong, like a missing or bad `--email` or `--name`. Nothing is made. |
+| `2`  | The password was refused. The reasons are printed. Nothing is made.                    |
+| `3`  | The install is set up already. Nothing changes, so running it twice is safe.           |
+
+To change a password later, without the reset email:
+
+```sh
+printf '%s' "$PASSWORD" | serveros-panel artisan user:password you@example.com
+```
+
+Same rules, and `2` when the password is refused (`1` when no account uses that email). The account is signed out everywhere, and two-factor stays as it was. On a plain server both are `php artisan install:owner` and `php artisan user:password`.
+
 ### On a plain server
 
 This runs the code you check out, so it's the community edition: the paid features only come with the official image, which runs with Docker.

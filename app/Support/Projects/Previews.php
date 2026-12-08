@@ -11,6 +11,7 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\BuildSettings;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Workflows\ReleaseSpec;
 use Illuminate\Database\UniqueConstraintViolationException;
 use RuntimeException;
@@ -336,7 +337,9 @@ class Previews
 
     public static function secretValue(string $value): bool
     {
-        return preg_match('#[a-z][a-z0-9+.\-]*://[^/\s@]+@#i', $value) === 1
+        // A setting that points at a secret in OpenBao: the machine would be handed a token for it.
+        return str_starts_with($value, SecretReferences::SCHEME)
+            || preg_match('#[a-z][a-z0-9+.\-]*://[^/\s@]+@#i', $value) === 1
             || preg_match('#hooks\.slack\.com/|discord(app)?\.com/api/webhooks/|-----BEGIN [A-Z ]*PRIVATE KEY#i', $value) === 1
             || preg_match('/(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(sk|rk)_(live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]+)/', $value) === 1;
     }

@@ -121,6 +121,8 @@ class MachineController extends Controller
             ],
             'consoleLock' => fn () => [
                 'twoFactorEnabled' => ! $console->requiresSetup($request->user()),
+                'authenticator' => $request->user()->hasEnabledTwoFactorAuthentication(),
+                'passkey' => $console->passkeyWorks($request->user()),
                 'unlockedUntil' => $console->unlockedUntil()?->toIso8601String(),
                 'minutes' => ConsoleLock::MINUTES,
             ],

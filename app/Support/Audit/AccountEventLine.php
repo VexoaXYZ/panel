@@ -28,6 +28,7 @@ final class AccountEventLine
             'signout' => ['Signed out', []],
             'password.changed' => ['Changed your password', []],
             'password.set' => ['Set a password', []],
+            'password.command' => ['Password set on the server, from the command line', []],
             'password.reset' => ['Reset your password from an email link', []],
             'password.reset_requested' => ['Password reset link sent', []],
             'email.verified' => ['Verified your email address', []],

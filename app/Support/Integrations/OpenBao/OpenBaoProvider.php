@@ -98,7 +98,7 @@ final class OpenBaoProvider extends Provider
 
     public function capabilities(): array
     {
-        return [Capability::SecretsMount];
+        return [Capability::SecretsMount, Capability::SecretSettings];
     }
 
     public function verify(array $credentials): ConnectedAccount
@@ -107,8 +107,11 @@ final class OpenBaoProvider extends Provider
             ?? throw new IntegrationFailed(self::t('That isn’t an OpenBao address. Use the https:// address its API answers at.'), field: 'url');
         $mount = self::path($credentials['mount'] ?? null, self::DEFAULT_MOUNT)
             ?? throw new IntegrationFailed(self::t('Use the mount’s path, like secret or apps/kv.'), field: 'mount');
-        $namespace = self::path($credentials['namespace'] ?? null, '')
-            ?? throw new IntegrationFailed(self::t('Use the namespace’s path, like team-a or team-a/prod.'), field: 'namespace');
+        $namespace = self::path($credentials['namespace'] ?? null, '');
+        // No longer than machines take (the daemon's valid_namespace), since they send it too.
+        if ($namespace === null || strlen($namespace) > 256) {
+            throw new IntegrationFailed(self::t('Use the namespace’s path, like team-a or team-a/prod.'), field: 'namespace');
+        }
         // Taken as it is, never with a leading auth/ dropped: Check again reads back what was saved, so dropping one would turn a path saved as auth/team-login into team-login.
         $authMount = self::path($credentials['auth_mount'] ?? null, self::DEFAULT_AUTH_MOUNT)
             ?? throw new IntegrationFailed(self::t('Use the AppRole’s path, like approle or apps-approle.'), field: 'auth_mount');

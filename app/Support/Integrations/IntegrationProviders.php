@@ -17,6 +17,7 @@ use App\Support\Integrations\Grafana\GrafanaProvider;
 use App\Support\Integrations\Hetzner\HetznerProvider;
 use App\Support\Integrations\Linear\LinearProvider;
 use App\Support\Integrations\N8n\N8nProvider;
+use App\Support\Integrations\Netbird\NetbirdProvider;
 use App\Support\Integrations\OpenBao\OpenBaoProvider;
 use App\Support\Integrations\OVHcloud\OVHcloudProvider;
 use App\Support\Integrations\PagerDuty\PagerDutyProvider;
@@ -54,6 +55,7 @@ final class IntegrationProviders
         $this->register(new GitLabProvider);
         $this->register(new DockerHubProvider);
         $this->register(new TailscaleProvider);
+        $this->register(new NetbirdProvider);
         $this->register(new BackblazeProvider);
         $this->register(new R2Provider);
         $this->register(new AnthropicProvider);

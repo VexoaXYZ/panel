@@ -4,6 +4,7 @@ namespace App\Support\Deploys;
 
 use App\Models\Machine;
 use App\Support\DaemonJobQueue;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Projects\AppSettings;
 use Illuminate\Validation\ValidationException;
 
@@ -84,6 +85,10 @@ final class AppEdits
             if (isset($managed[$name])) {
                 throw ValidationException::withMessages(['set' => "{$name} comes from the connection to {$managed[$name]}. Disconnect it to change it yourself."]);
             }
+        }
+        // A secret reference outside the paths its OpenBao account allows is refused here, and again as it's deployed.
+        if (($reason = SecretReferences::refusal($machine->workspace, $set)) !== null) {
+            throw ValidationException::withMessages(['set' => $reason]);
         }
         if (($both = array_intersect(array_map('strval', array_keys($set)), $remove)) !== []) {
             throw ValidationException::withMessages(['remove' => implode(', ', $both).' can’t be both changed and removed.']);

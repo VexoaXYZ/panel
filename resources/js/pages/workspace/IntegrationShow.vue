@@ -21,12 +21,15 @@ import type {
     PagerDutyRouting,
 } from '@/components/integrations/incidents';
 import IntegrationEventList from '@/components/integrations/IntegrationEventList.vue';
+import OpenBaoPaths from '@/components/integrations/OpenBaoPaths.vue';
 import OpenIncidents from '@/components/integrations/OpenIncidents.vue';
 import SentryApps from '@/components/integrations/SentryApps.vue';
 import GitLabProjects from '@/components/integrations/GitLabProjects.vue';
 import type { GitLabProject } from '@/components/integrations/GitLabProjects.vue';
 import type { TailscaleAccount } from '@/components/integrations/tailscale';
 import TailscaleDevices from '@/components/integrations/TailscaleDevices.vue';
+import type { NetbirdAccount } from '@/components/integrations/netbird';
+import NetbirdPeers from '@/components/integrations/NetbirdPeers.vue';
 import GrafanaAccount from '@/components/integrations/GrafanaAccount.vue';
 import type { GrafanaAccount as GrafanaAccountProps } from '@/components/integrations/grafana';
 import N8nAccount from '@/components/integrations/N8nAccount.vue';
@@ -102,6 +105,7 @@ const props = defineProps<{
     projects?: GitLabProject[] | null;
     regions?: { list: CloudRegion[]; error: string | null } | null;
     tailscale?: TailscaleAccount | null;
+    netbird?: NetbirdAccount | null;
     dockerHub?: DockerHubAccount | null;
     operations: Operation[];
     routing?: PagerDutyRouting | LinearRouting | null;
@@ -109,6 +113,12 @@ const props = defineProps<{
     incidents?: OpenIncident[] | null;
     linkedApps?: LinkedApp[] | null;
     account?: Record<string, unknown> | null;
+    openBaoPaths?: {
+        paths: string[];
+        stale: string[];
+        mount: string;
+        kv: number;
+    } | null;
 }>();
 
 const args = computed(() => ({
@@ -557,6 +567,8 @@ const fieldClass =
                     :disabled="failing"
                 />
 
+                <NetbirdPeers v-if="netbird !== null" :account="netbird" />
+
                 <DockerHubAccountTrays
                     v-if="dockerHub !== null"
                     :account="dockerHub"
@@ -764,6 +776,15 @@ const fieldClass =
                         >
                     </div>
                 </section>
+
+                <OpenBaoPaths
+                    v-if="openBaoPaths"
+                    :paths="openBaoPaths.paths"
+                    :stale="openBaoPaths.stale"
+                    :mount="openBaoPaths.mount"
+                    :kv="openBaoPaths.kv"
+                    :integration-id="integration.id"
+                />
 
                 <section
                     v-if="usage.length"

@@ -2,8 +2,11 @@
 
 namespace Tests\Support;
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 
 /**
@@ -55,7 +58,28 @@ final class FakeOpenBao
     /** @var array<string, array{type: string, options: array<string, string>|null}> the mounts the token's policy reaches */
     public array $mounts = ['secret' => ['type' => 'kv', 'options' => ['version' => '2']]];
 
-    /** @var list<array{method: string, host: string, path: string, token: string|null, namespace: string|null, body: array<string, mixed>}> */
+    /** @var array<string, array<string, mixed>> secrets by API path (secret/data/shop), the keys a read returns */
+    public array $secrets = [];
+
+    /** @var list<string> API paths the token's policy can't read */
+    public array $unreadable = [];
+
+    /** @var list<string> API paths where it takes the connection and never answers, so the client times out */
+    public array $hanging = [];
+
+    /** How long each call takes, in seconds, by moving the app's clock on: a slow OpenBao without a slow test. */
+    public float $takes = 0;
+
+    /** Whether something in front of it drops X-Vault-Wrap-TTL, so a read the panel asked for wrapped answers with the plain secret */
+    public bool $dropsWrapHeader = false;
+
+    /** @var list<array{token: string, path: string, ttl: string}> the wrapping tokens handed out */
+    public array $wrapped = [];
+
+    /** When OpenBao says a wrapping token was made (wrap_info's creation_time, RFC 3339 with nanoseconds), or null to leave it out */
+    public ?string $wrapCreated = '2026-12-06T09:00:00.123456789Z';
+
+    /** @var list<array{method: string, host: string, path: string, token: string|null, namespace: string|null, wrap: string|null, body: array<string, mixed>}> */
     public array $calls = [];
 
     /** @param  list<string>  $hosts */
@@ -91,10 +115,17 @@ final class FakeOpenBao
             'path' => $path,
             'token' => $token,
             'namespace' => $request->header('X-Vault-Namespace')[0] ?? null,
+            'wrap' => $request->header('X-Vault-Wrap-TTL')[0] ?? null,
             'body' => is_array($body) ? $body : [],
         ];
         $known = in_array($token, [self::TOKEN, self::LOGIN_TOKEN], true);
         $namespace = end($this->calls)['namespace'];
+        if ($this->takes > 0) {
+            Carbon::setTestNow(Carbon::now()->addMilliseconds((int) round($this->takes * 1000)));
+        }
+        if (in_array($path, $this->hanging, true)) {
+            return Create::rejectionFor(new ConnectException('cURL error 28: Operation timed out after 5001 milliseconds with 0 bytes received', $request->toPsrRequest()));
+        }
 
         return match (true) {
             $this->untrusted => Http::failedConnection('cURL error 60: SSL certificate problem: self-signed certificate (see https://curl.haxx.se/libcurl/c/libcurl-errors.html)')($request),
@@ -105,8 +136,22 @@ final class FakeOpenBao
             $method === 'GET' && $path === 'auth/token/lookup-self' => Http::response(['data' => ['policies' => $this->policies, 'expire_time' => $this->expires]]),
             $method === 'POST' && $path === 'auth/token/revoke-self' => Http::response(null, 204),
             $method === 'GET' && str_starts_with($path, 'sys/internal/ui/mounts/') => $this->mount(substr($path, strlen('sys/internal/ui/mounts/'))),
+            $method === 'GET' && in_array($path, $this->unreadable, true) => Http::response(['errors' => ['1 error occurred:\n\t* permission denied\n\n']], 403),
+            $method === 'GET' && isset($this->secrets[$path]) => $this->secret($path, $this->dropsWrapHeader ? null : end($this->calls)['wrap']),
             default => Http::response(['errors' => ['unsupported path']], 404),
         };
+    }
+
+    /** A read of a secret: its keys, or, asked for wrapped, only a single-use token for them. */
+    private function secret(string $path, ?string $wrapTtl): PromiseInterface
+    {
+        $data = str_contains($path, '/data/') ? ['data' => $this->secrets[$path], 'metadata' => ['version' => 1]] : $this->secrets[$path];
+        if ($wrapTtl === null) {
+            return Http::response(['data' => $data]);
+        }
+        $this->wrapped[] = ['token' => 's.wrap-'.(count($this->wrapped) + 1), 'path' => $path, 'ttl' => $wrapTtl];
+
+        return Http::response(['data' => null, 'wrap_info' => array_filter(['token' => end($this->wrapped)['token'], 'ttl' => (int) $wrapTtl, 'creation_time' => $this->wrapCreated, 'creation_path' => $path], fn (mixed $value) => $value !== null)]);
     }
 
     /** @param  array<string, mixed>  $body */

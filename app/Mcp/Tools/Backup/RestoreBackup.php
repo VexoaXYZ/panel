@@ -29,7 +29,7 @@ final class RestoreBackup extends Tool
     public function description(): string
     {
         return 'Restores a service’s data from one of its backups (list_backups gives the ids, and canRestore says which can be), as the Backups page’s Restore does. Whatever the service has now is replaced: rows written, files changed and uploads since that backup are lost, and databases may be briefly unavailable. '
-            .'Before restoring, the machine takes a snapshot of the data as it is, which shows in list_backups with trigger pre-restore: restoring that one undoes this. Only the newest '.BackupRunner::KEPT_ON_MACHINE.' backups of each service are still on the machine to restore from; older ones are only at the destination, which isn’t supported yet. '
+            .'Before restoring, the machine takes a snapshot of the data as it is, which shows in list_backups with trigger pre-restore: restoring that one undoes this. Only the newest backups of each service are still on the machine to restore from (its keep: '.BackupRunner::KEPT_ON_MACHINE.' unless update_backup_settings changed it). On a daemon that can’t be told how many to keep, the oldest of those can’t be restored either, since the snapshot taken before a restore would remove it first: '.(BackupRunner::KEPT_ON_MACHINE - 1).' can. canRestore and cannotRestore in list_backups say which. Older ones are only at the destination, which isn’t supported yet. '
             .'Tell the person which service, which backup (its time) and that newer data will be replaced, get their go-ahead, then pass confirm set to the service’s name (serviceName) exactly. Runs as a job: pass wait (up to 25 seconds), then follow it with get_job or list_backups (lastRestore).';
     }
 

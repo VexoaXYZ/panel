@@ -11,17 +11,174 @@ use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Health\JobAlerts;
 use App\Support\Machines\MachineName;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 class BackupRunner
 {
     private const int TIMEOUT_SECS = 6 * 3600;
 
+    /** What a machine keeps of each service when nobody chose, and what daemons that can't be told keep. */
     public const int KEPT_ON_MACHINE = 7;
+
+    public const int FEWEST_KEPT = 2;
+
+    public const int MOST_KEPT = 90;
 
     public const int PRE_DEPLOYS_KEPT = 3;
 
+    /**
+     * The phases a backup_to job fails in before its snapshot counts on the
+     * machine: the panel's own refusal, working out how to copy the service,
+     * the disk check, and the dump and its checksum, which fail before the
+     * machine records the snapshot. A failure in any later phase may have
+     * left one.
+     */
+    private const array BEFORE_SNAPSHOT = ['queue', 'backup', 'prepare', 'disk', 'dump', 'checksum'];
+
     public function __construct(private readonly DaemonJobQueue $queue) {}
+
+    /** How many backups of each service the machine keeps to restore from. */
+    public static function keeps(Machine $machine): int
+    {
+        return DaemonJobQueue::canChooseBackupKeep($machine)
+            ? max(self::FEWEST_KEPT, min(self::MOST_KEPT, (int) ($machine->backup_keep ?? self::KEPT_ON_MACHINE)))
+            : self::KEPT_ON_MACHINE;
+    }
+
+    /**
+     * How many of the newest backups of a service can be restored. A daemon
+     * that always keeps 7 takes its pre-restore snapshot before it reads the
+     * backup, and that snapshot prunes the oldest one kept: restoring it
+     * would delete it first. A daemon that can be told how many to keep
+     * leaves the backup being restored alone.
+     */
+    public static function restorable(Machine $machine): int
+    {
+        return DaemonJobQueue::canChooseBackupKeep($machine) ? self::keeps($machine) : self::KEPT_ON_MACHINE - 1;
+    }
+
+    /**
+     * Whether the backup can't be restored because it's no longer on the
+     * machine, or is the oldest one there: the reason, or null.
+     *
+     * @param  list<array{id: int, listed: bool}>  $counted  what counts toward those the machine keeps of the service, from self::counted()
+     */
+    private static function notRestorable(Backup $backup, array $counted): ?string
+    {
+        $listed = fn (array $rows) => array_column(array_filter($rows, fn (array $row) => $row['listed']), 'id');
+        $kept = $listed($counted);
+        $restorable = $backup->trigger === 'pre-deploy' ? $kept : $listed(array_slice($counted, 0, self::restorable($backup->machine)));
+
+        return match (true) {
+            in_array($backup->id, $restorable, true) => null,
+            in_array($backup->id, $kept, true) => "It’s the oldest backup {$backup->machine->name} keeps of this service, and the snapshot taken just before a restore would remove it first. Restore a newer one.",
+            default => self::notKept($backup),
+        };
+    }
+
+    /**
+     * Sets how many backups of each service the machine keeps. A higher
+     * number doesn't bring back the ones already removed, so for each
+     * service the oldest one still there is remembered, and nothing older
+     * counts as kept.
+     */
+    public static function keep(Machine $machine, int $keep): void
+    {
+        if ($keep > self::keeps($machine)) {
+            $services = Backup::query()->where('machine_id', $machine->id)->where('trigger', '!=', 'pre-deploy')->distinct()->pluck('service');
+            self::keptFrom($machine, $services->mapWithKeys(fn (string $service) => [$service => self::oldestCounted($machine, $service)])->filter()->all());
+        }
+        $machine->backup_keep = $keep;
+    }
+
+    /**
+     * Why the machine can't keep fewer backups yet, or null. A daemon from
+     * before it could be told how many to keep counted failed uploads too,
+     * and nothing on the machine tells those apart from good ones, so a
+     * lower number could keep them and remove the only backup that worked.
+     * Once a backup of the service works on a daemon that was sent the
+     * number, it's the newest one kept, and it stays.
+     */
+    public static function cannotKeepFewer(Machine $machine): ?string
+    {
+        $keys = array_column($machine->backupableServices(), 'key');
+        if ($keys === []) {
+            return null;
+        }
+
+        $waiting = Backup::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
+            ->where('state', 'succeeded')->whereNotNull('snapshot')->where('trigger', '!=', 'pre-deploy')
+            ->selectRaw('service, max(service_name) as name')
+            ->selectRaw('max(case when daemon_job_id is not null then id end) as newest_run')
+            ->selectRaw('max(case when daemon_job_id is not null and keep is not null then id end) as newest_sent')
+            ->groupBy('service')->toBase()->get()
+            ->first(fn (object $row) => $row->newest_run === null || (int) $row->newest_run !== (int) $row->newest_sent);
+
+        if ($waiting === null) {
+            return null;
+        }
+        $why = 'Back up :service once more before :machine keeps fewer. Its daemon can’t tell failed uploads from before its update apart from good ones, so a lower number now could remove the only backup that worked.';
+        $values = ['service' => (string) $waiting->name, 'machine' => $machine->name];
+
+        return is_string($line = __($why, $values)) ? $line : strtr($why, [':service' => $values['service'], ':machine' => $values['machine']]);
+    }
+
+    /** The oldest of what counts toward the service's backups the machine keeps now, or toward the newest $upTo of them. */
+    private static function oldestCounted(Machine $machine, string $service, ?int $upTo = null): ?int
+    {
+        $ids = array_column(self::counted($machine, $service, false, $upTo), 'id');
+
+        return $ids === [] ? null : min($ids);
+    }
+
+    /**
+     * Remembers, per service, the oldest backup still on the machine. It
+     * only ever moves forward, and is merged under a row lock, so two jobs
+     * finishing at once for different services both keep theirs.
+     *
+     * @param  array<string, int>  $from
+     */
+    private static function keptFrom(Machine $machine, array $from): void
+    {
+        if ($from === []) {
+            return;
+        }
+
+        DB::transaction(function () use ($machine, $from) {
+            $raw = DB::table('machines')->where('id', $machine->id)->lockForUpdate()->value('backup_kept_from');
+            $merged = is_string($raw) && is_array($stored = json_decode($raw, true)) ? $stored : [];
+            foreach ($from as $service => $id) {
+                $merged[$service] = max((int) ($merged[$service] ?? 0), $id);
+            }
+            DB::table('machines')->where('id', $machine->id)->update(['backup_kept_from' => json_encode($merged)]);
+            $machine->forceFill(['backup_kept_from' => $merged])->syncOriginalAttribute('backup_kept_from');
+        });
+    }
+
+    /**
+     * A job queued before the machine was told to keep more still prunes to
+     * the number it carried, so only that many of the service's backups
+     * stay: the ones before them are gone even at the higher number.
+     */
+    private static function prunedBy(DaemonJob $job, Machine $machine, string $service): void
+    {
+        $sent = $job->command['job']['keep'] ?? null;
+        if (is_int($sent) && $sent < self::keeps($machine) && ($oldest = self::oldestCounted($machine, $service, $sent)) !== null) {
+            self::keptFrom($machine, [$service => $oldest]);
+        }
+    }
+
+    /**
+     * The number to keep, for the daemon's job: nothing for a daemon that
+     * always keeps 7 (it would ignore it anyway).
+     *
+     * @return array{keep?: int}
+     */
+    private static function keepFor(Machine $machine): array
+    {
+        return DaemonJobQueue::canChooseBackupKeep($machine) ? ['keep' => self::keeps($machine)] : [];
+    }
 
     public function unavailable(Machine $machine): ?string
     {
@@ -63,6 +220,7 @@ class BackupRunner
                 'service' => $service['key'],
                 'service_name' => $service['name'] ?? $service['key'],
                 'trigger' => $trigger,
+                'keep' => self::keepFor($machine)['keep'] ?? null,
                 'state' => 'queued',
             ]);
 
@@ -72,6 +230,7 @@ class BackupRunner
                     'service' => $service['key'],
                     'reason' => $trigger,
                     'prefix' => $prefix,
+                    ...self::keepFor($machine),
                     'destination' => $destination->forDaemon(),
                 ], $service['key'], self::TIMEOUT_SECS);
                 $backup->forceFill(['daemon_job_id' => $job->id])->save();
@@ -109,11 +268,15 @@ class BackupRunner
             'bytes' => is_numeric($job->result['bytes'] ?? null) ? (int) $job->result['bytes'] : $backup->bytes,
             'location' => is_string($job->result['location'] ?? null) ? substr($job->result['location'], 0, 1000) : $backup->location,
             'error' => $state === 'failed' ? substr($error ?: 'The backup failed.', 0, 1000) : null,
+            'failed_after_snapshot' => $state === 'failed' && self::failedAfterSnapshot($job),
             'finished_at' => in_array($state, ['succeeded', 'failed', 'skipped'], true) ? now() : null,
         ])->save();
 
         if ($state === 'succeeded') {
             $backup->machine->forceFill(['last_backup_at' => now()])->save();
+        }
+        if ($newlyFinished) {
+            self::prunedBy($job, $backup->machine, $backup->service);
         }
         if ($newlyFailed) {
             Activity::system($backup->machine->workspace_id, 'backup.failed', $backup->service_name, $backup->machine, ['error' => $backup->error]);
@@ -121,6 +284,19 @@ class BackupRunner
         if ($newlyFinished) {
             app(JobAlerts::class)->backupFinished($backup);
         }
+    }
+
+    /**
+     * Whether a failed job may have left a snapshot on the machine. A daemon
+     * that wasn't sent a number counts that one toward those kept, as it
+     * can't tell a failed upload from a good one. A refused job, or one that
+     * failed before its snapshot, left nothing.
+     */
+    private static function failedAfterSnapshot(DaemonJob $job): bool
+    {
+        $phase = is_array($job->error) ? ($job->error['phase'] ?? null) : null;
+
+        return $job->state !== 'refused' && ! in_array($phase, self::BEFORE_SNAPSHOT, true);
     }
 
     public function cannotRestore(Backup $backup): ?string
@@ -131,8 +307,8 @@ class BackupRunner
             $backup->state !== 'succeeded' || $backup->snapshot === null => 'Only a backup that finished can be restored.',
             DaemonJob::query()->where('machine_id', $backup->machine_id)->where('kind', 'restore')->where('service', $backup->service)
                 ->whereIn('state', ['queued', 'running'])->exists() => "{$backup->service_name} is being restored now. Wait for it to finish.",
-            ! in_array($backup->id, self::keptOnMachine($backup->machine_id, $backup->service, $backup->trigger === 'pre-deploy'), true) => self::notKept($backup),
-            default => $this->queue->unavailable($machine),
+            default => self::notRestorable($backup, self::counted($machine, $backup->service, $backup->trigger === 'pre-deploy'))
+                ?? $this->queue->unavailable($machine),
         };
     }
 
@@ -152,14 +328,14 @@ class BackupRunner
             }
             $key = $backup->machine_id.'|'.$backup->service;
             $group = $key.'|'.($backup->trigger === 'pre-deploy' ? 'deploy' : 'backup');
-            $kept[$group] ??= self::keptOnMachine($backup->machine_id, $backup->service, $backup->trigger === 'pre-deploy');
+            $kept[$group] ??= self::counted($backup->machine, $backup->service, $backup->trigger === 'pre-deploy');
             $busy ??= DaemonJob::query()->where('kind', 'restore')->whereIn('state', ['queued', 'running'])
                 ->get(['machine_id', 'service'])->map(fn (DaemonJob $j) => $j->machine_id.'|'.$j->service)->all();
             $offline[$backup->machine_id] ??= $this->queue->unavailable($backup->machine) ?? false;
 
             $reasons[$backup->id] = match (true) {
                 in_array($key, $busy, true) => "{$backup->service_name} is being restored now. Wait for it to finish.",
-                ! in_array($backup->id, $kept[$group], true) => self::notKept($backup),
+                ($notKept = self::notRestorable($backup, $kept[$group])) !== null => $notKept,
                 $offline[$backup->machine_id] !== false => $offline[$backup->machine_id],
                 default => null,
             };
@@ -168,19 +344,44 @@ class BackupRunner
         return $reasons;
     }
 
-    /** @return list<int> */
-    public static function keptOnMachine(int $machineId, string $service, bool $preDeploy = false): array
+    /**
+     * The backups of a service the machine still has, newest first: the
+     * last it keeps, or the last few deploys' snapshots. None from before
+     * the oldest it had when told to keep more, which it removed already.
+     *
+     * @return list<int>
+     */
+    public static function keptOnMachine(Machine $machine, string $service, bool $preDeploy = false): array
     {
+        return array_column(array_filter(self::counted($machine, $service, $preDeploy), fn (array $row) => $row['listed']), 'id');
+    }
+
+    /**
+     * What counts toward the service's backups the machine keeps, newest
+     * first, up to the number it keeps (or $limit), and whether the panel
+     * lists each one. The panel lists a backup only once its upload worked,
+     * as a daemon sent the number counts them. A daemon that wasn't sent it
+     * counted failed uploads as well, since nothing on disk told them apart,
+     * so those take a place too, though they can't be restored. A refused
+     * job, or one that failed before its snapshot, left nothing and doesn't.
+     *
+     * @return list<array{id: int, listed: bool}>
+     */
+    private static function counted(Machine $machine, string $service, bool $preDeploy, ?int $limit = null): array
+    {
+        $from = $preDeploy ? null : ($machine->backup_kept_from[$service] ?? null);
+
         return array_values(Backup::query()
-            ->where('machine_id', $machineId)
+            ->where('machine_id', $machine->id)
             ->where('service', $service)
-            ->where('state', 'succeeded')
-            ->whereNotNull('snapshot')
             ->when($preDeploy, fn ($q) => $q->where('trigger', 'pre-deploy'), fn ($q) => $q->where('trigger', '!=', 'pre-deploy'))
+            ->where(fn ($q) => $q->where(fn ($q) => $q->where('state', 'succeeded')->whereNotNull('snapshot'))
+                ->orWhere(fn ($q) => $q->where('state', 'failed')->whereNull('keep')->where('failed_after_snapshot', true)))
+            ->when(is_int($from), fn ($q) => $q->where('id', '>=', $from))
             ->latest('id')
-            ->limit($preDeploy ? self::PRE_DEPLOYS_KEPT : self::KEPT_ON_MACHINE)
-            ->get(['id'])
-            ->map(fn (Backup $backup) => $backup->id)
+            ->limit($limit ?? ($preDeploy ? self::PRE_DEPLOYS_KEPT : self::keeps($machine)))
+            ->get(['id', 'state'])
+            ->map(fn (Backup $backup) => ['id' => $backup->id, 'listed' => $backup->state === 'succeeded'])
             ->all());
     }
 
@@ -188,7 +389,7 @@ class BackupRunner
     {
         return $backup->trigger === 'pre-deploy'
             ? "It’s no longer kept on {$backup->machine->name}, which keeps the snapshots from the last ".self::PRE_DEPLOYS_KEPT.' deploys.'
-            : "It’s no longer kept on {$backup->machine->name}, which keeps the last ".self::KEPT_ON_MACHINE.' per service. Restoring from the destination isn’t supported yet.';
+            : "It’s no longer kept on {$backup->machine->name}, which keeps the last ".self::keeps($backup->machine).' per service. Restoring from the destination isn’t supported yet.';
     }
 
     public static function recordPreDeploy(DaemonJob $job): void
@@ -265,6 +466,7 @@ class BackupRunner
             'type' => 'restore',
             'service' => $service,
             'snapshot' => $backup->snapshot,
+            ...self::keepFor($backup->machine),
         ], $service, self::TIMEOUT_SECS);
 
         $backup->forceFill(['restore_job_id' => $job->id, 'restore_state' => 'queued', 'restore_error' => null, 'restored_at' => null])->save();
@@ -298,7 +500,14 @@ class BackupRunner
         if (! $wasRunning) {
             return;
         }
+        if (in_array($state, ['succeeded', 'failed'], true)) {
+            self::prunedBy($job, $backup->machine, $backup->service);
+        }
 
+        // Only a restore that worked lists its pre-restore snapshot, which is
+        // when the daemon starts counting it toward those kept. A failed
+        // one's stays on the machine uncounted, so retrying never pushes out
+        // the backup being restored.
         $safety = $job->result['pre_restore_snapshot'] ?? null;
         if ($state === 'succeeded' && is_string($safety) && $safety !== '') {
             $backup->machine->backups()->create([

@@ -10,6 +10,7 @@ use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\MaintenanceWindow;
 use App\Models\ServiceGroup;
+use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\Machines\MachineDisks;
@@ -241,6 +242,7 @@ final class MachineView
 
         return [
             'schedule' => $machine->backup_schedule ?? 'off',
+            'keep' => BackupRunner::keeps($machine),
             'destination' => $destination === null ? null : [
                 'id' => $destination->id,
                 'name' => $destination->name,

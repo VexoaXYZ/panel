@@ -66,6 +66,7 @@ use App\Http\Controllers\MaintenanceController;
 use App\Http\Controllers\Mcp\OAuthAuthorizeController;
 use App\Http\Controllers\MonitorController;
 use App\Http\Controllers\N8nController;
+use App\Http\Controllers\OpenBaoPathsController;
 use App\Http\Controllers\PanelBackupController;
 use App\Http\Controllers\PanelInstallScriptController;
 use App\Http\Controllers\PanelUpdateController;
@@ -365,6 +366,7 @@ Route::domain(Dashboard::host())
         Route::post('integrations/{integration}/test-event', [IntegrationRoutingController::class, 'test'])->whereNumber('integration')->middleware('throttle:5,1')->name('workspace.integrations.test');
         Route::post('integrations/{integration}/events/{event}/retry', [IntegrationRoutingController::class, 'retry'])->whereNumber('integration')->whereNumber('event')->middleware('throttle:20,1')->name('workspace.integrations.events.retry');
         Route::post('integrations/{integration}/tailnet/machines', [TailnetController::class, 'join'])->whereNumber('integration')->middleware('throttle:10,1')->name('workspace.integrations.tailnet.join');
+        Route::put('integrations/{integration}/openbao-paths', [OpenBaoPathsController::class, 'update'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.openbao-paths.update');
         Route::put('integrations/{integration}/tailnet', [TailnetController::class, 'update'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.tailnet.update');
         Route::get('integrations/{integration}/n8n/workflows', [N8nController::class, 'workflows'])->whereNumber('integration')->middleware('throttle:60,1')->name('workspace.integrations.n8n.workflows');
         Route::post('integrations/{integration}/n8n/workflows/{workflow}/activate', [N8nController::class, 'activate'])->whereNumber('integration')->where('workflow', '[A-Za-z0-9_-]{1,64}')->middleware('throttle:20,1')->name('workspace.integrations.n8n.activate');
@@ -481,6 +483,7 @@ Route::domain(Dashboard::host())
         Route::post('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purge'])->middleware('throttle:10,1')->name('workspace.apps.purge');
         Route::put('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purgeSetting'])->middleware('throttle:20,1')->name('workspace.apps.purge.setting');
         Route::post('console/unlock', [ConsoleLockController::class, 'unlock'])->middleware('throttle:5,1')->name('workspace.console.unlock');
+        Route::post('console/unlock/passkey', [ConsoleLockController::class, 'passkey'])->middleware('throttle:5,1')->name('workspace.console.unlock.passkey');
         Route::post('console/lock', [ConsoleLockController::class, 'lock'])->name('workspace.console.lock');
         Route::post('machines/{machine}/files', [MachineFileController::class, 'store'])->middleware('throttle:120,1')->name('workspace.machines.files.store');
         Route::get('machines/{machine}/files/{job}', [MachineFileController::class, 'show'])->middleware('throttle:600,1')->name('workspace.machines.files.show');

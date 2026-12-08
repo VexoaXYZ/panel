@@ -8,15 +8,18 @@
  */
 
 use App\Models\DaemonJob;
+use App\Models\Integration;
 use App\Models\Machine;
 use App\Models\Project;
 use App\Models\Workspace;
 use App\Support\Deploys\BuildSettings;
+use App\Support\Monitors\HostResolver;
 use App\Support\Projects\Previews;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Tests\Support\FakeOpenBao;
 
 const PVW_PROD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -217,4 +220,38 @@ test('a preview whose build settings were all secrets is given no build argument
 
     expect((array) $spec['env'])->toBe(['PORT' => '3000'])
         ->and($spec['build'])->toBe(['method' => 'dockerfile', 'build_command' => 'npm run build']);
+});
+
+test('a setting that points at a secret in OpenBao never reaches a preview, whatever its name', function () {
+    // An OpenBao the preview's machine could fetch from, and names that look like neither a secret nor a connection, so only the bao:// value can keep them out.
+    app()->instance(HostResolver::class, new class extends HostResolver
+    {
+        protected function addresses(string $host): array
+        {
+            return ['93.184.215.14'];
+        }
+    });
+    $bao = FakeOpenBao::install();
+    $bao->secrets = ['secret/data/shop' => ['checkout_url' => 'value-the-preview-never-sees', 'site' => 'value-the-preview-never-sees']];
+    [$workspace, , , $stage] = pvwPreviewProject([
+        'env' => ['APP_ENV' => 'production', 'PORT' => '3000', 'CHECKOUT_URL' => 'bao://secret/shop#checkout_url'],
+        'build' => ['method' => 'dockerfile', 'args' => ['SITE_URL' => 'bao://secret/shop#site', 'MAIL_HOST' => 'smtp.example.com']],
+    ]);
+    $credentials = ['url' => 'https://bao.example.com:8200', 'secret' => FakeOpenBao::TOKEN, 'mount' => 'secret', 'namespace' => ''];
+    Integration::query()->create([
+        'workspace_id' => $workspace->id, 'provider' => 'openbao', 'label' => 'bao.example.com', 'status' => Integration::CONNECTED,
+        'fingerprint' => Integration::fingerprintOf('openbao', $credentials), 'credentials' => $credentials,
+        'meta' => ['address' => $credentials['url'], 'mount' => 'secret', 'kv' => 2, 'namespace' => null, 'auth' => 'token'],
+    ]);
+    $stage->forceFill(['deploy_secrets' => true])->save();
+
+    pvwPullRequest('opened', 79, PVW_PR_HEAD)->assertStatus(202);
+
+    $preview = collect(pvwSent('shop-pr-79'))->last();
+    expect($preview)->not->toBeNull()
+        ->and($preview['env'])->toBe(['APP_ENV' => 'production', 'PORT' => '3000'])
+        ->and($preview)->not->toHaveKey('secrets')
+        ->and($preview['build']['args'])->toBe(['MAIL_HOST' => 'smtp.example.com'])
+        ->and($bao->wrapped)->toBe([])
+        ->and(json_encode(DaemonJob::query()->where('service', 'shop-pr-79')->sole()->command))->not->toContain('bao://');
 });

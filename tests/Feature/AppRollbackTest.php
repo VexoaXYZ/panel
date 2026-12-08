@@ -159,9 +159,9 @@ test('pre-deploy snapshots are kept apart from backups when working out what can
         $row->forceFill(['snapshot' => "pd-{$i}"])->save();
     }
 
-    expect(BackupRunner::keptOnMachine($machine->id, 'docker:old'))->toBe([$backup->id])
-        ->and(BackupRunner::keptOnMachine($machine->id, 'docker:old', true))->toHaveCount(3)
-        ->and(Backup::query()->where('snapshot', '1760000000-predeploy')->value('id'))->not->toBeIn(BackupRunner::keptOnMachine($machine->id, 'docker:old', true));
+    expect(BackupRunner::keptOnMachine($machine, 'docker:old'))->toBe([$backup->id])
+        ->and(BackupRunner::keptOnMachine($machine, 'docker:old', true))->toHaveCount(3)
+        ->and(Backup::query()->where('snapshot', '1760000000-predeploy')->value('id'))->not->toBeIn(BackupRunner::keptOnMachine($machine, 'docker:old', true));
 });
 
 test('AI apps roll back with the name typed back', function () {

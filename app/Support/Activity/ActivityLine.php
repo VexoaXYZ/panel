@@ -5,6 +5,7 @@ namespace App\Support\Activity;
 use App\Models\Activity;
 use App\Support\Audit\AuditContext;
 use App\Support\Monitors\MonitorAlerts;
+use Closure;
 use Illuminate\Support\Carbon;
 
 final class ActivityLine
@@ -175,11 +176,11 @@ final class ActivityLine
                 ? $set('undid the restore of', null, 'warn')
                 : $set('restored', isset($meta['from']) ? $t('from the backup of :name', ['name' => $meta['from']]) : null, 'warn'),
             'backup.restore_failed' => $set('couldn’t be restored', null, 'bad'),
-            'backups.schedule' => $set('set backups for', match ($meta['schedule'] ?? null) {
-                'off' => 'to manual only',
+            'backups.schedule' => $set('set backups for', self::keeping($t, $meta, match ($meta['schedule'] ?? null) {
+                'off' => $t('to manual only'),
                 null => null,
                 default => $t(isset($meta['destination']) ? 'to :schedule to :destination' : 'to :schedule', ['schedule' => $t($meta['schedule']), 'destination' => $meta['destination'] ?? '']),
-            }),
+            })),
             'backup_destination.add' => $set('added the backup destination'),
             'backup_destination.remove' => $set('removed the backup destination', null, 'bad'),
             'status_page.publish' => $set('published the status page'),
@@ -409,9 +410,14 @@ final class ActivityLine
             'registry.add' => $set('added a login for the registry', isset($meta['username']) ? $t('as :username', ['username' => (string) $meta['username']]) : null),
             'registry.update' => $set('changed the login for the registry', isset($meta['username']) ? $t('to :username', ['username' => (string) $meta['username']]) : null),
             'registry.remove' => $set('removed the login for the registry', null, 'warn'),
+            'secret.token_used' => $set('found a one-time OpenBao token already used for', $t('(:settings from OpenBao at :host). Something else unwrapped it first, so the deploy stopped. OpenBao’s audit log shows who.', [
+                'settings' => implode(', ', array_map('strval', (array) ($meta['settings'] ?? []))),
+                'host' => (string) ($meta['host'] ?? ''),
+            ]), 'bad'),
             'integration.connect' => $set('connected', isset($meta['provider']) ? $t('(:provider)', ['provider' => (string) $meta['provider']]) : null, 'good'),
             'integration.reconnect' => $set('connected', isset($meta['provider']) ? $t('again (:provider)', ['provider' => (string) $meta['provider']]) : 'again', 'good'),
             'integration.rename' => $set('renamed an account to', isset($meta['from']) ? $t('(was :name)', ['name' => (string) $meta['from']]) : null),
+            'integration.openbao_paths' => $set('changed the paths settings can point at in', ($meta['paths'] ?? '') !== '' ? $t('to :paths', ['paths' => (string) $meta['paths']]) : $t('to any path'), ($meta['paths'] ?? '') !== '' ? 'neutral' : 'warn'),
             'integration.tailscale_tags' => $set('changed the tags for new machines on', ($meta['tags'] ?? '') !== '' ? $t('to :tags', ['tags' => (string) $meta['tags']]) : $t('to none')),
             'integration.check' => ($meta['ok'] ?? false) ? $set('checked', 'and it works again', 'good') : $set('checked', 'and it was turned down', 'bad'),
             'integration.disconnect' => $set('disconnected', isset($meta['provider']) ? $t('(:provider)', ['provider' => (string) $meta['provider']]) : null, 'warn'),
@@ -579,6 +585,23 @@ final class ActivityLine
             $n >= 1_000_000 => rtrim(rtrim(number_format($n / 1_000_000, 1), '0'), '.').'M',
             default => number_format($n),
         };
+    }
+
+    /**
+     * A backup schedule's change, already translated, with how many the
+     * machine now keeps when that changed too.
+     *
+     * @param  Closure(string, array<string, mixed>=): string  $t
+     * @param  array<string, mixed>  $meta
+     */
+    private static function keeping(Closure $t, array $meta, ?string $change): ?string
+    {
+        if (! is_numeric($meta['keep'] ?? null)) {
+            return $change;
+        }
+        $keeping = $t('keeping the last :count', ['count' => (string) (int) $meta['keep']]);
+
+        return $change === null ? $keeping : $t(':change, :keeping', ['change' => $change, 'keeping' => $keeping]);
     }
 
     /** @param  array<string, mixed>  $meta */

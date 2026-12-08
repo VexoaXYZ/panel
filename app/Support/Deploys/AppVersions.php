@@ -76,7 +76,7 @@ final class AppVersions
         foreach ($taken as $snapshot) {
             $row = Backup::query()->where('machine_id', $machine->id)->where('trigger', 'pre-deploy')
                 ->where('service', $snapshot['service'])->where('snapshot', $snapshot['snapshot'])->first();
-            if ($row === null || ! in_array($row->id, BackupRunner::keptOnMachine($machine->id, $row->service, true), true)) {
+            if ($row === null || ! in_array($row->id, BackupRunner::keptOnMachine($machine, $row->service, true), true)) {
                 return [];
             }
             $restore[] = ['service' => BackupRunner::currentKey($row), 'snapshot' => $snapshot['snapshot']];

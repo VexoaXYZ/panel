@@ -9,6 +9,7 @@ use App\Models\Backup;
 use App\Models\BackupDestination;
 use App\Models\Machine;
 use App\Support\Backups\BackupRunner;
+use App\Support\DaemonJobQueue;
 use App\Support\Health\WorkspaceHealth;
 use Closure;
 use Illuminate\Support\Collection;
@@ -71,6 +72,9 @@ final class BackupView
             'name' => $machine->name,
             'status' => Present::connection($machine),
             'schedule' => $machine->backup_schedule ?? 'off',
+            'keep' => BackupRunner::keeps($machine),
+            'canChooseKeep' => DaemonJobQueue::canChooseBackupKeep($machine),
+            'cannotKeepFewer' => DaemonJobQueue::canChooseBackupKeep($machine) ? BackupRunner::cannotKeepFewer($machine) : null,
             'destination' => $destination === null ? null : [
                 'id' => $destination->id,
                 'name' => $destination->name,

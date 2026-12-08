@@ -37,6 +37,7 @@ use Illuminate\Support\Facades\Storage;
  * @property string|null $uid
  * @property string|null $certificate_serial
  * @property string|null $daemon_version
+ * @property bool $deploy_secrets its daemon said in its last hello that deploys can carry `secrets` (OpenBao one-time tokens)
  * @property string|null $proxy caddy, nginx, apache, traefik or none: what serves its app domains
  * @property CarbonImmutable|null $last_seen_at
  * @property CarbonImmutable|null $connected_at when the daemon last said hello (connected)
@@ -46,6 +47,8 @@ use Illuminate\Support\Facades\Storage;
  * @property bool $policy_pending its policy couldn't reach the daemon yet: sent when it next says hello
  * @property int|null $backup_destination_id
  * @property string $backup_schedule off, daily or weekly
+ * @property int $backup_keep how many backups of each service it keeps to restore from
+ * @property array<string, int>|null $backup_kept_from per service, the oldest backup id still on it when backup_keep last went up
  * @property array<string, mixed>|null $facts
  * @property array<string, mixed>|null $inventory
  * @property array<string, string>|null $service_labels names given to services in the panel
@@ -132,11 +135,14 @@ class Machine extends Model
         return [
             'environment' => MachineEnvironment::class,
             'last_backup_at' => 'datetime',
+            'backup_keep' => 'integer',
+            'backup_kept_from' => 'array',
             'last_seen_at' => 'datetime',
             'connected_at' => 'datetime',
             'disconnected_at' => 'datetime',
             'inventory_scanned_at' => 'datetime',
             'facts' => 'array',
+            'deploy_secrets' => 'boolean',
             'inventory' => 'array',
             'service_labels' => 'array',
             'app_settings' => 'array',
