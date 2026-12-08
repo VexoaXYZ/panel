@@ -618,8 +618,12 @@ final class DokployData
             $kind === 'mongo' => $tables === 1 ? __('Documents match in 1 collection.') : __('Documents match in :count collections.', ['count' => (string) $tables]),
             default => $tables === 1 ? __('Rows match in 1 table.') : __('Rows match in :count tables.', ['count' => (string) $tables]),
         };
+        // mongorestore says how many documents of each collection it read from the dump (restored and failed): those are the
+        // counts the target is checked against, not ones taken from the dump on its own.
         if ($tables !== null) {
-            $note .= ' '.__('Counts are from the dump: Dokploy keeps taking writes.');
+            $note .= ' '.($kind === 'mongo'
+                ? __('Counts are mongorestore’s, of the documents it read from the dump: Dokploy keeps taking writes.')
+                : __('Counts are from the dump: Dokploy keeps taking writes.'));
         }
         // mysqldump's --single-transaction holds only InnoDB still, and mongodump runs without --oplog.
         $note .= match ($kind) {
