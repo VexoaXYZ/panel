@@ -320,8 +320,9 @@ final class AppLoadBalancing
     /**
      * Whether a proxy job load balancing sent for the app (edge proxies,
      * machines serving its domains themselves) is still on its way. Only
-     * this app's proxies count: its synced edges and the machines its
-     * copies run on. The app name alone would match unrelated apps of the
+     * this app's proxies count: its synced edges, edges it was taken off
+     * whose jobs are still on their way, and the machines its copies run
+     * on. The app name alone would match unrelated apps of the
      * same name elsewhere (EdgeProxyDriver and AppNodes::clash() keep two
      * apps of one name off the same machine).
      */
@@ -330,6 +331,9 @@ final class AppLoadBalancing
         $lb = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
         $machines = array_values(array_diff(array_unique([
             ...array_filter((array) ($lb?->config['synced_edge_nodes'] ?? []), 'is_int'),
+            // Edges dropped from the list keep routes, maybe to the old
+            // version, until their update or clear job lands.
+            ...array_filter((array) ($lb?->config['leaving_edge_nodes'] ?? []), 'is_int'),
             ...AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->pluck('node_machine_id')->map(fn ($id) => (int) $id)->all(),
         ]), [$entry->id]));
         if ($machines === []) {

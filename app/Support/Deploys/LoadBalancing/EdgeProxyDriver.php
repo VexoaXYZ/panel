@@ -3,6 +3,7 @@
 namespace App\Support\Deploys\LoadBalancing;
 
 use App\Models\AppLoadBalancer;
+use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\ProjectMachine;
 use App\Models\User;
@@ -138,6 +139,17 @@ final class EdgeProxyDriver extends LoadBalancerDriver
         if ($removedIds !== []) {
             $this->clearEdges($removedIds, $entry, $app, $actor);
         }
+        // Edges taken off the list still route the app until their jobs
+        // land (a rollout's update, the clear just sent): a version switch
+        // waits for them too (AppLoadBalancing::routing()). Kept only while
+        // such a job is on its way.
+        $leaving = array_values(array_diff(array_unique([
+            ...array_filter(is_array($config['leaving_edge_nodes'] ?? null) ? $config['leaving_edge_nodes'] : [], 'is_int'),
+            ...$removedIds,
+        ]), $edgeIds));
+        $leaving = $leaving === [] ? [] : DaemonJob::query()->where('service', $app)->where('kind', 'upstreams')->whereIn('machine_id', $leaving)
+            ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))
+            ->pluck('machine_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
 
         $synced = [];
         $jobs = [];
@@ -236,6 +248,7 @@ final class EdgeProxyDriver extends LoadBalancerDriver
                 ...$config,
                 'edge_nodes' => $edgeIds,
                 'synced_edge_nodes' => $synced,
+                'leaving_edge_nodes' => $leaving,
                 'upstreams_count' => $upstreamsCount,
             ],
             jobs: $jobs,

@@ -968,3 +968,38 @@ test('a sync that waited on the lock uses the load balancer saved meanwhile, not
         ->and($row->fresh()->driver)->toBe('cloud_lb')
         ->and($row->fresh()->external_id)->toBe($row->external_id);
 });
+
+test('a version switch waits for an edge taken off the list until its jobs land', function () {
+    $env = lbSetup();
+    $edge2 = Machine::factory()->for($env['workspace'])->create(['name' => 'edge-2', 'ip_address' => '203.0.113.21']);
+    $edge2->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now(), 'daemon_version' => '0.1.1-pre.56', 'proxy' => 'caddy'])->save();
+    (new ProjectMachine)->forceFill([
+        'project_id' => $env['project']->id, 'machine_id' => $edge2->id, 'host' => 5,
+        'listen_port' => ProjectMachine::FIRST_PORT + 5, 'public_key' => base64_encode(str_pad('5', 32, 'k')), 'state' => 'up',
+    ])->save();
+    $owner = $env['workspace']->owner;
+    $this->actingAs($owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id, $edge2->id]])->assertOk();
+    DaemonJob::query()->where('kind', 'upstreams')->update(['state' => 'succeeded']);
+    $prefix = $env['project']->prefix();
+
+    $row = AppRemote::query()->where('node_machine_id', $env['b']->id)->firstOrFail();
+    $entryList = lbJob($env['web'], 'upstreams', ['type' => 'upstreams', 'service' => 'shop', 'remote' => ["{$prefix}.3:21011", "{$prefix}.3:21012"]]);
+    $row->forceFill(['state' => 'swapping', 'ports' => [21011, 21012], 'old_ports' => [21001, 21002], 'job_id' => $entryList->id])->save();
+    app(AppNodes::class)->jobFinished($entryList);
+    expect($row->fresh()->state)->toBe('unrouting')
+        ->and(lbEdgeJob($edge2)->state)->toBe('queued');
+
+    // edge-2 is taken off the list while its update is still on its way.
+    $this->actingAs($owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id]])->assertOk();
+
+    // edge-1 lands: edge-2 still routes, maybe to the old version.
+    DaemonJob::query()->where('machine_id', $env['edge']->id)->where('kind', 'upstreams')->update(['state' => 'succeeded', 'finished_at' => now()]);
+    app(AppNodes::class)->jobFinished(lbEdgeJob($env['edge'])->fresh());
+    expect($row->fresh()->state)->toBe('unrouting')
+        ->and(DaemonJob::query()->where('machine_id', $env['b']->id)->where('kind', 'retire')->exists())->toBeFalse();
+
+    // Once edge-2's jobs land too, the old version goes.
+    DaemonJob::query()->where('machine_id', $edge2->id)->where('kind', 'upstreams')->update(['state' => 'succeeded', 'finished_at' => now()]);
+    app(AppNodes::class)->jobFinished(lbEdgeJob($edge2)->fresh());
+    expect($row->fresh()->state)->toBe('retiring');
+});
