@@ -936,11 +936,11 @@ final class AppScaling
             ? (is_string($data['compose_service']) && trim($data['compose_service']) !== '' ? trim($data['compose_service']) : null)
             : $before['composeService'];
         $coordinated = array_key_exists('coordinated_rollout', $data) ? (bool) $data['coordinated_rollout'] : $before['coordinatedRollout'];
-        if ($sharedStorage && ! $before['sharedStorage'] && ! DaemonJobQueue::canShareStorage($machine)) {
-            $fail(__(':machine’s daemon can’t run copies on shared storage yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]), 'shared_storage');
+        if ($sharedStorage && ! $before['sharedStorage'] && ($reason = DaemonJobQueue::featureRefusal($machine, 'shared_storage')) !== null) {
+            $fail($reason, 'shared_storage');
         }
-        if ($coordinated && ! $before['coordinatedRollout'] && ! DaemonJobQueue::canCoordinateRollout($machine)) {
-            $fail(__(':machine’s daemon can’t stage a release on every machine first yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]), 'coordinated_rollout');
+        if ($coordinated && ! $before['coordinatedRollout'] && ($reason = DaemonJobQueue::featureRefusal($machine, 'coordinated_rollout')) !== null) {
+            $fail($reason, 'coordinated_rollout');
         }
         if ($data['mode'] !== 'off' && ($reason = self::unavailable($machine, $app, $spec, $sharedStorage, $composeService)) !== null) {
             $fail($reason);
@@ -979,8 +979,8 @@ final class AppScaling
                 if (! DaemonJobQueue::canRunElsewhere($node)) {
                     $fail(__(':machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $node->name]), 'nodes');
                 }
-                if ($sharedStorage && ! DaemonJobQueue::canShareStorage($node)) {
-                    $fail(__(':machine’s daemon can’t run copies on shared storage yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $node->name]), 'nodes');
+                if ($sharedStorage && ($reason = DaemonJobQueue::featureRefusal($node, 'shared_storage')) !== null) {
+                    $fail($reason, 'nodes');
                 }
             }
         }

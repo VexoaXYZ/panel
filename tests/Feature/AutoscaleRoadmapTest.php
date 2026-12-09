@@ -506,11 +506,16 @@ test('review 203-4: read-only volumes, shared storage and coordinated rollouts w
     $rw = roadmapSetup(['volumes' => [['name' => 'uploads', 'path' => '/data']]]);
     $gatesOff();
     $this->actingAs($rw['workspace']->owner)->putJson($rw['url'], ['mode' => 'manual', 'replicas' => 3, 'shared_storage' => true])
-        ->assertUnprocessable()->assertJsonValidationErrors('shared_storage');
+        ->assertUnprocessable()->assertJsonPath('errors.shared_storage.0', 'Copies on shared storage aren’t available yet: no ServerOS daemon release has them.');
     $plain = roadmapSetup();
     $gatesOff();
     $this->actingAs($plain['workspace']->owner)->putJson($plain['url'], ['mode' => 'manual', 'replicas' => 2, 'coordinated_rollout' => true])
-        ->assertUnprocessable()->assertJsonValidationErrors('coordinated_rollout');
+        ->assertUnprocessable()->assertJsonPath('errors.coordinated_rollout.0', 'Staging a release on every machine first isn’t available yet: no ServerOS daemon release has it.');
+    // A release has it, but not this machine's: then updating helps.
+    config()->set('daemon.coordinated_rollout_since', '0.1.1-pre.99');
+    $this->actingAs($plain['workspace']->owner)->putJson($plain['url'], ['mode' => 'manual', 'replicas' => 2, 'coordinated_rollout' => true])
+        ->assertUnprocessable()->assertJsonPath('errors.coordinated_rollout.0', fn (string $m) => str_contains($m, 'serverosd update'));
+    config()->set('daemon.coordinated_rollout_since', null);
 
     // No job carries one of them to a daemon without it.
     $web = $plain['web']->fresh();
@@ -522,7 +527,7 @@ test('review 203-4: read-only volumes, shared storage and coordinated rollouts w
         'retire' => ['type' => 'retire', 'service' => 'shop', 'rollback' => true],
     ];
     foreach ($refused as $kind => $job) {
-        expect(fn () => $queue->queue($web, $owner, $kind, $job, 'shop'))->toThrow(RuntimeException::class, 'daemon can’t');
+        expect(fn () => $queue->queue($web, $owner, $kind, $job, 'shop'))->toThrow(RuntimeException::class, 'available yet');
     }
     expect(DaemonJob::query()->where('machine_id', $web->id)->whereIn('kind', ['scale', 'retire'])->exists())->toBeFalse();
 

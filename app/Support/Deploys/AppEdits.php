@@ -35,6 +35,11 @@ final class AppEdits
                 : 'An app built from code can’t switch to a prebuilt image. Deploy the image as a new app instead.']);
         }
         $next->check($machine, $prefix, ! $image);
+        // Refused here, as a mistake in the form, rather than when the
+        // deploy it starts reaches the queue.
+        if (DaemonJobQueue::hasReadOnlyVolume($next->volumes) && ($reason = DaemonJobQueue::featureRefusal($machine, 'read_only_volumes')) !== null) {
+            throw ValidationException::withMessages([$prefix.'volumes' => $reason]);
+        }
         if ($next->method === BuildSettings::COMPOSE && $next->port === null && ($spec['domains'] ?? []) !== []) {
             throw ValidationException::withMessages([$prefix.'port' => 'Give the port your Compose file publishes, so the domain has somewhere to send visitors.']);
         }

@@ -209,3 +209,26 @@ test('deploying each push needs the GitHub app to see the repository, and an upl
         ->assertAccepted()->assertJsonPath('pushDeploysStopped', true);
     expect($machine->fresh()->app_settings['shop']['deploy_on_push'])->toBeFalse();
 });
+
+test('a read-only volume is refused when the build settings are saved, saying whether any daemon release has them yet', function () {
+    [$workspace, $machine, $url] = failedApp();
+    $save = fn () => $this->actingAs($workspace->owner)->putJson($url.'/build', [
+        'volumes' => [['name' => 'config', 'path' => '/etc/app', 'read_only' => true]],
+    ]);
+
+    // No release has them: updating can't help.
+    config()->set('daemon.read_only_volumes_since', null);
+    $save()->assertUnprocessable()
+        ->assertJsonPath('errors.volumes.0', 'Read-only volumes aren’t available yet: no ServerOS daemon release has them.');
+
+    // One does, but not this machine's.
+    config()->set('daemon.read_only_volumes_since', '0.1.1-pre.99');
+    $save()->assertUnprocessable()
+        ->assertJsonPath('errors.volumes.0', fn (string $m) => str_contains($m, 'daemon can’t mount a volume read-only yet') && str_contains($m, 'serverosd update'));
+    expect(DaemonJob::query()->where('machine_id', $machine->id)->where('state', 'queued')->exists())->toBeFalse();
+
+    // This machine's does.
+    config()->set('daemon.read_only_volumes_since', '0.1.1-pre.51');
+    $save()->assertAccepted();
+    expect(lastAppDeploy()['volumes'])->toBe([['name' => 'config', 'path' => '/etc/app', 'read_only' => true]]);
+});
