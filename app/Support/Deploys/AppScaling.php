@@ -263,8 +263,10 @@ final class AppScaling
             return ScalingReason::of('This app is a database. Copies of it would each keep their own data, so it runs as one.');
         }
         if (! empty($spec['volumes'])) {
-            $allReadOnly = self::allVolumesReadOnly((array) $spec['volumes']);
-            $shared = $sharedStorage ?? $saved['sharedStorage'];
+            // Each counts only once the daemon has it: an older one mounts a
+            // read-only volume writable and ignores shared storage.
+            $allReadOnly = self::allVolumesReadOnly((array) $spec['volumes']) && DaemonJobQueue::canMountReadOnly($machine);
+            $shared = ($sharedStorage ?? $saved['sharedStorage']) && DaemonJobQueue::canShareStorage($machine);
             if (! $allReadOnly && ! $shared) {
                 return ScalingReason::of('This app keeps data in volumes, and copies would share it. Keep the data in a database or object storage instead.');
             }
@@ -933,6 +935,13 @@ final class AppScaling
         $composeService = array_key_exists('compose_service', $data)
             ? (is_string($data['compose_service']) && trim($data['compose_service']) !== '' ? trim($data['compose_service']) : null)
             : $before['composeService'];
+        $coordinated = array_key_exists('coordinated_rollout', $data) ? (bool) $data['coordinated_rollout'] : $before['coordinatedRollout'];
+        if ($sharedStorage && ! $before['sharedStorage'] && ! DaemonJobQueue::canShareStorage($machine)) {
+            $fail(__(':machine’s daemon can’t run copies on shared storage yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]), 'shared_storage');
+        }
+        if ($coordinated && ! $before['coordinatedRollout'] && ! DaemonJobQueue::canCoordinateRollout($machine)) {
+            $fail(__(':machine’s daemon can’t stage a release on every machine first yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $machine->name]), 'coordinated_rollout');
+        }
         if ($data['mode'] !== 'off' && ($reason = self::unavailable($machine, $app, $spec, $sharedStorage, $composeService)) !== null) {
             $fail($reason);
         }
@@ -969,6 +978,9 @@ final class AppScaling
                 };
                 if (! DaemonJobQueue::canRunElsewhere($node)) {
                     $fail(__(':machine’s daemon is too old to run copies for another machine. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $node->name]), 'nodes');
+                }
+                if ($sharedStorage && ! DaemonJobQueue::canShareStorage($node)) {
+                    $fail(__(':machine’s daemon can’t run copies on shared storage yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $node->name]), 'nodes');
                 }
             }
         }

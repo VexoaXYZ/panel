@@ -797,7 +797,10 @@ final class AppNodes
     private function networkFinishedFor(DaemonJob $network, Machine $entry, string $app, User $user): void
     {
         $waiting = [];
-        $coordinated = AppScaling::setting($entry, $app)['coordinatedRollout'];
+        // Staged first only where every machine's daemon can take a staged
+        // release back (`retire` with `rollback`) if another fails.
+        $coordinated = AppScaling::setting($entry, $app)['coordinatedRollout']
+            && self::rows($entry, $app)->every(fn (AppRemote $r) => DaemonJobQueue::canCoordinateRollout($r->node));
         $rollReleaseIds = [];
 
         foreach (AppRemote::query()->where('job_id', $network->id)->where('machine_id', $entry->id)->where('service', $app)

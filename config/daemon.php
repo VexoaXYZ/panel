@@ -66,6 +66,20 @@ return [
     // Scaling a stateless service inside a Compose app (`compose_service` on
     // scale jobs). Unset until a daemon release carries it.
     'compose_scaling_since' => env('DAEMON_COMPOSE_SCALING_SINCE'),
+    // A volume mounted read-only (`read_only` on a deploy's volumes), so an
+    // app whose volumes are all read-only can be scaled. Unset until a
+    // daemon release carries it: no deploy sends it, and such a volume
+    // counts as read-write.
+    'read_only_volumes_since' => env('DAEMON_READ_ONLY_VOLUMES_SINCE'),
+    // Copies of an app whose read-write volumes are on storage they share
+    // (`shared_storage` on deploys and scale jobs). Unset until a daemon
+    // release carries it: it can't be turned on, and no job sends it.
+    'shared_storage_since' => env('DAEMON_SHARED_STORAGE_SINCE'),
+    // Coordinated rollouts: a new release staged on every machine before
+    // traffic moves, and `retire` with `rollback` to take a staged release
+    // away again if one machine fails. Unset until a daemon release
+    // carries both: rollouts move one machine at a time.
+    'coordinated_rollout_since' => env('DAEMON_COORDINATED_ROLLOUT_SINCE'),
     // Keeping a chosen number of backups of each service on the machine
     // (the backup_to job's keep), instead of always 7. Unset until a daemon
     // release carries it: machines keep 7 and the number can't be changed.

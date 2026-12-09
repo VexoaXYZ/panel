@@ -27,6 +27,9 @@ function roadmapSetup(array $deployOverrides = []): array
     config()->set('daemon.multi_server_since', '0.1.1-pre.55');
     config()->set('daemon.multi_entry_since', '0.1.1-pre.56');
     config()->set('daemon.compose_scaling_since', '0.1.1-pre.56');
+    config()->set('daemon.read_only_volumes_since', '0.1.1-pre.56');
+    config()->set('daemon.shared_storage_since', '0.1.1-pre.56');
+    config()->set('daemon.coordinated_rollout_since', '0.1.1-pre.56');
     config()->set('daemon.gateway_internal_url', 'http://127.0.0.1:8090');
     config()->set('daemon.gateway_secret', 'test-gateway-secret');
     Http::fake(['127.0.0.1:8090/*' => Http::response(['queued' => true], 202)]);
@@ -484,4 +487,83 @@ test('turning scaling off keeps the load balancer and cloud worker settings when
         ->and($scaling['lb'] ?? null)->toBe($lb)
         ->and($scaling['elastic'] ?? null)->toBe($elastic)
         ->and(AppLoadBalancer::query()->find($row->id))->not->toBeNull();
+});
+
+test('review 203-4: read-only volumes, shared storage and coordinated rollouts wait for a daemon release that has them', function () {
+    $gatesOff = function () {
+        config()->set('daemon.read_only_volumes_since', null);
+        config()->set('daemon.shared_storage_since', null);
+        config()->set('daemon.coordinated_rollout_since', null);
+    };
+
+    // A read-only volume counts as read-write: an older daemon mounts it so.
+    $ro = roadmapSetup(['volumes' => [['name' => 'config', 'path' => '/etc/app', 'read_only' => true]]]);
+    $gatesOff();
+    $this->actingAs($ro['workspace']->owner)->putJson($ro['url'], ['mode' => 'manual', 'replicas' => 3])
+        ->assertUnprocessable();
+
+    // Shared storage and coordinated rollouts can't be turned on.
+    $rw = roadmapSetup(['volumes' => [['name' => 'uploads', 'path' => '/data']]]);
+    $gatesOff();
+    $this->actingAs($rw['workspace']->owner)->putJson($rw['url'], ['mode' => 'manual', 'replicas' => 3, 'shared_storage' => true])
+        ->assertUnprocessable()->assertJsonValidationErrors('shared_storage');
+    $plain = roadmapSetup();
+    $gatesOff();
+    $this->actingAs($plain['workspace']->owner)->putJson($plain['url'], ['mode' => 'manual', 'replicas' => 2, 'coordinated_rollout' => true])
+        ->assertUnprocessable()->assertJsonValidationErrors('coordinated_rollout');
+
+    // No job carries one of them to a daemon without it.
+    $web = $plain['web']->fresh();
+    $owner = $plain['workspace']->owner;
+    $queue = app(DaemonJobQueue::class);
+    $refused = [
+        'deploy' => [...$plain['live']->command['job'], 'volumes' => [['name' => 'config', 'path' => '/etc/app', 'read_only' => true]]],
+        'scale' => ['type' => 'scale', 'service' => 'shop', 'replicas' => 2, 'shared_storage' => true],
+        'retire' => ['type' => 'retire', 'service' => 'shop', 'rollback' => true],
+    ];
+    foreach ($refused as $kind => $job) {
+        expect(fn () => $queue->queue($web, $owner, $kind, $job, 'shop'))->toThrow(RuntimeException::class, 'daemon can’t');
+    }
+    expect(DaemonJob::query()->where('machine_id', $web->id)->whereIn('kind', ['scale', 'retire'])->exists())->toBeFalse();
+
+    // Once a release has them, the same jobs go.
+    config()->set('daemon.shared_storage_since', '0.1.1-pre.56');
+    config()->set('daemon.coordinated_rollout_since', '0.1.1-pre.56');
+    expect($queue->queue($web, $owner, 'retire', $refused['retire'], 'shop')->kind)->toBe('retire');
+});
+
+test('a coordinated rollout moves one machine at a time while a machine\'s daemon can\'t take a staged release back', function () {
+    $env = roadmapSetup();
+    config()->set('daemon.coordinated_rollout_since', '0.1.1-pre.99');
+    $web = $env['web'];
+    $web->forceFill(['app_settings' => [
+        'shop' => [
+            'limits' => ['cpus' => 1.0, 'memory_mb' => 512],
+            'scaling' => ['mode' => 'manual', 'replicas' => 4, 'nodes' => [$env['b']->id, $env['c']->id], 'coordinated_rollout' => true],
+        ],
+    ]])->save();
+    foreach ([$env['b'], $env['c']] as $i => $node) {
+        AppRemote::query()->create([
+            'machine_id' => $web->id, 'service' => 'shop', 'node_machine_id' => $node->id,
+            'release_id' => $env['live']->id, 'replicas' => 1, 'target' => 1, 'ports' => [21001 + $i], 'state' => 'serving',
+        ]);
+    }
+    $next = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $env['workspace']->owner_id,
+        'kind' => 'deploy', 'service' => 'shop', 'state' => 'succeeded', 'log' => [],
+        'result' => ['replicas' => 2, 'port' => 21010, 'commit' => str_repeat('b', 40)],
+        'finished_at' => now(),
+        'command' => ['job' => [...$env['live']->command['job'], 'commit' => str_repeat('b', 40)]],
+    ]);
+    app(AppNodes::class)->jobFinished($next);
+    $rowB = AppRemote::query()->where('node_machine_id', $env['b']->id)->firstOrFail();
+    $jobB = DaemonJob::query()->findOrFail($rowB->job_id);
+    $jobB->forceFill(['state' => 'succeeded', 'result' => ['port' => 22001, 'copies' => [], 'commit' => str_repeat('b', 40)]])->save();
+    app(AppNodes::class)->jobFinished($jobB);
+    $netB = DaemonJob::query()->findOrFail($rowB->fresh()->job_id);
+    $netB->forceFill(['state' => 'succeeded'])->save();
+    app(AppNodes::class)->networkFinished($netB, $env['workspace']->owner);
+
+    // Not staged to wait for c: b moves over on its own.
+    expect($rowB->fresh()->state)->toBe('swapping');
 });
