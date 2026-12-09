@@ -70,6 +70,8 @@ export type ElasticProps = {
     }[];
     activeHourly: number | null;
     currency: string | null;
+    // ElasticNodes::paused(): automatic workers stopped after failures.
+    paused: boolean;
     nodes: ElasticNode[];
 };
 
@@ -565,6 +567,17 @@ async function remove(node: ElasticNode): Promise<void> {
                     $t(
                         'Cloud workers join the app’s project network. Add :app to a project to use them.',
                         { app: service },
+                    )
+                }}
+            </p>
+            <p
+                v-if="elastic.paused && elastic.setting.enabled"
+                class="border-b-[0.5px] border-edge-tabs py-2.5 text-[12.5px]/[18px] text-status-pending"
+            >
+                {{
+                    $t(
+                        'New cloud workers are paused: the last :count failed to come up. Add one by hand or save the settings to try again.',
+                        { count: '3' },
                     )
                 }}
             </p>

@@ -669,7 +669,7 @@ test('review 203-2: a worker that never comes up is counted, so the backoff paus
     app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
     expect(elasticServersCreated($hetzner))->toBe(1);
 
-    // Each failure counts: after three in 30 minutes, no more are made.
+    // Each failure counts: after three in a row, no more are made.
     for ($i = 0; $i < 8; $i++) {
         $timeOut();
         app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
@@ -682,7 +682,7 @@ test('review 203-2: a worker that never comes up is counted, so the backoff paus
         ->and($rows->every(fn (AppElasticNode $r) => str_contains((string) $r->error, 'Timed out')))->toBeTrue();
     $paused = app(ElasticNodes::class)->provision($entry->fresh(), 'api', $workspace->owner, 'min_nodes');
     expect($paused['created'])->toBeFalse()
-        ->and($paused['reason'])->toContain('repeated failures');
+        ->and($paused['reason'])->toContain('the last 3 failed to come up');
 });
 
 test('review 203-3b: moving the app machine keeps deleting a worker server whose deletion was still pending', function () {
@@ -764,4 +764,98 @@ test('a cloud account that still runs an app\'s workers or load balancers can\'t
     AppElasticNode::query()->update(['state' => AppElasticNode::TERMINATED]);
     $disconnect()->assertSessionHasNoErrors();
     expect(Integration::query()->find($integration->id))->toBeNull();
+});
+
+/** Cloud workers for api on, with one kept warm, as the review's backoff tests set them. */
+function elasticWarmOne(object $test, Workspace $workspace, Machine $entry, Integration $integration): void
+{
+    $test->actingAs($workspace->owner)
+        ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+            'enabled' => true,
+            'integration_id' => $integration->id,
+            'location' => 'fsn1',
+            'server_type' => 'cx22',
+            'min_nodes' => 1,
+            'max_nodes' => 2,
+        ])->assertOk();
+}
+
+test('review 203-5: with real timeouts, workers that never come up pause after 3 in a row, and stay paused', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    elasticWarmOne($this, $workspace, $entry, $integration);
+
+    // As the scheduler goes: each worker fails 45 minutes after it was made.
+    for ($i = 0; $i < 10; $i++) {
+        $this->travel(46)->minutes();
+        app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+        $this->travel(1)->minutes();
+        app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+    }
+
+    expect(elasticServersCreated($hetzner))->toBe(3)
+        ->and(AppElasticNode::query()->whereNotNull('failed_at')->count())->toBe(3)
+        ->and(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue()
+        ->and(app(ElasticNodes::class)->props($entry->fresh(), 'api')['paused'])->toBeTrue();
+});
+
+test('a pause ends when someone adds a worker by hand or saves the settings again', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    elasticWarmOne($this, $workspace, $entry, $integration);
+    $failAll = function () use ($entry) {
+        for ($i = 0; $i < 3; $i++) {
+            $this->travel(46)->minutes();
+            app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+            $this->travel(1)->minutes();
+            app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+        }
+    };
+    $failAll();
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue()
+        ->and(elasticServersCreated($hetzner))->toBe(3);
+
+    // By hand: the button makes one, and the count starts again.
+    $this->travel(1)->minutes();
+    $this->actingAs($workspace->owner)
+        ->postJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic/provision"))
+        ->assertCreated();
+    expect(elasticServersCreated($hetzner))->toBe(4)
+        ->and(ElasticNodes::paused($entry->fresh(), 'api'))->toBeFalse();
+
+    // Three more fail: paused again, until the settings are saved.
+    $failAll();
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue();
+    $made = elasticServersCreated($hetzner);
+    $this->travel(1)->minutes();
+    elasticWarmOne($this, $workspace, $entry, $integration);
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeFalse()
+        ->and(elasticServersCreated($hetzner))->toBe($made + 1);
+});
+
+test('a worker that comes up breaks a run of failures', function () {
+    [$workspace, $entry, , $integration] = elasticApp();
+    $worker = fn (?string $failed, ?string $ready) => AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id,
+        'server_id' => (string) random_int(1000, 999999), 'name' => 'sos-api-'.Str::random(6), 'location' => 'fsn1', 'server_type' => 'cx22',
+        'state' => AppElasticNode::TERMINATED, 'failed_at' => $failed, 'ready_at' => $ready,
+    ]);
+    $worker(now(), null);
+    $worker(now(), null);
+    $worker(null, now());
+    $worker(now(), null);
+    $worker(now(), null);
+    // Still being made: counts neither way.
+    AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id,
+        'server_id' => '5', 'name' => 'sos-api-new', 'location' => 'fsn1', 'server_type' => 'cx22', 'state' => AppElasticNode::PROVISIONING,
+    ]);
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeFalse();
+
+    // One that came up and failed later still came up.
+    $worker(now(), now());
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeFalse();
+
+    $worker(now(), null);
+    $worker(now(), null);
+    $worker(now(), null);
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue();
 });

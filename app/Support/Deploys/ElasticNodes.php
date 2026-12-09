@@ -92,6 +92,56 @@ final class ElasticNodes
         ];
     }
 
+    /** Why a worker is made when a person asked for it. */
+    private const array BY_HAND = ['manual', 'mcp'];
+
+    /** How many workers in a row may fail to come up before automatic ones stop. */
+    public const int FAILURES_BEFORE_PAUSE = 3;
+
+    /**
+     * Whether making workers automatically has stopped: the last
+     * FAILURES_BEFORE_PAUSE workers that came to anything all failed, none
+     * of them ready, since someone last made one by hand or saved the
+     * settings. Counted by worker, not by time: one that never joins only
+     * fails 45 minutes after it was made, so failures never bunch up.
+     */
+    public static function paused(Machine $entry, string $app): bool
+    {
+        $after = $entry->app_settings[$app]['scaling']['elastic']['resumed_after'] ?? null;
+        $settled = AppElasticNode::query()
+            ->where('machine_id', $entry->id)
+            ->where('service', $app)
+            ->when(is_int($after), fn ($q) => $q->where('id', '>', $after))
+            ->where(fn ($q) => $q->whereNotNull('failed_at')->orWhereNotNull('ready_at'))
+            ->orderByDesc('id')
+            ->limit(self::FAILURES_BEFORE_PAUSE)
+            ->get(['id', 'failed_at', 'ready_at']);
+
+        return $settled->count() >= self::FAILURES_BEFORE_PAUSE
+            && $settled->every(fn (AppElasticNode $row) => $row->ready_at === null);
+    }
+
+    /**
+     * Starts counting failures again (paused()): only workers made after
+     * this one count, by id, so no clock is involved.
+     */
+    private static function resume(Machine $entry, string $app): void
+    {
+        AppScaling::changeSettings($entry, $app, function (array $settings) use ($entry, $app) {
+            if (is_array($settings['scaling']['elastic'] ?? null)) {
+                $settings['scaling']['elastic']['resumed_after'] = self::lastWorkerId($entry, $app);
+            }
+
+            return $settings;
+        });
+    }
+
+    /** The newest worker of the app's, by id, or 0. */
+    private static function lastWorkerId(Machine $entry, string $app): int
+    {
+        return (int) AppElasticNode::query()->where('machine_id', $entry->id)->where('service', $app)->max('id');
+    }
+
     public static function enabled(Machine $entry, string $app): bool
     {
         $setting = self::setting($entry, $app);
@@ -288,6 +338,8 @@ final class ElasticNodes
                 'max_nodes' => $maxNodes,
                 'idle_minutes' => $idleMinutes,
                 'hourly_cap' => $hourlyCap,
+                // Saving starts the failure count again (paused()).
+                'resumed_after' => self::lastWorkerId($entry, $app),
             ], fn ($v) => $v !== null);
             AppScaling::changeSettings($entry, $app, function (array $settings) use ($elastic) {
                 $settings['scaling'] = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : ['mode' => 'off'];
@@ -399,17 +451,12 @@ final class ElasticNodes
                 return ['node' => null, 'created' => false, 'reason' => __('The configured cloud account is no longer connected.')];
             }
 
-            if ($why !== 'manual') {
-                // Workers that failed, whatever became of their servers since.
-                $recentFailures = AppElasticNode::query()
-                    ->where('machine_id', $fresh->id)
-                    ->where('service', $app)
-                    ->where(fn ($q) => $q->where('failed_at', '>=', now()->subMinutes(30))
-                        ->orWhere(fn ($q) => $q->where('state', AppElasticNode::FAILED)->where('updated_at', '>=', now()->subMinutes(30))))
-                    ->count();
-                if ($recentFailures >= 3) {
-                    return ['node' => null, 'created' => false, 'reason' => __('Paused automatic cloud worker creation after repeated failures in the last 30 minutes.')];
-                }
+            // A person asking for one (the button, the tool or the API) is
+            // the way out of a pause; the autoscaler and min_nodes wait.
+            if (in_array($why, self::BY_HAND, true)) {
+                self::resume($fresh, $app);
+            } elseif (self::paused($fresh, $app)) {
+                return ['node' => null, 'created' => false, 'reason' => __('New cloud workers are paused: the last :count failed to come up. Add one by hand or save the settings to try again.', ['count' => self::FAILURES_BEFORE_PAUSE])];
             }
 
             [$image, $hourlyCost, $currency] = $this->resolvePlanDetails($integration, $manager, $setting);
@@ -931,6 +978,7 @@ final class ElasticNodes
             'enabled' => $entry->workspace->hasFeature(Feature::ElasticScaling),
             'inProject' => AppNodes::project($entry, $app) !== null,
             'setting' => $setting,
+            'paused' => self::paused($entry, $app),
             'accounts' => self::accounts($entry),
             'activeHourly' => $activeHourly > 0 ? round($activeHourly, 4) : null,
             'currency' => $currency,

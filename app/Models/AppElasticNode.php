@@ -49,6 +49,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'currency',
     'state',
     'error',
+    'failed_at',
     'idle_since',
     'ready_at',
     'terminated_at',
