@@ -1045,81 +1045,96 @@ final class AppScaling
             'user_id' => $data['mode'] !== 'off' ? $user->id : null,
             'nodes' => $nodes === [] ? null : $nodes,
         ], fn ($v) => $v !== null);
-        // Written under the machine row's lock, keeping the load balancer
-        // and cloud worker settings as they are in the database then: they
-        // have their own writers, which may have saved since this was read.
-        // What turning scaling off took away, for the rollback below.
-        $removed = [];
-        self::changeSettings($machine, $app, function (array $settings) use ($scaling, $data, &$removed) {
-            if ($data['mode'] === 'off') {
-                $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
-                $removed = array_filter(['lb' => $current['lb'] ?? null, 'elastic' => $current['elastic'] ?? null], 'is_array');
-                unset($settings['scaling']);
-
-                return $settings;
-            }
-            $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
-            $settings['scaling'] = array_filter([
-                ...$scaling,
-                'lb' => is_array($current['lb'] ?? null) ? $current['lb'] : null,
-                'elastic' => is_array($current['elastic'] ?? null) ? $current['elastic'] : null,
-            ], fn ($v) => $v !== null);
-
-            return $settings;
-        });
-        // New machines join the project's network.
-        if ($moved && ($project = AppNodes::project($machine, $app)) !== null) {
-            app(ProjectNetwork::class)->sync($project, $user);
+        // Turning scaling off clears the load balancer setting before the
+        // row is removed. The load balancer lock is held from that write to
+        // the removal, or to the rollback when the scale request is refused,
+        // so no sync can hand the row and its billed resources to the
+        // default driver in between.
+        $lbLock = $data['mode'] === 'off' ? AppLoadBalancing::lock($machine, $app) : null;
+        try {
+            $lbLock?->block(20);
+        } catch (LockTimeoutException) {
+            $fail(__('Another load balancer update is already running. Try again in a moment.'));
         }
-
-        $job = null;
-        if ($want !== $running || $moved) {
-            $reason = match ($data['mode']) {
-                'off' => ScalingReason::of('Scaling was turned off, so the app runs as one copy again.'),
-                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
-                default => $want === $running
-                    ? ScalingReason::of('The machines it runs on changed.')
-                    : ($want < $running
-                    ? ScalingReason::of('Auto-scaling was set to :min to :max copies, fewer than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])
-                    : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])),
-            };
-            try {
-                $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
-            } catch (RuntimeException $e) {
-                // Back to the scaling it had. Load balancer and cloud worker
-                // settings saved since win; those this save took away (turning
-                // scaling off) come back as they were.
-                self::changeSettings($machine, $app, function (array $settings) use ($old, $removed) {
+        try {
+            // Written under the machine row's lock, keeping the load balancer
+            // and cloud worker settings as they are in the database then: they
+            // have their own writers, which may have saved since this was read.
+            // $removed is what turning scaling off took away, for the rollback.
+            $removed = [];
+            self::changeSettings($machine, $app, function (array $settings) use ($scaling, $data, &$removed) {
+                if ($data['mode'] === 'off') {
                     $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
-                    $restored = $old === null ? [] : $old;
-                    foreach (['lb', 'elastic'] as $key) {
-                        unset($restored[$key]);
-                        if (is_array($current[$key] ?? null)) {
-                            $restored[$key] = $current[$key];
-                        } elseif (isset($removed[$key])) {
-                            $restored[$key] = $removed[$key];
-                        }
-                    }
-                    if ($restored === []) {
-                        unset($settings['scaling']);
-                    } else {
-                        $settings['scaling'] = $restored;
-                    }
+                    $removed = array_filter(['lb' => $current['lb'] ?? null, 'elastic' => $current['elastic'] ?? null], 'is_array');
+                    unset($settings['scaling']);
 
                     return $settings;
-                });
-                $fail($e->getMessage());
+                }
+                $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
+                $settings['scaling'] = array_filter([
+                    ...$scaling,
+                    'lb' => is_array($current['lb'] ?? null) ? $current['lb'] : null,
+                    'elastic' => is_array($current['elastic'] ?? null) ? $current['elastic'] : null,
+                ], fn ($v) => $v !== null);
+
+                return $settings;
+            });
+            // New machines join the project's network.
+            if ($moved && ($project = AppNodes::project($machine, $app)) !== null) {
+                app(ProjectNetwork::class)->sync($project, $user);
             }
-        } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {
-            self::record($machine, $app, 'manual', $running, $running, match ($data['mode']) {
-                'off' => ScalingReason::of('Scaling was turned off.'),
-                'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
-                default => ScalingReason::of('Auto-scaling is on: :min to :max copies, aiming for :target% CPU a copy.', ['min' => (int) $data['min'], 'max' => (int) $data['max'], 'target' => (int) $data['cpu_target']]),
-            }, user: $user);
-        }
-        // Only once the save stands: a rejected one keeps its load balancer.
-        if ($data['mode'] === 'off') {
-            app(AppLoadBalancing::class)->remove($machine, $app, $user);
+
+            $job = null;
+            if ($want !== $running || $moved) {
+                $reason = match ($data['mode']) {
+                    'off' => ScalingReason::of('Scaling was turned off, so the app runs as one copy again.'),
+                    'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
+                    default => $want === $running
+                        ? ScalingReason::of('The machines it runs on changed.')
+                        : ($want < $running
+                        ? ScalingReason::of('Auto-scaling was set to :min to :max copies, fewer than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])
+                        : ScalingReason::of('Auto-scaling was set to :min to :max copies, more than run now.', ['min' => (int) $data['min'], 'max' => (int) $data['max']])),
+                };
+                try {
+                    $job = $this->scale($machine, $app, $running, $want, $user, 'manual', $reason);
+                } catch (RuntimeException $e) {
+                    // Back to the scaling it had. Load balancer and cloud worker
+                    // settings saved since win; those this save took away (turning
+                    // scaling off) come back as they were.
+                    self::changeSettings($machine, $app, function (array $settings) use ($old, $removed) {
+                        $current = is_array($settings['scaling'] ?? null) ? $settings['scaling'] : [];
+                        $restored = $old === null ? [] : $old;
+                        foreach (['lb', 'elastic'] as $key) {
+                            unset($restored[$key]);
+                            if (is_array($current[$key] ?? null)) {
+                                $restored[$key] = $current[$key];
+                            } elseif (isset($removed[$key])) {
+                                $restored[$key] = $removed[$key];
+                            }
+                        }
+                        if ($restored === []) {
+                            unset($settings['scaling']);
+                        } else {
+                            $settings['scaling'] = $restored;
+                        }
+
+                        return $settings;
+                    });
+                    $fail($e->getMessage());
+                }
+            } elseif ($before['mode'] !== $data['mode'] || $data['mode'] === 'auto') {
+                self::record($machine, $app, 'manual', $running, $running, match ($data['mode']) {
+                    'off' => ScalingReason::of('Scaling was turned off.'),
+                    'manual' => $want === 1 ? ScalingReason::of('Set to 1 copy.') : ScalingReason::of('Set to :count copies.', ['count' => $want]),
+                    default => ScalingReason::of('Auto-scaling is on: :min to :max copies, aiming for :target% CPU a copy.', ['min' => (int) $data['min'], 'max' => (int) $data['max'], 'target' => (int) $data['cpu_target']]),
+                }, user: $user);
+            }
+            // Only once the save stands: a rejected one keeps its load balancer.
+            if ($data['mode'] === 'off') {
+                app(AppLoadBalancing::class)->removeHeld($machine, $app, $user);
+            }
+        } finally {
+            $lbLock?->release();
         }
 
         return ['setting' => self::setting($machine, $app), 'job' => $job];

@@ -15,6 +15,7 @@ use App\Models\ProjectMachine;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
@@ -28,6 +29,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Tests\Support\FakeAws;
 use Tests\Support\FakeCloudflare;
 use Tests\Support\FakeDigitalOcean;
@@ -856,4 +858,97 @@ test('an edge proxy is never given an app name another machine’s app holds the
     AppRemote::query()->create(['machine_id' => $other->id, 'service' => 'shop', 'node_machine_id' => $env['edge']->id, 'replicas' => 1, 'target' => 1, 'ports' => [25000], 'state' => 'serving']);
     $this->actingAs($env['workspace']->owner)->postJson($env['syncUrl'])->assertOk()->assertJsonPath('loadBalancer.state', AppLoadBalancer::FAILED);
     expect(DaemonJob::query()->where('machine_id', $env['edge']->id)->where('kind', 'upstreams')->exists())->toBeFalse();
+});
+
+/**
+ * Turns scaling off while a load balancer sync tries to run during the
+ * scale request, the window between clearing the setting and removing
+ * the row. The request is then refused, or goes through.
+ */
+function lbTurnOffWithRacingSync(array $env, bool $refuse): void
+{
+    Sleep::fake(syncWithCarbon: true);
+    $owner = $env['workspace']->owner;
+    AppScaling::changeSettings($env['web']->fresh(), 'shop', function (array $settings) {
+        $settings['scaling'] = [...($settings['scaling'] ?? []), 'mode' => 'manual', 'replicas' => 2];
+
+        return $settings;
+    });
+    $real = app(DaemonJobQueue::class);
+    $raced = false;
+    $racing = false;
+    test()->partialMock(DaemonJobQueue::class, function ($mock) use (&$raced, &$racing, $real, $env, $owner, $refuse) {
+        $mock->shouldReceive('queue')->andReturnUsing(function (...$args) use (&$raced, &$racing, $real, $env, $owner, $refuse) {
+            if ($racing) {
+                return $real->queue(...$args);
+            }
+            if (! $raced) {
+                $raced = $racing = true;
+                try {
+                    app(AppLoadBalancing::class)->syncIfActive($env['web']->fresh(), 'shop', $owner);
+                } finally {
+                    $racing = false;
+                }
+            }
+            if ($refuse) {
+                throw new RuntimeException('The machine is offline.');
+            }
+
+            return $real->queue(...$args);
+        });
+    });
+
+    $save = new ReflectionMethod(AppScaling::class, 'save');
+    $run = fn () => $save->invoke(app(AppScaling::class), $env['web']->fresh(), 'shop', ['mode' => 'off'], $owner);
+    if ($refuse) {
+        expect($run)->toThrow(ValidationException::class);
+    } else {
+        $run();
+    }
+    expect($raced)->toBeTrue();
+}
+
+test('a sync during a refused turn-off of scaling leaves the cloud load balancer and its row alone', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+
+    lbTurnOffWithRacingSync($env, refuse: true);
+
+    expect($row->fresh()->driver)->toBe('cloud_lb')
+        ->and($row->fresh()->external_id)->toBe($row->external_id)
+        ->and($hetzner->loadBalancers)->toHaveCount(1)
+        ->and(AppLoadBalancing::setting($env['web']->fresh(), 'shop')['driver'])->toBe('cloud_lb');
+});
+
+test('a sync during an accepted turn-off of scaling can’t hide the cloud load balancer from its removal', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+
+    lbTurnOffWithRacingSync($env, refuse: false);
+
+    expect($hetzner->loadBalancers)->toBeEmpty()
+        ->and(AppLoadBalancer::query()->exists())->toBeFalse();
+});
+
+test('a sync after the load balancer setting was cleared elsewhere takes the old cloud load balancer down first', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+    AppScaling::changeSettings($env['web']->fresh(), 'shop', function (array $settings) {
+        unset($settings['scaling']['lb']);
+
+        return $settings;
+    });
+
+    // The provider fails: the row keeps its IDs, marked for removal.
+    $hetzner->failNext('DELETE', 'load_balancers/'.$row->external_id, 403);
+    app(AppLoadBalancing::class)->syncIfActive($env['web']->fresh(), 'shop', $env['workspace']->owner);
+    expect($row->fresh()->state)->toBe(AppLoadBalancer::REMOVING)
+        ->and($row->fresh()->external_id)->toBe($row->external_id)
+        ->and($hetzner->loadBalancers)->toHaveCount(1);
+
+    // Next time it answers, and the load balancer is deleted.
+    app(AppLoadBalancing::class)->syncIfActive($env['web']->fresh(), 'shop', $env['workspace']->owner);
+    expect($hetzner->loadBalancers)->toBeEmpty();
 });

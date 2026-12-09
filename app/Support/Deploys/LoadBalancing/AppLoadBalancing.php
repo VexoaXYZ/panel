@@ -18,6 +18,7 @@ use App\Support\Deploys\DeployRequest;
 use App\Support\Deploys\SiteSwitches;
 use App\Support\Integrations\Cloudflare\CloudflareDns;
 use App\Support\Machines\CloudflareTunnel;
+use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Validator;
@@ -177,7 +178,7 @@ final class AppLoadBalancing
             throw ValidationException::withMessages(['origin_ca_cert' => __('Paste PEM-encoded certificate and private key blocks.')]);
         }
 
-        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        $lock = self::lock($entry, $app);
         try {
             $synced = $lock->block(20, function () use ($entry, $app, $driver, $data, $cert, $key, $user): AppLoadBalancer {
                 $existing = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
@@ -258,7 +259,7 @@ final class AppLoadBalancing
      */
     public function sync(Machine $entry, string $app, ?User $user = null): AppLoadBalancer
     {
-        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        $lock = self::lock($entry, $app);
         try {
             return $lock->block(20, fn () => $this->syncNow($entry, $app, $user));
         } catch (LockTimeoutException) {
@@ -300,7 +301,7 @@ final class AppLoadBalancing
         if (! self::active($entry, $app)) {
             return [];
         }
-        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        $lock = self::lock($entry, $app);
         try {
             return $lock->block(20, function () use ($entry, $app, $user): array {
                 $this->syncNow($entry, $app, $user);
@@ -340,22 +341,36 @@ final class AppLoadBalancing
             ->contains(fn (DaemonJob $job) => ($job->command['job']['edge'] ?? false) === true && ! $job->isStale());
     }
 
+    /**
+     * The lock every change to an app's load balancer row takes: saves,
+     * syncs and removals. Others that change what the row is for (turning
+     * scaling off clears the setting) hold it too, so no sync runs between
+     * that change and the row's removal.
+     */
+    public static function lock(Machine $entry, string $app): Lock
+    {
+        return Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+    }
+
     /** Tears down external load balancer resources and removes the tracking row when confirmed. */
     public function remove(Machine $entry, string $app, ?User $user = null): void
     {
-        $lock = Cache::lock('app-lb:'.$entry->id.':'.$app, 120);
+        $lock = self::lock($entry, $app);
         try {
-            $lock->block(20, function () use ($entry, $app, $user): void {
-                $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
-                if ($row === null) {
-                    return;
-                }
-                $this->removeRow($row, $entry, $app, $user);
-            });
+            $lock->block(20, fn () => $this->removeHeld($entry, $app, $user));
         } catch (LockTimeoutException) {
             // Another sync holds the lock: mark it so the next sync, or
             // retryRemovals(), carries on taking it down.
             AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->update(['state' => AppLoadBalancer::REMOVING]);
+        }
+    }
+
+    /** remove(), for a caller that holds lock() already. */
+    public function removeHeld(Machine $entry, string $app, ?User $user = null): void
+    {
+        $row = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
+        if ($row !== null) {
+            $this->removeRow($row, $entry, $app, $user);
         }
     }
 
@@ -533,6 +548,14 @@ final class AppLoadBalancing
                 return new AppLoadBalancer(['machine_id' => $entry->id, 'service' => $app, 'driver' => $driver->key()]);
             }
             $row = new AppLoadBalancer(['machine_id' => $entry->id, 'service' => $app]);
+        }
+        // The row still holds another driver's resources: the setting moved
+        // on without them being taken down. They go first; handing the row
+        // to the new driver would forget a load balancer that's still billed.
+        if ($row->exists && $row->driver !== $driver->key() && ! $this->teardownRow($row, $entry, $app, $user)) {
+            $row->forceFill(['state' => AppLoadBalancer::REMOVING, 'workspace_id' => $row->workspace_id ?? $entry->workspace_id])->save();
+
+            return $row;
         }
         $row->workspace_id ??= $entry->workspace_id;
 
