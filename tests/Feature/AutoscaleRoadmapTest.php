@@ -1,6 +1,7 @@
 <?php
 
 use App\Enums\Plan;
+use App\Models\AppLoadBalancer;
 use App\Models\AppRemote;
 use App\Models\DaemonJob;
 use App\Models\Machine;
@@ -10,11 +11,13 @@ use App\Models\ProjectNode;
 use App\Models\ServiceSample;
 use App\Models\TrafficRollup;
 use App\Models\Workspace;
+use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 /** @return array{workspace: Workspace, web: Machine, b: Machine, c: Machine, live: DaemonJob, url: string} */
 function roadmapSetup(array $deployOverrides = []): array
@@ -455,4 +458,30 @@ test('a scaling save keeps load balancer settings saved after it read the machin
     expect($settings['scaling']['lb']['driver'] ?? null)->toBe('external')
         ->and($settings['scaling']['mode'])->toBe('manual')
         ->and($settings['limits'])->toBe(['cpus' => 1, 'memory_mb' => 512]);
+});
+
+test('turning scaling off keeps the load balancer and cloud worker settings when the scale job is refused', function () {
+    $env = roadmapSetup();
+    $lb = ['driver' => 'external', 'config' => ['address' => 'lb.example.com']];
+    $elastic = ['enabled' => true, 'integration_id' => 7, 'max' => 3];
+    AppScaling::changeSettings($env['web']->fresh(), 'shop', function (array $settings) use ($lb, $elastic) {
+        $settings['scaling'] = ['mode' => 'manual', 'replicas' => 2, 'user_id' => 1, 'lb' => $lb, 'elastic' => $elastic];
+
+        return $settings;
+    });
+    $row = AppLoadBalancer::query()->create([
+        'machine_id' => $env['web']->id, 'workspace_id' => $env['workspace']->id, 'service' => 'shop',
+        'driver' => 'external', 'state' => 'active',
+    ]);
+    $this->partialMock(DaemonJobQueue::class, fn ($mock) => $mock->shouldReceive('queue')->andThrow(new RuntimeException('The machine is offline.')));
+
+    $save = new ReflectionMethod(AppScaling::class, 'save');
+    expect(fn () => $save->invoke(app(AppScaling::class), $env['web']->fresh(), 'shop', ['mode' => 'off'], $env['workspace']->owner))
+        ->toThrow(ValidationException::class);
+
+    $scaling = $env['web']->fresh()->app_settings['shop']['scaling'] ?? [];
+    expect($scaling['mode'] ?? null)->toBe('manual')
+        ->and($scaling['lb'] ?? null)->toBe($lb)
+        ->and($scaling['elastic'] ?? null)->toBe($elastic)
+        ->and(AppLoadBalancer::query()->find($row->id))->not->toBeNull();
 });
