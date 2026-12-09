@@ -532,6 +532,12 @@ final class AppLoadBalancing
     private function syncNow(Machine $entry, string $app, ?User $user): AppLoadBalancer
     {
         $this->sent = [];
+        // The caller's copy of the machine may be older than the lock: a
+        // save that ran while this waited has changed the setting since.
+        // The driver is chosen from the setting as it is now.
+        if ($entry->exists) {
+            $entry->refresh();
+        }
         $setting = self::setting($entry, $app);
         $driver = $this->providers->get($setting['driver']) ?? app(EntryProxyDriver::class);
         $origins = $this->origins($entry, $app);

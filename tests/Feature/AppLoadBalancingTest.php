@@ -952,3 +952,19 @@ test('a sync after the load balancer setting was cleared elsewhere takes the old
     app(AppLoadBalancing::class)->syncIfActive($env['web']->fresh(), 'shop', $env['workspace']->owner);
     expect($hetzner->loadBalancers)->toBeEmpty();
 });
+
+test('a sync that waited on the lock uses the load balancer saved meanwhile, not the one its machine copy knew', function () {
+    $env = lbSetup(fakeGateway: false);
+    $stale = $env['web']->fresh();
+    expect(AppLoadBalancing::setting($stale, 'shop')['driver'])->toBe('entry_proxy');
+
+    // Another request saves a cloud load balancer while this sync waits.
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+
+    app(AppLoadBalancing::class)->sync($stale, 'shop', $env['workspace']->owner);
+
+    expect($hetzner->loadBalancers)->toHaveCount(1)
+        ->and($row->fresh()->driver)->toBe('cloud_lb')
+        ->and($row->fresh()->external_id)->toBe($row->external_id);
+});
