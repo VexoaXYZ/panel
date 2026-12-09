@@ -246,6 +246,26 @@ final class ElasticNodes
             if ($serverType === null) {
                 throw ValidationException::withMessages(['server_type' => __('Pick a server size for new cloud workers.')]);
             }
+            // As CloudServerController::store checks a server made by hand:
+            // a worker made later would otherwise fail at the provider.
+            $manager = CloudServers::manager($integration);
+            try {
+                $plans = $manager?->plans($integration);
+            } catch (IntegrationFailed $e) {
+                throw ValidationException::withMessages(['integration_id' => $e->getMessage()]);
+            }
+            if ($plans !== null) {
+                $type = $plans->type($serverType);
+                $chosenImage = $image === null ? null : $plans->image($image, $type?->architecture);
+                $errors = array_filter([
+                    'location' => $plans->location($location) === null ? __('Pick a location from the list.') : null,
+                    'server_type' => $type === null || ! in_array($location, $type->locations, true) ? __('That server type can’t be made in this location. Pick another.') : null,
+                    'image' => $image !== null && ($chosenImage === null || ($type !== null && $chosenImage->architecture !== $type->architecture)) ? __('That system doesn’t run on this server type. Pick another.') : null,
+                ]);
+                if ($errors !== []) {
+                    throw ValidationException::withMessages($errors);
+                }
+            }
         }
 
         $lock = AppScaling::lock($entry, $app);

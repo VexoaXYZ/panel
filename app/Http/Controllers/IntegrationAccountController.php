@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Models\Activity;
+use App\Models\AppElasticNode;
+use App\Models\AppLoadBalancer;
 use App\Models\Integration;
 use App\Models\IntegrationDnsRecord;
 use App\Models\IntegrationOperation;
@@ -252,6 +254,14 @@ class IntegrationAccountController extends Controller
         ));
         if (($this->dependents($integration) !== [] || $chosen !== []) && $request->string('confirm')->trim()->toString() !== $integration->label) {
             throw ValidationException::withMessages(['confirm' => __('Type :name to disconnect it.', ['name' => $integration->label])]);
+        }
+
+        // Its credentials are the only way to delete what it made for apps:
+        // disconnecting would leave those servers billing, untracked.
+        $billed = AppElasticNode::query()->where('integration_id', $integration->id)->whereIn('state', AppElasticNode::ACTIVE)->count()
+            + AppLoadBalancer::query()->where('integration_id', $integration->id)->count();
+        if ($billed > 0) {
+            throw ValidationException::withMessages(['confirm' => (string) trans_choice('This account still runs :count cloud worker or load balancer for an app. Turn it off in the app’s Scaling tab first, so it’s deleted.|This account still runs :count cloud workers or load balancers for apps. Turn them off in the apps’ Scaling tabs first, so they’re deleted.', $billed, ['count' => $billed])]);
         }
 
         $machines = $integration->servers()->whereNotNull('machine_id')->count();

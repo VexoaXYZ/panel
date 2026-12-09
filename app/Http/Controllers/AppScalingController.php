@@ -185,7 +185,7 @@ class AppScalingController extends Controller
     #[NotAudited('Lists cloud provider regions, server types, and OS images; nothing changes')]
     public function elasticOptions(Workspace $workspace, Machine $machine, string $service, Integration $integration, ElasticNodes $elastic): JsonResponse
     {
-        Gate::authorize('view', $workspace);
+        Gate::authorize('manageMachines', $workspace);
         abort_unless($machine->workspace_id === $workspace->id && $integration->workspace_id === $workspace->id, 404);
         abort_if(AppVersionController::lastDeployOf($machine, $service) === null, 404, 'This service wasn’t deployed from code.');
 

@@ -214,7 +214,8 @@ async function loadOptions(id: number | null): Promise<void> {
     const load = ++optionLoads;
     options.value = null;
     optionsError.value = null;
-    if (id === null || !props.elastic.enabled) {
+    // Asking the provider is for people who can change the settings.
+    if (id === null || !props.elastic.enabled || !props.canManage) {
         optionsLoading.value = false;
 
         return;

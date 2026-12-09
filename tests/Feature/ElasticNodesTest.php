@@ -16,6 +16,7 @@ use App\Models\Machine;
 use App\Models\Project;
 use App\Models\ProjectMachine;
 use App\Models\ServiceSample;
+use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
@@ -415,7 +416,7 @@ test('elastic warm standby min_nodes provisions automatically and supports Digit
     FakeAws::install();
 
     $providers = [
-        ['provider' => 'digitalocean', 'label' => 'DO Prod', 'credentials' => ['token' => FakeDigitalOcean::TOKEN], 'meta' => [], 'location' => 'nyc3', 'type' => 's-2vcpu-4gb'],
+        ['provider' => 'digitalocean', 'label' => 'DO Prod', 'credentials' => ['token' => FakeDigitalOcean::TOKEN], 'meta' => [], 'location' => 'fra1', 'type' => 's-2vcpu-4gb'],
         ['provider' => 'vultr', 'label' => 'Vultr Prod', 'credentials' => ['api_key' => FakeVultr::KEY], 'meta' => [], 'location' => 'ewr', 'type' => 'vc2-2c-4gb'],
         ['provider' => 'aws', 'label' => 'AWS Prod', 'credentials' => ['access_key_id' => FakeAws::KEY_ID, 'secret_access_key' => FakeAws::SECRET], 'meta' => ['regions' => ['us-east-1']], 'location' => 'us-east-1', 'type' => 't3.small'],
     ];
@@ -728,4 +729,39 @@ test('moving the app machine deletes its workers that still ran its copies, even
 
     expect($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
         ->and($hetzner->servers)->not->toHaveKey(43);
+});
+
+test('cloud worker settings are checked against the provider, and only people who manage machines list its options', function () {
+    [$workspace, $entry, , $integration] = elasticApp();
+    $save = fn (array $with) => $this->actingAs($workspace->owner)
+        ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+            'enabled' => true, 'integration_id' => $integration->id, 'location' => 'fsn1', 'server_type' => 'cx22', ...$with,
+        ]);
+    $save(['location' => 'mars1'])->assertUnprocessable()->assertJsonValidationErrors('location');
+    $save(['server_type' => 'cx9999'])->assertUnprocessable()->assertJsonValidationErrors('server_type');
+    $save(['image' => 'no-such-system'])->assertUnprocessable()->assertJsonValidationErrors('image');
+    $save([])->assertOk();
+
+    $viewer = User::factory()->create();
+    $workspace->members()->attach($viewer, ['role' => 'viewer']);
+    $this->actingAs($viewer)
+        ->getJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic/options/{$integration->id}"))
+        ->assertForbidden();
+});
+
+test('a cloud account that still runs an app\'s workers or load balancers can\'t be disconnected', function () {
+    [$workspace, $entry, , $integration] = elasticApp();
+    AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id,
+        'server_id' => '9', 'name' => 'sos-api-x', 'location' => 'fsn1', 'server_type' => 'cx22', 'state' => AppElasticNode::READY,
+    ]);
+    $disconnect = fn () => $this->actingAs($workspace->owner)
+        ->delete($workspace->url("/integrations/{$integration->id}"), ['confirm' => $integration->label]);
+
+    $disconnect()->assertSessionHasErrors('confirm');
+    expect(Integration::query()->find($integration->id))->not->toBeNull();
+
+    AppElasticNode::query()->update(['state' => AppElasticNode::TERMINATED]);
+    $disconnect()->assertSessionHasNoErrors();
+    expect(Integration::query()->find($integration->id))->toBeNull();
 });
