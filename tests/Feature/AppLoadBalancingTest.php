@@ -566,6 +566,30 @@ test('a machine switching versions keeps its old copies until every edge proxy h
         ->and(DaemonJob::query()->where('machine_id', $env['b']->id)->where('kind', 'retire')->exists())->toBeTrue();
 });
 
+test('a version switch waits only for its own app’s proxies, not another workspace’s app of the same name', function () {
+    $env = lbSetup();
+    $this->actingAs($env['workspace']->owner)->putJson($env['lbUrl'], ['driver' => 'edge_proxy', 'edge_nodes' => [$env['edge']->id]])->assertOk();
+    DaemonJob::query()->where('kind', 'upstreams')->update(['state' => 'succeeded']);
+    $prefix = $env['project']->prefix();
+
+    // An unrelated app, also called shop, has an edge list on its way in another workspace.
+    $stranger = Machine::factory()->for(Workspace::factory()->create())->create(['last_seen_at' => now()]);
+    lbJob($stranger, 'upstreams', ['type' => 'upstreams', 'service' => 'shop', 'edge' => true, 'domains' => ['shop.other.test'], 'remote' => ['10.9.0.2:3000']], state: 'queued');
+
+    $row = AppRemote::query()->where('node_machine_id', $env['b']->id)->firstOrFail();
+    $entryList = lbJob($env['web'], 'upstreams', ['type' => 'upstreams', 'service' => 'shop', 'remote' => ["{$prefix}.3:21011", "{$prefix}.3:21012"]]);
+    $row->forceFill(['state' => 'swapping', 'ports' => [21011, 21012], 'old_ports' => [21001, 21002], 'job_id' => $entryList->id])->save();
+    app(AppNodes::class)->jobFinished($entryList);
+    $edgeJob = lbEdgeJob($env['edge']);
+    expect($row->fresh()->state)->toBe('unrouting');
+
+    DaemonJob::query()->where('machine_id', $env['edge']->id)->where('kind', 'upstreams')->update(['state' => 'succeeded', 'finished_at' => now()]);
+    app(AppNodes::class)->jobFinished($edgeJob->fresh());
+
+    expect($row->fresh()->state)->toBe('retiring')
+        ->and(DaemonJob::query()->where('machine_id', $stranger->id)->where('state', 'queued')->exists())->toBeTrue();
+});
+
 test('a failed cloud load balancer sync keeps the IDs of the load balancer it bills for', function () {
     $env = lbSetup(fakeGateway: false);
     [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));

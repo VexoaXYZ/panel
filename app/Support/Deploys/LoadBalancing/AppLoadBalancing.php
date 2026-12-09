@@ -318,11 +318,24 @@ final class AppLoadBalancing
 
     /**
      * Whether a proxy job load balancing sent for the app (edge proxies,
-     * machines serving its domains themselves) is still on its way.
+     * machines serving its domains themselves) is still on its way. Only
+     * this app's proxies count: its synced edges and the machines its
+     * copies run on. The app name alone would match unrelated apps of the
+     * same name elsewhere (EdgeProxyDriver and AppNodes::clash() keep two
+     * apps of one name off the same machine).
      */
     public static function routing(Machine $entry, string $app): bool
     {
-        return DaemonJob::query()->where('service', $app)->where('kind', 'upstreams')->where('machine_id', '!=', $entry->id)
+        $lb = AppLoadBalancer::query()->where('machine_id', $entry->id)->where('service', $app)->first();
+        $machines = array_values(array_diff(array_unique([
+            ...array_filter((array) ($lb?->config['synced_edge_nodes'] ?? []), 'is_int'),
+            ...AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->pluck('node_machine_id')->map(fn ($id) => (int) $id)->all(),
+        ]), [$entry->id]));
+        if ($machines === []) {
+            return false;
+        }
+
+        return DaemonJob::query()->where('service', $app)->where('kind', 'upstreams')->whereIn('machine_id', $machines)
             ->whereIn('state', ['queued', 'running'])->where('created_at', '>=', now()->subMinutes(30))->get()
             ->contains(fn (DaemonJob $job) => ($job->command['job']['edge'] ?? false) === true && ! $job->isStale());
     }
