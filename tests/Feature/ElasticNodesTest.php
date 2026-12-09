@@ -551,3 +551,31 @@ test('deleting the app’s machine while a worker’s server can’t be deleted 
         ->and($hetzner->servers)->not->toHaveKey(42)
         ->and(Machine::query()->find($worker->id))->toBeNull();
 });
+
+test('a pending worker cleanup keeps the server when another app was deployed there meanwhile', function () {
+    [$workspace, $entry, $project, $integration, $hetzner] = elasticApp();
+    $hetzner->server(42, 'sos-api-abc123', '203.0.113.42');
+    $worker = Machine::factory()->for($workspace)->create(['name' => 'sos-api-abc123', 'last_seen_at' => now(), 'daemon_version' => '0.9.0']);
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id, 'node_machine_id' => $worker->id,
+        'server_id' => '42', 'name' => $worker->name, 'location' => 'fsn1', 'server_type' => 'cx22', 'state' => AppElasticNode::READY,
+    ]);
+    $hetzner->failNext('DELETE', 'servers/42', 403);
+    $entry->delete();
+    expect($row->fresh()->state)->toBe(AppElasticNode::CLEANUP_PENDING);
+
+    // Another app's copy lands on the worker before cleanup retries.
+    $other = Machine::factory()->for($workspace)->create(['name' => 'entry-2', 'last_seen_at' => now(), 'daemon_version' => '0.9.0']);
+    AppRemote::query()->create([
+        'machine_id' => $other->id, 'service' => 'web', 'node_machine_id' => $worker->id,
+        'replicas' => 1, 'target' => 1, 'ports' => [20100], 'state' => 'serving',
+    ]);
+
+    app(ElasticNodes::class)->reconcileAll();
+
+    expect($hetzner->servers)->toHaveKey(42)
+        ->and(Machine::query()->find($worker->id))->not->toBeNull()
+        ->and($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and((string) $row->fresh()->error)->toContain('retained')
+        ->and(AppRemote::query()->where('node_machine_id', $worker->id)->count())->toBe(1);
+});

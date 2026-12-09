@@ -789,12 +789,25 @@ final class ElasticNodes
     }
 
     /**
-     * Deletes the cloud server of a worker whose app's machine is gone. The
-     * worker machine goes with it unless something else runs there now.
+     * Deletes the cloud server of a worker whose app's machine is gone. A
+     * worker that moved workspace or now runs something else (another app
+     * deployed there while cleanup was pending) keeps its server, as
+     * deleteCloudServer() does: only the tracking row ends.
      */
     private function deleteOrphan(AppElasticNode $row): bool
     {
         $integration = $row->integration;
+        $node = $row->node;
+        if ($node !== null && ($node->workspace_id !== $integration->workspace_id || $this->hasOtherWorkloads(null, null, $node))) {
+            $row->forceFill([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => __('Server retained because it moved or hosts other workloads.'),
+                'terminated_at' => now(),
+            ])->save();
+
+            return true;
+        }
         $manager = CloudServers::manager($integration);
         if ($manager === null) {
             return false;
@@ -809,13 +822,7 @@ final class ElasticNodes
             }
         }
         IntegrationServer::query()->where('integration_id', $integration->id)->where('server_id', $row->server_id)->delete();
-        $node = $row->node;
-        if ($node !== null && $node->workspace_id === $integration->workspace_id
-            && ! AppRemote::query()->where('node_machine_id', $node->id)->where(fn ($q) => $q->where('replicas', '>', 0)->orWhereIn('state', AppRemote::BUSY))->exists()
-            && ! ProjectNode::query()->where('machine_id', $node->id)->exists()
-            && (is_array($node->app_settings) ? $node->app_settings : []) === []) {
-            $node->delete();
-        }
+        $node?->delete();
         $row->forceFill(['state' => AppElasticNode::TERMINATED, 'node_machine_id' => null, 'error' => null, 'terminated_at' => now()])->save();
 
         return true;
@@ -1059,12 +1066,15 @@ final class ElasticNodes
         return true;
     }
 
-    /** Whether a worker hosts any app or project workload other than `$entry/$app`. */
-    private function hasOtherWorkloads(Machine $entry, string $app, Machine $node): bool
+    /**
+     * Whether a worker hosts any app or project workload other than
+     * `$entry/$app`. With no entry (its machine is gone), any workload counts.
+     */
+    private function hasOtherWorkloads(?Machine $entry, ?string $app, Machine $node): bool
     {
         $otherRemotes = AppRemote::query()
             ->where('node_machine_id', $node->id)
-            ->where(fn ($q) => $q->where('machine_id', '!=', $entry->id)->orWhere('service', '!=', $app))
+            ->when($entry !== null, fn ($q) => $q->where(fn ($q) => $q->where('machine_id', '!=', $entry?->id)->orWhere('service', '!=', $app)))
             ->where(fn ($q) => $q->where('replicas', '>', 0)->orWhereIn('state', AppRemote::BUSY))
             ->exists();
         if ($otherRemotes) {
