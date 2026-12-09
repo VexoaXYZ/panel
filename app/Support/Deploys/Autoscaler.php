@@ -908,18 +908,8 @@ final class Autoscaler
         } catch (Throwable $e) {
             report($e);
         }
-        // Load balancers whose removal failed are taken down again.
-        try {
-            app(AppLoadBalancing::class)->retryRemovals();
-        } catch (Throwable $e) {
-            report($e);
-        }
-        // Advance elastic cloud workers (join WireGuard, warm standby, idle teardown).
-        try {
-            app(ElasticNodes::class)->reconcileAll();
-        } catch (Throwable $e) {
-            report($e);
-        }
+        // Load balancers whose removal failed and cloud workers are looked
+        // after by apps:cloud-cleanup, which doesn't wait for scaling_since.
         // Only the app settings of every machine, to find the few with a
         // scaled app; only those are loaded whole.
         $auto = [];

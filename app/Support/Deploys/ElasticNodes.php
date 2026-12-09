@@ -62,6 +62,9 @@ final class ElasticNodes
         private readonly AppLoadBalancing $loadBalancing,
     ) {}
 
+    /** Whether the reconcile() pass under way gave up on a worker. */
+    private bool $cleanedUp = false;
+
     /**
      * Normalized elastic cloud-worker settings for an app.
      *
@@ -210,6 +213,12 @@ final class ElasticNodes
         $image = is_string($data['image'] ?? null) && trim($data['image']) !== '' ? trim($data['image']) : null;
 
         if ($enabled) {
+            if (AppScaling::setting($entry, $app)['mode'] === 'off') {
+                throw ValidationException::withMessages(['elastic' => __('Turn scaling on for :app first: cloud workers run its copies.', ['app' => $app])]);
+            }
+            if (! DaemonJobQueue::canScale($entry)) {
+                throw ValidationException::withMessages(['elastic' => __(':machine’s daemon can’t run copies on cloud workers yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $entry->name])]);
+            }
             if (AppNodes::project($entry, $app) === null) {
                 throw ValidationException::withMessages(['elastic' => __('Cloud workers join the app’s project network. Add :app to a project first.', ['app' => $app])]);
             }
@@ -334,6 +343,19 @@ final class ElasticNodes
             if ($setting['integrationId'] === null || $setting['location'] === null || $setting['serverType'] === null) {
                 return ['node' => null, 'created' => false, 'reason' => __('Choose a cloud account, region, and server size first.')];
             }
+            // A worker is only made for copies that can run on it: with cloud
+            // workers and scaling on, and a daemon here that runs copies on
+            // other machines. Anything else would bill for a server nothing
+            // uses.
+            if (! $setting['enabled']) {
+                return ['node' => null, 'created' => false, 'reason' => __('Turn cloud workers on for :app first.', ['app' => $app])];
+            }
+            if (AppScaling::setting($fresh, $app)['mode'] === 'off') {
+                return ['node' => null, 'created' => false, 'reason' => __('Turn scaling on for :app first: cloud workers run its copies.', ['app' => $app])];
+            }
+            if (! DaemonJobQueue::canScale($fresh) || ! DaemonJobQueue::canRunElsewhere($fresh)) {
+                return ['node' => null, 'created' => false, 'reason' => __(':machine’s daemon can’t run copies on cloud workers yet. It updates itself, or run “sudo serverosd update” on the server.', ['machine' => $fresh->name])];
+            }
             if (AppNodes::project($fresh, $app) === null) {
                 return ['node' => null, 'created' => false, 'reason' => __('Add :app to a project so cloud workers can join its private network.', ['app' => $app])];
             }
@@ -358,11 +380,12 @@ final class ElasticNodes
             }
 
             if ($why !== 'manual') {
+                // Workers that failed, whatever became of their servers since.
                 $recentFailures = AppElasticNode::query()
                     ->where('machine_id', $fresh->id)
                     ->where('service', $app)
-                    ->whereIn('state', [AppElasticNode::FAILED, AppElasticNode::CLEANUP_PENDING])
-                    ->where('updated_at', '>=', now()->subMinutes(30))
+                    ->where(fn ($q) => $q->where('failed_at', '>=', now()->subMinutes(30))
+                        ->orWhere(fn ($q) => $q->where('state', AppElasticNode::FAILED)->where('updated_at', '>=', now()->subMinutes(30))))
                     ->count();
                 if ($recentFailures >= 3) {
                     return ['node' => null, 'created' => false, 'reason' => __('Paused automatic cloud worker creation after repeated failures in the last 30 minutes.')];
@@ -530,6 +553,7 @@ final class ElasticNodes
     public function reconcile(Machine $entry, string $app, ?User $actor = null): array
     {
         $done = ['provisioned' => 0, 'ready' => 0, 'terminated' => 0];
+        $this->cleanedUp = false;
         $actor ??= $this->actorFor($entry, $app);
         if ($actor === null) {
             return $done;
@@ -627,9 +651,11 @@ final class ElasticNodes
             }
         }
 
-        // 4. Maintain warm standby min_nodes if elastic scaling is enabled.
+        // 4. Maintain warm standby min_nodes if elastic scaling is enabled,
+        // but not in the pass that just gave up on a worker: the next one
+        // waits a minute, and the backoff counts the failure first.
         $scalingMode = AppScaling::setting($entry, $app)['mode'];
-        if (self::enabled($entry, $app) && $scalingMode !== 'off' && $setting['minNodes'] > 0) {
+        if (self::enabled($entry, $app) && $scalingMode !== 'off' && $setting['minNodes'] > 0 && ! $this->cleanedUp) {
             $usableCount = AppElasticNode::query()
                 ->where('machine_id', $entry->id)
                 ->where('service', $app)
@@ -939,7 +965,9 @@ final class ElasticNodes
         $row->forceFill([
             'state' => AppElasticNode::CLEANUP_PENDING,
             'error' => mb_substr($error, 0, 500),
+            'failed_at' => now(),
         ])->save();
+        $this->cleanedUp = true;
 
         // Expire any pending enrolment so a late-booting server cannot claim and become untracked.
         $enrolmentId = IntegrationServer::query()
@@ -1048,10 +1076,11 @@ final class ElasticNodes
             $node->delete();
         }
 
+        // A worker that failed keeps why, for the backoff and the list.
         $row->forceFill([
             'state' => AppElasticNode::TERMINATED,
             'node_machine_id' => null,
-            'error' => null,
+            'error' => $row->failed_at !== null ? $row->error : null,
             'terminated_at' => now(),
         ])->save();
 
@@ -1075,6 +1104,9 @@ final class ElasticNodes
         $otherRemotes = AppRemote::query()
             ->where('node_machine_id', $node->id)
             ->when($entry !== null, fn ($q) => $q->where(fn ($q) => $q->where('machine_id', '!=', $entry?->id)->orWhere('service', '!=', $app)))
+            // Copies never cross workspaces: rows of an app whose machine
+            // left the worker's workspace are only waiting to be stopped.
+            ->whereHas('machine', fn ($q) => $q->where('workspace_id', $node->workspace_id))
             ->where(fn ($q) => $q->where('replicas', '>', 0)->orWhereIn('state', AppRemote::BUSY))
             ->exists();
         if ($otherRemotes) {

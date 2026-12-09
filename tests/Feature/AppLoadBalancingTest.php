@@ -1,5 +1,6 @@
 <?php
 
+use App\Actions\Machines\MoveMachines;
 use App\Enums\Feature;
 use App\Enums\Limit;
 use App\Enums\Plan;
@@ -25,6 +26,7 @@ use App\Support\Deploys\LoadBalancing\LoadBalancerSyncResult;
 use App\Support\Entitlements\Entitlements;
 use App\Support\Extensions\Extensions;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
@@ -1002,4 +1004,28 @@ test('a version switch waits for an edge taken off the list until its jobs land'
     DaemonJob::query()->where('machine_id', $edge2->id)->where('kind', 'upstreams')->update(['state' => 'succeeded', 'finished_at' => now()]);
     app(AppNodes::class)->jobFinished(lbEdgeJob($edge2)->fresh());
     expect($row->fresh()->state)->toBe('retiring');
+});
+
+test('review 203-3: moving the app machine to another workspace keeps its billed cloud load balancer to take down', function () {
+    $env = lbSetup(fakeGateway: false);
+    [$hetzner] = lbHetzner($env, fn ($user) => $this->actingAs($user));
+    $row = AppLoadBalancer::query()->firstOrFail();
+    expect($hetzner->loadBalancers)->toHaveCount(1);
+
+    $other = Workspace::factory()->onPlan(Plan::Pro)->create();
+    app(MoveMachines::class)->move(collect([$env['web']->fresh()]), $other, $env['workspace']->owner);
+
+    // Kept for the old workspace, whose account made it, and marked to go.
+    $kept = $row->fresh();
+    expect($kept)->not->toBeNull()
+        ->and($kept->machine_id)->toBeNull()
+        ->and($kept->workspace_id)->toBe($env['workspace']->id)
+        ->and($kept->state)->toBe(AppLoadBalancer::REMOVING)
+        ->and($kept->external_id)->toBe($row->external_id);
+
+    Artisan::call('apps:cloud-cleanup');
+
+    expect($hetzner->loadBalancers)->toBeEmpty()
+        ->and(AppLoadBalancer::query()->count())->toBe(0)
+        ->and(array_filter($hetzner->called('DELETE'), fn (string $c) => str_starts_with($c, 'DELETE load_balancers')))->not->toBeEmpty();
 });

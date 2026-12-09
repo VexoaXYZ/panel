@@ -24,6 +24,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $currency
  * @property string $state
  * @property string|null $error
+ * @property CarbonImmutable|null $failed_at when it failed, kept after its server is deleted
  * @property CarbonImmutable|null $idle_since
  * @property CarbonImmutable|null $ready_at
  * @property CarbonImmutable|null $terminated_at
@@ -93,6 +94,7 @@ class AppElasticNode extends Model
             'idle_since' => 'immutable_datetime',
             'ready_at' => 'immutable_datetime',
             'terminated_at' => 'immutable_datetime',
+            'failed_at' => 'immutable_datetime',
         ];
     }
 

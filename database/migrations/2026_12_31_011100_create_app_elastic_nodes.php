@@ -25,6 +25,9 @@ return new class extends Migration
             $table->string('currency', 8)->nullable();
             $table->string('state', 24)->default('provisioning');
             $table->string('error', 500)->nullable();
+            // When it failed (never came up, or its machine went): kept once
+            // its server is deleted, so repeated failures pause new workers.
+            $table->timestamp('failed_at')->nullable();
             $table->timestamp('idle_since')->nullable();
             $table->timestamp('ready_at')->nullable();
             $table->timestamp('terminated_at')->nullable();

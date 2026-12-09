@@ -22,6 +22,7 @@ use App\Support\Deploys\Autoscaler;
 use App\Support\Deploys\ElasticNodes;
 use App\Support\Entitlements\Entitlements;
 use App\Support\Integrations\Servers\CloudServers;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
@@ -578,4 +579,153 @@ test('a pending worker cleanup keeps the server when another app was deployed th
         ->and($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
         ->and((string) $row->fresh()->error)->toContain('retained')
         ->and(AppRemote::query()->where('node_machine_id', $worker->id)->count())->toBe(1);
+});
+
+/** Servers the fake Hetzner was asked to create. */
+function elasticServersCreated(FakeHetzner $hetzner): int
+{
+    return count(array_filter($hetzner->called('POST'), fn (string $c) => $c === 'POST servers'));
+}
+
+test('review 203-1: no cloud worker is made while cloud workers or the daemon gates are off, and one that never joins is still deleted', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    $provision = fn () => $this->actingAs($workspace->owner)
+        ->postJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic/provision"));
+
+    // Settings saved switched off still name the account, region and size.
+    $this->actingAs($workspace->owner)
+        ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+            'enabled' => false,
+            'integration_id' => $integration->id,
+            'location' => 'fsn1',
+            'server_type' => 'cx22',
+        ])->assertOk();
+    $provision()->assertUnprocessable()->assertJsonPath('errors.elastic.0', 'Turn cloud workers on for api first.');
+
+    // Switched on, but scaling is off.
+    $this->actingAs($workspace->owner)
+        ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+            'enabled' => true,
+            'integration_id' => $integration->id,
+            'location' => 'fsn1',
+            'server_type' => 'cx22',
+        ])->assertOk();
+    AppScaling::changeSettings($entry->fresh(), 'api', function (array $settings) {
+        $settings['scaling']['mode'] = 'off';
+
+        return $settings;
+    });
+    $provision()->assertUnprocessable()->assertJsonPath('errors.elastic.0', 'Turn scaling on for api first: cloud workers run its copies.');
+
+    // On, but no daemon release runs copies yet, as in production today.
+    AppScaling::changeSettings($entry->fresh(), 'api', function (array $settings) {
+        $settings['scaling']['mode'] = 'auto';
+
+        return $settings;
+    });
+    config()->set('daemon.scaling_since', null);
+    config()->set('daemon.multi_server_since', null);
+    $provision()->assertUnprocessable()->assertJsonPath('errors.elastic.0', fn (string $m) => str_contains($m, 'can’t run copies on cloud workers yet'));
+    expect(elasticServersCreated($hetzner))->toBe(0)
+        ->and(AppElasticNode::query()->count())->toBe(0);
+
+    // A worker made before (or by an older panel) that never joins is
+    // deleted by the cleanup, which doesn't wait for scaling_since.
+    $hetzner->server(77, 'sos-api-stuck', '203.0.113.77');
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id,
+        'server_id' => '77', 'name' => 'sos-api-stuck', 'location' => 'fsn1', 'server_type' => 'cx22',
+        'state' => AppElasticNode::PROVISIONING,
+    ]);
+    $row->forceFill(['created_at' => now()->subHours(2), 'updated_at' => now()->subHours(2)])->save();
+    Artisan::call('apps:autoscale');
+    expect($row->fresh()->state)->toBe(AppElasticNode::PROVISIONING);
+    Artisan::call('apps:cloud-cleanup');
+
+    expect($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($hetzner->servers)->not->toHaveKey(77)
+        ->and($row->fresh()->failed_at)->not->toBeNull();
+});
+
+test('review 203-2: a worker that never comes up is counted, so the backoff pauses the replacements', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+
+    $this->actingAs($workspace->owner)
+        ->putJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic"), [
+            'enabled' => true,
+            'integration_id' => $integration->id,
+            'location' => 'fsn1',
+            'server_type' => 'cx22',
+            'min_nodes' => 1,
+            'max_nodes' => 2,
+        ])->assertOk();
+    expect(elasticServersCreated($hetzner))->toBe(1);
+
+    // The pass that gives up on a worker doesn't make the next one.
+    $timeOut = fn () => AppElasticNode::query()->where('state', AppElasticNode::PROVISIONING)
+        ->update(['created_at' => now()->subMinutes(46)]);
+    $timeOut();
+    app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+    expect(elasticServersCreated($hetzner))->toBe(1);
+
+    // Each failure counts: after three in 30 minutes, no more are made.
+    for ($i = 0; $i < 8; $i++) {
+        $timeOut();
+        app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+    }
+
+    $rows = AppElasticNode::query()->orderBy('id')->get();
+    expect(elasticServersCreated($hetzner))->toBe(3)
+        ->and($rows->where('state', AppElasticNode::TERMINATED))->toHaveCount(3)
+        ->and($rows->whereNotNull('failed_at'))->toHaveCount(3)
+        ->and($rows->every(fn (AppElasticNode $r) => str_contains((string) $r->error, 'Timed out')))->toBeTrue();
+    $paused = app(ElasticNodes::class)->provision($entry->fresh(), 'api', $workspace->owner, 'min_nodes');
+    expect($paused['created'])->toBeFalse()
+        ->and($paused['reason'])->toContain('repeated failures');
+});
+
+test('review 203-3b: moving the app machine keeps deleting a worker server whose deletion was still pending', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    $hetzner->server(4242, 'sos-api-pending', '198.51.100.42');
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id,
+        'service' => 'api',
+        'integration_id' => $integration->id,
+        'server_id' => '4242',
+        'name' => 'sos-api-pending',
+        'location' => 'fsn1',
+        'server_type' => 'cx22',
+        'state' => AppElasticNode::CLEANUP_PENDING,
+        'error' => 'Hetzner said 503',
+    ]);
+
+    $other = Workspace::factory()->onPlan(Plan::Pro)->create();
+    app(MoveMachines::class)->move(collect([$entry->fresh()]), $other, $workspace->owner);
+    expect($row->fresh()->state)->toBe(AppElasticNode::CLEANUP_PENDING)
+        ->and($row->fresh()->machine_id)->toBeNull();
+
+    app(ElasticNodes::class)->reconcileAll();
+
+    expect($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($hetzner->servers)->not->toHaveKey(4242);
+});
+
+test('moving the app machine deletes its workers that still ran its copies, even before the copies are stopped', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    $hetzner->server(43, 'sos-api-busy', '203.0.113.43');
+    $worker = Machine::factory()->for($workspace)->create(['name' => 'sos-api-busy', 'last_seen_at' => now(), 'daemon_version' => '0.9.0']);
+    $row = AppElasticNode::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'integration_id' => $integration->id, 'node_machine_id' => $worker->id,
+        'server_id' => '43', 'name' => 'sos-api-busy', 'location' => 'fsn1', 'server_type' => 'cx22', 'state' => AppElasticNode::READY,
+    ]);
+    AppRemote::query()->create([
+        'machine_id' => $entry->id, 'service' => 'api', 'node_machine_id' => $worker->id,
+        'replicas' => 2, 'target' => 2, 'ports' => [20100, 20101], 'state' => 'serving',
+    ]);
+
+    app(MoveMachines::class)->move(collect([$entry->fresh()]), Workspace::factory()->onPlan(Plan::Pro)->create(), $workspace->owner);
+    app(ElasticNodes::class)->reconcileAll();
+
+    expect($row->fresh()->state)->toBe(AppElasticNode::TERMINATED)
+        ->and($hetzner->servers)->not->toHaveKey(43);
 });

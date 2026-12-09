@@ -131,10 +131,24 @@ class MoveMachines
         MaintenanceWindow::query()->where('machine_id', $machine->id)->whereIn('state', ['scheduled', 'active'])
             ->update(['state' => 'cancelled', 'phase' => null, 'outcome' => $moved, 'finished_at' => now()]);
 
-        // Never leave cross-workspace cloud deletion authority behind when a machine transfers.
-        AppLoadBalancer::query()->where('machine_id', $machine->id)->delete();
-        AppElasticNode::query()
-            ->where(fn ($q) => $q->where('machine_id', $machine->id)->orWhere('node_machine_id', $machine->id))
+        // What its apps pay for at cloud providers was made with the accounts
+        // of the workspace it leaves, and is taken down from there, never
+        // forgotten: load balancers are marked for removal and its apps'
+        // cloud workers for deletion, both kept without the machine (as
+        // when it's deleted) for apps:cloud-cleanup to finish.
+        AppLoadBalancer::query()->where('machine_id', $machine->id)->get()
+            ->each(fn (AppLoadBalancer $row) => $row->forceFill([
+                'machine_id' => null,
+                'workspace_id' => $row->workspace_id ?? $machine->workspace_id,
+                'state' => AppLoadBalancer::REMOVING,
+                'error' => $moved,
+            ])->save());
+        AppElasticNode::query()->where('machine_id', $machine->id)
+            ->whereIn('state', AppElasticNode::ACTIVE)
+            ->update(['machine_id' => null, 'state' => AppElasticNode::CLEANUP_PENDING, 'error' => $moved]);
+        AppElasticNode::query()->where('machine_id', $machine->id)->update(['machine_id' => null]);
+        // A worker that moves is someone else's server now: it's only let go.
+        AppElasticNode::query()->where('node_machine_id', $machine->id)
             ->whereNotIn('state', [AppElasticNode::TERMINATED])
             ->update([
                 'state' => AppElasticNode::TERMINATED,
