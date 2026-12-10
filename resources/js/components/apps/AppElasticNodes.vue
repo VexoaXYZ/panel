@@ -70,8 +70,10 @@ export type ElasticProps = {
     }[];
     activeHourly: number | null;
     currency: string | null;
-    // ElasticNodes::paused(): automatic workers stopped after failures.
+    // ElasticNodes::paused(): automatic workers stopped after this many
+    // failed in a row (ElasticNodes::FAILURES_BEFORE_PAUSE).
     paused: boolean;
+    failuresBeforePause: number;
     nodes: ElasticNode[];
 };
 
@@ -577,7 +579,7 @@ async function remove(node: ElasticNode): Promise<void> {
                 {{
                     $t(
                         'New cloud workers are paused: the last :count failed to come up. Add one by hand or save the settings to try again.',
-                        { count: '3' },
+                        { count: String(elastic.failuresBeforePause) },
                     )
                 }}
             </p>

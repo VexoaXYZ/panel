@@ -795,7 +795,8 @@ test('review 203-5: with real timeouts, workers that never come up pause after 3
     expect(elasticServersCreated($hetzner))->toBe(3)
         ->and(AppElasticNode::query()->whereNotNull('failed_at')->count())->toBe(3)
         ->and(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue()
-        ->and(app(ElasticNodes::class)->props($entry->fresh(), 'api')['paused'])->toBeTrue();
+        ->and(app(ElasticNodes::class)->props($entry->fresh(), 'api')['paused'])->toBeTrue()
+        ->and(app(ElasticNodes::class)->props($entry->fresh(), 'api')['failuresBeforePause'])->toBe(ElasticNodes::FAILURES_BEFORE_PAUSE);
 });
 
 test('a pause ends when someone adds a worker by hand or saves the settings again', function () {

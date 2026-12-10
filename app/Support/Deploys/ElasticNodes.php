@@ -985,6 +985,7 @@ final class ElasticNodes
             'inProject' => AppNodes::project($entry, $app) !== null,
             'setting' => $setting,
             'paused' => self::paused($entry, $app),
+            'failuresBeforePause' => self::FAILURES_BEFORE_PAUSE,
             'accounts' => self::accounts($entry),
             'activeHourly' => $activeHourly > 0 ? round($activeHourly, 4) : null,
             'currency' => $currency,
