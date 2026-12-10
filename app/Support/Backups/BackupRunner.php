@@ -170,12 +170,13 @@ class BackupRunner
     }
 
     /**
-     * The number to keep, for the daemon's job: nothing for a daemon that
-     * always keeps 7 (it would ignore it anyway).
+     * The number to keep, for the daemon's backup, restore and rollback
+     * jobs: nothing for a daemon that always keeps 7 (it would ignore it
+     * anyway).
      *
      * @return array{keep?: int}
      */
-    private static function keepFor(Machine $machine): array
+    public static function keepFor(Machine $machine): array
     {
         return DaemonJobQueue::canChooseBackupKeep($machine) ? ['keep' => self::keeps($machine)] : [];
     }
@@ -202,8 +203,12 @@ class BackupRunner
             : 'Nothing ServerOS manages on it has data to back up. Deploy or adopt an app or database first.';
     }
 
-    /** @throws RuntimeException */
-    public function run(Machine $machine, User $user, string $trigger): int
+    /**
+     * @param  string|null  $only  back up just this service
+     *
+     * @throws RuntimeException
+     */
+    public function run(Machine $machine, User $user, string $trigger, ?string $only = null): int
     {
         if (($reason = $this->unavailable($machine)) !== null) {
             throw new RuntimeException($reason);
@@ -215,6 +220,9 @@ class BackupRunner
         $started = 0;
 
         foreach ($machine->backupableServices() as $service) {
+            if ($only !== null && $service['key'] !== $only) {
+                continue;
+            }
             $backup = $machine->backups()->create([
                 'backup_destination_id' => $destination->id,
                 'service' => $service['key'],
@@ -421,6 +429,16 @@ class BackupRunner
 
     public static function recordRollback(DaemonJob $job): void
     {
+        // Each restore in it prunes to the number the job carried. A failed
+        // rollback may have made some of them, so it's counted as if it made
+        // them all: the panel never offers a backup the machine removed.
+        if (! in_array($job->state, ['queued', 'running'], true)) {
+            foreach ($job->command['job']['restore'] ?? [] as $restore) {
+                if (is_array($restore) && is_string($restore['service'] ?? null)) {
+                    self::prunedBy($job, $job->machine, $restore['service']);
+                }
+            }
+        }
         if ($job->state !== 'succeeded') {
             return;
         }

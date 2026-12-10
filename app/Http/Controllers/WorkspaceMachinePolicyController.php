@@ -15,6 +15,7 @@ use App\Support\DaemonUpdates;
 use App\Support\Machines\MachineDataEraser;
 use App\Support\Machines\MachineMetadata;
 use App\Support\Machines\MachinePolicies;
+use App\Support\Machines\UpdateRestarts;
 use App\Support\Tags\Tags;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -217,6 +218,7 @@ class WorkspaceMachinePolicyController extends Controller
             'applies_to.*.field' => ['required', 'string', 'max:50', fn ($attribute, $value, $fail) => MachineMetadata::validField((string) $value) || $fail(__('Pick provider, region, tier or a tag.'))],
             'applies_to.*.value' => ['required', 'string', 'max:'.MachineMetadata::MAX_VALUE],
             'clear_logs' => ['sometimes', 'boolean'],
+            ...UpdateRestarts::rules('protected_services'),
         ], [
             'name.unique' => __('There’s already a policy with that name.'),
             'pinned_version.required_if' => __('Pick the version to stay on.'),
@@ -239,6 +241,9 @@ class WorkspaceMachinePolicyController extends Controller
                 'updates' => $data['updates'],
                 'pinned_version' => $data['updates'] === 'pinned' ? $data['pinned_version'] : null,
                 'applies_to' => ($policy->is_default ?? false) || $rules === [] ? null : $rules,
+                'protected_services' => array_key_exists('protected_services', $data)
+                    ? (UpdateRestarts::clean($data['protected_services'] ?? []) ?: null)
+                    : ($policy?->protected_services ?: null),
             ],
             'clear_logs' => (bool) ($data['clear_logs'] ?? false),
         ];

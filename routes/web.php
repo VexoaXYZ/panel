@@ -310,8 +310,8 @@ Route::domain(Dashboard::host())
         Route::put('machines/{machine}/backups', [BackupController::class, 'update'])->name('workspace.machines.backups.update');
         Route::post('machines/{machine}/backups/run', [BackupController::class, 'run'])->middleware('throttle:10,1')->name('workspace.machines.backups.run');
         Route::post('backups/{backup}/restore', [BackupController::class, 'restore'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.backups.restore');
-        Route::post('backup-destinations', [BackupDestinationController::class, 'store'])->middleware('throttle:20,1')->name('workspace.backup-destinations.store');
-        Route::put('backup-destinations/{destination}', [BackupDestinationController::class, 'update'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.backup-destinations.update');
+        Route::post('backup-destinations', [BackupDestinationController::class, 'store'])->name('workspace.backup-destinations.store');
+        Route::put('backup-destinations/{destination}', [BackupDestinationController::class, 'update'])->withoutScopedBindings()->name('workspace.backup-destinations.update');
         Route::post('backup-destinations/{destination}/retry', [BackupDestinationController::class, 'retry'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.backup-destinations.retry');
         Route::delete('backup-destinations/{destination}', [BackupDestinationController::class, 'destroy'])->withoutScopedBindings()->name('workspace.backup-destinations.destroy');
         Route::get('services', [ServiceController::class, 'index'])->name('workspace.services.index');
@@ -416,8 +416,12 @@ Route::domain(Dashboard::host())
         Route::get('workflows/{workflow}', [WorkflowController::class, 'show'])->withoutScopedBindings()->name('workspace.workflows.show');
         Route::put('workflows/{workflow}', [WorkflowController::class, 'update'])->withoutScopedBindings()->middleware('throttle:60,1')->name('workspace.workflows.update');
         Route::delete('workflows/{workflow}', [WorkflowController::class, 'destroy'])->withoutScopedBindings()->name('workspace.workflows.destroy');
+        Route::put('workflows/{workflow}/agent-access', [WorkflowController::class, 'agentAccess'])->withoutScopedBindings()->middleware('throttle:30,1')->name('workspace.workflows.agent-access');
         Route::post('workflows/{workflow}/run', [WorkflowController::class, 'run'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.run');
         Route::post('workflows/{workflow}/runs/{run}/rollback/{node}', [WorkflowController::class, 'rollback'])->withoutScopedBindings()->middleware('throttle:10,1')->where('node', '[A-Za-z0-9_-]{1,64}')->name('workspace.workflows.rollback');
+        Route::post('workflows/{workflow}/runs/{run}/approve', [WorkflowController::class, 'approve'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.approve');
+        Route::post('workflows/{workflow}/runs/{run}/decline', [WorkflowController::class, 'decline'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.decline');
+        Route::post('workflows/{workflow}/runs/{run}/undo/{node}', [WorkflowController::class, 'undo'])->withoutScopedBindings()->middleware('throttle:10,1')->where('node', '[A-Za-z0-9_-]{1,64}')->name('workspace.workflows.undo');
         Route::post('workflows/{workflow}/runs/{run}/cancel', [WorkflowController::class, 'cancel'])->withoutScopedBindings()->name('workspace.workflows.cancel');
         Route::post('workflows/{workflow}/webhook', [WorkflowController::class, 'rotateWebhook'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.workflows.webhook');
         Route::get('monitors', [MonitorController::class, 'index'])->name('workspace.monitors.index');
@@ -546,6 +550,7 @@ Route::domain(Dashboard::host())
         Route::post('machines/{machine}/updates/check', [MachineUpdatesController::class, 'check'])->middleware('throttle:10,1')->name('workspace.machines.updates.check');
         Route::post('machines/{machine}/updates', [MachineUpdatesController::class, 'install'])->middleware('throttle:5,1')->name('workspace.machines.updates.install');
         Route::post('machines/{machine}/updates/restart', [MachineUpdatesController::class, 'restart'])->middleware('throttle:5,1')->name('workspace.machines.updates.restart');
+        Route::put('machines/{machine}/updates/protected', [MachineUpdatesController::class, 'protect'])->middleware('throttle:20,1')->name('workspace.machines.updates.protect');
         Route::get('machines/{machine}/updates', [MachineUpdatesController::class, 'snapshot'])->name('workspace.machines.updates.snapshot');
         Route::get('machines/{machine}/updates/{job}', [MachineUpdatesController::class, 'show'])->name('workspace.machines.updates.show');
         Route::post('machines/{machine}/docker', [MachineDockerController::class, 'store'])->middleware('throttle:10,1')->name('workspace.machines.docker.store');

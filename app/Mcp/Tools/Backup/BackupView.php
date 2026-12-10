@@ -8,6 +8,7 @@ use App\Mcp\ToolError;
 use App\Models\Backup;
 use App\Models\BackupDestination;
 use App\Models\Machine;
+use App\Support\Backups\BackupDestinations;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
 use App\Support\Health\WorkspaceHealth;
@@ -104,6 +105,7 @@ final class BackupView
             'type' => $destination->type,
             'kind' => $destination->type === 's3' ? 'S3-compatible bucket' : 'Another machine (SFTP)',
             'where' => $destination->describe(),
+            'accessKey' => $destination->type === 's3' ? BackupDestinations::maskKey((string) ($destination->settings['access_key'] ?? '')) : null,
             'receivingMachine' => $receiver === null ? null : ['id' => $receiver->id, 'name' => $receiver->name],
             'status' => $destination->status,
             'statusMessage' => $destination->status_message,
@@ -145,7 +147,15 @@ final class BackupView
 
         throw new ToolError("No backup destination “{$reference}” in {$context->workspace->name}.".($names->isNotEmpty()
             ? ' There are: '.$names->implode(', ').'.'
-            : ' There are none yet: add one on the Backups page ('.$context->url('/backups').').'));
+            : ' There are none yet: add one with add_backup_destination or on the Backups page ('.$context->url('/backups').').'));
+    }
+
+    /** Shares the Backups page's limit, so the API, MCP and the page together stay under it. */
+    public static function throttle(McpContext $context, string $message): void
+    {
+        if (($wait = BackupDestinations::throttle($context->workspace, $context->user)) !== null) {
+            throw new ToolError("{$message} Try again in {$wait} s.");
+        }
     }
 
     /** @return Closure(string, mixed, Closure): void */

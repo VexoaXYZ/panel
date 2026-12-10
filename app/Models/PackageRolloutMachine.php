@@ -16,6 +16,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $state
  * @property string|null $outcome
  * @property list<array{name: string, version: string|null}>|null $installed
+ * @property list<array{name: string, security: bool, units: list<string>}>|null $held_back left out, as they may restart a protected service
+ * @property list<string>|null $restarts services what it installed may have restarted
  * @property CarbonImmutable|null $started_at
  * @property CarbonImmutable|null $finished_at
  * @property CarbonImmutable|null $created_at
@@ -33,6 +35,8 @@ class PackageRolloutMachine extends Model
     {
         return [
             'installed' => 'array',
+            'held_back' => 'array',
+            'restarts' => 'array',
             'started_at' => 'datetime',
             'finished_at' => 'datetime',
         ];

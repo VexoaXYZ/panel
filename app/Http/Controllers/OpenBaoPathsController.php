@@ -53,7 +53,8 @@ class OpenBaoPathsController extends Controller
 
             return back();
         }
-        $integration->forceFill(['settings' => [...($integration->settings ?? []), 'paths' => $paths]])->save();
+        // Only the paths: what else is kept (the versions apps run with) may have changed since the account was loaded.
+        Integration::changeSettings($integration->id, fn (Integration $kept): array => [...($kept->settings ?? []), 'paths' => $paths]);
         Activity::record($workspace, 'integration.openbao_paths', $integration->label, null, $request->user(), ['paths' => implode(', ', $paths)]);
 
         return back();

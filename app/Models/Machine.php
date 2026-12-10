@@ -40,6 +40,7 @@ use Illuminate\Support\Facades\Storage;
  * @property string|null $certificate_serial
  * @property string|null $daemon_version
  * @property bool $deploy_secrets its daemon said in its last hello that deploys can carry `secrets` (OpenBao one-time tokens)
+ * @property bool $deploy_secrets_path its daemon said in its last hello that it checks a token's `path` with OpenBao before unwrapping it
  * @property string|null $proxy caddy, nginx, apache, traefik or none: what serves its app domains
  * @property CarbonImmutable|null $last_seen_at
  * @property CarbonImmutable|null $connected_at when the daemon last said hello (connected)
@@ -88,6 +89,7 @@ use Illuminate\Support\Facades\Storage;
  * @property bool $reboot_required an installed update waits for a restart, as the machine itself says (yes for a new libc too)
  * @property array{services: list<array{unit: string, processes: int, files: list<string>, disruptive: bool}>, systemd: bool, reboot: list<array{kind: string, detail: string}>, later: list<string>, kernel: string|null, newestKernel: string|null}|null $restarts what still runs files an update replaced, from daemons that report it
  * @property list<string>|null $held_packages packages held at their version
+ * @property list<string>|null $protected_services services an automatic install mustn't restart
  * @property array{id: string|null, version_id: string|null, pretty_name: string|null}|null $os_release
  * @property bool $updates_complete false when the list came from an older daemon's capped lines
  * @property CarbonImmutable|null $vulns_scanned_at when its waiting updates were last matched against known vulnerabilities
@@ -149,6 +151,7 @@ class Machine extends Model
             'inventory_scanned_at' => 'datetime',
             'facts' => 'array',
             'deploy_secrets' => 'boolean',
+            'deploy_secrets_path' => 'boolean',
             'inventory' => 'array',
             'service_labels' => 'array',
             'app_settings' => 'array',
@@ -182,6 +185,7 @@ class Machine extends Model
             'reboot_required' => 'boolean',
             'restarts' => 'array',
             'held_packages' => 'array',
+            'protected_services' => 'array',
             'os_release' => 'array',
             'updates_complete' => 'boolean',
             'vulns_scanned_at' => 'datetime',

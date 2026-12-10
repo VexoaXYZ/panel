@@ -213,10 +213,13 @@ const pill =
                                         ? 'text-status-down'
                                         : item.link.state === 'pending'
                                           ? 'text-status-deploying'
-                                          : 'text-fg-tertiary',
+                                          : item.link.note
+                                            ? 'text-status-deploying'
+                                            : 'text-fg-tertiary',
                                 ]"
                                 :title="
                                     item.link.error ??
+                                    item.link.note ??
                                     (item.other
                                         ? $t('From :name', {
                                               name: item.other.name,
@@ -224,6 +227,15 @@ const pill =
                                         : undefined)
                                 "
                                 >{{ setting(item.link) }}</span
+                            >
+                            <span
+                                v-for="item in linksOf(node).filter(
+                                    (i) => i.link.note,
+                                )"
+                                :key="item.link.id"
+                                class="w-0 min-w-0 flex-1 truncate text-[12px]/4 text-status-deploying"
+                                :title="item.link.note ?? undefined"
+                                >{{ item.link.note }}</span
                             >
                             <span
                                 v-if="!linksOf(node).length"

@@ -7,6 +7,8 @@ use App\Api\ApiRunner;
 use App\Api\OpenApi;
 use App\Http\Controllers\Controller;
 use App\Mcp\McpContext;
+use App\Mcp\McpServer;
+use App\Mcp\Tool;
 use App\Mcp\ToolRegistry;
 use App\Support\Docs\DocsUrl;
 use Illuminate\Http\JsonResponse;
@@ -29,6 +31,9 @@ class ApiController extends Controller
         $body = $this->body($request);
         if ($body instanceof JsonResponse) {
             return $body;
+        }
+        if (($refused = $this->secretRefused($tool, $request)) !== null) {
+            return $refused;
         }
         $path = array_map(fn ($v) => is_string($v) ? rawurldecode($v) : $v, array_diff_key($request->route()?->parameters() ?? [], ['tool' => true]));
         $arguments = ApiRunner::coerce($tool, [...$request->query(), ...$body, ...$path]);
@@ -63,6 +68,10 @@ class ApiController extends Controller
         $body = $this->body($request);
         if ($body instanceof JsonResponse) {
             return $body;
+        }
+        // The query isn't read here, but a secret in it still lands in access logs.
+        if (($refused = $this->secretRefused($tool, $request)) !== null) {
+            return $refused;
         }
 
         return $this->answer($this->runner->run($this->context($request), $tool, $body));
@@ -104,6 +113,37 @@ class ApiController extends Controller
         }
 
         return $body;
+    }
+
+    /** A 400 when a secret was sent in the query string, wherever the route reads its arguments from. */
+    private function secretRefused(Tool $tool, Request $request): ?JsonResponse
+    {
+        $secret = self::secretInQuery($tool, $request);
+
+        return $secret === null ? null : $this->answer(ApiRunner::error(400, 'secret_in_query', "Send {$secret} in the JSON body, not the query string: query strings end up in access logs."));
+    }
+
+    /**
+     * The first secret, like secret_key or a password, sent in the query string
+     * instead of the body, at any depth: ?x[secret_key]= counts too.
+     *
+     * @param  array<mixed>|null  $query
+     */
+    private static function secretInQuery(Tool $tool, Request $request, ?array $query = null, string $path = ''): ?string
+    {
+        $properties = (array) json_decode((string) json_encode($tool->inputSchema()['properties'] ?? []), true);
+        foreach ($query ?? $request->query() as $key => $value) {
+            $name = $path === '' ? (string) $key : "{$path}[{$key}]";
+            $boolean = $path === '' && ($properties[$key]['type'] ?? null) === 'boolean';
+            if (is_string($key) && McpServer::isSecret($key) && ! $boolean) {
+                return $name;
+            }
+            if (is_array($value) && ($found = self::secretInQuery($tool, $request, $value, $name)) !== null) {
+                return $found;
+            }
+        }
+
+        return null;
     }
 
     /** @param  array{0: int, 1: array<string, mixed>}  $answer */

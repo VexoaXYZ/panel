@@ -13,6 +13,7 @@ use App\Models\MachinePackageUpdate;
 use App\Models\MachineVulnerability;
 use App\Models\Monitor;
 use App\Models\Vulnerability;
+use App\Models\WorkflowRun;
 use App\Models\Workspace;
 use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
@@ -22,6 +23,7 @@ use App\Support\Extensions\Extensions;
 use App\Support\Health\WorkspaceHealth;
 use App\Support\Licensing\SupportAsk;
 use App\Support\Updates\PanelUpdates;
+use App\Support\Workflows\AgentRuns;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Collection;
@@ -292,6 +294,28 @@ class WorkspaceHomeController extends Controller
                 'detail' => $title ?? $this->t('An agent found a fix and is waiting for you to approve it.'),
                 'brief' => $title ?? $this->t('An agent found a fix and is waiting for you to approve it.'),
                 'href' => route('workspace.fixes.index', ['workspace' => $workspace->slug, 'fix' => $fixes->first()->id]),
+                'action' => $this->t('Review'),
+                'since' => null,
+                'machineId' => null,
+                'ask' => null,
+                'dismissible' => false,
+            ];
+        }
+
+        $asks = WorkflowRun::query()->whereIn('workflow_id', $workspace->workflows()->select('id'))->where('state', AgentRuns::STATE)
+            ->with('workflow:id,name')->latest('id')->limit(20)->get();
+        if ($asks->isNotEmpty()) {
+            $first = $asks->first();
+            $detail = $this->t(':agent wants to run :workflow.', ['agent' => AgentRuns::of($first)['name'] ?? $this->t('An agent'), 'workflow' => $first->workflow->name]);
+            $issues[] = [
+                'id' => 'agent-runs-waiting',
+                'severity' => WorkspaceHealth::WARNING,
+                'title' => $asks->count() === 1
+                    ? $this->t('An agent is waiting for your approval')
+                    : $this->t(':count agent runs need your approval', ['count' => $asks->count()]),
+                'detail' => $detail,
+                'brief' => $detail,
+                'href' => route('workspace.workflows.show', ['workspace' => $workspace->slug, 'workflow' => $first->workflow_id, 'run' => $first->id]),
                 'action' => $this->t('Review'),
                 'since' => null,
                 'machineId' => null,

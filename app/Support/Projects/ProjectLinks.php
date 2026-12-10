@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use RuntimeException;
 
 class ProjectLinks
@@ -53,8 +54,58 @@ class ProjectLinks
             return;
         }
 
-        $set = $this->connections->env($template, (array) $resourceDeploy->command['job'], $host);
-        $this->write($link, $app, $set, [], $user, array_keys($set));
+        $spec = (array) $resourceDeploy->command['job'];
+        $current = (array) (Placement::latestDeploy($app->machine, $app->name)?->command['job']['env'] ?? []);
+        try {
+            $set = $this->connections->env($template, $spec, $host, SecretReferences::usedBy($link->project->workspace), $current);
+        } catch (RuntimeException $e) {
+            $link->forceFill(['state' => 'failed', 'error' => mb_substr($e->getMessage(), 0, 500)])->save();
+
+            return;
+        }
+        // A URL left out because it would be built from a secret reference goes, so the app never keeps an older one.
+        // One the app holds as a reference of its own stays: that's how it gets the whole URL from OpenBao.
+        $leftOut = array_values(array_filter(
+            array_diff(array_keys($this->connections->env($template, $spec, $host)), array_keys($set)),
+            fn (string $name) => ! SecretReferences::isReference($current[$name] ?? null),
+        ));
+        $this->write($link, $app, $set, $leftOut, $user, array_keys($set));
+    }
+
+    /**
+     * What an applied link left out, for the project page: a connection URL
+     * can't be built when the database's login is a reference to a secret in
+     * OpenBao, so the link takes any such URL off the app (one the app set
+     * by hand included) and says applied all the same. Nothing when the app
+     * holds each one as a reference of its own, or when nothing was left out.
+     */
+    public function note(ProjectLink $link, bool $openBao): ?string
+    {
+        if ($link->state !== 'applied' || ! $openBao) {
+            return null;
+        }
+        $link->loadMissing(['app.machine', 'resource.machine']);
+        $resourceDeploy = $this->lastDeploy($link->resource);
+        $template = $link->resource->template ?? ($resourceDeploy !== null ? $this->connections->templateOf($resourceDeploy) : null);
+        if ($resourceDeploy === null || $template === null) {
+            return null;
+        }
+        $spec = (array) $resourceDeploy->command['job'];
+        $current = (array) (Placement::latestDeploy($link->app->machine, $link->app->name)?->command['job']['env'] ?? []);
+        try {
+            $built = array_keys($this->connections->env($template, $spec, 'host', true, $current));
+            $left = array_diff(array_keys($this->connections->env($template, $spec, 'host')), $built);
+        } catch (RuntimeException) {
+            return null;
+        }
+        $left = array_values(array_filter($left, fn (string $name) => ! SecretReferences::isReference($current[$name] ?? null)));
+
+        if ($left === []) {
+            return null;
+        }
+        $text = ':urls for :app can’t be built, because the database’s login is kept in OpenBao, which ServerOS never reads. Give :app the whole value as a reference to a secret (bao://…), or give the database a plain login.';
+
+        return is_string($line = __($text, ['urls' => implode(', ', $left), 'app' => $link->app->name])) ? $line : $text;
     }
 
     public function disconnect(ProjectLink $link, User $user): void
@@ -169,9 +220,15 @@ class ProjectLinks
         }
 
         $env = (array) ($spec['env'] ?? []);
+        // A connection URL the app holds as an OpenBao reference of its own is never the link's: an older link
+        // may have set a plain one there before the app swapped it, so it's neither removed nor remembered as the link's.
+        // Anything else the link set, a reference to the database's password included, goes with it.
+        $urls = $this->connections->urlSettings();
+        $own = fn (string $name) => in_array($name, $urls, true) && SecretReferences::isReference($env[$name] ?? null);
+        $remove = array_values(array_filter($remove, fn (string $name) => ! $own($name)));
         $next = array_diff_key([...$env, ...$set], array_flip($remove));
         if ($next == $env) {
-            $link->forceFill(['state' => 'applied', 'error' => null, 'env' => $remember ?: $link->env])->save();
+            $link->forceFill(['state' => 'applied', 'error' => null, 'env' => $remember ?: array_values(array_filter((array) $link->env, fn (string $name) => ! $own($name)))])->save();
 
             return;
         }

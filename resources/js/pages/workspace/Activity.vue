@@ -65,11 +65,14 @@ type Person = {
 
 type When = 'today' | '7d' | '30d';
 
+type Agent = 'any' | 'fixes' | 'assistant' | 'mcp' | 'api' | 'task';
+
 type Filters = {
     who: 'people' | 'system' | 'support' | null;
     person: string | null;
     group: string | null;
     machine: number | null;
+    agent: Agent | null;
     when: When | null;
     from: string | null;
     to: string | null;
@@ -158,6 +161,7 @@ function clearFilters(): void {
         person: null,
         group: null,
         machine: null,
+        agent: null,
         when: null,
         from: null,
         to: null,
@@ -232,6 +236,24 @@ const machineLabel = computed(
     () =>
         props.machines.find((m) => m.id === props.filters.machine)?.name ??
         trans('All machines'),
+);
+
+const agentOptions = computed(
+    () =>
+        [
+            { value: 'any', label: trans('Any agent') },
+            { value: 'fixes', label: trans('Fixes agent') },
+            { value: 'assistant', label: trans('Ask AI') },
+            { value: 'mcp', label: trans('MCP clients') },
+            { value: 'api', label: trans('API keys') },
+            { value: 'task', label: trans('Coding agents') },
+        ] as const,
+);
+
+const agentLabel = computed(
+    () =>
+        agentOptions.value.find((o) => o.value === props.filters.agent)
+            ?.label ?? trans('People and agents'),
 );
 
 function chooseWhen(when: When | null): void {
@@ -581,6 +603,38 @@ const dateField =
                         {{ group.label }}
                         <Check
                             v-if="filters.group === group.value"
+                            class="ml-auto size-3.5"
+                        />
+                    </DropdownMenuItem>
+                </DropdownMenuContent>
+            </DropdownMenu>
+
+            <DropdownMenu>
+                <DropdownMenuTrigger as-child>
+                    <ToolbarButton
+                        icon="sparkle-fill"
+                        :label="agentLabel"
+                        menu
+                        :active="filters.agent !== null"
+                    />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent class="min-w-52 font-ui" align="start">
+                    <DropdownMenuItem @select="apply({ agent: null })">
+                        {{ $t('People and agents') }}
+                        <Check
+                            v-if="filters.agent === null"
+                            class="ml-auto size-3.5"
+                        />
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                        v-for="option in agentOptions"
+                        :key="option.value"
+                        @select="apply({ agent: option.value })"
+                    >
+                        {{ option.label }}
+                        <Check
+                            v-if="filters.agent === option.value"
                             class="ml-auto size-3.5"
                         />
                     </DropdownMenuItem>

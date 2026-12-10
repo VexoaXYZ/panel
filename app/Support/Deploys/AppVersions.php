@@ -107,11 +107,14 @@ final class AppVersions
             return $this->queue->deploy($machine, $user, $version['job']->command['job']);
         }
 
+        // Each restore takes a snapshot first and prunes, so it's sent the
+        // number of backups to keep, as a restore on its own is.
         return $this->queue->queue($machine, $user, 'rollback', [
             'type' => 'rollback',
             'service' => $app,
             'release' => $commit,
             'restore' => $withData ? $version['restore'] : [],
+            ...($withData ? BackupRunner::keepFor($machine) : []),
         ], $app, 1800);
     }
 }

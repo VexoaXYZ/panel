@@ -21,6 +21,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property bool $status_page_new
  * @property string $updates
  * @property string|null $pinned_version
+ * @property list<string>|null $protected_services services an automatic install mustn't restart, on every machine that follows it
  * @property list<array{field: string, value: string}>|null $applies_to rules: provider, region or tier by value, or tag by its id
  * @property int $position ruled policies are tried in this order; the first that matches a machine wins
  * @property CarbonImmutable|null $created_at
@@ -68,6 +69,7 @@ class MachinePolicy extends Model
             'error_reports' => 'boolean',
             'status_page_new' => 'boolean',
             'applies_to' => 'array',
+            'protected_services' => 'array',
             'position' => 'integer',
         ];
     }
@@ -139,6 +141,7 @@ class MachinePolicy extends Model
             'isDefault' => $this->is_default,
             ...$this->settings(),
             'appliesTo' => $this->applies_to ?? [],
+            'protectedServices' => $this->protected_services ?? [],
             'position' => $this->position,
         ];
     }

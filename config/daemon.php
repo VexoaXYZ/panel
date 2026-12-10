@@ -16,6 +16,10 @@ return [
 
     'project_data_since' => env('DAEMON_PROJECT_DATA_SINCE', '0.1.1-pre.35'),
     'exec_env_since' => env('DAEMON_EXEC_ENV_SINCE', '0.1.1-pre.34'),
+    // Coding agent runs each in a fresh container of their own, reaching
+    // only the hosts they're allowed (the agent_run job). Older daemons run
+    // agents in the Coding agent's shared container, with service_exec.
+    'agent_run_since' => env('DAEMON_AGENT_RUN_SINCE', '0.1.1-pre.60'),
 
     'log_skip_since' => env('DAEMON_LOG_SKIP_SINCE', '0.1.1-pre.22'),
     'disk_usage_since' => env('DAEMON_DISK_USAGE_SINCE', '0.1.1-pre.19'),
@@ -90,6 +94,12 @@ return [
     // make an upload fail (a wrong bucket) after two good backups, and the
     // machine should still have both good ones afterwards.
     'backup_keep_since' => env('DAEMON_BACKUP_KEEP_SINCE'),
+    // The first daemon release that says deploy_secrets in its hello
+    // (serveroshq/daemon#51). Unset until one carries it. A machine at or
+    // past it whose hello still lacks deploy_secrets went through a gateway
+    // that drops it, so a bao:// deploy is refused naming the gateway, not
+    // the machine. Unset, the refusal names both.
+    'deploy_secrets_since' => env('DAEMON_DEPLOY_SECRETS_SINCE'),
     'install_url' => env('DAEMON_INSTALL_URL', rtrim((string) env('APP_URL', ''), '/').'/install.sh'),
     'install_script' => null,
     'releases_url' => env('DAEMON_RELEASES_URL', 'https://releases.serveros.com'),

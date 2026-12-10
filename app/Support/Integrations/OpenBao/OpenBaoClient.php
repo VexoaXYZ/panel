@@ -217,6 +217,29 @@ final class OpenBaoClient extends ProviderClient
         return ['token' => $token, 'expires_at' => $expires];
     }
 
+    /**
+     * The newest version of a secret on a version 2 mount, from its
+     * metadata, which holds no values. Null when the sign-in can't read the
+     * metadata or there is none, so the version just isn't known.
+     *
+     * @param  string  $path  the metadata's API path, like secret/metadata/shop
+     *
+     * @throws IntegrationFailed when OpenBao can't be asked at all
+     */
+    public function version(string $path): ?int
+    {
+        try {
+            $version = $this->get($path)['data']['current_version'] ?? null;
+        } catch (IntegrationFailed $e) {
+            if (in_array($e->status, [403, 404], true) && $e->field === null) {
+                return null;
+            }
+            throw $e;
+        }
+
+        return is_int($version) && $version > 0 ? $version : null;
+    }
+
     protected function baseUrl(): string
     {
         return $this->address.'/v1';

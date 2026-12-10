@@ -14,6 +14,7 @@ use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
@@ -216,7 +217,7 @@ test('with no list, any path the sign-in can read is saved and deployed as befor
     $this->actingAs($workspace->owner)->putJson($workspace->url()."/machines/{$machine->id}/apps/shop/env", ['set' => ['ROOT_KEY' => 'bao://secret/infra/root#KEY']])->assertAccepted();
 
     expect(pathsSent())->toHaveCount(1)
-        ->and($bao->called())->toBe(['GET secret/data/infra/root']);
+        ->and($bao->called())->toBe(['GET secret/metadata/infra/root', 'GET secret/data/infra/root']);
 });
 
 test('on a version 2 mount a path is saved without data/, so both spellings are one entry', function (array $typed, array $saved, string $inside, string $outside, int $kv = 2) {
@@ -285,5 +286,39 @@ test('a reference in quotes is refused as it is saved', function () {
     $this->actingAs($workspace->owner)->putJson($workspace->url()."/machines/{$machine->id}/apps/shop/env", ['set' => ['DB_PASSWORD' => '"bao://secret/apps/shop#DB_PASSWORD"']])
         ->assertUnprocessable()
         ->assertJsonValidationErrors(['set' => 'DB_PASSWORD has spaces or quotes around a secret reference. Take them out, so it reads like bao://secret/shop#DB_PASSWORD.']);
+    expect(pathsSent())->toBe([]);
+});
+
+test('saving the paths keeps what a secrets check wrote after the account was loaded', function () {
+    $workspace = Workspace::factory()->create();
+    $account = pathsAccount($workspace, ['secret/apps']);
+    $apps = ['1:shop' => ['machine' => 1, 'service' => 'shop', 'job' => null, 'versions' => ['secret/apps/shop' => 3], 'newer' => ['secret/apps/shop' => 4]]];
+
+    // Right after the request loads the account, and outside the save's lock, a check notes a newer secret.
+    $level = DB::transactionLevel();
+    $written = false;
+    Integration::retrieved(function (Integration $loaded) use ($account, $apps, $level, &$written) {
+        if ($written || $loaded->id !== $account->id || DB::transactionLevel() !== $level) {
+            return;
+        }
+        $written = true;
+        DB::table('integrations')->where('id', $account->id)->update(['settings' => json_encode(['paths' => ['secret/apps'], 'apps' => $apps])]);
+    });
+
+    $this->actingAs($workspace->owner)->put($workspace->url('/integrations/'.$account->id.'/openbao-paths'), ['paths' => ['secret/apps', 'secret/web']])->assertSessionHasNoErrors();
+
+    expect($written)->toBeTrue()
+        ->and($account->refresh()->settings)->toBe(['paths' => ['secret/apps', 'secret/web'], 'apps' => $apps]);
+});
+
+test('a reference to a path longer than machines take is refused as it is saved', function () {
+    pathsBao();
+    $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
+    pathsAccount($workspace);
+    $machine = pathsApp($workspace);
+
+    $this->actingAs($workspace->owner)->putJson($workspace->url()."/machines/{$machine->id}/apps/shop/env", ['set' => ['DB_PASSWORD' => 'bao://secret/apps/'.str_repeat('p', 498).'#DB_PASSWORD']])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors(['set' => 'DB_PASSWORD points at a secret path longer than 507 characters, which machines can’t take. Use a shorter path.']);
     expect(pathsSent())->toBe([]);
 });

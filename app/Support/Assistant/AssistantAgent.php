@@ -20,12 +20,15 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Ai\AiProviders;
+use App\Support\Backups\BackupDestinations;
 use App\Support\Deploys\DeployFailure;
 use App\Support\Extensions\DocsSource;
 use App\Support\Fixes\FixAllowance;
 use App\Support\Projects\ProjectActions;
 use App\Support\Theme\DashboardTheme;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use RuntimeException;
@@ -34,6 +37,9 @@ use Throwable;
 class AssistantAgent
 {
     private const TTL_HOURS = 6;
+
+    /** Marks an argument kept encrypted in the cached chat. */
+    private const SEALED = '__sealed';
 
     public const IMAGES_PER_MESSAGE = 4;
 
@@ -69,7 +75,7 @@ class AssistantAgent
         'create_workflow', 'update_workflow', 'run_workflow',
         'invite_member', 'change_member_role', 'update_workspace', 'publish_dashboard_theme',
         'deploy_from_git', 'deploy_template', 'deploy_new_version', 'update_app_settings', 'update_site_settings', 'set_app_domain', 'clone_service', 'connect_project_app',
-        'create_machine_policy', 'update_machine_policy', 'update_backup_settings', 'update_alert_settings', 'start_maintenance',
+        'create_machine_policy', 'update_machine_policy', 'update_backup_settings', 'add_backup_destination', 'update_alert_settings', 'start_maintenance',
         'adopt_service', 'mute_monitor', 'pause_monitor', 'post_status_incident', 'update_status_incident',
     ];
 
@@ -102,8 +108,8 @@ class AssistantAgent
     /** @return array<string, mixed> */
     public static function load(?string $id, Workspace $workspace, User $user): array
     {
-        $chat = $id !== null ? Cache::get(self::cacheKey($id)) : null;
-        if (! is_array($chat) || $chat['workspace_id'] !== $workspace->id || $chat['user_id'] !== $user->id) {
+        $chat = $id !== null ? self::stored($id) : null;
+        if ($chat === null || $chat['workspace_id'] !== $workspace->id || $chat['user_id'] !== $user->id) {
             $chat = [
                 'id' => (string) Str::uuid(),
                 'workspace_id' => $workspace->id,
@@ -124,9 +130,9 @@ class AssistantAgent
      */
     public static function reload(array $chat): array
     {
-        $stored = Cache::get(self::cacheKey($chat['id']));
+        $stored = self::stored($chat['id']);
 
-        return is_array($stored) && $stored['workspace_id'] === $chat['workspace_id'] && $stored['user_id'] === $chat['user_id'] ? $stored : $chat;
+        return $stored !== null && $stored['workspace_id'] === $chat['workspace_id'] && $stored['user_id'] === $chat['user_id'] ? $stored : $chat;
     }
 
     /**
@@ -853,7 +859,68 @@ PROMPT;
 
     private function save(): void
     {
-        Cache::put(self::cacheKey($this->chat['id']), $this->chat, now()->addHours(self::TTL_HOURS));
+        Cache::put(self::cacheKey($this->chat['id']), self::sealed($this->chat, seal: true), now()->addHours(self::TTL_HOURS));
+    }
+
+    /** @return array<string, mixed>|null */
+    private static function stored(string $id): ?array
+    {
+        $chat = Cache::get(self::cacheKey($id));
+        try {
+            return is_array($chat) ? self::sealed($chat, seal: false) : null;
+        } catch (DecryptException) {
+            return null;
+        }
+    }
+
+    /**
+     * Encrypts the secret arguments of the chat's tool calls for the cache, or
+     * decrypts them again: the calls waiting for approval, and those in the
+     * history the model sees. The cache store never holds a tool argument
+     * like secret_key, a password or env values in plain text. What the
+     * person types into the chat is kept as they typed it.
+     *
+     * @param  array<string, mixed>  $chat
+     * @return array<string, mixed>
+     */
+    private static function sealed(array $chat, bool $seal): array
+    {
+        $calls = fn (array $calls): array => array_map(fn (array $call) => ['arguments' => self::seal($call['arguments'] ?? [], $seal)] + $call, $calls);
+        $chat['pending'] = $calls($chat['pending'] ?? []);
+        foreach ($chat['messages'] ?? [] as $i => $m) {
+            if (isset($m['calls'])) {
+                $chat['messages'][$i]['calls'] = $calls($m['calls']);
+            }
+            foreach ($m['openai_output'] ?? [] as $j => $item) {
+                if (array_key_exists('arguments', $item)) {
+                    $chat['messages'][$i]['openai_output'][$j]['arguments'] = self::seal(['arguments' => $item['arguments']], $seal, secret: true)['arguments'];
+                }
+            }
+        }
+
+        return $chat;
+    }
+
+    /**
+     * Goes as deep as the arguments do. They come from the model's JSON, so
+     * they can't refer back to themselves, and json_decode stops at 512 levels.
+     *
+     * @param  array<mixed>  $arguments
+     * @return array<mixed>
+     */
+    private static function seal(array $arguments, bool $seal, bool $secret = false): array
+    {
+        foreach ($arguments as $key => $value) {
+            if (! $seal && is_array($value) && array_keys($value) === [self::SEALED] && is_string($value[self::SEALED])) {
+                $arguments[$key] = Crypt::decrypt($value[self::SEALED]);
+            } elseif ($seal && $value !== null && ! is_bool($value) && ($secret || (is_string($key) && McpServer::isSecret($key)))) {
+                $arguments[$key] = [self::SEALED => Crypt::encrypt($value)];
+            } elseif (is_array($value)) {
+                $arguments[$key] = self::seal($value, $seal);
+            }
+        }
+
+        return $arguments;
     }
 
     private static function cacheKey(string $id): string
@@ -901,6 +968,8 @@ PROMPT;
                 continue;
             }
             $text = match (true) {
+                $key === 'access_key' && is_string($value) => BackupDestinations::maskKey($value),
+                is_scalar($value) && ! is_bool($value) && McpServer::isSecret((string) $key) => 'Hidden',
                 is_bool($value) => $value ? 'Yes' : 'No',
                 $value === null => 'None',
                 is_scalar($value) => (string) $value,

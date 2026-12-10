@@ -17,7 +17,7 @@ final class DeployFailure
      */
     public static function explain(DaemonJob $job): ?array
     {
-        if (! in_array($job->state, ['failed', 'timed_out', 'refused'], true) || $job->kind === 'service_exec') {
+        if (! in_array($job->state, ['failed', 'timed_out', 'refused'], true) || in_array($job->kind, DaemonJob::CONSOLE_KINDS, true)) {
             return null;
         }
 

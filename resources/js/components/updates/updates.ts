@@ -131,6 +131,10 @@ export type RolloutTarget = {
     state: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
     outcome: string | null;
     installed: { name: string; version: string | null }[];
+    /** Before its turn: services the install may restart. After: what it may have restarted. */
+    mayRestart?: string[];
+    /** Left out, as they may restart a service the machine protects. */
+    heldBack?: { name: string; security: boolean; units: string[] }[];
     jobId: string | null;
     rebootJobId: string | null;
     startedAt: string | null;
@@ -251,7 +255,7 @@ function csrf(): string {
 }
 
 export async function sendJson<T>(
-    method: 'GET' | 'POST' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     url: string,
     body?: object,
 ): Promise<T> {

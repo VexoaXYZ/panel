@@ -45,6 +45,7 @@ use App\Support\Traffic\ExistingSites;
 use App\Support\Traffic\SiteTraffic;
 use App\Support\Traffic\TrafficSwitch;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
@@ -280,6 +281,21 @@ class MachineServiceController extends Controller
         }
         if (in_array($data['action'], ['exec', 'repair'], true) && ! $found['container']) {
             return response()->json(['error' => 'That only works for container services.'], 409);
+        }
+        // An app that never ran has nothing on the machine to remove: the panel forgets it.
+        if ($data['action'] === 'remove' && $found['missing']) {
+            $app = (string) $found['name'];
+            try {
+                $forgotten = AppDeploys::forget($machine, $app);
+            } catch (LockTimeoutException) {
+                return response()->json(['error' => 'A push deploy of it is being started. Try again in a moment.'], 409);
+            }
+            if (! $forgotten) {
+                return response()->json(['error' => 'It’s deploying now. Cancel the deploy, or wait for it to finish, then remove it.'], 409);
+            }
+            Activity::record($workspace, 'service.remove', $app, $machine, meta: ['never_ran' => true]);
+
+            return response()->json(['removed' => true]);
         }
         if ($data['action'] === 'remove' && ! self::removable($machine, $found)) {
             return response()->json(['error' => str_starts_with($service, 'systemd:')
@@ -965,6 +981,7 @@ class MachineServiceController extends Controller
         $key = (string) ($found['key'] ?? '');
 
         return ($found['container'] ?? false) === true
+            || ($found['missing'] ?? false) === true
             || (str_starts_with($key, 'systemd:') && DaemonJobQueue::canRemoveSystemd($machine));
     }
 }

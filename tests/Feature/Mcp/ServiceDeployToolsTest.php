@@ -7,6 +7,7 @@ use App\Mcp\Tools\DeployTools;
 use App\Mcp\Tools\ServiceTools;
 use App\Models\Activity;
 use App\Models\DaemonJob;
+use App\Models\Integration;
 use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
@@ -294,6 +295,41 @@ test('get_connection gives an app the database’s settings at the Docker bridge
 
     expect(mcpCall($workspace, $key, 'get_connection', ['machine' => 'web-1', 'service' => 'shop'])['text'])->toContain('isn’t a database or cache ServerOS deployed')
         ->and(mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ]), 'get_connection', ['machine' => 'web-1', 'service' => 'postgres'])['error'])->toBeTrue();
+});
+
+test('get_connection passes a setting that points at a secret in OpenBao on as it is, says so, and leaves out the URL built from it', function () {
+    [$workspace, $machine, $key] = serviceToolsSetup();
+    $machine->forceFill(['facts' => ['interfaces' => [['name' => 'docker0', 'addresses' => ['172.18.0.1/16']]]]])->save();
+    $template = app(ServiceTemplateCatalog::class)->find('postgres');
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'deploy', 'service' => 'postgres', 'state' => 'succeeded', 'log' => [],
+        'command' => ['job' => ['type' => 'deploy', 'service' => 'postgres', 'commit' => sha1("postgres\n".json_encode($template->files)), 'port' => 5432,
+            'env' => ['POSTGRES_USER' => 'app', 'POSTGRES_PASSWORD' => 'bao://secret/shop#db', 'POSTGRES_DB' => 'shop']]]]);
+    $credentials = ['url' => 'https://bao.example.com:8200', 'secret' => 'hvs.token', 'mount' => 'secret', 'namespace' => ''];
+    Integration::query()->create(['workspace_id' => $workspace->id, 'provider' => 'openbao', 'label' => 'bao.example.com', 'fingerprint' => Integration::fingerprintOf('openbao', $credentials),
+        'credentials' => $credentials, 'meta' => ['address' => $credentials['url'], 'mount' => 'secret', 'kv' => 2, 'auth' => 'token'], 'status' => Integration::CONNECTED]);
+
+    $result = mcpCall($workspace, $key, 'get_connection', ['machine' => 'web-1', 'service' => 'postgres']);
+    expect($result['error'])->toBeFalse($result['text'])
+        ->and($result['data']['env'])->not->toHaveKey('DATABASE_URL')
+        ->and($result['data']['env']['DB_PASSWORD'])->toBe('bao://secret/shop#db')
+        ->and($result['data']['secretReferences']['settings'])->toBe(['DB_PASSWORD'])
+        ->and($result['data']['secretReferences']['note'])->toContain('Give them to the app as they are');
+});
+
+test('get_connection refuses a MongoDB whose login is in OpenBao, saying why, instead of giving no settings', function () {
+    [$workspace, $machine, $key] = serviceToolsSetup();
+    $template = app(ServiceTemplateCatalog::class)->find('mongodb');
+    DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'kind' => 'deploy', 'service' => 'mongo', 'state' => 'succeeded', 'log' => [],
+        'command' => ['job' => ['type' => 'deploy', 'service' => 'mongo', 'commit' => sha1("mongodb\n".json_encode($template->files)), 'port' => 27017,
+            // BACKUP_KEY is a reference too, but not part of the login, so the refusal doesn't name it.
+            'env' => ['MONGO_USER' => 'bao://secret/mongo#user', 'MONGO_PASSWORD' => 'bao://secret/mongo#password', 'BACKUP_KEY' => 'bao://secret/mongo#backup']]]]);
+    $credentials = ['url' => 'https://bao.example.com:8200', 'secret' => 'hvs.token', 'mount' => 'secret', 'namespace' => ''];
+    Integration::query()->create(['workspace_id' => $workspace->id, 'provider' => 'openbao', 'label' => 'bao.example.com', 'fingerprint' => Integration::fingerprintOf('openbao', $credentials),
+        'credentials' => $credentials, 'meta' => ['address' => $credentials['url'], 'mount' => 'secret', 'kv' => 2, 'auth' => 'token'], 'status' => Integration::CONNECTED]);
+
+    $result = mcpCall($workspace, $key, 'get_connection', ['machine' => 'web-1', 'service' => 'mongo']);
+    expect($result['error'])->toBeTrue()
+        ->and($result['text'])->toContain('The database’s login (MONGO_USER, MONGO_PASSWORD) is kept in OpenBao, which ServerOS never reads, so it can’t build MONGODB_URI for the app.');
 });
 
 test('templates that control Docker on the machine need a connection allowed to run commands', function () {

@@ -69,6 +69,7 @@ final class WorkflowSteps
                         'steps' => 6000,
                         'prompt' => AgentSpec::MAX_PROMPT,
                         'body', 'command', 'message', 'setup', 'check' => 2000,
+                        'allow_hosts' => 1000,
                         default => 300,
                     }) : $value;
                 }

@@ -9,6 +9,7 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -18,6 +19,14 @@ class ProjectData
     public const array COPYABLE = ['postgres', 'mysql', 'mariadb', 'mongodb'];
 
     private const int TIMEOUT = 3600;
+
+    /** The settings of the original that sourceEnv signs in with. */
+    private const array SOURCE_SETTINGS = [
+        'postgres' => ['POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB'],
+        'mysql' => ['MYSQL_ROOT_PASSWORD', 'MYSQL_DATABASE'],
+        'mariadb' => ['MARIADB_ROOT_PASSWORD', 'MARIADB_DATABASE'],
+        'mongodb' => ['MONGO_USER', 'MONGO_PASSWORD'],
+    ];
 
     public function __construct(
         private readonly DaemonJobQueue $queue,
@@ -77,6 +86,11 @@ class ProjectData
         $target = Deploys::lastDeploy($node->machine, $node->name);
         if ($source === null) {
             $node->forceFill(['data_state' => 'failed', 'data_error' => "{$origin->name} has no deploy to copy from."])->save();
+
+            return;
+        }
+        if (($references = self::sourceReferences($origin, (array) ($source->command['job']['env'] ?? []))) !== []) {
+            $node->forceFill(['data_state' => 'failed', 'data_error' => mb_substr(implode(', ', $references).' on '.$origin->name.(count($references) > 1 ? ' point at secrets' : ' points at a secret')." in OpenBao, which ServerOS never reads, so it can’t sign in to copy the data. Copy it yourself, or give {$origin->name} plain values.", 0, 500)])->save();
 
             return;
         }
@@ -235,6 +249,25 @@ class ProjectData
             ],
             default => throw new RuntimeException("{$template} can’t be copied."),
         };
+    }
+
+    /**
+     * The settings the copy signs in to the original with that point at a
+     * secret in OpenBao. The machine fetches those only for a deploy, and a
+     * service_exec would get the bao:// text. With no OpenBao connected,
+     * bao:// is a plain value, as it is when deployed.
+     *
+     * @param  array<array-key, mixed>  $env
+     * @return list<string>
+     */
+    private static function sourceReferences(ProjectNode $origin, array $env): array
+    {
+        if (! SecretReferences::usedBy($origin->machine->workspace)) {
+            return [];
+        }
+        $read = self::SOURCE_SETTINGS[(string) $origin->template] ?? [];
+
+        return array_values(array_filter($read, fn (string $name) => SecretReferences::isReference($env[$name] ?? null)));
     }
 
     public static function command(string $template): string

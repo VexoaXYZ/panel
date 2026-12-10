@@ -1,9 +1,12 @@
 <?php
 
+use App\Models\BackupDestination;
 use App\Models\Workspace;
 use App\Models\WorkspaceAiKey;
 use App\Support\Assistant\AgentChat;
+use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
 function openAiAssistantResponse(array $output, string $model = 'gpt-6.1-sol'): array
@@ -112,6 +115,46 @@ test('OpenAI resumes a cached tool call only after approval', function (bool $ap
     });
     Http::assertSentCount(3);
 })->with([true, false]);
+
+test('an OpenAI call waiting for approval keeps its arguments encrypted in the cache, and sends them back unchanged once approved', function () {
+    $workspace = Workspace::factory()->create(['mcp_call_limit_override' => -1]);
+    WorkspaceAiKey::query()->create(['workspace_id' => $workspace->id, 'provider' => 'openai', 'key' => 'sk-test', 'hint' => '…test', 'model' => 'gpt-6.1-sol']);
+    $call = openAiAssistantCall('call_add', 'add_backup_destination', [
+        'type' => 's3', 'name' => 'Worlds', 'endpoint' => 's3.eu-west-2.amazonaws.com', 'region' => 'eu-west-2', 'bucket' => 'my-worlds',
+        'access_key' => 'AKIAEXAMPLE0007XYZ', 'secret_key' => 'not-a-real-secret-0123456789',
+    ]);
+    Http::fake([
+        'api.openai.com/v1/responses' => Http::sequence()
+            ->push(openAiAssistantResponse([openAiAssistantCall('call_load', 'load_tools', ['names' => ['add_backup_destination']])]))
+            ->push(openAiAssistantResponse([$call]))
+            ->push(openAiAssistantResponse([openAiAssistantText('Added Worlds.')])),
+        '*' => Http::response('', 200),
+    ]);
+    app()->instance(HostResolver::class, new class extends HostResolver
+    {
+        protected function addresses(string $host): array
+        {
+            return ['52.95.150.10'];
+        }
+    });
+    $url = $workspace->url().'/assistant';
+
+    $events = openAiAssistantEvents($this->actingAs($workspace->owner)->post($url, ['message' => 'Add my bucket.'])->streamedContent());
+    $chat = collect($events)->firstWhere('type', 'chat')['id'];
+    $cached = Cache::get("assistant:chat:{$chat}");
+    $output = collect($cached['messages'])->pluck('openai_output')->flatten(1)->firstWhere('call_id', 'call_add');
+    expect(collect($events)->firstWhere('type', 'approval')['id'])->toBe('call_add')
+        ->and(serialize($cached))->toContain('call_add')->not->toContain('not-a-real-secret-0123456789')->not->toContain('AKIAEXAMPLE0007XYZ')
+        // OpenAI's own copy of the call keeps its arguments as one JSON string, sealed whole.
+        ->and($output['arguments'])->toBeArray()->toHaveKey('__sealed');
+
+    $this->post("{$url}/decide", ['chat' => $chat, 'call' => 'call_add', 'approve' => true])->assertOk()->streamedContent();
+
+    expect(BackupDestination::query()->sole()->settings)->toMatchArray(['access_key' => 'AKIAEXAMPLE0007XYZ', 'secret_key' => 'not-a-real-secret-0123456789']);
+    // The function call goes back to OpenAI exactly as it came, arguments string and all.
+    Http::assertSent(fn (Request $r) => str_contains($r->url(), 'api.openai.com') && in_array($call, $r['input'] ?? [], true)
+        && collect($r['input'])->contains(fn (array $item) => ($item['type'] ?? null) === 'function_call_output' && $item['call_id'] === 'call_add'));
+});
 
 test('a new OpenAI chat message resolves the pending call without running it', function () {
     $workspace = Workspace::factory()->create(['mcp_call_limit_override' => -1]);

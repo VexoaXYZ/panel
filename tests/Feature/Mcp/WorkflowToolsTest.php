@@ -60,7 +60,7 @@ function wfToolsViewer(Workspace $workspace): string
 }
 
 /** @param  list<array{0: string, 1: string, 2: array<string, mixed>, 3?: string, 4?: string}>  $steps */
-function wfToolsFlow(Workspace $workspace, array $steps, bool $enabled = false, string $name = 'Test flow'): Workflow
+function wfToolsFlow(Workspace $workspace, array $steps, bool $enabled = false, string $name = 'Test flow', string $agentAccess = 'auto'): Workflow
 {
     $nodes = [];
     $edges = [];
@@ -74,7 +74,7 @@ function wfToolsFlow(Workspace $workspace, array $steps, bool $enabled = false, 
 
     return $workspace->workflows()->create([
         'name' => $name, 'graph' => WorkflowSteps::clean(['nodes' => $nodes, 'edges' => $edges]), 'enabled' => $enabled,
-        'run_as' => $workspace->owner_id, 'trigger' => $steps[0][2]['event'] ?? 'manual',
+        'run_as' => $workspace->owner_id, 'trigger' => $steps[0][2]['event'] ?? 'manual', 'agent_access' => $agentAccess,
     ]);
 }
 

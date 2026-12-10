@@ -64,7 +64,7 @@ class AgentTaskController extends Controller
     {
         $this->enabled();
         $this->own($workspace, $task);
-        $task->load(['machine:id,workspace_id,name,facts,uid,last_seen_at,disconnected_at,hosted_by,inventory', 'user:id,name']);
+        $task->load(['machine:id,workspace_id,name,facts,uid,last_seen_at,disconnected_at,hosted_by,inventory,daemon_version', 'user:id,name']);
 
         return Inertia::render('workspace/AgentTaskShow', [
             'workspace' => $workspace->toPageProps(),
@@ -104,6 +104,7 @@ class AgentTaskController extends Controller
             'agents' => ['required', 'integer', 'min:1', 'max:'.AgentTask::MAX_AGENTS],
             'setup' => ['nullable', 'string', 'max:500'],
             'check' => ['nullable', 'string', 'max:500'],
+            'allow_hosts' => ['nullable', 'string', 'max:1000'],
             'minutes' => ['nullable', 'integer', 'min:'.AgentSpec::MIN_MINUTES, 'max:'.AgentSpec::MAX_MINUTES],
             'context' => ['nullable', 'string', 'max:200'],
             'when' => ['nullable', Rule::in(['now', 'tonight'])],
@@ -142,7 +143,7 @@ class AgentTaskController extends Controller
         try {
             // All or nothing: a task the line has no room for isn't left behind.
             $task = DB::transaction(function () use ($tasks, $workspace, $request, $input, $context) {
-                /** @var array{prompt: string, title?: string|null, machine_id: int, service: string, agent: string, model?: string|null, repo?: string|null, branch?: string|null, pull_request: bool, agents: int, setup?: string|null, check?: string|null, minutes?: int|null} $input */
+                /** @var array{prompt: string, title?: string|null, machine_id: int, service: string, agent: string, model?: string|null, repo?: string|null, branch?: string|null, pull_request: bool, agents: int, setup?: string|null, check?: string|null, allow_hosts?: string|null, minutes?: int|null} $input */
                 $task = $tasks->create($workspace, $request->user(), $input, $context);
                 $tasks->request($task, $request->user(), $task->agents, when: (string) ($request->input('when') ?: 'now'));
                 Activity::record($workspace, 'agent.task', $task->title, null, $request->user(), ['task' => $task->id, 'agents' => $task->agents]);

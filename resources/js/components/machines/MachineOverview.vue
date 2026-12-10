@@ -3,6 +3,12 @@ import { trans } from 'laravel-vue-i18n';
 import { Link, router } from '@inertiajs/vue3';
 import { Check } from '@lucide/vue';
 import { computed } from 'vue';
+import type {
+    HeldBack,
+    MayRestart,
+    ScheduledInstall,
+    UpdateService,
+} from '@/lib/updateRestarts';
 import BrandLogo from '@/components/dash/BrandLogo.vue';
 import DashTray from '@/components/dash/DashTray.vue';
 import GaugeDial from '@/components/dash/GaugeDial.vue';
@@ -80,7 +86,13 @@ export type MachineOverviewData = {
             to: string | null;
             security: boolean;
             archs?: string[];
+            services?: UpdateService[] | null;
         }[];
+        restartsKnown?: boolean;
+        mayRestart?: MayRestart[];
+        protected?: string[];
+        heldBack?: HeldBack[];
+        scheduled?: ScheduledInstall[];
     };
     backup: { schedule: string; destination: string | null };
     backups: BackupRun[];

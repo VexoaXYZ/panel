@@ -249,6 +249,22 @@ final class DeployOnPush
      */
     private function locked(Machine $machine, string $app, callable $callback): mixed
     {
+        return self::lock($machine, $app, $callback);
+    }
+
+    /**
+     * Runs $callback holding the lock push deploys of the app are held and
+     * released under.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     *
+     * @throws LockTimeoutException
+     */
+    public static function lock(Machine $machine, string $app, callable $callback): mixed
+    {
         return Cache::lock('deploy-on-push:'.$machine->id.':'.$app, 30)->block(10, $callback);
     }
 

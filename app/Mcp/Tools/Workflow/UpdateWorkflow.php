@@ -7,6 +7,7 @@ use App\Mcp\Schema;
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
+use App\Support\Workflows\AgentAccess;
 use App\Support\Workflows\WorkflowSchedule;
 use App\Support\Workflows\WorkflowSteps;
 
@@ -27,7 +28,7 @@ final class UpdateWorkflow extends Tool
         return 'Saves a workflow as the dashboard’s editor does. Give any of: name, description (empty clears it), enabled (true turns it on, so it runs on its own when its trigger fires; false turns it off), and graph, which REPLACES the whole graph: send every node and edge to keep (start from get_workflow’s graph; get_workflow_reference describes kinds, ports and rules). What you leave out stays as it is. '
             .'Steps that still need something (a machine, a service, a monitor…) can be saved while it’s off: they come back in `problems`. It can only be turned on, or stay on, with no problems, and on the Pro or Scale plan. '
             .'Saving makes you the one its machine steps run as (with your permissions), and moves a schedule’s next run; a webhook trigger gets its secret URL (shown only in the dashboard). '
-            .'A workflow with a command step needs two-factor authentication on, and a connection allowed to run commands. Saved over a connection that isn’t, its redeploy and promote steps fail for an app that can control Docker on its machine (its repository’s own Compose file, or the Docker socket) until it is saved from the dashboard again. Turning one on means it will act on machines by itself (restart, stop, deploy, run commands): say what it will do and check with the person first. Returns the saved workflow as get_workflow does, and what changed.';
+            .'A workflow with a command step needs two-factor authentication on, and a connection allowed to run commands. Saved over a connection that isn’t, its redeploy and promote steps fail for an app that can control Docker on its machine (its repository’s own Compose file, or the Docker socket) until it is saved from the dashboard again. Turning one on means it will act on machines by itself (restart, stop, deploy, run commands): say what it will do and check with the person first. Changing its steps sets its agent access back to off: only a person can let agents run it again, in its editor. Returns the saved workflow as get_workflow does, and what changed.';
     }
 
     public function inputSchema(): array
@@ -129,6 +130,11 @@ final class UpdateWorkflow extends Tool
         if ($event === 'webhook' && $workflow->webhook_token === null) {
             $workflow->rotateWebhook();
         }
+        // Steps changed through a connection are new to the person who let agents run the old ones.
+        $closed = $before['graph'] !== json_encode($graph) && $workflow->agent_access !== AgentAccess::OFF;
+        if ($closed) {
+            $workflow->agent_access = AgentAccess::OFF;
+        }
         $workflow->save();
 
         $context->record(match (true) {
@@ -153,7 +159,7 @@ final class UpdateWorkflow extends Tool
                 ! $enabled && $wasEnabled => "“{$workflow->name}” is off: it won’t run on its own.",
                 $view['problems'] !== [] => "Saved “{$workflow->name}”, still off: fix its problems before turning it on.",
                 default => "Saved “{$workflow->name}”.".($enabled ? '' : ' It’s off; turn it on with enabled true.'),
-            },
+            }.($closed ? ' Its steps changed, so agents may no longer run it until a person allows it again in its editor.' : ''),
         ];
     }
 }

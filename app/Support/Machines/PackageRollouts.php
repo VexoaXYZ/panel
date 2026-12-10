@@ -309,6 +309,20 @@ final class PackageRollouts
         }
 
         $waiting = MachinePackageUpdate::query()->where('machine_id', $machine->id)->get(['name', 'installed', 'candidate']);
+        // Updates that may restart a service this machine protects stay
+        // waiting (and still alert, if they're for security).
+        $stored = PackageUpdates::stored($machine);
+        $wanted = $rollout->everything() ? array_column($stored, 'name') : array_column($rollout->packages, 'name');
+        $held = array_values(array_filter(
+            UpdateRestarts::heldBack($stored, UpdateRestarts::protected($machine)),
+            fn (array $h) => in_array($h['name'], $wanted, true),
+        ));
+        $heldNames = array_column($held, 'name');
+        $target->held_back = $held === [] ? null : $held;
+        if ($held !== []) {
+            $skip = fn (string $why) => $this->settle($target, 'skipped', $why.' '.UpdateRestarts::heldText($held));
+        }
+
         if ($rollout->mode === 'exact') {
             if (! DaemonJobQueue::canInstallVersions($machine)) {
                 return $skip('Daemon too old for exact versions. Update it first with “sudo serverosd update”.');
@@ -316,6 +330,9 @@ final class PackageRollouts
             $install = [];
             $gone = [];
             foreach ($rollout->packages as $package) {
+                if (in_array($package['name'], $heldNames, true)) {
+                    continue;
+                }
                 $rows = $waiting->where('name', $package['name']);
                 if ($rows->contains('candidate', $package['version'])) {
                     $install[] = ['name' => $package['name'], 'version' => (string) $package['version']];
@@ -324,18 +341,22 @@ final class PackageRollouts
                 }
             }
             if ($install === []) {
-                return $gone === []
-                    ? $this->settle($target, 'done', 'Already on these versions.')
-                    : $skip(self::list($gone).' isn’t offered here any more.');
+                return match (true) {
+                    $gone !== [] => $skip(self::list($gone).' isn’t offered here any more.'),
+                    $held !== [] => $this->settle($target, 'skipped', UpdateRestarts::heldText($held)),
+                    default => $this->settle($target, 'done', 'Already on these versions.'),
+                };
             }
             [$kind, $job] = ['package_install_versions', ['type' => 'package_install_versions', 'packages' => $install, 'allow_downgrade' => $rollout->allow_downgrade]];
-        } elseif ($rollout->everything()) {
+        } elseif ($rollout->everything() && $held === []) {
             $install = [];
             [$kind, $job] = ['package_updates', ['type' => 'package_updates', 'apply' => true, 'security_only' => false]];
         } else {
-            $names = array_values(array_intersect(array_column($rollout->packages, 'name'), $waiting->pluck('name')->all()));
+            $names = array_values(array_diff(array_intersect($wanted, $waiting->pluck('name')->all()), $heldNames));
             if ($names === []) {
-                return $skip('None of these updates were waiting here.');
+                return $held !== []
+                    ? $this->settle($target, 'skipped', UpdateRestarts::heldText($held))
+                    : $skip('None of these updates were waiting here.');
             }
             if (! MachineUpdatesController::canPick($machine)) {
                 return $skip('Daemon too old to install chosen packages. Update it first with “sudo serverosd update”.');
@@ -343,6 +364,8 @@ final class PackageRollouts
             $install = array_map(fn (string $name) => ['name' => $name, 'version' => null], $names);
             [$kind, $job] = ['package_install', ['type' => 'package_install', 'packages' => $names]];
         }
+        $installing = $rollout->everything() && $held === [] ? array_column($stored, 'name') : array_column($install, 'name');
+        $restarts = array_column(UpdateRestarts::summarise(array_filter($stored, fn (array $p) => in_array($p['name'], $installing, true))), 'unit');
 
         try {
             $record = $this->queue->queue($machine, $user, $kind, $job, null, self::INSTALL_TIMEOUT);
@@ -351,7 +374,7 @@ final class PackageRollouts
 
             return $this->settle($target, 'failed', 'Couldn’t start the install: '.$e->getMessage());
         }
-        $target->forceFill(['state' => 'running', 'job_id' => $record->id, 'started_at' => now(), 'installed' => $install, 'outcome' => null])->save();
+        $target->forceFill(['state' => 'running', 'job_id' => $record->id, 'started_at' => now(), 'installed' => $install, 'restarts' => $restarts === [] ? null : array_slice($restarts, 0, 50), 'outcome' => null])->save();
 
         return 'running';
     }
@@ -447,6 +470,9 @@ final class PackageRollouts
 
     private function settle(PackageRolloutMachine $target, string $state, string $outcome): string
     {
+        if ($state === 'done' && ($target->held_back ?? []) !== []) {
+            $outcome .= ' '.UpdateRestarts::heldText($target->held_back);
+        }
         $target->forceFill(['state' => $state, 'outcome' => $outcome, 'finished_at' => now()])->save();
 
         return $state;
@@ -458,12 +484,18 @@ final class PackageRollouts
         $failed = (int) ($counts['failed'] ?? 0);
         $rollout->forceFill(['state' => $failed > 0 ? 'failed' : 'done', 'finished_at' => now()])->save();
 
-        Activity::system($rollout->workspace_id, 'updates.rollout_done', $rollout->name, null, [
+        $targets = $rollout->targets()->get(['state', 'restarts', 'held_back']);
+        $restarted = $targets->where('state', 'done')->flatMap(fn (PackageRolloutMachine $t) => $t->restarts ?? [])->unique()->values();
+        $held = $targets->flatMap(fn (PackageRolloutMachine $t) => array_column($t->held_back ?? [], 'name'))->unique()->values();
+
+        Activity::system($rollout->workspace_id, 'updates.rollout_done', $rollout->name, null, array_filter([
             'state' => $rollout->state,
             'done' => (int) ($counts['done'] ?? 0),
             'failed' => $failed,
             'skipped' => (int) ($counts['skipped'] ?? 0),
-        ]);
+            'restarted' => $restarted->isEmpty() ? null : $restarted->take(10)->all(),
+            'held' => $held->isEmpty() ? null : $held->take(10)->all(),
+        ], fn ($v) => $v !== null));
     }
 
     /** @return array<string, mixed> */
@@ -513,12 +545,71 @@ final class PackageRollouts
                 'state' => $t->state,
                 'outcome' => $t->outcome,
                 'installed' => $t->installed ?? [],
+                'mayRestart' => $t->state === 'pending' ? self::upcoming($rollout, $t->machine) : ($t->restarts ?? []),
+                'heldBack' => $t->state === 'pending' ? self::held($rollout, $t->machine) : ($t->held_back ?? []),
                 'jobId' => $t->job_id,
                 'rebootJobId' => $t->reboot_job_id,
                 'startedAt' => $t->started_at?->toIso8601String(),
                 'finishedAt' => $t->finished_at?->toIso8601String(),
             ])->values()->all(),
         ];
+    }
+
+    /**
+     * What this rollout would install on a machine that hasn't had its turn
+     * yet: the services that may restart.
+     *
+     * @return list<string>
+     */
+    public static function upcoming(PackageRollout $rollout, Machine $machine): array
+    {
+        $stored = PackageUpdates::stored($machine);
+        $held = array_column(self::held($rollout, $machine, $stored), 'name');
+        $names = $rollout->everything() ? array_column($stored, 'name') : array_column($rollout->packages, 'name');
+        $installing = array_filter($stored, fn (array $p) => in_array($p['name'], $names, true) && ! in_array($p['name'], $held, true));
+
+        return array_column(UpdateRestarts::summarise($installing), 'unit');
+    }
+
+    /**
+     * What this rollout would leave out on a machine, for its protected services.
+     *
+     * @param  list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>|null  $stored
+     * @return list<array{name: string, security: bool, units: list<string>}>
+     */
+    public static function held(PackageRollout $rollout, Machine $machine, ?array $stored = null): array
+    {
+        $stored ??= PackageUpdates::stored($machine);
+        $names = $rollout->everything() ? array_column($stored, 'name') : array_column($rollout->packages, 'name');
+
+        return array_values(array_filter(
+            UpdateRestarts::heldBack($stored, UpdateRestarts::protected($machine)),
+            fn (array $h) => in_array($h['name'], $names, true),
+        ));
+    }
+
+    /**
+     * Scheduled installs that include this machine and haven't started.
+     *
+     * @return list<array{id: int, name: string, scheduledFor: string|null, machines: int, everything: bool, packages: int, by: string|null}>
+     */
+    public static function scheduledOn(Machine $machine): array
+    {
+        return array_values(PackageRollout::query()
+            ->where('workspace_id', $machine->workspace_id)
+            ->where('state', 'pending')->whereNotNull('scheduled_for')
+            ->whereHas('targets', fn ($q) => $q->where('machine_id', $machine->id))
+            ->withCount('targets')->with('creator:id,name')
+            ->orderBy('scheduled_for')->limit(20)->get()
+            ->map(fn (PackageRollout $r) => [
+                'id' => $r->id,
+                'name' => $r->name,
+                'scheduledFor' => $r->scheduled_for?->toIso8601String(),
+                'machines' => (int) $r->getAttribute('targets_count'),
+                'everything' => $r->everything(),
+                'packages' => count($r->packages),
+                'by' => $r->creator?->name,
+            ])->all());
     }
 
     /** @param  list<array{name: string, version: string|null}>  $packages */

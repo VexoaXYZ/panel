@@ -931,7 +931,8 @@ onBeforeUnmount(() => {
         />
 
         <MachineUpdatesTab
-            v-else-if="current === 'system-updates'"
+            v-else-if="current === 'system-updates' && machine.id"
+            :machine-id="machine.id"
             :updates="overview.updates"
             :can-manage="canManage"
             :connected="!!machine.uid"

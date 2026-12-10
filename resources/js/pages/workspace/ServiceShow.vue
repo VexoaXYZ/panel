@@ -1198,8 +1198,11 @@ const removeConfirm = ref('');
 const removeData = ref(false);
 const removeDataSure = ref(false);
 const removeAdopted = computed(() => props.service.origin !== 'created');
+// An app that never ran is only removed from the panel, so its machine needn't be online.
 const canRemove = computed(
-    () => canManage.value && props.commandsEnabled && online.value,
+    () =>
+        canManage.value &&
+        (missing.value || (props.commandsEnabled && online.value)),
 );
 const removeError = ref<string | null>(null);
 const removeBusy = ref(false);
@@ -2465,7 +2468,14 @@ onBeforeUnmount(() => {
                 <DialogTitle>{{
                     $t('Remove :name?', { name: service.name })
                 }}</DialogTitle>
-                <DialogDescription v-if="!service.container">
+                <DialogDescription v-if="missing">
+                    {{
+                        $t(
+                            'It never ran on the machine, so this removes it from ServerOS: its settings and this page go.',
+                        )
+                    }}
+                </DialogDescription>
+                <DialogDescription v-else-if="!service.container">
                     {{
                         $t(
                             'It stops, won’t start again at boot, and its unit file is deleted if it was made on this machine. A service installed by a package keeps its files: uninstall the package to remove it completely. Files and data it uses are never touched.',

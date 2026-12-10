@@ -158,9 +158,11 @@ test('a bucket that turns the keys down is not added, and says why', function ()
     $this->actingAs($workspace->owner)->post($base.'/backup-destinations', [
         'type' => 's3', 'name' => 'Worlds', 'endpoint' => 's3.eu-west-2.amazonaws.com', 'region' => 'eu-west-2',
         'bucket' => 'my-worlds', 'access_key' => 'AKIA1', 'secret_key' => 'wrong',
-    ])->assertSessionHasErrors(['probe' => 'Those keys were turned down. Check the access key and secret.']);
+    ])->assertSessionHasErrors(['probe' => 'Those keys were turned down. Check the access key and secret.'])
+        ->assertSessionHasInput('bucket', 'my-worlds');
 
-    expect(BackupDestination::query()->count())->toBe(0);
+    expect(BackupDestination::query()->count())->toBe(0)
+        ->and(session()->getOldInput())->not->toHaveKey('secret_key')->not->toHaveKey('access_key');
 });
 
 test('setting a receiver up again makes a new key pair, and is recorded', function () {

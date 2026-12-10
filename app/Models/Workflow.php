@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Casts\WorkflowGraph;
 use App\Support\Deploys\HostControl;
+use App\Support\Workflows\AgentAccess;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -17,6 +18,7 @@ use Illuminate\Support\Str;
  * @property string $name
  * @property string|null $description
  * @property bool $enabled
+ * @property string $agent_access
  * @property bool $internal
  * @property bool $host_control
  * @property string $trigger
@@ -51,6 +53,8 @@ class Workflow extends Model
             if (! $workflow->exists || $workflow->isDirty(['graph', 'run_as'])) {
                 $workflow->host_control = HostControl::allowed();
             }
+            // A step that stops or destroys something holds agents to asking first.
+            $workflow->agent_access = AgentAccess::clamp($workflow->agent_access, $workflow->graph);
         });
     }
 

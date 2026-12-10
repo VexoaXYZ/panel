@@ -61,6 +61,9 @@ final class FakeOpenBao
     /** @var array<string, array<string, mixed>> secrets by API path (secret/data/shop), the keys a read returns */
     public array $secrets = [];
 
+    /** @var array<string, int> newest versions by metadata path (secret/metadata/shop) */
+    public array $versions = [];
+
     /** @var list<string> API paths the token's policy can't read */
     public array $unreadable = [];
 
@@ -138,8 +141,15 @@ final class FakeOpenBao
             $method === 'GET' && str_starts_with($path, 'sys/internal/ui/mounts/') => $this->mount(substr($path, strlen('sys/internal/ui/mounts/'))),
             $method === 'GET' && in_array($path, $this->unreadable, true) => Http::response(['errors' => ['1 error occurred:\n\t* permission denied\n\n']], 403),
             $method === 'GET' && isset($this->secrets[$path]) => $this->secret($path, $this->dropsWrapHeader ? null : end($this->calls)['wrap']),
+            $method === 'GET' && isset($this->versions[$path]) => $this->version($path),
             default => Http::response(['errors' => ['unsupported path']], 404),
         };
+    }
+
+    /** A secret's metadata: its newest version, never a value. */
+    private function version(string $path): PromiseInterface
+    {
+        return Http::response(['data' => ['current_version' => $this->versions[$path], 'versions' => []]]);
     }
 
     /** A read of a secret: its keys, or, asked for wrapped, only a single-use token for them. */

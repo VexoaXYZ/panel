@@ -8,7 +8,9 @@ use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppNodes;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 
 final class RemoveService extends Tool
 {
@@ -30,7 +32,8 @@ final class RemoveService extends Tool
             .'Created by ServerOS (managedBy in get_service): its containers stop and are deleted, and if it belongs to a Compose project (details.composeProject), everything in that project goes with it; delete_data also deletes its volumes for good. '
             .'Adopted: only that one container goes, nothing else in its Compose project. Its Docker volumes are kept unless delete_data and delete_adopted_volumes are both true; folders on the machine it uses (bind mounts) are never touched. '
             .'A systemd service stops, won’t start at boot, and its unit file is deleted if it was made on the machine (a package’s stays; uninstall the package to remove it completely); its files and data are never touched, so delete_data doesn’t apply. Units the machine needs (SSH, Docker, systemd’s own) are refused. '
-            .'Discovered only (not adopted): it is adopted first, and the removal follows once that succeeds; the job returned is the adopt. Parts of ServerOS itself are refused. Needs an online machine. Returns the job; pass wait (up to 25 seconds) or follow it with get_job.';
+            .'Discovered only (not adopted): it is adopted first, and the removal follows once that succeeds; the job returned is the adopt. Parts of ServerOS itself are refused. Needs an online machine. Returns the job; pass wait (up to 25 seconds) or follow it with get_job. '
+            .'An app whose deploys all failed (it never ran, so it has no container; get_app shows lastFailure) is removed from ServerOS straight away, with no job: pass its app name as service and as confirm. Its settings go, and deploying the same name later starts fresh.';
     }
 
     public function inputSchema(): array
@@ -64,6 +67,26 @@ final class RemoveService extends Tool
             'delete_adopted_volumes' => ['sometimes', 'boolean'],
             'wait' => ServiceWork::waitRules(),
         ]);
+        $machine = $context->machine($data['machine']);
+        $app = preg_replace('/^app:/', '', trim((string) $data['service'])) ?? '';
+        if ($app !== '' && AppDeploys::neverRan($machine, $app)) {
+            ServiceWork::confirm($data, [$app], 'app');
+            try {
+                $forgotten = AppDeploys::forget($machine, $app);
+            } catch (LockTimeoutException) {
+                throw new ToolError("A push deploy of {$app} is being started. Try again in a moment.");
+            }
+            if (! $forgotten) {
+                throw new ToolError("{$app} is deploying now. Cancel the deploy with cancel_job, or wait for it to finish, then remove it.");
+            }
+            $context->record('service.remove', $app, $machine, ['never_ran' => true]);
+
+            return [
+                'service' => ['key' => "app:{$app}", 'name' => $app, 'machine' => ['id' => $machine->id, 'name' => $machine->name]],
+                'removed' => true,
+                'note' => "{$app} never ran on {$machine->name}, so it was removed from ServerOS: its settings and page are gone. Deploying the same name again starts fresh.",
+            ];
+        }
         [$machine, $service] = ServiceWork::find($context, $data);
         ServiceWork::confirm($data, [(string) ($service['name'] ?? $service['key'])], 'service');
         $key = (string) $service['key'];

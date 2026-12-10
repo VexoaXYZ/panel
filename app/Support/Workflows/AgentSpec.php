@@ -50,6 +50,30 @@ final class AgentSpec
 
     public const SHOT_PART = '::serveros-shot-part::';
 
+    /** The hosts an isolated run's egress proxy turned down: the daemon says this, after the run. */
+    public const BLOCKED = '::serveros-blocked::';
+
+    /** The most hosts “Also allow” takes. */
+    public const MAX_ALLOW = 30;
+
+    /**
+     * What a fresh run's container takes from the Coding agent container's own
+     * settings: where the agents are, and keys set on the service. Never its
+     * GH_TOKEN: the repository is cloned outside the container.
+     */
+    public const SERVICE_ENV = ['PATH', 'NPM_CONFIG_PREFIX', 'NODE_PATH', 'PLAYWRIGHT_BROWSERS_PATH', 'DISABLE_AUTOUPDATER',
+        'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'OLLAMA_URL', 'OLLAMA_API_KEY'];
+
+    /** Package registries every run may reach, for its setup and checks. */
+    public const REGISTRIES = [
+        'registry.npmjs.org', 'registry.yarnpkg.com',
+        'pypi.org', 'files.pythonhosted.org',
+        'crates.io', 'index.crates.io', 'static.crates.io',
+        'proxy.golang.org', 'sum.golang.org',
+        'repo.packagist.org', 'packagist.org',
+        'rubygems.org', 'index.rubygems.org',
+    ];
+
     public const MAX_SHOTS = 3;
 
     public const MAX_CHANGE_CHARS = 400_000;
@@ -80,6 +104,7 @@ final class AgentSpec
             ($rules['agent'] ?? '') === 'opencode' && trim((string) ($rules['model'] ?? '')) === '' => 'Choose OpenCode’s model, like ollama/qwen3-coder:30b.',
             $repo === '' && trim((string) ($rules['setup'] ?? '').($rules['check'] ?? '')) !== '' => 'Setup and check commands run in the repository: choose one.',
             ($rules['minutes'] ?? '') !== '' && ((int) $rules['minutes'] < self::MIN_MINUTES || (int) $rules['minutes'] > self::MAX_MINUTES) => 'Give it between '.self::MIN_MINUTES.' and '.self::MAX_MINUTES.' minutes.',
+            self::extraHosts($rules) === null => 'Also allow takes host names, like registry.example.com or *.example.com, separated by commas.',
             default => null,
         };
     }
@@ -129,7 +154,7 @@ final class AgentSpec
      *
      * @throws RuntimeException
      */
-    public static function job(Workspace $workspace, WorkflowRun $run, string $node, string $service, array $rules): array
+    public static function job(Workspace $workspace, WorkflowRun $run, string $node, string $service, array $rules, bool $isolated = false): array
     {
         $agent = (string) (($rules['agent'] ?? '') ?: 'claude');
         if (trim((string) ($rules['repo'] ?? '')) !== '' && self::repository($run, $rules) === null) {
@@ -196,6 +221,7 @@ final class AgentSpec
         }
 
         $repo = self::repository($run, $rules);
+        $token = null;
         if ($repo !== null) {
             [$owner, $name] = $repo;
             $env['SERVEROS_AGENT_REPO'] = "{$owner}/{$name}";
@@ -205,12 +231,33 @@ final class AgentSpec
                 $env['SERVEROS_AGENT_TITLE'] = self::title($run, $rules);
             }
             $token = app(GitHubApp::class)->tokenFor($workspace, $owner, $name);
-            if ($token !== null) {
+            if ($token !== null && ! $isolated) {
                 $env['SERVEROS_GH_TOKEN'] = $token;
-                if (isset($env['SERVEROS_AGENT_PR_BRANCH'])) {
-                    $env['SERVEROS_AGENT_HANDOFF'] = '1';
-                }
             }
+            // A fresh run hands its change back for ServerOS to push: no token ever goes in.
+            if (isset($env['SERVEROS_AGENT_PR_BRANCH']) && ($token !== null || $isolated)) {
+                $env['SERVEROS_AGENT_HANDOFF'] = '1';
+            }
+        }
+
+        if ($isolated) {
+            return array_filter([
+                'type' => 'agent_run',
+                'run' => self::runName($run, $node),
+                'service' => $service,
+                'tools' => ['/opt/agent'],
+                'command' => 'exec sh -c "$SERVEROS_AGENT_SCRIPT" serveros-agent',
+                'env' => $env,
+                'service_env' => self::SERVICE_ENV,
+                // Cloned by the daemon, outside the container, with the token.
+                'checkout' => $repo === null ? null : array_filter([
+                    'repo' => "https://github.com/{$repo[0]}/{$repo[1]}.git",
+                    'branch' => $env['SERVEROS_AGENT_BRANCH'],
+                    'token' => $token,
+                ], fn ($v) => $v !== null),
+                'timeout_secs' => $minutes * 60,
+                'allow_hosts' => self::allowHosts($agent, $model, $own?->base_url, $rules),
+            ], fn ($v) => $v !== null);
         }
 
         return [
@@ -220,6 +267,61 @@ final class AgentSpec
             'timeout_secs' => $minutes * 60,
             'env' => $env,
         ];
+    }
+
+    /** A name for the run's container on the machine: lowercase letters, digits and dashes. */
+    public static function runName(WorkflowRun $run, string $node): string
+    {
+        return substr("wf{$run->id}-".(trim(preg_replace('/[^a-z0-9]+/', '-', strtolower($node)) ?? '', '-') ?: 'agent'), 0, 40);
+    }
+
+    /**
+     * The hosts the person added under “Also allow”, checked; null when one
+     * isn't a host name.
+     *
+     * @param  array<string, mixed>  $rules
+     * @return list<string>|null
+     */
+    public static function extraHosts(array $rules): ?array
+    {
+        $hosts = preg_split('/[\s,]+/', strtolower(trim((string) ($rules['allow_hosts'] ?? ''))), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($hosts as $host) {
+            if (preg_match('/^(\*\.)?(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*(:\d{1,5})?$/', $host) !== 1 || strlen($host) > 253) {
+                return null;
+            }
+        }
+
+        return count($hosts) > self::MAX_ALLOW ? null : array_values(array_unique($hosts));
+    }
+
+    /**
+     * What a fresh run may reach: the agent's model API, GitHub, the common
+     * package registries, and what the person added.
+     *
+     * @param  array<string, mixed>  $rules
+     * @return list<string>
+     */
+    public static function allowHosts(string $agent, string $model, ?string $ollamaUrl, array $rules): array
+    {
+        $provider = match (true) {
+            $agent === 'codex' => 'openai',
+            $agent === 'opencode' => strtok($model, '/') ?: null,
+            default => 'anthropic',
+        };
+        $ollama = parse_url($ollamaUrl ?: 'http://host.docker.internal:11434');
+        $models = match ($provider) {
+            'anthropic' => ['api.anthropic.com'],
+            'openai' => ['api.openai.com'],
+            'openrouter' => ['openrouter.ai'],
+            'ollama' => [strtolower((string) ($ollama['host'] ?? 'host.docker.internal')).':'.((int) ($ollama['port'] ?? 0) ?: (($ollama['scheme'] ?? 'http') === 'https' ? 443 : 80))],
+            default => [],
+        };
+        // OpenCode reads its list of models from models.dev.
+        if ($agent === 'opencode') {
+            $models[] = 'models.dev';
+        }
+
+        return array_values(array_unique([...$models, 'github.com', 'codeload.github.com', ...self::REGISTRIES, ...(self::extraHosts($rules) ?? [])]));
     }
 
     /** @param  array<string, mixed>  $rules */
@@ -356,16 +458,20 @@ final class AgentSpec
         return mb_substr($title !== '' ? $title : "{$run->workflow->name}: changes from the agent", 0, 120);
     }
 
-    /** @return array{summary: string, pr: string|null, error: string|null, note: string|null, model: string|null, stat: string|null, changes: bool} */
+    /** @return array{summary: string, pr: string|null, error: string|null, note: string|null, model: string|null, stat: string|null, changes: bool, blocked: list<string>} */
     public static function outcome(DaemonJob $job): array
     {
         $log = array_values(array_filter($job->log ?? [], 'is_string'));
         $pr = $error = $note = $model = $stat = null;
         $summaryAt = null;
         $changes = false;
+        $blocked = [];
         foreach ($log as $i => $line) {
             $line = rtrim($line);
-            if (str_starts_with($line, self::PR) && preg_match('#(https://github\.com/\S+/pull/\d+)#', $line, $m)) {
+            if ($job->kind === 'agent_run' && str_starts_with($line, self::BLOCKED)) {
+                // Only the daemon's own line, the last one: the agent's output can't add to it.
+                $blocked = array_slice(array_values(array_filter(preg_split('/\s+/', trim(substr($line, strlen(self::BLOCKED)))) ?: [], fn (string $h) => preg_match('/^[A-Za-z0-9.*:\[\]_-]{1,260}$/', $h) === 1)), 0, 50);
+            } elseif (str_starts_with($line, self::PR) && preg_match('#(https://github\.com/\S+/pull/\d+)#', $line, $m)) {
                 $pr = $m[1];
             } elseif (str_starts_with($line, self::CHANGES)) {
                 $changes = true;
@@ -383,7 +489,7 @@ final class AgentSpec
         }
         $summary = $summaryAt === null ? '' : trim(implode("\n", array_filter(array_slice($log, $summaryAt + 1), fn (string $l) => ! str_starts_with($l, '::serveros-'))));
 
-        return ['summary' => mb_substr($summary, 0, 6000), 'pr' => $pr, 'error' => $error, 'note' => $note, 'model' => $model, 'stat' => $stat, 'changes' => $changes];
+        return ['summary' => mb_substr($summary, 0, 6000), 'pr' => $pr, 'error' => $error, 'note' => $note, 'model' => $model, 'stat' => $stat, 'changes' => $changes, 'blocked' => $blocked];
     }
 
     /**
@@ -520,7 +626,13 @@ fail() { printf '::serveros-error:: %s\n' "$(printf '%s' "$1" | tr '\r\n' '  ')"
 show() { tail -n "$1" "$2" 2>/dev/null | sed 's/::serveros-/:: serveros-/g'; }
 note() { echo "::serveros-note:: $1"; }
 
-work=$(mktemp -d /tmp/serveros-agent.XXXXXX) || fail "Couldn't make a folder to work in."
+# A run in a container of its own works in the folder the daemon made for it,
+# with the repository already cloned there, outside the container.
+if [ -n "${SERVEROS_AGENT_WORK:-}" ]; then
+  work="$SERVEROS_AGENT_WORK"
+else
+  work=$(mktemp -d /tmp/serveros-agent.XXXXXX) || fail "Couldn't make a folder to work in."
+fi
 # Stop finds the run by this file, and ends it and everything it started.
 pidfile="/tmp/serveros-agent-run-${SERVEROS_AGENT_RUN_ID:-0}.pid"
 echo $$ >"$pidfile"
@@ -539,7 +651,8 @@ fi
 # Ends everything the agent started, so nothing changes the checkout after it's done.
 reap() { if [ -n "$agent_uid" ]; then pkill -KILL -u "$agent_uid" 2>/dev/null; fi; return 0; }
 mkdir -p "$work/home"
-trap 'reap; rm -rf "$work" "$ctl" "$pidfile"' EXIT
+# The daemon removes a fresh container's folder itself.
+trap 'reap; [ -n "${SERVEROS_AGENT_WORK:-}" ] || rm -rf "$work"; rm -rf "$ctl" "$pidfile"' EXIT
 trap 'echo "::serveros-error:: Stopped from ServerOS."; exit 143' TERM INT
 helper='!f() { test "$1" = get || exit 0; ok=; while IFS= read -r l; do [ "$l" = host=github.com ] && ok=1; done; test -n "$ok" && test -n "$GIT_TOKEN" && echo username=x-access-token && echo "password=$GIT_TOKEN"; }; f'
 cd "$work" || fail "Couldn't open the work folder."
@@ -549,7 +662,11 @@ if [ -f /opt/agent/.installing ]; then
   i=0; while [ -f /opt/agent/.installing ] && [ "$i" -lt 120 ]; do sleep 5; i=$((i + 1)); done
 fi
 
-if [ -n "${SERVEROS_AGENT_REPO:-}" ]; then
+if [ -n "${SERVEROS_AGENT_REPO:-}" ] && [ -n "${SERVEROS_AGENT_CHECKOUT:-}" ]; then
+  command -v git >/dev/null 2>&1 || fail "git isn't installed in this container. Use the Coding agent template, or install git."
+  [ -d "$SERVEROS_AGENT_CHECKOUT/.git" ] || fail "The checkout of $SERVEROS_AGENT_REPO isn't there."
+  cd "$SERVEROS_AGENT_CHECKOUT" || fail "Couldn't open the checkout."
+elif [ -n "${SERVEROS_AGENT_REPO:-}" ]; then
   command -v git >/dev/null 2>&1 || fail "git isn't installed in this container. Use the Coding agent template, or install git."
   echo "Cloning $SERVEROS_AGENT_REPO at $SERVEROS_AGENT_BRANCH"
   GIT_TOKEN="${SERVEROS_GH_TOKEN:-${GH_TOKEN:-}}" git -c credential.helper= -c "credential.helper=$helper" clone -q --depth 50 --branch "$SERVEROS_AGENT_BRANCH" "https://github.com/$SERVEROS_AGENT_REPO.git" repo \
@@ -661,7 +778,7 @@ case "${SERVEROS_AGENT_KIND:-claude}" in
     { run_agent "$@" "$SERVEROS_AGENT_PROMPT" 2>"$ctl/err.txt"; echo $? >"$ctl/code"; reap; } | node -e '
 const fs = require("fs"), out = process.argv[1];
 const short = (v, n = 160) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, n);
-const rel = (p) => short(String(p ?? "").replace(/^\/tmp\/serveros-agent\.[^/]+\/repo\//, ""));
+const rel = (p) => short(String(p ?? "").replace(/^(\/tmp\/serveros-agent\.[^/]+|\/work)\/repo\//, ""));
 const step = (s) => process.stdout.write("::serveros-step:: " + JSON.stringify(s) + "\n");
 const handle = (line) => {
     let e; try { e = JSON.parse(line); } catch { return; }

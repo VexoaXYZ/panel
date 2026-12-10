@@ -235,6 +235,9 @@ final class ApiRoutes
             'Backups' => [
                 ['GET', 'backups', 'list_backups'],
                 ['GET', 'backups/destinations', 'list_backup_destinations'],
+                ['POST', 'backups/destinations', 'add_backup_destination'],
+                ['POST', 'backups/destinations/{destination}/check', 'check_backup_destination'],
+                ['DELETE', 'backups/destinations/{destination}', 'remove_backup_destination'],
                 ['POST', 'backups/{backup}/restore', 'restore_backup'],
                 ['POST', 'machines/{machine}/backups', 'run_backup'],
                 ['PATCH', 'machines/{machine}/backup-settings', 'update_backup_settings'],

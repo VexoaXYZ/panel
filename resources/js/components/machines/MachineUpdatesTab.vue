@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { router, usePage } from '@inertiajs/vue3';
+import { trans } from 'laravel-vue-i18n';
+import { computed, ref } from 'vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashTable from '@/components/dash/DashTable.vue';
 import DashTd from '@/components/dash/DashTd.vue';
@@ -6,15 +9,94 @@ import DashTh from '@/components/dash/DashTh.vue';
 import DashTr from '@/components/dash/DashTr.vue';
 import StatusBadge from '@/components/dash/StatusBadge.vue';
 import type { MachineOverviewData } from '@/components/machines/MachineOverview.vue';
+import UpdateRestartsNote from '@/components/machines/UpdateRestartsNote.vue';
+import { sendJson } from '@/components/updates/updates';
+import { errorMessage } from '@/lib/errors';
 import { timeAgo } from '@/lib/timeAgo';
+import { toast } from '@/lib/toast';
+import { listUnits } from '@/lib/updateRestarts';
+import type { ScheduledInstall } from '@/lib/updateRestarts';
+import { onWorkspace } from '@/lib/workspaceRoute';
+import machinesRoutes from '@/routes/workspace/machines';
+import updatesRoutes from '@/routes/workspace/updates';
 
-defineProps<{
+const props = defineProps<{
     updates: MachineOverviewData['updates'];
     canManage: boolean;
     connected: boolean;
+    machineId: number;
 }>();
 
 const emit = defineEmits<{ review: []; scan: [] }>();
+const page = usePage<{ workspace: { slug: string } }>();
+
+const and = computed(() => trans('and'));
+const scheduled = computed(() => props.updates.scheduled ?? []);
+const heldBack = computed(() => props.updates.heldBack ?? []);
+const protectedUnits = computed(() => props.updates.protected ?? []);
+const known = computed(() => props.updates.restartsKnown ?? false);
+const restartsFor = (name: string) =>
+    (props.updates.packages.find((p) => p.name === name)?.services ?? []).map(
+        (s) => s.unit,
+    );
+
+const cancelling = ref<number | null>(null);
+async function cancel(install: ScheduledInstall): Promise<void> {
+    if (cancelling.value !== null) return;
+    cancelling.value = install.id;
+    try {
+        await sendJson(
+            'DELETE',
+            onWorkspace(
+                updatesRoutes.rollouts.cancel({
+                    workspace: page.props.workspace.slug,
+                    rollout: install.id,
+                }),
+            ).url,
+        );
+        toast.success(trans('Install cancelled.'));
+        router.reload({ only: ['overview'] });
+    } catch (cause) {
+        toast.error(errorMessage(cause));
+    } finally {
+        cancelling.value = null;
+    }
+}
+
+const editing = ref(false);
+const draft = ref('');
+const saving = ref(false);
+function edit(): void {
+    draft.value = protectedUnits.value.join(', ');
+    editing.value = true;
+}
+async function saveProtected(): Promise<void> {
+    if (saving.value) return;
+    saving.value = true;
+    try {
+        await sendJson(
+            'PUT',
+            onWorkspace(
+                machinesRoutes.updates.protect({
+                    workspace: page.props.workspace.slug,
+                    machine: props.machineId,
+                }),
+            ).url,
+            {
+                services: draft.value
+                    .split(/[\s,]+/)
+                    .map((u) => u.trim())
+                    .filter(Boolean),
+            },
+        );
+        editing.value = false;
+        router.reload({ only: ['overview'] });
+    } catch (cause) {
+        toast.error(errorMessage(cause));
+    } finally {
+        saving.value = false;
+    }
+}
 </script>
 
 <template>
@@ -71,6 +153,39 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                     @click="emit('review')"
                 />
             </div>
+            <div
+                v-if="updates.count && (updates.mayRestart ?? []).length"
+                class="border-t-[0.5px] border-edge-row px-[18px] py-3"
+            >
+                <UpdateRestartsNote :restarts="updates.mayRestart ?? []" />
+            </div>
+            <div
+                v-if="heldBack.length"
+                class="flex flex-col gap-1 border-t-[0.5px] border-edge-row px-[18px] py-2.5 text-[13px]/5"
+            >
+                <p
+                    v-for="held in heldBack"
+                    :key="held.name"
+                    class="text-status-pending"
+                >
+                    {{
+                        $t('Held back: :name, because it may restart :units', {
+                            name: held.name,
+                            units: listUnits(held.units, and),
+                        })
+                    }}
+                    <span v-if="held.security" class="text-fg-muted">
+                        · {{ $t('security fix, still waiting') }}</span
+                    >
+                </p>
+                <p class="text-[12px]/4 text-fg-muted">
+                    {{
+                        $t(
+                            'Scheduled installs and rollouts leave these out. Install them by hand from Review and install.',
+                        )
+                    }}
+                </p>
+            </div>
             <p
                 v-if="updates.rebootRequired"
                 class="border-t-[0.5px] border-edge-row px-[18px] py-2.5 text-[13px]/5 text-status-pending"
@@ -95,9 +210,20 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                     <DashTh icon="update-fill" :width="220">{{
                         $t('New')
                     }}</DashTh>
-                    <DashTh icon="lock-fill" fill class="border-r-0!">{{
-                        $t('Kind')
-                    }}</DashTh>
+                    <DashTh
+                        icon="lock-fill"
+                        :width="known ? 140 : undefined"
+                        :fill="!known"
+                        :class="{ 'border-r-0!': !known }"
+                        >{{ $t('Kind') }}</DashTh
+                    >
+                    <DashTh
+                        v-if="known"
+                        icon="activity-fill"
+                        fill
+                        class="border-r-0!"
+                        >{{ $t('May restart') }}</DashTh
+                    >
                 </template>
                 <DashTr v-for="update in updates.packages" :key="update.name">
                     <DashTd first>
@@ -123,7 +249,7 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                             >{{ update.to ?? '–' }}</span
                         >
                     </DashTd>
-                    <DashTd class="border-r-0!">
+                    <DashTd :class="{ 'border-r-0!': !known }">
                         <StatusBadge
                             v-if="update.security"
                             status="pending"
@@ -132,6 +258,19 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                         <span v-else class="text-fg-muted">{{
                             $t('Regular')
                         }}</span>
+                    </DashTd>
+                    <DashTd v-if="known" class="border-r-0!">
+                        <span
+                            class="truncate font-ui-mono text-[12px]"
+                            :class="
+                                restartsFor(update.name).length
+                                    ? 'text-fg-secondary'
+                                    : 'text-fg-muted'
+                            "
+                            >{{
+                                restartsFor(update.name).join(', ') || '–'
+                            }}</span
+                        >
                     </DashTd>
                 </DashTr>
             </DashTable>
@@ -149,6 +288,133 @@ const emit = defineEmits<{ review: []; scan: [] }>();
                     )
                 }}
             </p>
+        </section>
+
+        <section
+            v-if="scheduled.length"
+            class="dash-card flex flex-col overflow-hidden"
+        >
+            <h2
+                class="px-[18px] py-3 text-[14px]/5 font-medium tracking-[-0.01em] text-fg-primary"
+            >
+                {{ $t('Planned installs') }}
+            </h2>
+            <DashTable class="border-t-[0.5px] border-edge-row">
+                <template #head>
+                    <DashTh icon="history" :width="220" first>{{
+                        $t('When')
+                    }}</DashTh>
+                    <DashTh icon="package-fill" fill>{{ $t('What') }}</DashTh>
+                    <DashTh v-if="canManage" :width="120" class="border-r-0!" />
+                </template>
+                <DashTr v-for="install in scheduled" :key="install.id">
+                    <DashTd first>
+                        <span class="text-fg-primary tabular-nums">{{
+                            install.scheduledFor
+                                ? new Date(
+                                      install.scheduledFor,
+                                  ).toLocaleString()
+                                : '–'
+                        }}</span>
+                    </DashTd>
+                    <DashTd>
+                        <span class="truncate text-fg-secondary">{{
+                            install.everything
+                                ? $t('Every waiting update')
+                                : install.packages === 1
+                                  ? $t('1 update')
+                                  : $t(':count updates', {
+                                        count: String(install.packages),
+                                    })
+                        }}</span>
+                        <span
+                            v-if="install.machines > 1"
+                            class="ml-2 text-fg-muted"
+                            >{{
+                                $t('part of a rollout on :count machines', {
+                                    count: String(install.machines),
+                                })
+                            }}</span
+                        >
+                    </DashTd>
+                    <DashTd v-if="canManage" class="border-r-0!">
+                        <DashButton
+                            v-if="install.machines === 1"
+                            size="sm"
+                            :label="$t('Cancel')"
+                            :loading="cancelling === install.id"
+                            @click="cancel(install)"
+                        />
+                    </DashTd>
+                </DashTr>
+            </DashTable>
+        </section>
+
+        <section
+            class="dash-card flex flex-wrap items-center gap-3 px-[18px] py-3"
+        >
+            <div class="flex min-w-0 flex-1 flex-col">
+                <h2
+                    class="text-[14px]/5 font-medium tracking-[-0.01em] text-fg-primary"
+                >
+                    {{ $t('Protected services') }}
+                </h2>
+                <p v-if="!editing" class="text-[13px]/5 text-fg-tertiary">
+                    {{
+                        protectedUnits.length
+                            ? protectedUnits.join(', ')
+                            : $t(
+                                  'None. Name services that scheduled installs and rollouts mustn’t restart, like postgresql.service.',
+                              )
+                    }}
+                </p>
+                <form
+                    v-else
+                    class="mt-2 flex flex-wrap items-center gap-2"
+                    @submit.prevent="saveProtected"
+                >
+                    <input
+                        v-model="draft"
+                        type="text"
+                        :aria-label="$t('Protected services')"
+                        placeholder="postgresql.service, docker.service"
+                        class="h-8 min-w-0 flex-1 rounded-[8px] border border-(--ds-border) bg-(--ds-field) px-2 font-ui-mono text-[12px] outline-none focus-visible:border-(--ds-border-hover)"
+                    />
+                    <DashButton
+                        size="sm"
+                        variant="primary"
+                        type="submit"
+                        :label="$t('Save')"
+                        :loading="saving"
+                    />
+                    <DashButton
+                        size="sm"
+                        :label="$t('Cancel')"
+                        @click="editing = false"
+                    />
+                </form>
+                <p
+                    v-if="
+                        !editing &&
+                        protectedUnits.length &&
+                        !known &&
+                        updates.count
+                    "
+                    class="text-[12px]/4 text-fg-muted"
+                >
+                    {{
+                        $t(
+                            'This machine’s daemon doesn’t say what updates restart, so nothing is held back. Update it with “sudo serverosd update”.',
+                        )
+                    }}
+                </p>
+            </div>
+            <DashButton
+                v-if="canManage && !editing"
+                size="sm"
+                :label="$t('Edit')"
+                @click="edit"
+            />
         </section>
     </div>
 </template>

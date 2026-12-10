@@ -150,6 +150,52 @@ test('a finished rollback makes the old version live, and its restore can be und
         ->and(Backup::query()->where('trigger', 'pre-restore')->sole())->snapshot->toBe('1760009999-prerestore')->service_name->toBe('serveros-shop-aaaaaaaaaaaa');
 });
 
+test('a rollback that puts data back is sent the number of backups to keep, once the daemon takes one', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine] = rollbackSetup();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60', 'backup_keep' => 14])->save();
+    $versions = app(AppVersions::class);
+
+    $versions->rollback($machine, $workspace->owner, 'shop', ROLLBACK_OLD, true);
+    $versions->rollback($machine, $workspace->owner, 'shop', ROLLBACK_OLD, false);
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.55'])->save();
+    $versions->rollback($machine, $workspace->owner, 'shop', ROLLBACK_OLD, true);
+
+    [$withData, $code, $older] = rollbackCommands();
+    expect($withData)->toMatchArray(['restore' => [['service' => 'docker:old', 'snapshot' => '1760000000-predeploy']], 'keep' => 14])
+        ->and($code)->not->toHaveKey('keep')
+        ->and($older)->not->toHaveKey('keep');
+});
+
+test('a rollback queued before keeping more never offers the backups its restore pruned', function () {
+    config()->set('daemon.backup_keep_since', '0.1.1-pre.60');
+    [$workspace, $machine] = rollbackSetup();
+    $machine->forceFill(['daemon_version' => '0.1.1-pre.60', 'backup_keep' => 2])->save();
+    $backup = function (string $snapshot) use ($machine): int {
+        $row = $machine->backups()->create(['service' => 'docker:old', 'service_name' => 'serveros-shop-aaaaaaaaaaaa', 'trigger' => 'manual', 'state' => 'succeeded']);
+        $row->forceFill(['snapshot' => $snapshot, 'finished_at' => now()])->save();
+
+        return $row->id;
+    };
+    $a = $backup('a');
+    $b = $backup('b');
+
+    $job = app(AppVersions::class)->rollback($machine, $workspace->owner, 'shop', ROLLBACK_OLD, true);
+    expect($job->command['job']['keep'])->toBe(2);
+    BackupRunner::keep($machine, 14);
+    $machine->save();
+    $c = $backup('c');
+    $d = $backup('d');
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:old'))->toBe([$d, $c, $b, $a]);
+
+    // Its restore still keeps 2, so A and B go, even though the rollback
+    // failed after it.
+    $job->forceFill(['state' => 'failed'])->save();
+    BackupRunner::recordRollback($job->load('machine'));
+
+    expect(BackupRunner::keptOnMachine($machine->fresh(), 'docker:old'))->toBe([$d, $c]);
+});
+
 test('pre-deploy snapshots are kept apart from backups when working out what can be restored', function () {
     [, $machine] = rollbackSetup();
     $backup = $machine->backups()->create(['service' => 'docker:old', 'service_name' => 'serveros-shop-aaaaaaaaaaaa', 'trigger' => 'manual', 'state' => 'succeeded']);

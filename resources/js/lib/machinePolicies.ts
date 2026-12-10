@@ -21,6 +21,8 @@ export type MachinePolicy = PolicySettings & {
     name: string;
     isDefault: boolean;
     appliesTo?: PolicyRule[];
+    /** Services scheduled installs and rollouts leave alone on its machines. */
+    protectedServices?: string[];
     position?: number;
 };
 

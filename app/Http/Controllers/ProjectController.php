@@ -20,6 +20,7 @@ use App\Support\Deploys\DeployRequest;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Imports\Dokploy\DokployInstalls;
 use App\Support\Imports\Imports;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Projects\AppSettings;
 use App\Support\Projects\Connections;
 use App\Support\Projects\Environments;
@@ -102,10 +103,11 @@ class ProjectController extends Controller
         $this->owned($workspace, $project);
 
         $project->production();
-        $project->load(['nodes.machine', 'links', 'members.machine', 'environments', 'tags']);
+        $project->load(['nodes.machine', 'links.app.machine', 'links.resource.machine', 'members.machine', 'environments', 'tags']);
         $machines = $workspace->machines()->orderBy('name')->get();
         $onCanvas = $project->nodes->map(fn (ProjectNode $node) => $node->machine_id.'/'.$node->name)->all();
         $known = $facts->nodes($project->nodes);
+        $openBao = SecretReferences::usedBy($workspace);
 
         return Inertia::render('workspace/ProjectShow', [
             'workspace' => $workspace->toPageProps(),
@@ -163,6 +165,7 @@ class ProjectController extends Controller
                 'resource' => $link->resource_node_id,
                 'state' => $link->state,
                 'error' => $link->error,
+                'note' => $this->links->note($link, $openBao),
                 'env' => $link->env ?? [],
             ])->values(),
             'members' => $project->members->map(fn (ProjectMachine $member) => [

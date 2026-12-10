@@ -10,8 +10,10 @@ use App\Models\Workspace;
 use App\Support\Audit\Audited;
 use App\Support\Audit\NotAudited;
 use App\Support\DaemonJobQueue;
+use App\Support\Machines\PackageRollouts;
 use App\Support\Machines\PackageUpdates;
 use App\Support\Machines\StaleServices;
+use App\Support\Machines\UpdateRestarts;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -32,36 +34,115 @@ class MachineUpdatesController extends Controller
     }
 
     #[Audited]
-    public function install(Request $request, Workspace $workspace, Machine $machine, DaemonJobQueue $queue): JsonResponse
+    public function install(Request $request, Workspace $workspace, Machine $machine, DaemonJobQueue $queue, PackageRollouts $rollouts): JsonResponse
     {
         $this->authorize($workspace, $machine);
         $data = $request->validate([
             'security_only' => ['required', 'boolean'],
             'packages' => ['sometimes', 'array', 'min:1', 'max:500'],
             'packages.*' => ['string', 'max:200', 'not_regex:/-$/', 'regex:'.PackageUpdates::NAME_PATTERN],
-        ], ['packages.*.not_regex' => 'A package name can’t end with a dash.']);
+            'at' => ['sometimes', 'nullable', 'date', 'after:now', 'before:'.now()->addDays(60)->toIso8601String()],
+            'confirm_protected' => ['sometimes', 'boolean'],
+        ], [
+            'packages.*.not_regex' => 'A package name can’t end with a dash.',
+            'at.after' => 'Pick a time in the future.',
+            'at.before' => 'Pick a time within the next 60 days.',
+        ]);
+
+        if (isset($data['packages']) && ! self::canPick($machine)) {
+            return response()->json(['error' => 'This machine’s daemon can only install every update. Update it with “sudo serverosd update” to pick which ones.'], 409);
+        }
+        $packages = isset($data['packages']) ? array_values(array_unique($data['packages'])) : null;
+        $stored = PackageUpdates::stored($machine);
+
+        if (filled($data['at'] ?? null)) {
+            return $this->schedule($request, $workspace, $machine, $rollouts, $data, $packages, $stored);
+        }
 
         if ($this->busy($machine)) {
             return response()->json(['error' => 'Updates are already being installed on this machine.'], 409);
         }
-        if (isset($data['packages']) && ! self::canPick($machine)) {
-            return response()->json(['error' => 'This machine’s daemon can only install every update. Update it with “sudo serverosd update” to pick which ones.'], 409);
+
+        // By hand, an update that may restart a protected service still
+        // installs, once the person has said yes to that service by name.
+        $installing = array_values(array_filter($stored, fn (array $p) => $packages !== null ? in_array($p['name'], $packages, true) : (! $data['security_only'] || $p['security'])));
+        $held = UpdateRestarts::heldBack($installing, UpdateRestarts::protected($machine));
+        if ($held !== [] && ! ($data['confirm_protected'] ?? false)) {
+            $units = array_values(array_unique(array_merge(...array_column($held, 'units'))));
+
+            return response()->json([
+                'error' => 'This may restart '.implode(' and ', $units).', which this machine protects. Confirm to install it anyway.',
+                'heldBack' => $held,
+            ], 409);
         }
 
-        $packages = isset($data['packages']) ? array_values(array_unique($data['packages'])) : null;
         [$kind, $job] = $packages !== null
             ? ['package_install', ['type' => 'package_install', 'packages' => $packages]]
             : ['package_updates', ['type' => 'package_updates', 'apply' => true, 'security_only' => $data['security_only']]];
 
         $response = $this->queue($queue, $machine, $request, $kind, $job, self::INSTALL_TIMEOUT);
         if ($response->status() === 202) {
-            Activity::record($workspace, 'machine.update', $machine->name, $machine, meta: [
+            Activity::record($workspace, 'machine.update', $machine->name, $machine, meta: array_filter([
                 'security_only' => $data['security_only'],
                 'packages' => $packages !== null ? count($packages) : null,
-            ]);
+                'protected' => $held !== [] ? array_values(array_unique(array_merge(...array_column($held, 'units')))) : null,
+            ], fn ($v) => $v !== null));
         }
 
         return $response;
+    }
+
+    /**
+     * Install at a later time: a rollout of one machine, so it waits, runs
+     * and can be cancelled like any other, and leaves out updates that may
+     * restart a protected service.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  list<string>|null  $packages
+     * @param  list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>  $stored
+     */
+    private function schedule(Request $request, Workspace $workspace, Machine $machine, PackageRollouts $rollouts, array $data, ?array $packages, array $stored): JsonResponse
+    {
+        if ($machine->uid === null) {
+            return response()->json(['error' => 'This machine isn’t connected yet.'], 409);
+        }
+        if ($packages === null && $data['security_only']) {
+            $packages = array_column(array_values(array_filter($stored, fn (array $p) => $p['security'])), 'name');
+            if ($packages === []) {
+                return response()->json(['error' => 'No security updates are waiting here.'], 409);
+            }
+        }
+
+        $rollout = $rollouts->create($workspace, $request->user(), [
+            'all' => $packages === null,
+            'packages' => $packages === null ? [] : array_map(fn (string $name) => ['name' => $name], $packages),
+            'mode' => 'latest',
+            'machines' => [$machine->id],
+            'reboot' => 'never',
+            'scheduled_for' => $data['at'],
+            'name' => 'Updates on '.$machine->name,
+        ]);
+
+        return response()->json([
+            'rollout' => PackageRollouts::summary($rollout),
+            'mayRestart' => PackageRollouts::upcoming($rollout, $machine),
+            'heldBack' => PackageRollouts::held($rollout, $machine, $stored),
+        ], 201);
+    }
+
+    /** The services an automatic or scheduled install here mustn't restart. */
+    #[Audited]
+    public function protect(Request $request, Workspace $workspace, Machine $machine): JsonResponse
+    {
+        $this->authorize($workspace, $machine);
+        $data = $request->validate(UpdateRestarts::rules('services'));
+
+        $machine->forceFill(['protected_services' => UpdateRestarts::clean($data['services'] ?? []) ?: null])->save();
+        Activity::record($workspace, 'machine.protect_services', $machine->name, $machine, meta: [
+            'services' => $machine->protected_services ?? [],
+        ]);
+
+        return response()->json(PackageUpdates::plan($machine));
     }
 
     #[Audited]
@@ -118,6 +199,7 @@ class MachineUpdatesController extends Controller
 
         return response()->json([
             ...PackageUpdates::snapshot($machine),
+            ...PackageUpdates::plan($machine),
             'canPick' => self::canPick($machine),
         ]);
     }

@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Models\Workflow;
 use App\Models\WorkflowRun;
 use App\Models\Workspace;
+use App\Support\Workflows\AgentRuns;
 use App\Support\Workflows\WorkflowEngine;
 use App\Support\Workflows\WorkflowSteps;
 use Illuminate\Support\Facades\Http;
@@ -120,8 +121,11 @@ test('a workflow saved and run by a key that can’t run commands promotes nothi
     expect($saved['error'])->toBeFalse($saved['text'])
         ->and($workspace->workflows()->sole()->host_control)->toBeFalse();
 
+    $workspace->workflows()->sole()->forceFill(['agent_access' => 'ask'])->save();
     $ran = mcpCall($workspace, $writeOnly, 'run_workflow', ['workflow' => 'Ship']);
     expect($ran['error'])->toBeFalse($ran['text']);
+    // A person's approval runs it with the access the asking key had.
+    app(AgentRuns::class)->approve(WorkflowRun::query()->latest('id')->firstOrFail(), $workspace->owner);
 
     $run = WorkflowRun::query()->latest('id')->firstOrFail();
     expect(whcProductionDeploys($machine))->toBe(0)
@@ -158,9 +162,11 @@ test('the owner’s workflow still promotes a Compose app from its own copy, but
     [$workspace, $machine, $project, $production, $staging] = whcProject();
     $workflow = whcOwnersWorkflow($workspace, 'promote', ['project' => $project->id, 'from' => $staging->id, 'to' => $production->id]);
 
+    $workflow->forceFill(['agent_access' => 'ask'])->save();
     $ran = mcpCall($workspace, mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE]), 'run_workflow', ['workflow' => 'Ship']);
-    expect($ran['error'])->toBeFalse($ran['text'])
-        ->and(whcProductionDeploys($machine))->toBe(0)
+    expect($ran['error'])->toBeFalse($ran['text']);
+    app(AgentRuns::class)->approve(WorkflowRun::query()->latest('id')->firstOrFail(), $workspace->owner);
+    expect(whcProductionDeploys($machine))->toBe(0)
         ->and(WorkflowRun::query()->latest('id')->firstOrFail()->steps['s']['state'])->toBe('failed')
         ->and($workflow->refresh()->host_control)->toBeTrue();
 
@@ -209,6 +215,7 @@ test('a redeploy step takes a new commit for a Compose app only from a push, and
     expect(mcpCall($workspace, $writeOnly, 'create_workflow', ['template' => 'blank', 'name' => 'Again'])['error'])->toBeFalse();
     $saved = mcpCall($workspace, $writeOnly, 'update_workflow', ['workflow' => 'Again', 'graph' => whcGraph('redeploy', $rules)]);
     expect($saved['error'])->toBeFalse($saved['text']);
+    $workspace->workflows()->where('name', 'Again')->sole()->forceFill(['agent_access' => 'auto'])->save();
     $ran = mcpCall($workspace, $writeOnly, 'run_workflow', ['workflow' => 'Again']);
     expect($ran['error'])->toBeFalse($ran['text'])
         ->and(whcProductionDeploys($machine))->toBe(0)

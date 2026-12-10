@@ -3,6 +3,7 @@
 namespace App\Support\Integrations\OpenBao;
 
 use App\Models\Activity;
+use App\Models\DaemonJob;
 use App\Models\Integration;
 use App\Models\Machine;
 use App\Models\Workspace;
@@ -37,11 +38,18 @@ final class SecretReferences
     /** How long, in seconds, the same app on the same machine gets no second entry for that event. */
     public const int TOKEN_USED_QUIET = 300;
 
+    /** How many apps the panel can't name (no deploy of theirs there lately) get an entry per machine in that time. */
+    public const int TOKEN_USED_UNNAMED = 5;
+
     // \z, not $: $ also matches before a newline at the end, which the daemon would refuse.
     private const string PATH = '/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)+\z/';
 
     // As long as the daemon takes (valid_key): a longer one is refused here, before anything is sent.
     private const string KEY = '/^[A-Za-z0-9_.-]{1,128}\z/';
+
+    // The daemon takes a wrap's path up to 512 characters (deploy_secrets_path). That is the
+    // API path, which on a version 2 mount can have data/ added, so a reference's path has 5 less.
+    public const int MAX_PATH = 507;
 
     /** What a reference pasted with something around it has there: spaces, line breaks, quotes. */
     private const string AROUND = " \t\n\r\0\x0B\"'`";
@@ -73,10 +81,25 @@ final class SecretReferences
             if (preg_match(self::PATH, $path) !== 1 || preg_match(self::KEY, $key) !== 1) {
                 throw new RuntimeException(self::say(':name isn’t a secret reference ServerOS can read. Write it like bao://secret/shop#DB_PASSWORD: the mount, the secret, then the key.', ['name' => (string) $name]));
             }
+            if (strlen($path) > self::MAX_PATH) {
+                throw new RuntimeException(self::say(':name points at a secret path longer than :max characters, which machines can’t take. Use a shorter path.', ['name' => (string) $name, 'max' => (string) self::MAX_PATH]));
+            }
             $found[(string) $name] = ['path' => $path, 'key' => $key];
         }
 
         return $found;
+    }
+
+    /**
+     * Whether $value is a setting that points at a secret, as a deploy
+     * reads it: one that starts with bao://. What it points at is only
+     * fetched by the machine, so the panel has the reference, never the
+     * value, and anything that would use the value here has to leave it
+     * out or say it can't.
+     */
+    public static function isReference(mixed $value): bool
+    {
+        return is_string($value) && str_starts_with($value, self::SCHEME);
     }
 
     /**
@@ -123,7 +146,7 @@ final class SecretReferences
      */
     public static function outOfBuild(array $job): array
     {
-        $isReference = fn (mixed $value): bool => is_string($value) && str_starts_with($value, self::SCHEME);
+        $isReference = self::isReference(...);
         $env = (array) ($job['env'] ?? []);
         if (is_array($job['build'] ?? null) && isset($job['build']['args'])) {
             $args = (array) $job['build']['args'];
@@ -169,11 +192,19 @@ final class SecretReferences
      * the deploy job's `secrets`, or null when there are none.
      *
      * @param  array<array-key, mixed>  $env
-     * @return array{env: array<array-key, mixed>, secrets: array<string, mixed>|null}
+     * @return array{env: array<array-key, mixed>, secrets: array<string, mixed>|null, read?: array{integration: int, account: string, secrets: list<string>, settings: list<string>, versions: array<string, int|null>}}
+     *
+     * `read` says what was asked for, for the activity log: the account, the
+     * secrets' paths, the settings' names and, on a version 2 mount, each
+     * secret's version at that moment. Never a value or a token.
+     *
+     * $withPath gives each token the API path it was made by reading, for a
+     * daemon that checks it with OpenBao before unwrapping (its hello says
+     * deploy_secrets_path).
      *
      * @throws RuntimeException in words for the person deploying
      */
-    public function forDeploy(Workspace $workspace, array $env): array
+    public function forDeploy(Workspace $workspace, array $env, bool $withPath = false): array
     {
         $references = self::in($env);
         if ($references === []) {
@@ -188,7 +219,7 @@ final class SecretReferences
         }
         $meta = $integration->meta ?? [];
         $address = (string) ($meta['address'] ?? $integration->credential('url'));
-        if (preg_match('#^https://[A-Za-z0-9.\-\[\]:]+$#', $address) !== 1) {
+        if (preg_match('#^https://[A-Za-z0-9.\-\[\]:]+\z#', $address) !== 1) {
             throw new RuntimeException(self::say('Machines fetch secrets from OpenBao over https at its own address, and :address isn’t one. Connect it at an address like https://bao.example.com:8200.', ['address' => $address]));
         }
         $mount = (string) ($meta['mount'] ?? '');
@@ -201,22 +232,23 @@ final class SecretReferences
             $bySecret[self::apiPath($mount, $kv, $reference['path'])][$name] = $reference['key'];
         }
 
-        // Asked once, briefly, and all within OpenBaoClient::DEADLINE: the person deploying is waiting on this.
-        $client = (new OpenBaoClient($address, '', $namespace))->quick();
-        $roleId = $integration->credential('role_id');
         $wraps = [];
+        $versions = [];
         try {
-            $client = $roleId !== ''
-                ? $client->withToken($client->login($roleId, $integration->credential('secret'), $integration->credential('auth_mount') ?: OpenBaoProvider::DEFAULT_AUTH_MOUNT)['token'])
-                : $client->withToken($integration->credential('secret'));
+            // Asked once, briefly, and all within OpenBaoClient::DEADLINE: the person deploying is waiting on this.
+            [$client, $signedIn] = self::signIn($integration, quick: true);
             try {
                 foreach ($bySecret as $path => $settings) {
+                    // The version first: one written between the two reads is then newer than the one noted, so it's noticed, never missed.
+                    if ($kv === 2) {
+                        $versions[self::secretPath($mount, $kv, $path)] = self::versionOf($client, $mount, $path);
+                    }
                     $wrap = $this->wrap($client, $path, array_keys($settings));
-                    $wraps[] = array_filter(['token' => $wrap['token'], 'expires_at' => $wrap['expires_at'], 'env' => $settings], fn (mixed $value) => $value !== null);
+                    $wraps[] = array_filter(['token' => $wrap['token'], 'expires_at' => $wrap['expires_at'], 'path' => $withPath ? $path : null, 'env' => $settings], fn (mixed $value) => $value !== null);
                 }
             } finally {
                 // A wrapping token doesn't hang off the one that asked for it, so giving that back keeps them.
-                if ($roleId !== '') {
+                if ($signedIn) {
                     $client->revokeSelf();
                 }
             }
@@ -227,6 +259,13 @@ final class SecretReferences
         return [
             'env' => array_diff_key($env, $references),
             'secrets' => array_filter(['address' => $address, 'namespace' => $namespace, 'kv' => $kv, 'wraps' => $wraps], fn (mixed $value) => $value !== null),
+            'read' => [
+                'integration' => $integration->id,
+                'account' => $integration->label,
+                'secrets' => array_values(array_unique(array_map(fn (string $path) => self::secretPath($mount, $kv, $path), array_keys($bySecret)))),
+                'settings' => array_keys($references),
+                'versions' => $versions,
+            ],
         ];
     }
 
@@ -445,20 +484,113 @@ final class SecretReferences
      */
     public static function tokenUsed(Machine $machine, array $event): void
     {
-        $service = is_string($event['service'] ?? null) ? $event['service'] : null;
+        $named = is_string($event['service'] ?? null) ? mb_substr($event['service'], 0, 100) : null;
+        $app = self::deployedApp($machine, $named);
         // Once per app and machine every few minutes: a daemon that sends the event again adds nothing.
-        if (! Cache::add('openbao:token-used:'.$machine->id.':'.hash('sha256', (string) $service), true, self::TOKEN_USED_QUIET)) {
+        // An app the panel deployed there is keyed on its own name. A name it doesn't know is keyed on
+        // that name too, but only a few such names get an entry per machine, so a machine can't fill
+        // the activity log by changing the name it sends.
+        if (! Cache::add('openbao:token-used:'.$machine->id.':'.hash('sha256', $app ?? $named ?? ''), true, self::TOKEN_USED_QUIET)) {
             return;
+        }
+        if ($app === null) {
+            $key = 'openbao:token-used:'.$machine->id.':unnamed';
+            Cache::add($key, 0, self::TOKEN_USED_QUIET);
+            if (Cache::increment($key) > self::TOKEN_USED_UNNAMED) {
+                return;
+            }
         }
         $data = is_array($event['data'] ?? null) ? $event['data'] : [];
         $settings = array_values(array_filter(
             array_map(fn (string $name) => mb_substr(trim($name), 0, 100), explode(',', is_string($data['settings'] ?? null) ? $data['settings'] : '')),
             fn (string $name) => $name !== '',
         ));
-        Activity::system($machine->workspace_id, 'secret.token_used', $service, $machine, [
+        Activity::system($machine->workspace_id, 'secret.token_used', $app ?? $named, $machine, [
             'host' => is_string($data['host'] ?? null) ? mb_substr($data['host'], 0, 255) : null,
             'settings' => array_slice($settings, 0, 50),
         ]);
+    }
+
+    /**
+     * The app $service names, as the panel knows it: one it sent this
+     * machine a deploy for lately. Tokens are only good for minutes, so the
+     * deploy that carried the used one is recent. Null for any other name.
+     */
+    private static function deployedApp(Machine $machine, ?string $service): ?string
+    {
+        if ($service === null || $service === '') {
+            return null;
+        }
+        $deploy = DaemonJob::query()
+            ->where('machine_id', $machine->id)
+            ->where('kind', 'deploy')
+            ->where('service', $service)
+            ->where('updated_at', '>=', now()->subDay())
+            ->latest('updated_at')
+            ->first();
+
+        return $deploy?->service;
+    }
+
+    /**
+     * A client signed in as the account, and whether its token was made for
+     * this (an AppRole login) and should be given back when done. $quick
+     * asks once with a short timeout (OpenBaoClient::quick()), for a deploy.
+     *
+     * @return array{0: OpenBaoClient, 1: bool}
+     *
+     * @throws IntegrationFailed
+     */
+    public static function signIn(Integration $integration, bool $quick = false): array
+    {
+        $meta = $integration->meta ?? [];
+        $namespace = is_string($meta['namespace'] ?? null) && $meta['namespace'] !== '' ? $meta['namespace'] : null;
+        $client = new OpenBaoClient((string) ($meta['address'] ?? $integration->credential('url')), '', $namespace);
+        if ($quick) {
+            $client = $client->quick();
+        }
+        $roleId = $integration->credential('role_id');
+        if ($roleId === '') {
+            return [$client->withToken($integration->credential('secret')), false];
+        }
+        $login = $client->login($roleId, $integration->credential('secret'), $integration->credential('auth_mount') ?: OpenBaoProvider::DEFAULT_AUTH_MOUNT);
+
+        return [$client->withToken($login['token']), true];
+    }
+
+    /**
+     * A secret's path as people write it, from its API path: on a version 2
+     * mount secret/data/shop is secret/shop, and the secret data/x, at
+     * secret/data/data/x, is secret/data/data/x, so apiPath() takes either
+     * back to where it came from.
+     */
+    public static function secretPath(string $mount, int $kv, string $apiPath): string
+    {
+        $secret = substr($apiPath, strlen($mount) + 1);
+        if ($kv === 2 && str_starts_with($secret, 'data/')) {
+            $secret = substr($secret, 5);
+            if (str_starts_with($secret, 'data/')) {
+                $secret = 'data/'.$secret;
+            }
+        }
+
+        return $mount.'/'.$secret;
+    }
+
+    /**
+     * A secret's newest version on a version 2 mount, or null when it can't
+     * be told (the sign-in can't read metadata, or OpenBao didn't answer):
+     * knowing it is never worth failing a deploy for.
+     *
+     * @param  string  $path  the secret as people write it or its API path
+     */
+    public static function versionOf(OpenBaoClient $client, string $mount, string $path): ?int
+    {
+        try {
+            return $client->version($mount.'/metadata/'.substr(self::apiPath($mount, 2, $path), strlen($mount) + 6));
+        } catch (IntegrationFailed) {
+            return null;
+        }
     }
 
     /** @param  array<string, string>  $replace */

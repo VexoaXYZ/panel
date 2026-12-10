@@ -63,6 +63,14 @@ test('without a domain the installer uses a name made from the server’s addres
         ->toContain('serveros-panel domain panel.example.com');
 });
 
+test('the docs only run commands in containers the compose file defines', function () {
+    $compose = Yaml::parse(selfHostedFile('docker/self-hosted/compose.yaml'));
+    preg_match_all('/docker compose exec ([a-z0-9-]+)/', selfHostedFile('docs/self-hosting.md'), $matches);
+
+    expect($matches[1])->not->toBeEmpty()
+        ->and(array_values(array_unique(array_diff($matches[1], array_keys($compose['services'])))))->toBeEmpty();
+});
+
 test('the panel command moves an install to another domain', function () {
     $panel = selfHostedFile('docker/self-hosted/serveros-panel');
 

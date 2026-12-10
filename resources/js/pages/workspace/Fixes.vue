@@ -22,7 +22,7 @@ import { SelectMenu } from '@/components/ui/select';
 import WorkspacePage from '@/components/workspace/WorkspacePage.vue';
 import { appButtonClasses } from '@/lib/appButton';
 import { renderMarkdown } from '@/lib/markdown';
-import { onWorkspace } from '@/lib/workspaceRoute';
+import { onWorkspace, workspacePath } from '@/lib/workspaceRoute';
 import fixesRoutes from '@/routes/workspace/fixes';
 import settingsRoutes from '@/routes/workspace/settings';
 
@@ -50,9 +50,15 @@ type Step = {
     service: string;
     service_name: string;
     command?: string;
+    workflow?: number;
     why: string;
     label: string;
-    result: { state: string; message?: string; log?: string[] } | null;
+    result: {
+        state: string;
+        message?: string;
+        log?: string[];
+        run?: number;
+    } | null;
 };
 
 type Detail = {
@@ -829,6 +835,18 @@ const field =
                                                 class="text-(--ds-text-muted)"
                                             >
                                                 · {{ s.service_name }}</span
+                                            >
+                                            <a
+                                                v-if="
+                                                    s.workflow && s.result?.run
+                                                "
+                                                :href="
+                                                    workspacePath(
+                                                        `/workflows/${s.workflow}?run=${s.result.run}`,
+                                                    )
+                                                "
+                                                class="ml-2 text-[13px]/5 text-dash-blue hover:underline"
+                                                >{{ $t('See its run') }}</a
                                             >
                                         </span>
                                     </div>

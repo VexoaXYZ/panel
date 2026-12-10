@@ -26,6 +26,9 @@ class ActivityController extends Controller
 
     public const WHEN = ['today' => 1, '7d' => 7, '30d' => 30];
 
+    /** What an AI agent did: any of them, or one kind (AgentRuns). */
+    public const AGENTS = ['any', 'fixes', 'assistant', 'mcp', 'api', 'task'];
+
     public function index(Request $request, Workspace $workspace): Response
     {
         $machines = $workspace->machines()->orderBy('name')->get(['id', 'name', 'provider']);
@@ -52,6 +55,7 @@ class ActivityController extends Controller
                 'person' => $filters['person'] ?? null,
                 'group' => $filters['group'] ?? null,
                 'machine' => isset($filters['machine']) ? (int) $filters['machine'] : null,
+                'agent' => $filters['agent'] ?? null,
                 'when' => $filters['when'] ?? null,
                 'from' => $filters['from'] ?? null,
                 'to' => $filters['to'] ?? null,
@@ -204,6 +208,7 @@ class ActivityController extends Controller
             'person' => ['nullable', 'string', Rule::in($people->pluck('value')->all())],
             'group' => ['nullable', Rule::in(array_keys(ActivityGroups::GROUPS))],
             'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
+            'agent' => ['nullable', Rule::in(self::AGENTS)],
             'when' => ['nullable', Rule::in(array_keys(self::WHEN))],
             'from' => ['nullable', 'date_format:Y-m-d'],
             'to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:from'],
@@ -239,6 +244,7 @@ class ActivityController extends Controller
             })
             ->when($filters['group'] ?? null, fn (Builder $q, string $group) => ActivityGroups::scope($q, $group))
             ->when($filters['machine'] ?? null, fn (Builder $q, int|string $id) => $q->where('machine_id', (int) $id))
+            ->when($filters['agent'] ?? null, fn (Builder $q, string $agent) => $agent === 'any' ? $q->whereNotNull('meta->agent') : $q->where('meta->agent', $agent))
             ->when($from, fn (Builder $q, CarbonImmutable $at) => $q->where('created_at', '>=', $at->utc()))
             ->when($to, fn (Builder $q, CarbonImmutable $at) => $q->where('created_at', '<=', $at->utc()))
             ->when($filters['q'] ?? null, fn (Builder $q, string $search) => self::search($q, $search));

@@ -70,6 +70,7 @@ const clearLogs = ref(false);
 const saving = ref(false);
 const errors = ref<Record<string, string>>({});
 const rules = ref<PolicyRule[]>([]);
+const protectedServices = ref('');
 
 const logsGoingOff = computed(
     () => editing.value !== null && editing.value.logs && !settings.value.logs,
@@ -93,6 +94,7 @@ function newPolicy(): void {
     const start = props.policies.find((p) => p.id === props.defaultPolicyId);
     settings.value = start ? policySettings(start) : { ...policyBaseline };
     rules.value = [];
+    protectedServices.value = '';
     clearLogs.value = false;
     errors.value = {};
     open.value = true;
@@ -103,6 +105,7 @@ function edit(policy: Row): void {
     name.value = policy.name;
     settings.value = policySettings(policy);
     rules.value = (policy.appliesTo ?? []).map((rule) => ({ ...rule }));
+    protectedServices.value = (policy.protectedServices ?? []).join(', ');
     clearLogs.value = false;
     errors.value = {};
     open.value = true;
@@ -123,6 +126,10 @@ function save(): void {
         ...settings.value,
         applies_to: rules.value.filter((rule) => rule.value.trim() !== ''),
         clear_logs: offerClear.value && clearLogs.value,
+        protected_services: protectedServices.value
+            .split(/[\s,]+/)
+            .map((unit) => unit.trim())
+            .filter(Boolean),
     };
     if (editing.value) {
         router.put(
@@ -487,6 +494,36 @@ const labelClass = 'text-[13px]/5 font-medium text-(--ds-text-muted)';
                             :releases="releases"
                         />
                         <InputError :message="errors.pinned_version" />
+
+                        <div class="flex flex-col gap-1.5">
+                            <label for="policy-protected" :class="labelClass">
+                                {{ $t('Protected services') }}
+                            </label>
+                            <Input
+                                id="policy-protected"
+                                v-model="protectedServices"
+                                placeholder="postgresql.service, docker.service"
+                                autocomplete="off"
+                                class="font-ui-mono"
+                            />
+                            <span
+                                class="text-[13px]/4.5 text-(--ds-text-muted)"
+                            >
+                                {{
+                                    $t(
+                                        'Scheduled installs and rollouts leave out updates that may restart these. People can still install them by hand.',
+                                    )
+                                }}
+                            </span>
+                            <InputError
+                                :message="
+                                    errors.protected_services ??
+                                    Object.entries(errors).find(([key]) =>
+                                        key.startsWith('protected_services.'),
+                                    )?.[1]
+                                "
+                            />
+                        </div>
 
                         <div
                             v-if="!editing?.isDefault"

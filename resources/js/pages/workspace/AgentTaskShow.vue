@@ -952,6 +952,23 @@ const iconButton =
                                     agent.model
                                 }}</span>
                                 <span
+                                    v-if="agent.isolation"
+                                    :title="
+                                        agent.isolation === 'container'
+                                            ? $t(
+                                                  'It could reach only its model’s API, GitHub, the common package registries and the hosts you allowed.',
+                                              )
+                                            : $t(
+                                                  'Update the ServerOS daemon on the machine to give each run a fresh container.',
+                                              )
+                                    "
+                                    >{{
+                                        agent.isolation === 'container'
+                                            ? $t('Fresh container')
+                                            : $t('Shared container')
+                                    }}</span
+                                >
+                                <span
                                     v-if="agent.cost !== null"
                                     class="tabular-nums"
                                     :title="
@@ -976,6 +993,17 @@ const iconButton =
                                             : $t('Raw output')
                                     }}
                                 </button>
+                            </p>
+                            <p
+                                v-if="agent.blocked.length"
+                                class="text-[12px]/4 text-(--ds-amber)"
+                            >
+                                {{
+                                    $t(
+                                        'Blocked: :hosts. To let an agent reach them, add them under Also allow when you start a task.',
+                                        { hosts: agent.blocked.join(', ') },
+                                    )
+                                }}
                             </p>
                             <pre
                                 v-if="outputOpen[agent.run]"

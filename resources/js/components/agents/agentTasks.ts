@@ -51,6 +51,10 @@ export type AgentDetail = AgentBrief & {
         project: { id: number; name: string } | null;
     } | null;
     machineJob: string | null;
+    /** A fresh container of its own, or the Coding agent's shared one. */
+    isolation: 'container' | 'shared' | null;
+    /** Hosts a fresh container's proxy turned down. */
+    blocked: string[];
     cost: number | null;
     log: string[];
     steps: Step[];
@@ -92,6 +96,8 @@ export type TaskDetail = Omit<TaskRow, 'agents' | 'waiting' | 'context'> & {
     agents: AgentDetail[];
     waiting: Waiting[];
     capacity: { slots: number; running: number };
+    /** The machine's daemon gives each run a fresh container. */
+    isolates: boolean;
 };
 
 export type StartContext = {

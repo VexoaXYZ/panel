@@ -71,6 +71,7 @@ const form = useForm({
     hosted: false,
     setup: '',
     check: '',
+    allow_hosts: '',
     minutes: 20,
     context: props.context?.ref ?? '',
     when: 'now' as 'now' | 'tonight',
@@ -475,6 +476,19 @@ const field =
                         :class="field"
                         :placeholder="
                             $t('npm test, must pass before it hands back')
+                        "
+                        spellcheck="false"
+                    />
+                </label>
+                <label class="flex h-10 items-center gap-3">
+                    <span class="w-24 shrink-0 text-(--ds-text-muted)">{{
+                        $t('Also allow')
+                    }}</span>
+                    <input
+                        v-model="form.allow_hosts"
+                        :class="field"
+                        :placeholder="
+                            $t('More hosts it may reach, like api.example.com')
                         "
                         spellcheck="false"
                     />
