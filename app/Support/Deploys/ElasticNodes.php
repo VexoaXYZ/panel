@@ -122,14 +122,14 @@ final class ElasticNodes
     }
 
     /**
-     * Starts counting failures again (paused()): only workers made after
-     * this one count, by id, so no clock is involved.
+     * Starts counting failures again (paused()): only workers after
+     * `$after`, by id, count, so no clock is involved.
      */
-    private static function resume(Machine $entry, string $app): void
+    private static function resume(Machine $entry, string $app, int $after): void
     {
-        AppScaling::changeSettings($entry, $app, function (array $settings) use ($entry, $app) {
+        AppScaling::changeSettings($entry, $app, function (array $settings) use ($after) {
             if (is_array($settings['scaling']['elastic'] ?? null)) {
-                $settings['scaling']['elastic']['resumed_after'] = self::lastWorkerId($entry, $app);
+                $settings['scaling']['elastic']['resumed_after'] = $after;
             }
 
             return $settings;
@@ -452,10 +452,11 @@ final class ElasticNodes
             }
 
             // A person asking for one (the button, the tool or the API) is
-            // the way out of a pause; the autoscaler and min_nodes wait.
-            if (in_array($why, self::BY_HAND, true)) {
-                self::resume($fresh, $app);
-            } elseif (self::paused($fresh, $app)) {
+            // the way out of a pause, once the worker is made (below); the
+            // autoscaler and min_nodes wait.
+            $byHand = in_array($why, self::BY_HAND, true);
+            $before = $byHand ? self::lastWorkerId($fresh, $app) : 0;
+            if (! $byHand && self::paused($fresh, $app)) {
                 return ['node' => null, 'created' => false, 'reason' => __('New cloud workers are paused: the last :count failed to come up. Add one by hand or save the settings to try again.', ['count' => self::FAILURES_BEFORE_PAUSE])];
             }
 
@@ -516,6 +517,11 @@ final class ElasticNodes
                 'currency' => $currency,
                 'state' => AppElasticNode::PROVISIONING,
             ]);
+            // Only a click that made a worker lifts a pause: one the
+            // provider turned down leaves it on.
+            if ($byHand) {
+                self::resume($fresh, $app, $before);
+            }
 
             Activity::record($fresh->workspace, 'app.elastic_node_provisioned', $app, $fresh, $actor, [
                 'name' => $name,

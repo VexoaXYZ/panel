@@ -859,3 +859,31 @@ test('a worker that comes up breaks a run of failures', function () {
     $worker(now(), null);
     expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue();
 });
+
+test('a click on add worker that makes no server leaves the pause on', function () {
+    [$workspace, $entry, , $integration, $hetzner] = elasticApp();
+    elasticWarmOne($this, $workspace, $entry, $integration);
+    $round = function () use ($entry) {
+        $this->travel(46)->minutes();
+        app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+        $this->travel(1)->minutes();
+        app(ElasticNodes::class)->reconcile($entry->fresh(), 'api');
+    };
+    for ($i = 0; $i < 3; $i++) {
+        $round();
+    }
+    expect(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue();
+
+    // The provider refuses the click: 422 "Hetzner says this project has reached a limit".
+    $hetzner->failNext('POST', 'servers', 403, ['error' => ['code' => 'resource_limit_exceeded', 'message' => 'server limit reached']]);
+    $this->actingAs($workspace->owner)
+        ->postJson($workspace->url("/machines/{$entry->id}/apps/api/scaling/elastic/provision"))
+        ->assertUnprocessable();
+
+    for ($i = 0; $i < 5; $i++) {
+        $round();
+    }
+
+    expect(AppElasticNode::query()->count())->toBe(3)
+        ->and(ElasticNodes::paused($entry->fresh(), 'api'))->toBeTrue();
+});
