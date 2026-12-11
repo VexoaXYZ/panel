@@ -3995,6 +3995,7 @@
     "Its deploys and domains go from ServerOS. The repository isn’t touched.": "इसके डिप्लॉय और डोमेन ServerOS से हट जाएँगे। रिपॉज़िटरी को छुआ नहीं जाएगा।",
     "Its domains are still on :to, which is offline. Remove them there.": "इसके डोमेन अभी भी :to पर हैं, जो offline है। उन्हें वहाँ से हटाएँ।",
     "Its domains are switched to ServerOS. Switch them back before discarding it.": "इसके डोमेन ServerOS पर बदले हुए हैं। इसे हटाने से पहले उन्हें वापस करें।",
+    "Its domains are switched to ServerOS. Switch them back before reading it again.": "इसके डोमेन ServerOS पर बदले हुए हैं। इसे फिर से पढ़ने से पहले उन्हें वापस करें।",
     "Its domains aren’t switched, so there’s nothing to switch back.": "इसके डोमेन बदले नहीं गए हैं, इसलिए वापस करने को कुछ नहीं है।",
     "Its domains couldn’t be listed: :error": "इसके डोमेन की सूची नहीं मिल सकी: :error",
     "Its file at :path doesn’t come along. Add it again after it moves.": ":path पर इसकी फ़ाइल साथ नहीं आती। इसके आ जाने के बाद इसे फिर से जोड़ें।",

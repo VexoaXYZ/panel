@@ -3,6 +3,7 @@
 use App\Actions\Machines\MoveMachines;
 use App\Enums\Plan;
 use App\Enums\WorkspacePermission;
+use App\Jobs\ReadImport;
 use App\Mcp\Scopes;
 use App\Mcp\Tools\Import\SwitchImportDomains;
 use App\Models\Activity;
@@ -23,6 +24,7 @@ use App\Support\Projects\Placement;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\Yaml\Yaml;
@@ -2676,4 +2678,37 @@ test('a machine serving switched domains, or one a switch back isn’t finished 
     }
     $remove()->assertRedirect()->assertInertiaFlash('toast', ['type' => 'success', 'message' => 'Removed old-box.']);
     expect(Machine::query()->whereKey($machine->id)->exists())->toBeFalse();
+});
+
+test('an import isn’t read again while its domains are switched, as the routes in Traefik and the checks on its apps’ deploys go by what it read', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $owner = $workspace->owner;
+    $import->forceFill(['read_at' => now()->subHour()])->save();
+    dokploySwitchJoining($workspace, $import);
+    Queue::fake([ReadImport::class]);
+    $refused = 'Its domains are switched to ServerOS. Switch them back before reading it again.';
+
+    // Traefik's route goes to storefront:3000. Read again with Dokploy's domain on 4000 now, a deploy on 4000 would pass the port check.
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['import' => $refused]);
+    expect(mcpCall($workspace, mcpKey($workspace), 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_good'])['text'])
+        ->toContain('Its domains are switched to ServerOS. Switch them back (switch_import_domains with back) before reading it again.');
+    // Nor once a request that looked before the switch gets to the row.
+    expect(Imports::readAgain($import->fresh(), ['url' => 'https://dokploy.example.com', 'key' => 'dk_good']))->toBeNull()
+        ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull();
+    Queue::assertNotPushed(ReadImport::class);
+
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->latest('created_at')->first()->command['job'];
+    expect(fn () => app(DaemonJobQueue::class)->deploy($machine, $owner, [...$storefront, 'port' => 4000]))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, which Traefik reaches on port 3000');
+
+    // Nor while a switch back that didn't finish may have left the routes in.
+    $import->forceFill(['switch_state' => 'failed'])->save();
+    expect(Imports::readAgain($import->fresh(), ['url' => 'https://dokploy.example.com', 'key' => 'dk_good']))->toBeNull();
+    $import->forceFill(['switch_state' => 'switched'])->save();
+
+    // Switched back, it reads.
+    dokploySwitchBack($workspace, $import);
+    $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])->assertSessionHasNoErrors();
+    expect($import->fresh()->status)->toBe(Import::READING);
 });

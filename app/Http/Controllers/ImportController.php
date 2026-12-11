@@ -153,9 +153,9 @@ class ImportController extends Controller
         if ($import->status === Import::READING || Imports::reading($workspace)) {
             throw ValidationException::withMessages(['import' => __('An import is still being read. Wait for it to finish, then start another.')]);
         }
-        // What it read says which apps the routes in Traefik are for: not swapped while they're being written or taken out.
-        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
-            throw ValidationException::withMessages(['import' => __('The domains are switching. Wait for it to finish, then read it again.')]);
+        // What it read says which apps the routes in Traefik are for: not swapped while they're in, or being written or taken out.
+        if (($refusal = Imports::readRefusal($import)) !== null) {
+            throw ValidationException::withMessages(['import' => $refusal]);
         }
 
         if ($import->source === 'api') {
@@ -171,7 +171,7 @@ class ImportController extends Controller
             $credentials = ['bundle' => $contents, 'passphrase' => (string) $data['passphrase']];
         }
         if (Imports::readAgain($import, $credentials) === null) {
-            throw ValidationException::withMessages(['import' => __('The domains are switching. Wait for it to finish, then read it again.')]);
+            throw ValidationException::withMessages(['import' => Imports::readRefusal($import->refresh()) ?? __('The domains are switching. Wait for it to finish, then read it again.')]);
         }
         Activity::record($workspace, 'import.read', $import->label, meta: ['source' => $import->source]);
 

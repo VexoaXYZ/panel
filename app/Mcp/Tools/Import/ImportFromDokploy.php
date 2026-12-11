@@ -89,6 +89,17 @@ final class ImportFromDokploy extends Tool
         ];
     }
 
+    /** Refuses a read again while its domains are, or may be, switched: Traefik's routes and the checks on its apps' deploys go by what it read. */
+    private static function refuseSwitched(Import $import): void
+    {
+        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
+            throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
+        }
+        if (DokploySwitch::live($import)) {
+            throw new ToolError('Its domains are switched to ServerOS. Switch them back (switch_import_domains with back) before reading it again.');
+        }
+    }
+
     /** @return array<string, mixed> */
     private function readAgain(McpContext $context, int $id, string $key): array
     {
@@ -99,15 +110,18 @@ final class ImportFromDokploy extends Tool
         if ($import->source !== 'api') {
             throw new ToolError('That import was read from an export file, so it reads again from a new export, on the import page.');
         }
-        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
-            throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
-        }
+        self::refuseSwitched($import);
         if ($import->status === Import::READING || Imports::reading($context->workspace)) {
             throw new ToolError('An import is still being read. Wait for it to finish (get_import), then read it again.');
         }
         $url = DokployApi::normalise($import->label) ?? throw new ToolError('ServerOS can’t read that address again. Import it again with import_from_dokploy and its address.');
-        $import = Imports::readAgain($import, ['url' => $url, 'key' => $key])
-            ?? throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
+        $read = Imports::readAgain($import, ['url' => $url, 'key' => $key]);
+        if ($read === null) {
+            self::refuseSwitched($import->refresh());
+
+            throw new ToolError('The domains are switching. Wait for it to finish (get_import), then read it again.');
+        }
+        $import = $read;
         $context->record('import.read', $import->label, null, ['source' => 'api']);
 
         return [

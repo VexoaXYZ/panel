@@ -79,10 +79,12 @@ final class Imports
      * passphrase isn't kept once it's read), keeping what it read until the
      * new read is in. Changes made in Dokploy since show in what would move.
      *
-     * Null while its domains are switching or switching back: what it read
-     * says which apps Traefik's routes are for, so it isn't swapped partway.
-     * Checked under the row's lock a switch takes to start (DokploySwitch::start()),
-     * which won't start while it's reading.
+     * Null while its domains are, or may be, switched (readRefusal() says
+     * why): what it read says which apps Traefik's routes are for, and
+     * the checks on a switched app's deploys go by it, while the routes
+     * stay as they were written. Checked under the row's lock a switch
+     * takes to start (DokploySwitch::start()), which won't start while
+     * it's reading.
      *
      * @param  array{url: string, key: string}|array{bundle: string, passphrase: string}  $credentials
      */
@@ -90,7 +92,7 @@ final class Imports
     {
         $started = DB::transaction(function () use ($import, $credentials) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
-            if ($locked === null || in_array($locked->switch_state, DokploySwitch::BUSY, true)) {
+            if ($locked === null || DokploySwitch::live($locked)) {
                 return false;
             }
             $locked->forceFill(['status' => Import::READING, 'credentials' => $credentials, 'error' => null, 'error_field' => null])->save();
@@ -103,6 +105,20 @@ final class Imports
         ReadImport::dispatch($import->id);
 
         return $import->refresh();
+    }
+
+    /** Why it can't be read again now its domains are, or may be, switched, or null. */
+    public static function readRefusal(Import $import): ?string
+    {
+        if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
+            return __('The domains are switching. Wait for it to finish, then read it again.');
+        }
+
+        if (DokploySwitch::live($import)) {
+            return __('Its domains are switched to ServerOS. Switch them back before reading it again.');
+        }
+
+        return null;
     }
 
     /**

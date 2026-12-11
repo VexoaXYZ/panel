@@ -3995,6 +3995,7 @@
     "Its deploys and domains go from ServerOS. The repository isn’t touched.": "Ihre Deployments und Domains verschwinden aus ServerOS. Das Repository bleibt unberührt.",
     "Its domains are still on :to, which is offline. Remove them there.": "Die Domains sind noch auf :to, und :to ist offline. Entfernen Sie sie dort.",
     "Its domains are switched to ServerOS. Switch them back before discarding it.": "Seine Domains sind auf ServerOS umgestellt. Stellen Sie sie zurück, bevor Sie es verwerfen.",
+    "Its domains are switched to ServerOS. Switch them back before reading it again.": "Seine Domains sind auf ServerOS umgestellt. Stellen Sie sie zurück, bevor Sie es erneut lesen.",
     "Its domains aren’t switched, so there’s nothing to switch back.": "Seine Domains sind nicht umgestellt, daher gibt es nichts zurückzustellen.",
     "Its domains couldn’t be listed: :error": "Die Domains konnten nicht aufgelistet werden: :error",
     "Its file at :path doesn’t come along. Add it again after it moves.": "Seine Datei unter :path kommt nicht mit. Füge sie nach dem Umzug wieder hinzu.",

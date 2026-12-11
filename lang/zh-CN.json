@@ -3995,6 +3995,7 @@
     "Its deploys and domains go from ServerOS. The repository isn’t touched.": "它的部署和域名会从 ServerOS 中移除。仓库不受影响。",
     "Its domains are still on :to, which is offline. Remove them there.": "它的域名仍在 :to 上，而 :to 已离线。请在那里移除它们。",
     "Its domains are switched to ServerOS. Switch them back before discarding it.": "其域名已切换到 ServerOS。请先切换回去，再丢弃它。",
+    "Its domains are switched to ServerOS. Switch them back before reading it again.": "其域名已切换到 ServerOS。请先切换回去，再重新读取。",
     "Its domains aren’t switched, so there’s nothing to switch back.": "其域名没有切换，因此无需切换回去。",
     "Its domains couldn’t be listed: :error": "无法列出它的域名：:error",
     "Its file at :path doesn’t come along. Add it again after it moves.": "位于 :path 的文件不会一起迁移。迁移后请重新添加。",
