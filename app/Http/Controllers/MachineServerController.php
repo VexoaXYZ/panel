@@ -7,6 +7,7 @@ use App\Models\IntegrationServer;
 use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Audit\Audited;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\Capability;
 use App\Support\Integrations\IntegrationFailed;
 use App\Support\Integrations\Servers\CloudServers;
@@ -231,10 +232,14 @@ class MachineServerController extends Controller
         if (($moving = MachineMoves::blocksRemoval($machine)) !== null) {
             throw ValidationException::withMessages(['confirm' => $moving]);
         }
+        $keep = (bool) ($data['keep'] ?? false);
+        // Asked before the server goes, as the machine would go with it: an import that switched domains to it would lose it.
+        if (! $keep && ($held = DokploySwitch::holdsMachine($machine)) !== null) {
+            throw ValidationException::withMessages(['confirm' => $held]);
+        }
 
         $provider = $row->integration->provider()->name();
         $this->call(fn () => $manager->delete($row->integration, $row->server_id), 'confirm');
-        $keep = (bool) ($data['keep'] ?? false);
         Activity::record($workspace, 'machine.server_delete', $machine->name, $keep ? $machine : null, $request->user(), ['provider' => $provider, 'kept' => $keep]);
         $row->delete();
 

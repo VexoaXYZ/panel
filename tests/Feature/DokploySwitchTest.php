@@ -1,5 +1,6 @@
 <?php
 
+use App\Actions\Machines\MoveMachines;
 use App\Enums\Plan;
 use App\Enums\WorkspacePermission;
 use App\Mcp\Scopes;
@@ -23,6 +24,7 @@ use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\Yaml\Yaml;
 
 /**
@@ -2585,3 +2587,93 @@ test('an import isn’t read again once a switch has claimed it, even one that b
         ->and($import->fresh())->status->toBe(Import::READY)->credentials->toBeNull()
         ->and($import->fresh()->read_at->lt(now()->subMinutes(59)))->toBeTrue();
 })->with(['preparing', 'switching', 'reverting']);
+
+/** Switches the import's domains all the way, joining its apps to Dokploy's network as it goes. */
+function dokploySwitchJoining(Workspace $workspace, Import $import): void
+{
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+    expect($import->fresh()->switch_state)->toBe('switched');
+}
+
+/** Switches the import's domains back, and has the machine say the routes are out. Its apps' deploys off Dokploy's network are left on their way. */
+function dokploySwitchBack(Workspace $workspace, Import $import): void
+{
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted');
+}
+
+test('a machine serving switched domains, or one a switch back isn’t finished on, doesn’t move to another workspace', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $owner = $workspace->owner;
+    $other = Workspace::factory()->create(['owner_id' => $owner->id]);
+    $move = fn () => app(MoveMachines::class)->move(collect([$machine->fresh()]), $other, $owner);
+    $switched = 'old-box serves domains the import from https://dokploy.example.com switched to ServerOS. Switch them back on the import first.';
+    $unfinished = 'The import from https://dokploy.example.com hasn’t finished switching back on old-box. Wait for it to finish, or switch back again, first.';
+    dokploySwitchJoining($workspace, $import);
+
+    expect($move)->toThrow(ValidationException::class, $switched)
+        ->and($machine->fresh()->workspace_id)->toBe($workspace->id);
+    // Nor as a new workspace's first machines.
+    $this->actingAs($owner)->post('/workspaces', ['name' => 'Elsewhere', 'machines' => [$machine->id]])
+        ->assertSessionHasErrors(['machines' => $switched]);
+    expect($machine->fresh()->workspace_id)->toBe($workspace->id)
+        ->and(Workspace::query()->where('name', 'Elsewhere')->exists())->toBeFalse();
+
+    // Switched back, its apps are on their way off Dokploy's network: the record that takes them off stays with the machine.
+    dokploySwitchBack($workspace, $import);
+    expect($move)->toThrow(ValidationException::class, $unfinished)
+        ->and($machine->fresh()->workspace_id)->toBe($workspace->id);
+
+    foreach (ImportItem::query()->where('route_state', 'leaving')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    $move();
+    expect($machine->fresh()->workspace_id)->toBe($other->id);
+});
+
+test('a switch whose machine moves to another workspace after the switch looked doesn’t claim it', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    // The switch looked at the machine, then the move went ahead before the switch took the import's row.
+    $seen = $import->fresh()->load('machine');
+    Machine::query()->whereKey($machine->id)->update(['workspace_id' => Workspace::factory()->create()->id]);
+
+    expect(fn () => app(DokploySwitch::class)->start($seen, $workspace->owner))
+        ->toThrow(RuntimeException::class, 'old-box isn’t in this workspace any more, so nothing more is sent to it.')
+        ->and($import->fresh()->switch_state)->toBeNull()
+        ->and($import->items()->whereNotNull('route_state')->exists())->toBeFalse()
+        ->and(dokploySwitchJobsSent())->toBe([]);
+});
+
+test('a machine serving switched domains, or one a switch back isn’t finished on, isn’t removed, on the page or by an agent', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $owner = $workspace->owner;
+    $remove = fn () => $this->actingAs($owner)->delete($workspace->url()."/machines/{$machine->id}");
+    $switched = 'old-box serves domains the import from https://dokploy.example.com switched to ServerOS. Switch them back on the import first.';
+    $unfinished = 'The import from https://dokploy.example.com hasn’t finished switching back on old-box. Wait for it to finish, or switch back again, first.';
+    dokploySwitchJoining($workspace, $import);
+
+    $remove()->assertRedirect()->assertInertiaFlash('toast', ['type' => 'error', 'message' => $switched]);
+    expect(mcpCall($workspace, mcpKey($workspace), 'remove_machine', ['machine' => 'old-box', 'confirm' => 'old-box']))
+        ->error->toBeTrue()->text->toContain($switched);
+    expect(Machine::query()->whereKey($machine->id)->exists())->toBeTrue()
+        ->and($import->fresh()->machine_id)->toBe($machine->id);
+
+    dokploySwitchBack($workspace, $import);
+    $remove()->assertRedirect()->assertInertiaFlash('toast', ['type' => 'error', 'message' => $unfinished]);
+    expect(mcpCall($workspace, mcpKey($workspace), 'remove_machine', ['machine' => 'old-box', 'confirm' => 'old-box'])['text'])->toContain($unfinished)
+        ->and(Machine::query()->whereKey($machine->id)->exists())->toBeTrue();
+
+    foreach (ImportItem::query()->where('route_state', 'leaving')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    $remove()->assertRedirect()->assertInertiaFlash('toast', ['type' => 'success', 'message' => 'Removed old-box.']);
+    expect(Machine::query()->whereKey($machine->id)->exists())->toBeFalse();
+});

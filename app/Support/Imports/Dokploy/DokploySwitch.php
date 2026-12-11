@@ -108,11 +108,15 @@ final class DokploySwitch
         $joining = array_values(array_filter($targets, fn (array $t) => ! $t['joined']));
         // Holding the import's row: a data copy, or a read, can't start between the check and the claim, and
         // a deploy of an earlier try, finishing late, waits until its app is no longer marked with it.
-        $claimed = DB::transaction(function () use ($import, $stale, $targets, $joining) {
+        $claimed = DB::transaction(function () use ($import, $machine, $stale, $targets, $joining) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
             // Read again since the plan above (Imports::readAgain() takes this lock too): it was made from what it read before.
             if ($locked === null || $locked->status !== Import::READY || $locked->getRawOriginal('read_at') !== $import->getRawOriginal('read_at')) {
                 throw new RuntimeException(__('Wait until it’s read, then switch.'));
+            }
+            // Moved since the check above (MoveMachines takes this lock too, and won't move a machine an import switches on).
+            if (! self::owns($import, $machine)) {
+                throw new RuntimeException(self::movedAway($machine));
             }
             if (DokployData::copying($import)) {
                 throw new RuntimeException(__('A database’s data is still copying. Wait for it to finish, then switch.'));
@@ -1660,6 +1664,33 @@ final class DokploySwitch
         }
         if ($import->items()->whereNotNull('route_from')->whereNotNull('service')->exists()) {
             return __('Some apps are still on Dokploy’s network. Switch back to take them off, or wait while they leave it, then discard it.');
+        }
+
+        return null;
+    }
+
+    /**
+     * Why the machine can't move to another workspace or be removed now, or
+     * null. An import of its workspace whose domains are, or may be, switched
+     * has routes in its Traefik that only that import can take out, and one
+     * switched back but unfinished is what lets go of Traefik and takes its
+     * apps off Dokploy's network. Moved, the import can't reach it; removed,
+     * the import loses it. Callers ask inside a transaction: the imports'
+     * rows are locked, as a switch takes them to start.
+     */
+    public static function holdsMachine(Machine $machine): ?string
+    {
+        $imports = Import::query()->where('machine_id', $machine->id)->where('workspace_id', $machine->workspace_id)
+            ->orderBy('id')->lockForUpdate()->get();
+        foreach ($imports as $import) {
+            if (self::live($import)) {
+                return __(':machine serves domains the import from :label switched to ServerOS. Switch them back on the import first.', ['machine' => $machine->name, 'label' => $import->label]);
+            }
+        }
+        foreach ($imports as $import) {
+            if (self::unfinished($import) !== null) {
+                return __('The import from :label hasn’t finished switching back on :machine. Wait for it to finish, or switch back again, first.', ['machine' => $machine->name, 'label' => $import->label]);
+            }
         }
 
         return null;

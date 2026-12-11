@@ -4,6 +4,7 @@ use App\Enums\Plan;
 use App\Jobs\AdvanceIntegrationOperation;
 use App\Models\Activity;
 use App\Models\DaemonEnrolment;
+use App\Models\Import;
 use App\Models\Integration;
 use App\Models\IntegrationOperation;
 use App\Models\IntegrationServer;
@@ -266,6 +267,18 @@ test('deleting the server destroys the instance and can keep the machine', funct
         ->and($machine->fresh())->not->toBeNull()
         ->and(IntegrationServer::query()->count())->toBe(0)
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'machine.server_delete')->sole()))->toBe($workspace->owner->name.' deleted the server of web-1 at Vultr, and kept the machine');
+});
+
+test('a server isn’t deleted with its machine while an import’s domains are switched to it, as the import would lose the machine', function () {
+    [$workspace, $machine, , $vultr] = vultrLinkedMachine();
+    Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy', 'source' => 'api',
+        'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'switch_state' => 'switched', 'switched_at' => now()]);
+
+    $this->actingAs($workspace->owner)->delete(vultrUrl($machine, ''), ['confirm' => 'web-1'])
+        ->assertSessionHasErrors(['confirm' => 'web-1 serves domains the import from https://dokploy.example.com switched to ServerOS. Switch them back on the import first.']);
+    expect($vultr->called('DELETE'))->toBe([])
+        ->and($machine->fresh())->not->toBeNull()
+        ->and(IntegrationServer::query()->count())->toBe(1);
 });
 
 test('busy Vultr reads are tried again, but a POST is never sent twice after a server error', function () {

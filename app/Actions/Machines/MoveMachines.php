@@ -21,6 +21,7 @@ use App\Models\WorkspaceStatusPage;
 use App\Support\Backups\BackupReceivers;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Machines\MachineMoves;
 use App\Support\Machines\MachinePolicies;
 use App\Support\Projects\ProjectNetwork;
@@ -38,8 +39,13 @@ class MoveMachines
     ) {}
 
     /**
+     * Throws, moving none, when a machine serves domains an import of its
+     * workspace switched to it (DokploySwitch::holdsMachine()).
+     *
      * @param  Collection<int, Machine>  $machines
      * @return list<string>
+     *
+     * @throws ValidationException
      */
     public function move(Collection $machines, Workspace $to, ?User $by = null): array
     {
@@ -52,6 +58,12 @@ class MoveMachines
         $rotate = [];
 
         DB::transaction(function () use ($machines, $to, $by, &$notes, &$networks, &$projects, &$rotate) {
+            // Only the import that switched them can take the routes out of its Traefik, and it stays with the workspace.
+            foreach ($machines as $machine) {
+                if (($held = DokploySwitch::holdsMachine($machine)) !== null) {
+                    throw ValidationException::withMessages(['machines' => $held]);
+                }
+            }
             $movingIds = array_values($machines->map(fn (Machine $machine) => $machine->id)->all());
             // A move of apps between machines stays with the workspace it was
             // started in. The rows are locked first, as starting a move locks

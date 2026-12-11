@@ -20,6 +20,7 @@ use App\Support\Files\FileJobs;
 use App\Support\Firewall;
 use App\Support\Health\WorkspaceHealth;
 use App\Support\Imports\Dokploy\DokployInstalls;
+use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Integrations\Tailscale\TailscaleDevices;
 use App\Support\Machines\MachineMoves;
@@ -32,6 +33,7 @@ use App\Support\Tags\Tags;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -237,8 +239,22 @@ class MachineController extends Controller
         }
 
         $name = $machine->name;
-        Activity::record($workspace, 'machine.remove', $name);
-        $machine->delete();
+        // An import that switched domains to it has to take its routes out of Traefik first, and it'd lose the machine.
+        $held = DB::transaction(function () use ($workspace, $machine, $name) {
+            if (($held = DokploySwitch::holdsMachine($machine)) !== null) {
+                return $held;
+            }
+            Activity::record($workspace, 'machine.remove', $name);
+            $machine->delete();
+
+            return null;
+        });
+        if ($held !== null) {
+            AuditContext::nothingChanged();
+            Inertia::flash('toast', ['type' => 'error', 'message' => $held]);
+
+            return back();
+        }
 
         Inertia::flash('toast', ['type' => 'success', 'message' => "Removed {$name}."]);
 
