@@ -80,10 +80,24 @@ final class DokploySwitch
 
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
-    /** Whether Switch domains is on here at all (imports.dokploy.switch): off, its route, API endpoint, tool and buttons aren't there. */
+    /**
+     * Whether Switch domains is on here at all (imports.dokploy.switch): off,
+     * no switch starts, and its button isn't there. Switch back stays, for
+     * an import switched before, so turning it off never takes the way back
+     * away (anyToSwitchBack()).
+     */
     public static function on(): bool
     {
         return (bool) config('imports.dokploy.switch');
+    }
+
+    /** Whether any import here has a switch that Switch back could take back, or finish: its tool is there for it, turned off too. */
+    public static function anyToSwitchBack(): bool
+    {
+        return Import::query()->whereNotNull('switch_state')
+            ->where(fn ($q) => $q->where('switch_state', '!=', 'reverted')
+                ->orWhereHas('items', fn ($q) => $q->whereNotNull('route_from')))
+            ->exists();
     }
 
     /**

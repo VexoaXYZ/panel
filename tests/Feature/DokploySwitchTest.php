@@ -378,6 +378,38 @@ test('switching is off unless it’s turned on: no route, API endpoint, tool or 
     expect($import->fresh()->switch_state)->toBe('preparing');
 });
 
+test('turned off, no switch starts, but a switched import is switched back on the page, by an agent and through the API', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $owner = $workspace->owner;
+    config()->set('imports.dokploy.switch', false);
+    $url = $workspace->url()."/imports/{$import->id}";
+
+    // The page still says which apps serve from ServerOS, with no button to switch again.
+    $this->actingAs($owner)->get($url)->assertInertia(fn ($page) => $page->where('switches', false)->where('switchable', 0)
+        ->where('routes.application:store', ['held' => null, 'live' => true]));
+    $this->actingAs($owner)->post("{$url}/switch")->assertNotFound();
+
+    $key = mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]);
+    expect(collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name'))->toContain('switch_import_domains');
+    $start = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'confirm' => 'old-box']);
+    expect($start['error'])->toBeTrue()->and($start['text'])->toContain('Switching domains isn’t turned on on this panel. Only switching back (back: true) is.');
+    $workspace->forceFill(['plan' => Plan::Pro, 'trial_ends_at' => null])->save();
+    [, $api] = McpToken::issueKey($workspace, $owner, 'CI', Scopes::ALL, McpToken::API);
+    expect($this->getJson('/api/v1/openapi.json')->json('paths'))->toHaveKey('/imports/{import}/switch');
+
+    $this->actingAs($owner)->post("{$url}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->switch_state)->toBe('reverting');
+    dokploySwitchLooked($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'failed', ['exit_code' => 1], ['ServerOS couldn’t remove the file.']);
+    expect($import->fresh()->switch_state)->toBe('switched');
+
+    // An agent's way back, or the API's, is there too.
+    $this->withHeader('Authorization', "Bearer {$api}")->postJson("/api/v1/imports/{$import->id}/switch", ['back' => true, 'confirm' => 'old-box'])->assertOk();
+    expect($import->fresh()->switch_state)->toBe('reverting');
+});
+
 test('switching needs an admin, a moved app with a domain, and isn’t started twice', function () {
     [$workspace, , $import] = dokploySwitchImport();
     $member = User::factory()->create();

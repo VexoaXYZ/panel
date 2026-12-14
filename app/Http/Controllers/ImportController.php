@@ -91,7 +91,7 @@ class ImportController extends Controller
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
             'canCopyData' => DokployData::enabled(),
-            // Whether Switch domains is on here: off, the page has no buttons for it.
+            // Whether Switch domains is on here: off, the page has no button to start one. Switch back stays for one started before.
             'switches' => DokploySwitch::on(),
             // Moved apps whose domains Switch domains would send to ServerOS, with the ones waiting for a copy of their data, which it says to copy first.
             'switchable' => function () use ($import) {
@@ -103,7 +103,7 @@ class ImportController extends Controller
                 return count($plan['targets']) + count($plan['waiting']);
             },
             // Each moved app that stays on Dokploy when the domains switch, and why, or whose domains are on ServerOS.
-            'routes' => fn () => ! DokploySwitch::on() || $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
+            'routes' => fn () => (! DokploySwitch::on() && $import->switch_state === null) || $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -238,12 +238,13 @@ class ImportController extends Controller
     #[Audited]
     public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
     {
-        abort_unless(DokploySwitch::on(), 404);
+        $back = $request->boolean('back');
+        // Turned off, a switch can't start, but one started before can always be switched back: it's the way out.
+        abort_unless(DokploySwitch::on() || $back, 404);
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
         // It runs on the machine, which takes what managing machines does.
         Gate::authorize('manageMachines', $workspace);
-        $back = $request->boolean('back');
         // Switch back even where Dokploy's apps don't answer: the dialog asks a second time for it.
         $force = $back && $request->boolean('force');
 
