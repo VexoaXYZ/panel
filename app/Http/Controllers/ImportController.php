@@ -324,10 +324,13 @@ class ImportController extends Controller
         // out from here, and its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay
         // ServerOS's. So is it what lets go of Traefik after a switch back, and takes the apps off Dokploy's network.
         // Without its machine, there's nothing left to let go of.
-        $discarded = DB::transaction(function () use ($import) {
+        $live = DB::transaction(function () use ($import) {
             $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
             if ($locked !== null && DokploySwitch::live($locked)) {
-                return false;
+                // Its ports go back first: switching its domains back waits for that.
+                return in_array($locked->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $locked->handed_at !== null
+                    ? __('Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.')
+                    : __('Its domains are switched to ServerOS. Switch them back before discarding it.');
             }
             if ($locked !== null && $locked->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
                 ->when($locked->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
@@ -342,10 +345,10 @@ class ImportController extends Controller
             }
             $locked?->delete();
 
-            return true;
+            return null;
         });
-        if (! $discarded) {
-            throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
+        if ($live !== null) {
+            throw ValidationException::withMessages(['import' => $live]);
         }
         Activity::record($workspace, 'import.delete', $import->label);
 

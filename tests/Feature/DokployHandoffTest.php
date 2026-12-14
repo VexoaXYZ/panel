@@ -4039,3 +4039,19 @@ test('the watchdog looks for steps’ containers left behind only on machines wh
     expect($removed)->toBe([$handed->id, $restoredNow->id, $rejoining->id])
         ->and($removed)->not->toContain($restoredLongAgo->id)->not->toContain($failedLongAgo->id);
 });
+
+test('an import whose ports are handed over, or being handed over, isn’t discarded, and says to hand them back rather than switch its domains back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    $handBack = 'Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.';
+
+    foreach ([['handoff_state' => 'handed', 'handed_at' => now()], ['handoff_state' => 'routing', 'handed_at' => now()], ['handoff_state' => 'checking', 'handed_at' => null], ['handoff_state' => 'failed', 'handed_at' => now()]] as $state) {
+        $import->forceFill($state)->save();
+        $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")->assertSessionHasErrors(['import' => $handBack]);
+    }
+
+    // Handed back, with its domains still switched: that's what it says then.
+    $import->forceFill(['handoff_state' => 'restored', 'handed_at' => null])->save();
+    $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
+        ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before discarding it.']);
+    expect(Import::query()->whereKey($import->id)->exists())->toBeTrue();
+});

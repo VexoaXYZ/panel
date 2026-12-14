@@ -4094,6 +4094,7 @@
     "Its path in the repository. Every service in it runs as one stack.": "Der Pfad im Repository. Alle darin definierten Dienste laufen als ein Stack.",
     "Its policy keeps it on :version": "Ihre Richtlinie hält sie auf :version",
     "Its policy keeps it on :version. This machine runs :current.": "Ihre Richtlinie hält sie auf :version. Diese Maschine verwendet :current.",
+    "Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.": "Seine Ports 80 und 443 sind an den Proxy von ServerOS übergeben oder werden gerade übergeben. Gib sie zurück, bevor du es verwirfst.",
     "Its projects are listed when you deploy your own code.": "Die Projekte werden aufgelistet, wenn Sie Ihren eigenen Code deployen.",
     "Its release in Sentry": "Das Release in Sentry",
     "Its repositories are listed when you deploy an image.": "Its repositories are listed when you deploy an image.",

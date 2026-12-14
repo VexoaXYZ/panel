@@ -4094,6 +4094,7 @@
     "Its path in the repository. Every service in it runs as one stack.": "它在仓库中的路径。其中的每项服务会作为一个堆栈运行。",
     "Its policy keeps it on :version": "当前策略将其保持在 :version",
     "Its policy keeps it on :version. This machine runs :current.": "其策略使其保持 :version。此机器当前运行 :current。",
+    "Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.": "其端口 80 和 443 已移交给 ServerOS 的代理，或正在移交。请先交还它们，再丢弃它。",
     "Its projects are listed when you deploy your own code.": "部署你自己的代码时，会列出其项目。",
     "Its release in Sentry": "在 Sentry 中的发布版本",
     "Its repositories are listed when you deploy an image.": "Its repositories are listed when you deploy an image.",
