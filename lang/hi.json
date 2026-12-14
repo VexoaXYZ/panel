@@ -1591,6 +1591,7 @@
     "Approved. It’s running now.": "मंज़ूर। यह अब चल रहा है।",
     "Apps": "ऐप",
     "Apps and automations people share show here once they’re reviewed. Yours could be the first.": "लोगों के साझा किए ऐप और ऑटोमेशन समीक्षा के बाद यहाँ दिखते हैं। आपका पहला हो सकता है।",
+    "Apps are still leaving Dokploy’s network. Wait for them, then switch.": "ऐप्स अभी भी Dokploy का नेटवर्क छोड़ रही हैं। उनके पूरा होने तक रुकें, फिर बदलें।",
     "Apps from Bitbucket can’t be imported yet.": "Bitbucket के ऐप अभी इम्पोर्ट नहीं हो सकते।",
     "Apps from GitLab move in a later step.": "GitLab के ऐप बाद के चरण में ले जाए जाएँगे।",
     "Apps from Gitea can’t be imported yet.": "Gitea के ऐप अभी इम्पोर्ट नहीं हो सकते।",

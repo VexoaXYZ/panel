@@ -118,6 +118,10 @@ final class DokploySwitch
         if ($import->status !== Import::READY) {
             throw new RuntimeException(__('Wait until it’s read, then switch.'));
         }
+        // A deploy taking an app off Dokploy's network would race the one joining it again.
+        if ($this->leaving($import)) {
+            throw new RuntimeException(__('Apps are still leaving Dokploy’s network. Wait for them, then switch.'));
+        }
         $plan = $this->plan($import, $machine);
         if ($plan['copy'] !== []) {
             throw new RuntimeException($this->copyFirst($import, $plan['copy']));
@@ -477,8 +481,11 @@ final class DokploySwitch
         if ($job->kind === 'adopt' && in_array($import->switch_state, ['adopting', 'reverting'], true)) {
             $from = (string) $import->switch_state;
             if ($job->state !== 'succeeded' || $user === null) {
-                $this->record($import, $job, $from, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message']
+                $recorded = $this->record($import, $job, $from, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => is_string($job->error['message'] ?? null) ? $job->error['message']
                     : ($from === 'reverting' ? __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains back.') : __('ServerOS couldn’t take over Dokploy’s Traefik to switch the domains.'))]);
+                if ($recorded && $from === 'adopting') {
+                    $this->leave($import, $user ?? $import->user);
+                }
 
                 return;
             }
@@ -524,13 +531,16 @@ final class DokploySwitch
         }
         // Under the import's row lock, like a switch's claim: a deploy from an earlier try, finishing
         // as a new one starts, finds its app marked afresh and changes nothing.
-        $import = DB::transaction(function () use ($job, $importId) {
+        $over = false;
+        $import = DB::transaction(function () use ($job, $importId, &$over) {
             $import = Import::query()->whereKey($importId)->lockForUpdate()->first();
             $item = ImportItem::query()->where('route_job_id', $job->id)->where('route_state', 'joining')->first();
             if ($import === null || $item === null) {
                 return null;
             }
             $item->forceFill(['route_state' => $job->state === 'succeeded' ? 'ready' : 'failed'])->save();
+            // The switch ended without it (a deploy that couldn't be sent, a switch back): it leaves again.
+            $over = ! in_array($import->switch_state, self::BUSY, true);
             if ($import->switch_state !== 'preparing' || $import->items()->where('route_state', 'joining')->exists()) {
                 return null;
             }
@@ -538,6 +548,9 @@ final class DokploySwitch
             // The last two apps can join at once: only one of them goes on to the routes.
             return $this->claim($import, false, ['preparing'], 'adopting') ? $import : null;
         });
+        if ($over && ($ended = Import::query()->whereKey($importId)->first()) !== null) {
+            $this->leave($ended, $job->user ?? $ended->user);
+        }
         if ($import === null) {
             return;
         }
@@ -1190,7 +1203,7 @@ final class DokploySwitch
             $this->exec($import, $user, $machine, 'checking', self::checkCommand(), ['PROBES' => self::probes($import, $targets, 'check'), 'LIMIT' => (string) (30 + $checks * 30)], 60 + $checks * 30);
         } catch (RuntimeException $e) {
             // Nothing was written, so Dokploy still serves every domain; Switch domains can run again.
-            $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
+            $this->end($import, ['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()]);
         }
     }
 
@@ -1234,6 +1247,7 @@ final class DokploySwitch
         }
         if ($failures !== []) {
             $this->released($import);
+            $this->leave($import, $user);
 
             return;
         }
@@ -1652,6 +1666,8 @@ final class DokploySwitch
         if ($live === 'none') {
             $this->released($import);
         }
+        // Apps that joined and aren't routed now (held at the check, or the switch didn't go ahead) leave again.
+        $this->leave($import, $user ?? $import->user);
     }
 
     /** @param  list<string>  $output */
@@ -1680,9 +1696,12 @@ final class DokploySwitch
 
     /**
      * Puts each app a switch joined to Dokploy's network back on the network
-     * it had: on Dokploy's, its env's names of Dokploy's services lead to
-     * Dokploy's, so it doesn't stay there once nothing routes to it. Each
-     * redeploys from its latest deploy, with only that changed.
+     * it had, once nothing routes to it: on Dokploy's, its env's names of
+     * Dokploy's services lead to Dokploy's, and Dokploy's services reach it
+     * by its short name (web, api). After a switch back, and after a switch
+     * that ends, for every app it didn't route: one that failed, was held,
+     * or switched nothing. Each redeploys from its latest deploy, with only
+     * that changed. One still joining leaves once it has (joined()).
      */
     private function leave(Import $import, ?User $user): void
     {
@@ -1692,20 +1711,27 @@ final class DokploySwitch
         }
         if (! self::owns($import, $machine)) {
             // Nothing is sent to another workspace's machine: Switch back takes them off once it's back in this one.
-            $import->forceFill(['switch_note' => trim(($import->switch_note ?? '')."\n".__(':machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.', ['machine' => $machine->name]))])->save();
+            // A switch that ended for it has said already that the machine moved.
+            if ($import->switch_state === 'reverted') {
+                $import->forceFill(['switch_note' => trim(($import->switch_note ?? '')."\n".__(':machine isn’t in this workspace any more, so the apps stay on Dokploy’s network.', ['machine' => $machine->name]))])->save();
+            }
 
             return;
         }
-        foreach ($import->items()->whereNotNull('route_from')->whereNotNull('service')->orderBy('id')->get() as $item) {
-            $leaving = $item->route_state === 'leaving' && $item->route_job_id !== null ? DaemonJob::query()->find($item->route_job_id) : null;
-            if ($leaving !== null && self::mayRun($leaving)) {
+        foreach ($import->items()->whereNotNull('route_from')->whereNotNull('service')->where('routed', false)->orderBy('id')->get() as $item) {
+            $running = in_array($item->route_state, ['leaving', 'joining'], true) && $item->route_job_id !== null ? DaemonJob::query()->find($item->route_job_id) : null;
+            if ($running !== null && self::mayRun($running)) {
                 continue;
             }
+            // Why the check held it stays on its row.
+            $held = $item->route_state === 'held';
+            // After a switch that ended, an app held, or that couldn't join, stays marked so; a switch back starts afresh.
+            $kept = $import->switch_state !== 'reverted' && in_array($item->route_state, ['held', 'failed'], true) ? $item->route_state : null;
             $spec = Placement::latestDeploy($machine, (string) $item->service)?->command['job'] ?? null;
             $left = is_array($spec) ? self::unjoined((array) $item->route_from, $spec) : null;
             if ($left === null) {
                 // Off Dokploy's network already (deployed elsewhere since), or nothing to go back to.
-                $item->forceFill(['route_from' => null, 'route_state' => null, 'route_job_id' => null])->save();
+                $item->forceFill(['route_from' => null, 'route_state' => $kept, 'route_job_id' => null])->save();
 
                 continue;
             }
@@ -1717,7 +1743,7 @@ final class DokploySwitch
 
                 continue;
             }
-            $item->forceFill(['route_state' => 'leaving', 'route_job_id' => $job->id, 'route_note' => null])->save();
+            $item->forceFill(['route_state' => 'leaving', 'route_job_id' => $job->id, 'route_note' => $held ? $item->route_note : null])->save();
             $this->settle($job);
         }
     }
@@ -1785,7 +1811,8 @@ final class DokploySwitch
     {
         $done = ImportItem::query()->whereKey($item->id)->where('route_job_id', $job->id)->where('route_state', 'leaving');
         if ($job->state === 'succeeded') {
-            $done->update(['route_state' => null, 'route_job_id' => null, 'route_from' => null, 'updated_at' => now()]);
+            // One the check held keeps saying why (leave() kept its note).
+            $done->update(['route_state' => $item->route_note !== null ? 'held' : null, 'route_job_id' => null, 'route_from' => null, 'updated_at' => now()]);
 
             return;
         }
@@ -1884,6 +1911,8 @@ final class DokploySwitch
         if (($set['switch_state'] ?? null) === 'failed') {
             $this->released($import);
         }
+        // Nothing more switched: apps it joined to Dokploy's network leave it again.
+        $this->leave($import, $import->user ?? $import->workspace->owner);
     }
 
     /** Whether routes of an earlier switch are, or may be, in Traefik still. */

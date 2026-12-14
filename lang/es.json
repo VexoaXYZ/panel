@@ -1591,6 +1591,7 @@
     "Approved. It’s running now.": "Aprobado. Se está ejecutando.",
     "Apps": "Apps",
     "Apps and automations people share show here once they’re reviewed. Yours could be the first.": "Las apps y automatizaciones que comparte la gente aparecen aquí una vez revisadas. La tuya podría ser la primera.",
+    "Apps are still leaving Dokploy’s network. Wait for them, then switch.": "Todavía hay apps saliendo de la red de Dokploy. Espera a que terminen y luego cambia.",
     "Apps from Bitbucket can’t be imported yet.": "Las apps de Bitbucket aún no se pueden importar.",
     "Apps from GitLab move in a later step.": "Las apps de GitLab se mueven en un paso posterior.",
     "Apps from Gitea can’t be imported yet.": "Las apps de Gitea aún no se pueden importar.",

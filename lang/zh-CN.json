@@ -1591,6 +1591,7 @@
     "Approved. It’s running now.": "已批准，正在运行。",
     "Apps": "应用",
     "Apps and automations people share show here once they’re reviewed. Yours could be the first.": "大家分享的应用和自动化经审核后会显示在这里。你的可能是第一个。",
+    "Apps are still leaving Dokploy’s network. Wait for them, then switch.": "仍有应用正在离开 Dokploy 的网络。请等它们完成后再切换。",
     "Apps from Bitbucket can’t be imported yet.": "暂时无法导入来自 Bitbucket 的应用。",
     "Apps from GitLab move in a later step.": "来自 GitLab 的应用会在之后的步骤中移动。",
     "Apps from Gitea can’t be imported yet.": "暂时无法导入来自 Gitea 的应用。",

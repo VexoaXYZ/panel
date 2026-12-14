@@ -1527,6 +1527,87 @@ test('a copy that doesn’t answer straight from Traefik fails the switch before
         ->and(collect(dokploySwitchJobsSent())->pluck('type')->all())->toBe(['service_exec']);
 });
 
+/** Starts a switch whose apps join Dokploy's network, and finishes their deploys and Traefik's adopt, up to the check. */
+function dokploySwitchJoinedForCheck(Workspace $workspace, Import $import): void
+{
+    test()->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+}
+
+test('a switch that fails takes the apps it joined off Dokploy’s network again, so Dokploy’s services can’t reach ServerOS’s copies by their short names', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchJoinedForCheck($workspace, $import);
+    $sent = count(dokploySwitchJobsSent());
+    finishSwitchCheck($import, function (array $said) use ($import) {
+        $said['direct']["serveros-{$import->id}-edge-web 80 edge.example.com /"] = 'none';
+
+        return $said;
+    });
+
+    expect($import->fresh()->switch_state)->toBe('failed');
+    // Each goes back to the network it had, from the deploy that joined it.
+    $leaving = collect(array_slice(dokploySwitchJobsSent(), $sent))->keyBy('service');
+    expect($leaving->keys()->all())->toBe(['storefront', 'edge'])
+        ->and($leaving['storefront'])->toMatchArray(['type' => 'deploy', 'network' => 'serveros', 'image' => 'nginx', 'port' => 3000])
+        ->and(Yaml::parse($leaving['edge']['files']['compose.yaml']))->not->toHaveKey('networks')
+        ->and(ImportItem::query()->whereNotNull('route_state')->pluck('route_state', 'service')->all())->toBe(['storefront' => 'leaving', 'edge' => 'leaving'])
+        ->and(Imports::present($import->fresh())['switch']['leaving'])->toBeTrue();
+    // A switch waits for them.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
+        ->assertSessionHasErrors(['import' => 'Apps are still leaving Dokploy’s network. Wait for them, then switch.']);
+
+    foreach (ImportItem::query()->where('route_state', 'leaving')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    expect(ImportItem::query()->whereNotNull('route_from')->exists())->toBeFalse()
+        ->and($import->fresh()->switch_state)->toBe('failed')
+        ->and(DokploySwitch::unfinished($import->fresh()))->toBeNull();
+});
+
+test('apps held at the check leave Dokploy’s network once the rest have switched, and their rows still say why', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchJoinedForCheck($workspace, $import);
+    $why = 'Stays on Dokploy when the domains switch: Traefik runs middlewares for edge.example.com (ipallow@file).';
+    finishSwitchCheck($import, function (array $said) {
+        $said['routers']['edge.example.com'][0]['middlewares'] = ['ipallow@file'];
+
+        return $said;
+    });
+    $sent = count(dokploySwitchJobsSent());
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 1 domain to ServerOS.']);
+
+    expect($import->fresh()->switch_state)->toBe('switched')
+        ->and(collect(array_slice(dokploySwitchJobsSent(), $sent))->pluck('service')->all())->toBe(['edge'])
+        ->and(ImportItem::query()->where('service', 'storefront')->sole())->routed->toBeTrue()->route_from->not->toBeNull();
+    finishSwitchJob(ImportItem::query()->where('service', 'edge')->value('route_job_id'), 'succeeded');
+    expect(ImportItem::query()->where('service', 'edge')->sole())->route_from->toBeNull()->route_state->toBe('held')->route_note->toBe($why);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('routes.compose:edge', ['held' => $why, 'live' => false]));
+});
+
+test('an app still joining when its switch ends leaves Dokploy’s network once it has joined', function () {
+    $commands = 0;
+    // The storefront's deploy goes out; the edge's can't be sent, which ends the switch.
+    [$workspace, , $import] = dokploySwitchImport(gateway: function (GatewayRequest $request) use (&$commands) {
+        if (str_ends_with($request->url(), '/commands') && ++$commands === 2) {
+            return Http::response([], 500);
+        }
+
+        return Http::response(['queued' => true], 202);
+    });
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasErrors('import');
+    expect($import->fresh()->switch_state)->toBe('failed')
+        ->and(ImportItem::query()->where('service', 'storefront')->value('route_state'))->toBe('joining');
+
+    finishSwitchJob(ImportItem::query()->where('service', 'storefront')->value('route_job_id'), 'succeeded');
+    $leave = collect(dokploySwitchJobsSent())->last();
+    expect($leave)->toMatchArray(['type' => 'deploy', 'service' => 'storefront', 'network' => 'serveros'])
+        ->and(ImportItem::query()->where('service', 'storefront')->value('route_state'))->toBe('leaving');
+});
+
 test('a copy answering a server error, or an error where the domain answers without one now, fails the switch before any route is written', function (string $before, string $direct, ?string $why) {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchJoined($import);
