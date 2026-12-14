@@ -3945,3 +3945,35 @@ test('once a hand back has taken the handoff over, an app behind basic auth does
     expect(count(dokployHandoffJobsSent()))->toBe($sent)
         ->and($admin->fresh()->handoff_state)->toBe('locking');
 });
+
+test('a restore the machine never says a word of is sent again within minutes, not once a deploy’s half an hour is up', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffHanded($workspace, $import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $restore = DaemonJob::query()->findOrFail($import->fresh()->handoff_job_id);
+    expect(handoffRestoresSent())->toBe(1);
+    $look = function () use ($machine) {
+        $machine->forceFill(['last_seen_at' => now()])->save();
+        test()->artisan('imports:watch-handoffs')->assertSuccessful();
+    };
+
+    // Five minutes on, it may still be pulling the image.
+    $this->travel(5)->minutes();
+    $look();
+    expect($import->fresh()->handoff_job_id)->toBe($restore->id);
+
+    // Six minutes on, it would be lost, but for a step sent before it, still within its time, which it waits for.
+    $this->travel(1)->minutes();
+    $before = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
+        'service' => "dokploy-handoff-{$import->id}", 'state' => 'running', 'command' => ['job' => ['type' => 'deploy', 'health' => ['start_period_secs' => 240]]]]);
+    DaemonJob::query()->whereKey($before->id)->update(['created_at' => $restore->created_at->subMinute(), 'updated_at' => now()->subMinute()]);
+    $look();
+    expect($import->fresh()->handoff_job_id)->toBe($restore->id);
+
+    // Once that one's done, the restore's silence counts: it goes again.
+    $before->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    $look();
+    expect($import->fresh())->handoff_state->toBe('restoring')
+        ->handoff_job_id->not->toBe($restore->id)
+        ->and(handoffRestoresSent())->toBe(2);
+});

@@ -118,6 +118,13 @@ final class DokployHandoff
     /** How long after each hand back that didn't finish the watchdog tries again, by itself, once Traefik may have stopped. */
     private const RETRY_AFTER = [60, 120, 300, 600, 1200, 1800];
 
+    /**
+     * How long past its own time a step may go without word, for the image to pull and its container to start. A
+     * restore quiet for longer never reached the machine, or its word was lost, and goes again: as a deploy, it would
+     * count as stuck only once a deploy's whole time was up, half an hour on.
+     */
+    private const STEP_GRACE = 180;
+
     /** Where each step leaves its mark on the machine, so a step run once never runs again. */
     private const MARKS = '/var/lib/serveros-dokploy-handoff';
 
@@ -2887,7 +2894,8 @@ final class DokployHandoff
             return $longAgo;
         }
         $jobs = DaemonJob::query()->whereKey($ids)->get();
-        $lost = fn (DaemonJob $job) => $this->lost($import, $job);
+        // A restore has a deadline of its own, minutes rather than a deploy's half an hour: Traefik may be stopped meanwhile.
+        $lost = fn (DaemonJob $job) => $this->lost($import, $job) || ($import->handoff_state === 'restoring' && $this->stepLost($job));
 
         // One the machine never answered, quiet for longer than its whole time, isn't running either; nor is one it lost.
         if ($jobs->contains(fn (DaemonJob $job) => ($job->isActive() && ! $job->isStale() && ! $lost($job))
@@ -2912,6 +2920,25 @@ final class DokployHandoff
 
         return $job->isActive() && ! $job->held && $hello !== null && $job->updated_at !== null
             && $job->updated_at->lt($hello) && $hello->lt(now()->subSeconds(self::LOST_AFTER));
+    }
+
+    /**
+     * Whether a step has gone without word for longer than it may take: its
+     * own time (its deploy's health check waits that long), and a few
+     * minutes to pull the image and start it. Not while a step sent before
+     * it, which it waits for on the machine, is still within its own time.
+     */
+    private function stepLost(DaemonJob $job): bool
+    {
+        $quiet = fn (DaemonJob $step) => $step->updated_at !== null
+            && $step->updated_at->lt(now()->subSeconds((int) ($step->command['job']['health']['start_period_secs'] ?? max(self::STEP_SECONDS)) + self::STEP_GRACE));
+        if (! $job->isActive() || $job->held || $job->trigger !== self::STEP_TRIGGER || ! $quiet($job)) {
+            return false;
+        }
+
+        return ! DaemonJob::query()->where('machine_id', $job->machine_id)->where('kind', 'deploy')->where('service', $job->service)
+            ->whereIn('state', ['queued', 'running'])->whereKeyNot($job->id)->where('created_at', '<=', $job->created_at)->get()
+            ->contains(fn (DaemonJob $before) => ! $quiet($before));
     }
 
     /** A job the machine finished before anything was linked to it. */
