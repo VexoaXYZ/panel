@@ -27,6 +27,7 @@ use App\Support\Imports\Imports;
 use App\Support\Projects\Placement;
 use App\Support\Workflows\WorkflowEngine;
 use App\Support\Workflows\WorkflowSteps;
+use Carbon\CarbonInterface;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Encryption\Encrypter;
@@ -4008,4 +4009,31 @@ test('the panel hands back by itself as the workspace’s owner once whoever mad
     app(DokployHandoff::class)->machineBack($machine->fresh());
     expect($import->fresh()->handoff_state)->toBe('restoring')
         ->and(DaemonJob::query()->findOrFail($import->fresh()->handoff_job_id)->user_id)->toBe($workspace->owner_id);
+});
+
+test('the watchdog looks for steps’ containers left behind only on machines where a handoff has the ports, is partway, or ended lately', function () {
+    $left = function (string $state, ?CarbonInterface $handed, CarbonInterface $changed, ?string $rejoining = null): Machine {
+        [$workspace, $machine, $import] = dokployHandoffImport();
+        $service = "dokploy-handoff-{$import->id}";
+        DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
+            'service' => $service, 'state' => 'succeeded', 'finished_at' => now()->subDays(3), 'command' => ['job' => ['type' => 'deploy', 'service' => $service]]]);
+        $machine->forceFill(['inventory' => ['services' => [...$machine->inventory['services'],
+            ['key' => "docker:h{$import->id}", 'name' => "serveros-{$service}-handoff-1", 'status' => 'exited', 'details' => ['managed' => 'true', 'compose_project' => "serveros-{$service}"]]]]])->save();
+        if ($rejoining !== null) {
+            ImportItem::query()->where('import_id', $import->id)->where('service', $rejoining)->update(['handoff_state' => 'rejoining']);
+        }
+        Import::query()->whereKey($import->id)->update(['handoff_state' => $state, 'handed_at' => $handed, 'updated_at' => $changed]);
+
+        return $machine;
+    };
+    $handed = $left('handed', now()->subDays(3), now()->subDays(3));
+    $restoredNow = $left('restored', null, now()->subHour());
+    $rejoining = $left('restored', null, now()->subDays(3), 'storefront');
+    $restoredLongAgo = $left('restored', null, now()->subDays(3));
+    $failedLongAgo = $left('failed', null, now()->subDays(3));
+
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    $removed = DaemonJob::query()->where('kind', 'service_remove')->pluck('machine_id')->sort()->values()->all();
+    expect($removed)->toBe([$handed->id, $restoredNow->id, $rejoining->id])
+        ->and($removed)->not->toContain($restoredLongAgo->id)->not->toContain($failedLongAgo->id);
 });

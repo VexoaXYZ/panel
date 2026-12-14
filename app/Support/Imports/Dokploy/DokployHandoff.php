@@ -126,6 +126,9 @@ final class DokployHandoff
      */
     private const STEP_GRACE = 180;
 
+    /** How long after a handoff ends the watchdog still looks on its machine for a step's container left behind. */
+    private const TIDY_FOR = 86400;
+
     /** Where each step leaves its mark on the machine, so a step run once never runs again. */
     private const MARKS = '/var/lib/serveros-dokploy-handoff';
 
@@ -1250,8 +1253,14 @@ final class DokployHandoff
             }
             $acted++;
         }
-        // Any machine a handoff ran on may have a step's container left: one that ran while the machine was offline, say.
-        $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('handoff_state')->whereNotNull('machine_id')
+        // A machine a handoff runs on may have a step's container left: one that ran while the machine was offline, say, or
+        // whose removal failed. Each machine's report removes one as it shows up; this tries again. Only while a handoff has
+        // the ports, is partway, or has apps going back on Dokploy's network, and for a day after it ends, as its last
+        // step's container shows up once that's done: one that ended before drops out.
+        $machines = Machine::query()->whereIn('id', Import::query()->whereNotNull('machine_id')
+            ->where(fn ($q) => $q->whereNotNull('handed_at')->orWhereIn('handoff_state', self::BUSY)
+                ->orWhereHas('items', fn ($q) => $q->where('handoff_state', 'rejoining'))
+                ->orWhere(fn ($q) => $q->whereNotNull('handoff_state')->where('updated_at', '>', now()->subSeconds(self::TIDY_FOR))))
             ->when($off, fn ($q) => $q->whereNotNull('handed_at'))->select('machine_id'))->get();
         foreach ($machines as $machine) {
             rescue(fn () => $this->tidy($machine));
