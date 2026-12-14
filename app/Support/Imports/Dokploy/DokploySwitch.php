@@ -1106,7 +1106,7 @@ final class DokploySwitch
             $networks = $compose['services'][$web]['networks'] ?? null;
             $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
             // Joined means the name the routes use, on Dokploy's network as it is, not one of the stack's own.
-            if (in_array($alias, (array) ($own[self::NETWORK]['aliases'] ?? []), true) && ($compose['networks'][self::NETWORK]['external'] ?? false) === true) {
+            if (self::composeJoined($import, $item, $compose, $web)) {
                 continue;
             }
             $joined = false;
@@ -2033,7 +2033,7 @@ final class DokploySwitch
             foreach ($items as $item) {
                 $app = (string) $item->service;
                 if ($kind === 'deploy' && $service === $app) {
-                    if (! self::keepsNetwork($import, $item, $job)) {
+                    if (! self::keepsNetwork($machine, $import, $item, $job, $id)) {
                         return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
                     }
                     if (($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
@@ -2058,19 +2058,56 @@ final class DokploySwitch
 
     /**
      * Whether a deploy keeps a switched app where Traefik's routes reach it:
-     * on Dokploy's network, under the name they use.
+     * on Dokploy's network, under the name they use. A Compose app (by its
+     * item's key, so even one gone from what was read since) keeps each of
+     * its services with a domain there, or, when what was read no longer has
+     * it, each that's there under ServerOS's name in what runs now.
      *
      * @param  array<string, mixed>  $job
      */
-    private static function keepsNetwork(Import $import, ImportItem $item, array $job): bool
+    private static function keepsNetwork(Machine $machine, Import $import, ImportItem $item, array $job, ?string $id): bool
     {
-        $service = self::services($import->snapshot ?? [])[$item->key] ?? null;
-        if ($service === null || $service['kind'] !== 'compose') {
+        if (! str_starts_with($item->key, 'compose:')) {
             return ($job['network'] ?? null) === self::NETWORK;
         }
-        $target = app(self::class)->composeTarget($import, $item, $service, $job);
+        $service = self::services($import->snapshot ?? [])[$item->key] ?? null;
+        if ($service !== null) {
+            $target = app(self::class)->composeTarget($import, $item, $service, $job);
 
-        return is_array($target) && $target['joined'];
+            return is_array($target) && $target['joined'];
+        }
+        $before = Placement::latestDeploy($machine, (string) $item->service, $id)?->command['job'] ?? null;
+        $was = self::composeOf(is_array($before) ? $before : []);
+        $now = self::composeOf($job);
+        $webs = array_filter(array_keys((array) ($was['services'] ?? [])), fn ($web) => is_string($web) && self::composeJoined($import, $item, $was, $web));
+
+        return $webs === [] ? ($now['networks'][self::NETWORK]['external'] ?? false) === true
+            : array_filter($webs, fn (string $web) => ! self::composeJoined($import, $item, $now, $web)) === [];
+    }
+
+    /**
+     * A deploy's Compose file, read, or null.
+     *
+     * @param  array<string, mixed>  $spec
+     */
+    private static function composeOf(array $spec): mixed
+    {
+        $file = $spec['files']['compose.yaml'] ?? null;
+        try {
+            return is_string($file) ? Yaml::parse($file) : null;
+        } catch (ParseException) {
+            return null;
+        }
+    }
+
+    /** Whether a Compose service is on Dokploy's network, as it is (external), under ServerOS's name for it, which the routes use. */
+    private static function composeJoined(Import $import, ImportItem $item, mixed $compose, string $web): bool
+    {
+        $networks = is_array($compose) ? ($compose['services'][$web]['networks'] ?? null) : null;
+        $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
+
+        return in_array(self::composeAlias($import, $item, $web), (array) ($own[self::NETWORK]['aliases'] ?? []), true)
+            && is_array($compose) && ($compose['networks'][self::NETWORK]['external'] ?? false) === true;
     }
 
     /**

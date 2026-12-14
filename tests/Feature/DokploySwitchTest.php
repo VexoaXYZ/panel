@@ -1772,6 +1772,26 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
     expect(DaemonJob::query()->where('kind', 'rollback')->where('state', 'queued')->exists())->toBeTrue();
 });
 
+test('a switched Compose app that’s gone from what was read is still held to the Compose rule: it deploys while its service stays on Dokploy’s network under ServerOS’s name', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    // Deleted in Dokploy, and gone from what the import has read.
+    $snapshot = $import->fresh()->snapshot;
+    $snapshot['projects'][0]['environments'][0]['services'] = array_values(array_filter($snapshot['projects'][0]['environments'][0]['services'], fn (array $s) => $s['name'] !== 'edge'));
+    $import->forceFill(['snapshot' => $snapshot])->save();
+    $queue = app(DaemonJobQueue::class);
+    $edge = DaemonJob::query()->where('service', 'edge')->where('kind', 'deploy')->sole()->command['job'];
+
+    // A push, say: the same stack on Dokploy's network, with another service added.
+    $compose = Yaml::parse($edge['files']['compose.yaml']);
+    $compose['services']['worker'] = ['image' => 'busybox'];
+    $kept = $queue->deploy($machine, $workspace->owner, [...$edge, 'files' => ['compose.yaml' => Yaml::dump($compose, 8, 2)], 'commit' => str_repeat('e', 40)]);
+    expect($kept->state)->toBe('queued');
+    expect(fn () => $queue->deploy($machine, $workspace->owner, [...$edge, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n"]]))
+        ->toThrow(RuntimeException::class, 'edge serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.');
+});
+
 test('while its domains are switched, a moved app can’t be deployed with env that names one of Dokploy’s services', function () {
     [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
     dokploySwitchDatabase($import);
