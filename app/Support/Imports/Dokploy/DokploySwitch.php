@@ -68,6 +68,16 @@ final class DokploySwitch
     /** Partway through writing or checking the routes, which may be in Traefik then. */
     private const WRITING = ['switching', 'settling'];
 
+    /**
+     * What a switch back's jobs are marked with (daemon_jobs.trigger), and
+     * one the person said to make even where Dokploy's apps don't answer.
+     * A switch back carries on from each job's word, so the mark is how it
+     * still knows which it is.
+     */
+    public const BACK = 'switch-back';
+
+    public const BACK_ANYWAY = 'switch-back-any';
+
     public function __construct(private readonly DaemonJobQueue $queue) {}
 
     /** Whether Switch domains is on here at all (imports.dokploy.switch): off, its route, API endpoint, tool and buttons aren't there. */
@@ -171,9 +181,12 @@ final class DokploySwitch
     /**
      * Takes ServerOS's routes out of Traefik, so Dokploy serves every domain
      * again, then puts each app a switch joined to Dokploy's network back on
-     * the one it had (leave()).
+     * the one it had (leave()). Only once Dokploy's app for each switched
+     * domain answers (revertCommand()), unless $anyway: the person chose to
+     * switch back even so, and those domains stop working until the apps
+     * run in Dokploy again.
      */
-    public function back(Import $import, User $user): void
+    public function back(Import $import, User $user, bool $anyway = false): void
     {
         $machine = $this->machine($import);
         // One stuck partway can be switched back too: taking the routes out is always safe.
@@ -185,7 +198,7 @@ final class DokploySwitch
             throw new RuntimeException(__('Its domains aren’t switched, so there’s nothing to switch back.'));
         }
         try {
-            $this->revert($import, $user, $machine);
+            $this->revert($import, $user, $machine, anyway: $anyway);
         } catch (RuntimeException $e) {
             // Nothing ran, so domains that were on ServerOS still are, and ones switched back already stay so.
             $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : ($was === 'reverted' ? 'reverted' : 'failed'), 'switch_note' => $e->getMessage()])->save();
@@ -203,10 +216,12 @@ final class DokploySwitch
      * just did ($looked): a scan from before may name a container that's
      * gone, or none, when it was taken while Dokploy swapped them, and the
      * machine doesn't always scan again by itself. The scan's or the adopt's
-     * word carries the switch back on (jobFinished()).
+     * word carries the switch back on (jobFinished()), each job marked with
+     * whether it's one to make $anyway.
      */
-    private function revert(Import $import, User $user, Machine $machine, bool $adopted = false, bool $looked = false): void
+    private function revert(Import $import, User $user, Machine $machine, bool $adopted = false, bool $looked = false, bool $anyway = false): void
     {
+        $trigger = $anyway ? self::BACK_ANYWAY : self::BACK;
         $traefik = self::traefik($machine);
         // Only while routes are, or may be, in Traefik: with none there, nothing waits on it.
         if (! $adopted && ! $looked && $this->kept($import)) {
@@ -214,7 +229,7 @@ final class DokploySwitch
                 throw new RuntimeException(self::movedAway($machine));
             }
             // A scan of its own, not one already on its way, which may have looked before the click.
-            $job = $this->queue->queue($machine, $user, 'discover', ['type' => 'discover'], null, 120);
+            $job = $this->queue->queue($machine, $user, 'discover', ['type' => 'discover'], null, 120, trigger: $trigger);
             $import->forceFill(['switch_state' => 'reverting', 'switch_job_id' => $job->id, 'switch_note' => __('Looking for Dokploy’s Traefik on :machine first.', ['machine' => $machine->name])])->save();
             $this->settle($job);
 
@@ -224,25 +239,105 @@ final class DokploySwitch
             if (! self::owns($import, $machine)) {
                 throw new RuntimeException(self::movedAway($machine));
             }
-            $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key']);
+            $job = $this->queue->queue($machine, $user, 'adopt', ['type' => 'adopt', 'service' => (string) $traefik['key'], 'dry_run' => false], (string) $traefik['key'], trigger: $trigger);
             // Still switching back: only the job it waits on is the adopt.
             $import->forceFill(['switch_state' => 'reverting', 'switch_job_id' => $job->id])->save();
             $this->settle($job);
 
             return;
         }
-        $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), self::files($import), 120);
+        $back = self::backProbes($import);
+        $checks = $back === '' ? 0 : substr_count($back, "\n") + 1;
+        // Each of Dokploy's apps gets up to 15 seconds to answer, once a switch still running has let go of the lock.
+        $this->exec($import, $user, $machine, 'reverting', self::revertCommand(), [
+            ...self::files($import),
+            'BACK' => $back,
+            'ANYWAY' => $anyway ? '1' : '',
+            'LIMIT' => (string) (30 + $checks * 25),
+        ], 120 + $checks * 25, $trigger);
+    }
+
+    /**
+     * One line for each domain in ServerOS's routes, for revertCommand():
+     * its host, path and scheme, and where Dokploy's own route sends it,
+     * which Traefik goes back to once ServerOS's routes are out: an app's
+     * service by its appName, a Compose app's container by Dokploy's names
+     * for them (<appName>-<service>-1, or <appName>_<service> in a stack),
+     * on the domain's port. "- -" when ServerOS can't tell.
+     */
+    private static function backProbes(Import $import): string
+    {
+        $services = self::services($import->snapshot ?? []);
+        $lines = [];
+        foreach ($import->items()->where('routed', true)->orderBy('id')->get() as $item) {
+            $service = $services[$item->key] ?? null;
+            foreach ($service === null ? [] : self::enabled($service['domains']) as $domain) {
+                $host = self::host($domain);
+                if ($host === null) {
+                    continue;
+                }
+                $address = match (true) {
+                    $service['kind'] === 'application' => $service['appName'],
+                    ! is_string($domain['service']) || preg_match('/^[A-Za-z0-9_.-]+$/', $domain['service']) !== 1 => null,
+                    $service['composeType'] === 'stack' => "{$service['appName']}_{$domain['service']}",
+                    default => "{$service['appName']}-{$domain['service']}-1",
+                };
+                $known = $address !== null && preg_match('/^[A-Za-z0-9_.-]+$/', $address) === 1 && is_int($domain['port']);
+                $lines[] = implode(' ', [$host, $domain['path'], $domain['https'] ? 'https' : 'http', $known ? $address : '-', $known ? $domain['port'] : '-']);
+            }
+        }
+
+        return implode("\n", array_values(array_unique($lines)));
+    }
+
+    /**
+     * The domains Dokploy's apps didn't answer for, when the last switch
+     * back didn't go ahead for that (revertCommand()): Switch back anyway
+     * is offered for them.
+     *
+     * @return list<string>
+     */
+    public function silentOnBack(Import $import): array
+    {
+        if (! in_array($import->switch_state, ['switched', 'failed'], true) || $import->switch_job_id === null) {
+            return [];
+        }
+        $job = DaemonJob::query()->find($import->switch_job_id);
+        if ($job === null || $job->kind !== 'service_exec' || ($job->command['job']['command'] ?? null) !== self::revertCommand()) {
+            return [];
+        }
+
+        return self::silent(ServiceView::output($job));
+    }
+
+    /**
+     * The domains a switch back found Dokploy's apps silent for, from its
+     * "@dead host path code" lines.
+     *
+     * @param  list<string>  $output
+     * @return list<string>
+     */
+    private static function silent(array $output): array
+    {
+        $domains = [];
+        foreach ($output as $line) {
+            if (preg_match('/^@dead (\S+) (\S+) (\d{3}|none)$/', $line, $m) === 1) {
+                $domains[] = $m[1].($m[2] === '/' ? '' : $m[2]);
+            }
+        }
+
+        return array_values(array_unique($domains));
     }
 
     /** Carries a switch back on from a job it waited on (revert()); one that can't go on leaves the domains where they are. */
-    private function carryBack(Import $import, ?User $user, bool $adopted = false, bool $looked = false): void
+    private function carryBack(Import $import, ?User $user, bool $adopted = false, bool $looked = false, bool $anyway = false): void
     {
         $machine = $import->machine;
         try {
             if ($machine === null || $user === null) {
                 throw new RuntimeException(__('ServerOS couldn’t switch the domains back. Try again.'));
             }
-            $this->revert($import, $user, $machine, $adopted, $looked);
+            $this->revert($import, $user, $machine, $adopted, $looked, $anyway);
         } catch (RuntimeException $e) {
             // Nothing ran, so domains that were on ServerOS still are.
             $import->forceFill(['switch_state' => $this->kept($import) ? 'switched' : 'failed', 'switch_note' => $e->getMessage()])->save();
@@ -358,7 +453,7 @@ final class DokploySwitch
         // A switch back's fresh look for Traefik (revert()): it carries on from what the machine has now.
         if ($job->kind === 'discover') {
             if ($import->switch_state === 'reverting' && $this->record($import, $job, 'reverting', ['switch_job_id' => null, 'switch_note' => null])) {
-                $this->carryBack($import, $user, looked: true);
+                $this->carryBack($import, $user, looked: true, anyway: $job->trigger === self::BACK_ANYWAY);
             }
 
             return;
@@ -380,7 +475,7 @@ final class DokploySwitch
             }
             if ($from === 'reverting') {
                 // The machine reports Traefik as ServerOS's at its next scan; the adopt says so now.
-                $this->carryBack($import, $user, adopted: true);
+                $this->carryBack($import, $user, adopted: true, anyway: $job->trigger === self::BACK_ANYWAY);
 
                 return;
             }
@@ -1480,6 +1575,10 @@ final class DokploySwitch
     {
         // A revert that didn't run leaves domains that were on ServerOS there.
         if (! $ok) {
+            // Dokploy's apps didn't answer for some: the routes stayed in, and the person says what to do.
+            if (($silent = self::silent($output)) !== []) {
+                $note = self::say('Nothing changed. Dokploy doesn’t answer for :domains, so they’d stop working if they switched back. Start those apps in Dokploy, then switch back again, or keep the domains on ServerOS.', ['domains' => implode(', ', $silent)]);
+            }
             // Docker's word that the container went (Dokploy started a new Traefik since the scan): Switch back scans again first.
             if (preg_match('/no such container/i', implode("\n", [...$output, (string) ($job->error['message'] ?? '')])) === 1) {
                 $note = __('Dokploy’s Traefik changed on :machine as ServerOS switched back, so nothing changed. Switch back again: it looks for the new one first.', ['machine' => (string) $import->machine?->name]);
@@ -1964,7 +2063,7 @@ final class DokploySwitch
      *
      * @param  array<string, string>  $env
      */
-    private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env, int $timeout): void
+    private function exec(Import $import, User $user, Machine $machine, string $state, string $command, array $env, int $timeout, ?string $trigger = null): void
     {
         // Run from the machine's word on an earlier step too, which may come after it moved to another workspace.
         if (! self::owns($import, $machine)) {
@@ -1980,7 +2079,7 @@ final class DokploySwitch
             'command' => $command,
             'timeout_secs' => min($timeout, self::TIMEOUT),
             'env' => (object) $env,
-        ], (string) $traefik['key'], min($timeout, self::TIMEOUT) + 60);
+        ], (string) $traefik['key'], min($timeout, self::TIMEOUT) + 60, trigger: $trigger);
         $import->forceFill(['switch_state' => $state, 'switch_job_id' => $job->id])->save();
         $this->settle($job);
     }
@@ -2277,15 +2376,34 @@ final class DokploySwitch
 
     /**
      * Takes ServerOS's routes out, once a switch still running in Traefik's
-     * container has ended. It fails unless every file is gone: a route file
-     * left (a read-only folder, say) keeps its domains on ServerOS, and a
-     * mark left would have the next switch put the routes from before back.
+     * container has ended, and once Dokploy's app for each domain in them
+     * ($BACK, from backProbes()) answers straight from here, as Traefik
+     * will send it on: no server error, or no answer, which would leave the
+     * domain down once it's Dokploy's again. Unless $ANYWAY, one that
+     * doesn't leaves everything as it was ("@dead host path code", exit 3).
+     * It fails unless every file is gone: a route file left (a read-only
+     * folder, say) keeps its domains on ServerOS, and a mark left would
+     * have the next switch put the routes from before back.
      */
     public static function revertCommand(): string
     {
-        return <<<'SH'
+        return self::PROBE."\n".<<<'SH'
             exec 9>"$LOCK"
             flock 9
+            # Its time starts once it has the lock, after any switch running has ended.
+            end=$(( $(date +%s) + ${LIMIT:-60} ))
+            if [ "$ANYWAY" != 1 ]; then
+              silent=''
+              while read -r h p s a o; do
+                [ -n "$h" ] || continue
+                c=''
+                [ "$a" = - ] || c=$(direct "$h" "$p" "$s" "$a" "$o")
+                if [ -z "$c" ] || ! fine "$c" -; then echo "@dead $h $p ${c:-none}"; silent=1; fi
+              done <<EOF
+            $BACK
+            EOF
+              if [ -n "$silent" ]; then echo 'Nothing changed: Dokploy doesn’t answer for every domain.'; exit 3; fi
+            fi
             rm -f "$FILE" "$FILE.tmp" "$PREV" "$PREV.tmp" "$PENDING"
             for f in "$FILE" "$FILE.tmp" "$PREV" "$PREV.tmp" "$PENDING"; do
               if [ -e "$f" ] || [ -L "$f" ]; then echo "ServerOS couldn’t remove $f, so its routes may still be in Traefik. Switch back again once it can."; exit 1; fi

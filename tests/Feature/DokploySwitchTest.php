@@ -508,6 +508,8 @@ test('an agent switches domains only with a key that may run commands', function
 test('switching back says that what ServerOS’s databases took while the domains were switched is lost, on the page and to agents', function () {
     $lost = 'Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it.';
     expect((string) file_get_contents(resource_path('js/pages/workspace/ImportShow.vue')))->toContain("Then the moved apps go back to the network they had. {$lost}")
+        // And that Dokploy serves every domain straight away only once its apps answer.
+        ->toContain('ServerOS checks Dokploy’s app for each domain answers, then takes its routes out of Dokploy’s Traefik, so Dokploy serves every domain again, straight away. If one doesn’t answer, nothing changes.')
         ->and(app(SwitchImportDomains::class)->description())->toContain("back on the network it had (on Dokploy’s network, Dokploy’s services answer to their names). {$lost}")
         ->and(app(SwitchImportDomains::class)->inputSchema()['properties']['back']['description'])->toContain('Anything written to ServerOS’s databases while they were switched is lost.');
 });
@@ -2472,6 +2474,94 @@ test('a switch back that can’t remove the route file fails, and keeps the doma
         ->and($import->fresh()->switch_note)->toContain('so its routes may still be in Traefik. Switch back again once it can.')
         ->and(ImportItem::query()->where('routed', true)->count())->toBe(2)
         ->and(ImportItem::query()->whereNotNull('route_from')->count())->toBe(2);
+});
+
+test('a switch back takes ServerOS’s routes out only once Dokploy’s app answers for each domain, as Traefik will send it on', function () {
+    $back = "shop.example.com / https shop-storefront-1 3000\nedge.example.com /api http shop-edge-1-web-1 80";
+    $run = runSwitchScript(DokploySwitch::revertCommand(), ['BACK' => $back], ['shop-storefront-1 3000 shop.example.com' => 'HTTP/1.1 200 OK', 'shop-edge-1-web-1 80 edge.example.com' => 'HTTP/1.1 404 Not Found'], ['serveros-import-7.yml' => "routes\n"]);
+
+    expect($run['code'])->toBe(0)
+        ->and($run['out'])->toBe("@live none\nDokploy serves every domain again.")
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([])
+        // Asked straight from Traefik's container, as Traefik sends it on, never through Traefik.
+        ->and(file_get_contents("{$run['dir']}/requests"))->toContain("GET / HTTP/1.1\r\nHost: shop.example.com\r\nX-Forwarded-Proto: https\r\n")
+        ->toContain("GET /api HTTP/1.1\r\nHost: edge.example.com\r\nX-Forwarded-Proto: http\r\n")
+        ->and(file_get_contents("{$run['dir']}/calls"))->not->toContain('127.0.0.1');
+    exec('rm -rf '.escapeshellarg($run['dir']));
+});
+
+test('a switch back changes nothing while Dokploy’s app for a domain doesn’t answer, or answers a server error, unless it’s told to go ahead anyway', function (string $back, array $answers, string $dead, bool $waits) {
+    $run = runSwitchScript(DokploySwitch::revertCommand(), ['BACK' => $back], $answers, ['serveros-import-7.yml' => "routes\n"]);
+
+    expect($run['code'])->toBe(3)
+        ->and($run['out'])->toContain($dead)->toContain('Nothing changed: Dokploy doesn’t answer for every domain.')->not->toContain('@live')
+        ->and(file_get_contents("{$run['dir']}/dyn/serveros-import-7.yml"))->toBe("routes\n")
+        // One that doesn't answer gets up to 15 seconds.
+        ->and($run['took'])->toBe($waits ? 15 : 0);
+    exec('rm -rf '.escapeshellarg($run['dir']));
+
+    $anyway = runSwitchScript(DokploySwitch::revertCommand(), ['BACK' => $back, 'ANYWAY' => '1'], $answers, ['serveros-import-7.yml' => "routes\n"]);
+    expect($anyway['code'])->toBe(0)
+        ->and($anyway['out'])->toBe("@live none\nDokploy serves every domain again.")
+        ->and(glob("{$anyway['dir']}/dyn/*"))->toBe([])
+        ->and(file_exists("{$anyway['dir']}/calls"))->toBeFalse();
+    exec('rm -rf '.escapeshellarg($anyway['dir']));
+})->with([
+    'stopped in Dokploy' => ["shop.example.com / https shop-storefront-1 3000\nedge.example.com /api http shop-edge-1-web-1 80", ['shop-edge-1-web-1 80 edge.example.com' => 'HTTP/1.1 200 OK'], '@dead shop.example.com / none', true],
+    'a server error' => ['shop.example.com / https shop-storefront-1 3000', ['shop-storefront-1 3000 shop.example.com' => 'HTTP/1.1 502 Bad Gateway'], '@dead shop.example.com / 502', false],
+    'nowhere ServerOS knows to ask' => ['edge.example.com /api http - -', [], '@dead edge.example.com /api none', false],
+]);
+
+test('switching back asks Dokploy’s app for each switched domain first, says which didn’t answer, and goes ahead anyway only when told to', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    expect(DaemonJob::query()->find($import->fresh()->switch_job_id)->trigger)->toBe(DokploySwitch::BACK);
+    dokploySwitchLooked($import);
+    $revert = DaemonJob::query()->find($import->fresh()->switch_job_id);
+    // Where Dokploy's own routes send each domain: the app's service, and the Compose service's container.
+    expect($revert->command['job'])->toMatchArray(['command' => DokploySwitch::revertCommand(), 'timeout_secs' => 170])
+        ->and($revert->command['job']['env'])->toMatchArray(['BACK' => "shop.example.com / https shop-storefront-1 3000\nedge.example.com / http shop-edge-1-web-1 80", 'ANYWAY' => '', 'LIMIT' => '80'])
+        ->and($revert->trigger)->toBe(DokploySwitch::BACK);
+    $sent = count(dokploySwitchJobsSent());
+
+    // The storefront's app was stopped in Dokploy since: nothing changed.
+    finishSwitchJob($revert->id, 'failed', ['exit_code' => 3], ['@dead shop.example.com / none', 'Nothing changed: Dokploy doesn’t answer for every domain.']);
+    expect($import->fresh())->switch_state->toBe('switched')->switched_at->not->toBeNull()
+        ->and($import->fresh()->switch_note)->toBe('Nothing changed. Dokploy doesn’t answer for shop.example.com, so they’d stop working if they switched back. Start those apps in Dokploy, then switch back again, or keep the domains on ServerOS.')
+        ->and(ImportItem::query()->where('routed', true)->count())->toBe(2)
+        ->and(count(dokploySwitchJobsSent()))->toBe($sent)
+        ->and(Imports::present($import->fresh())['switch']['silent'])->toBe(['shop.example.com']);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")
+        ->assertInertia(fn ($page) => $page->where('summary.switch.silent', ['shop.example.com']));
+
+    // Told to go ahead anyway, every job of it says so, and so does the script.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true, 'force' => true])->assertSessionHasNoErrors();
+    expect(DaemonJob::query()->find($import->fresh()->switch_job_id)->trigger)->toBe(DokploySwitch::BACK_ANYWAY);
+    dokploySwitchLooked($import);
+    $anyway = DaemonJob::query()->find($import->fresh()->switch_job_id);
+    expect($anyway->command['job']['env']['ANYWAY'])->toBe('1')
+        ->and(Imports::present($import->fresh())['switch']['silent'])->toBe([])
+        ->and(Activity::query()->where('action', 'import.switch_back')->latest('id')->first()->meta)->toMatchArray(['force' => true]);
+    finishSwitchJob($anyway->id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+    expect($import->fresh()->switch_state)->toBe('reverted');
+});
+
+test('an agent switches back anyway only with back, and says so before it asks for the machine’s name', function () {
+    [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchAll($workspace, $import);
+    $key = mcpKey($workspace, scopes: [Scopes::READ, Scopes::WRITE, Scopes::COMMANDS]);
+
+    $alone = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'force' => true, 'confirm' => 'old-box']);
+    expect($alone['error'])->toBeTrue()->and($alone['text'])->toContain('force goes with back: true only.');
+    $ask = mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'back' => true, 'force' => true]);
+    expect($ask['error'])->toBeTrue()->and($ask['text'])->toContain('even ones its apps don’t answer for, which stop working until they run in Dokploy again');
+    expect(mcpCall($workspace, $key, 'switch_import_domains', ['import' => $import->id, 'back' => true, 'force' => true, 'confirm' => 'old-box'])['error'])->toBeFalse();
+    dokploySwitchLooked($import);
+    expect(DaemonJob::query()->find($import->fresh()->switch_job_id)->command['job']['env']['ANYWAY'])->toBe('1');
 });
 
 test('the check reads every route Traefik has and each copy’s name, asks each copy, and each domain as it’s served now', function () {

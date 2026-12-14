@@ -244,13 +244,15 @@ class ImportController extends Controller
         // It runs on the machine, which takes what managing machines does.
         Gate::authorize('manageMachines', $workspace);
         $back = $request->boolean('back');
+        // Switch back even where Dokploy's apps don't answer: the dialog asks a second time for it.
+        $force = $back && $request->boolean('force');
 
         try {
-            $back ? $switch->back($import, $request->user()) : $switch->start($import, $request->user());
+            $back ? $switch->back($import, $request->user(), $force) : $switch->start($import, $request->user());
         } catch (\RuntimeException $e) {
             throw ValidationException::withMessages(['import' => $e->getMessage()]);
         }
-        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
+        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine, meta: $force ? ['force' => true] : []);
 
         return back();
     }

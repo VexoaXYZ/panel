@@ -132,7 +132,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool, silent: list<string>}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -159,6 +159,8 @@ final class Imports
                 'joined' => app(DokploySwitch::class)->joinedStill($import),
                 // Apps leaving Dokploy's network after a switch back: the page looks again until they have, or one fails.
                 'leaving' => app(DokploySwitch::class)->leaving($import),
+                // Domains Dokploy's apps didn't answer for at the last switch back, which didn't go ahead: Switch back anyway is offered.
+                'silent' => app(DokploySwitch::class)->silentOnBack($import),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

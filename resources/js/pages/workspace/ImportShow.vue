@@ -322,12 +322,17 @@ const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
 
 const confirmingSwitch = ref<'switch' | 'back' | null>(null);
 const switchBusy = ref(false);
+// Domains Dokploy's apps didn't answer for at the last switch back, which didn't go ahead.
+const switchSilent = computed(() => props.summary.switch?.silent ?? []);
+// Switch back even so: asked in the dialog, and only once a switch back found Dokploy silent.
+const switchAnyway = ref(false);
+watch(confirmingSwitch, () => (switchAnyway.value = false));
 
 function switchDomains(): void {
     const back = confirmingSwitch.value === 'back';
     router.post(
         onWorkspace(importRoutes.switch(importArgs.value)).url,
-        { back },
+        { back, force: back && switchAnyway.value },
         {
             preserveScroll: true,
             onStart: () => (switchBusy.value = true),
@@ -970,7 +975,7 @@ function discard(): void {
                         {{
                             confirmingSwitch === 'back'
                                 ? $t(
-                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away. Then the moved apps go back to the network they had. Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it.',
+                                      'ServerOS checks Dokploy’s app for each domain answers, then takes its routes out of Dokploy’s Traefik, so Dokploy serves every domain again, straight away. If one doesn’t answer, nothing changes. Then the moved apps go back to the network they had. Anything written to ServerOS’s databases while the domains were switched is lost: Dokploy’s databases never got it.',
                                   )
                                 : $t(
                                       'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each copy answers before and after, and if one doesn’t, the domains stay where they were. Copy the data again first: Dokploy’s apps took writes until now. Apps Traefik does more for, like basic auth or redirects, stay on Dokploy, and their rows say why.',
@@ -978,6 +983,30 @@ function discard(): void {
                         }}
                     </DialogDescription>
                 </div>
+                <label
+                    v-if="
+                        confirmingSwitch === 'back' && switchSilent.length > 0
+                    "
+                    class="flex cursor-pointer items-start gap-2.5 rounded-[8px] border border-(color:--ds-divider) p-3 text-[13px]"
+                    data-test="switch-anyway"
+                >
+                    <input
+                        v-model="switchAnyway"
+                        type="checkbox"
+                        class="mt-0.5 accent-(--ds-red)"
+                    />
+                    <span class="flex flex-col gap-0.5">
+                        <span class="font-medium">{{
+                            $t('Switch back anyway')
+                        }}</span>
+                        <span class="text-xs/4 text-(--ds-text-muted)">{{
+                            $t(
+                                'Dokploy didn’t answer for :domains. They stop working until those apps run in Dokploy again.',
+                                { domains: switchSilent.join(', ') },
+                            )
+                        }}</span>
+                    </span>
+                </label>
                 <div class="flex justify-end gap-2">
                     <DashButton
                         :label="$t('Cancel')"
@@ -987,7 +1016,9 @@ function discard(): void {
                         variant="primary"
                         :label="
                             confirmingSwitch === 'back'
-                                ? $t('Switch back')
+                                ? switchAnyway
+                                    ? $t('Switch back anyway')
+                                    : $t('Switch back')
                                 : $t('Switch domains')
                         "
                         :disabled="switchBusy"

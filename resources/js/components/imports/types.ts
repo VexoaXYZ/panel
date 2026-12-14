@@ -30,6 +30,8 @@ export type ImportSummary = {
         joined: boolean;
         // Apps leaving Dokploy's network after a switch back: the page looks again until they have, or one fails.
         leaving: boolean;
+        // Domains Dokploy's apps didn't answer for at the last switch back, which didn't go ahead.
+        silent: string[];
     } | null;
     createdAt: string | null;
 };
