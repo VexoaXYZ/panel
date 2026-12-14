@@ -7163,6 +7163,7 @@
     "Stays on :version, even when a newer one is out.": ":version पर रहता है, नया आने पर भी।",
     "Stays on Dokploy": "Dokploy पर रहता है",
     "Stays on Dokploy until the data of :names is copied again. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.": "Dokploy पर रहता है जब तक :names का डेटा फिर से कॉपी नहीं हो जाता। Dokploy के ऐप स्विच तक लिखे गए बदलाव लेते रहते हैं, इसलिए एक कॉपी :minutes मिनट तक मान्य रहती है।",
+    "Stays on Dokploy when the domains switch: :app stays there and may use :database too, so the two would write to different copies of it. They switch together or not at all.": "डोमेन बदलते समय Dokploy पर रहता है: :app वहीं रहता है और :database का भी इस्तेमाल कर सकता है, इसलिए दोनों उसकी अलग-अलग कॉपी में लिखेंगे। वे साथ में बदलते हैं या बिल्कुल नहीं।",
     "Stays on Dokploy when the domains switch: :host also serves :path from a service that stays there.": "डोमेन बदलते समय Dokploy पर रहता है: :host वहीं रहने वाली सेवा से :path भी सर्व करता है।",
     "Stays on Dokploy when the domains switch: :host comes in on its own entry point (:name).": "डोमेन बदलते समय Dokploy पर रहता है: :host अपने अलग entry point से आता है (:name)।",
     "Stays on Dokploy when the domains switch: :host isn’t a plain domain ServerOS can route.": "डोमेन बदलते समय Dokploy पर रहता है: :host कोई सादा डोमेन नहीं है जिसे ServerOS रूट कर सके।",

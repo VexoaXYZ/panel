@@ -7163,6 +7163,7 @@
     "Stays on :version, even when a newer one is out.": "即使有新版本发布，也保持在 :version。",
     "Stays on Dokploy": "留在 Dokploy",
     "Stays on Dokploy until the data of :names is copied again. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.": "留在 Dokploy，直到再次复制 :names 的数据。Dokploy 的应用在切换前一直接收写入，所以一次复制在 :minutes 分钟内有效。",
+    "Stays on Dokploy when the domains switch: :app stays there and may use :database too, so the two would write to different copies of it. They switch together or not at all.": "切换域名时留在 Dokploy：:app 留在那里，并且也可能使用 :database，两者会写入它的不同副本。它们要么一起切换，要么都不切换。",
     "Stays on Dokploy when the domains switch: :host also serves :path from a service that stays there.": "切换域名时留在 Dokploy：:host 还从一个留在那里的服务提供 :path。",
     "Stays on Dokploy when the domains switch: :host comes in on its own entry point (:name).": "切换域名时留在 Dokploy：:host 通过自己的入口点进入（:name）。",
     "Stays on Dokploy when the domains switch: :host isn’t a plain domain ServerOS can route.": "切换域名时留在 Dokploy：:host 不是 ServerOS 能路由的普通域名。",

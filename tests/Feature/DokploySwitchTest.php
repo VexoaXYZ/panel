@@ -803,8 +803,20 @@ function dokploySwitchMovedDatabase(Import $import, string $kind, string $name, 
     return ImportItem::query()->forceCreate(['import_id' => $import->id, 'key' => "{$kind}:{$name}", 'service' => $name, 'state' => ImportItem::DONE, ...$data]);
 }
 
+/** The admin app in a Dokploy project of its own, where it may use none of the shop's databases. */
+function dokploySwitchAdminApart(Import $import): void
+{
+    $snapshot = $import->fresh()->snapshot;
+    $services = $snapshot['projects'][0]['environments'][0]['services'];
+    $snapshot['projects'][0]['environments'][0]['services'] = array_values(array_filter($services, fn (array $s) => $s['name'] !== 'admin'));
+    $snapshot['projects'][] = ['id' => 'office', 'name' => 'Office', 'env' => '', 'tags' => [], 'environments' => [['id' => 'office-env', 'name' => 'production', 'env' => '', 'services' => array_values(array_filter($services, fn (array $s) => $s['name'] === 'admin'))]]];
+    $import->forceFill(['snapshot' => $snapshot])->save();
+}
+
 test('nothing switches until each moved database in the apps’ project has its data copied in the last 30 minutes, and each app’s row says which', function (array $data, bool $switches) {
     [$workspace, , $import] = dokploySwitchImport();
+    // The admin, behind basic auth, stays on Dokploy: in the shop's project, it would hold the shop back with it.
+    dokploySwitchAdminApart($import);
     dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', $data);
     // A cache starts empty: it never needs copying.
     dokploySwitchMovedDatabase($import, 'redis', 'shop-cache', 'shop-cache-2b2b2b');
@@ -837,6 +849,7 @@ test('nothing switches until each moved database in the apps’ project has its 
 
 test('how recent a copy has to be is a setting', function () {
     [$workspace, , $import] = dokploySwitchImport();
+    dokploySwitchAdminApart($import);
     config()->set('imports.dokploy.switch_copied_within', 90);
     dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', ['data_state' => 'copied', 'data_at' => now()->subMinutes(80)]);
 
@@ -856,6 +869,44 @@ test('an app waits for a database of another project its env names in Dokploy, a
         ->and($plan['held']['application:store'])->toStartWith('Stays on Dokploy until the data of shared-db is copied again.');
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")
         ->assertSessionHasErrors(['import' => 'Copy the data of shared-db first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for 30 minutes.']);
+});
+
+test('apps that may share a database with an app that stays on Dokploy stay there too, and all switch together once none has to stay', function () {
+    [$workspace, , $import] = dokploySwitchImport();
+    // The storefront and the admin, behind basic auth, on one Postgres in the shop's project, copied a moment ago.
+    dokploySwitchMovedDatabase($import, 'postgres', 'shop-db', 'shop-db-6rlc1x', ['data_state' => 'copied', 'data_at' => now()->subMinutes(5)]);
+    // A cache is never copied, so sharing one holds nothing back.
+    dokploySwitchMovedDatabase($import, 'redis', 'shop-cache', 'shop-cache-2b2b2b');
+    $why = 'Stays on Dokploy when the domains switch: admin stays there and may use shop-db too, so the two would write to different copies of it. They switch together or not at all.';
+
+    $plan = app(DokploySwitch::class)->plan($import->fresh(), $import->machine);
+    expect($plan['targets'])->toBe([])
+        ->and($plan['held'])->toEqual(['application:store' => $why, 'compose:edge' => $why, 'application:admin' => 'Stays on Dokploy when the domains switch: it has basic auth there.']);
+    $this->actingAs($workspace->owner)->get($workspace->url()."/imports/{$import->id}")->assertInertia(fn ($page) => $page
+        ->where('switchable', 0)
+        ->where('routes.application:store', ['held' => $why, 'live' => false]));
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasErrors('import');
+    expect(dokploySwitchJobsSent())->toBe([])->and($import->fresh()->switch_state)->toBeNull();
+
+    // Without the basic auth, the three switch together.
+    dokploySwitchService($import, 'admin', fn (array $s) => [...$s, 'security' => 0]);
+    expect(collect(app(DokploySwitch::class)->plan($import->fresh(), $import->machine)['targets'])->pluck('item.service')->all())->toBe(['storefront', 'edge', 'admin']);
+
+    // Unless what Traefik shows at the check holds one: then it holds the others, and nothing switches.
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded');
+    finishSwitchCheck($import, function (array $said) {
+        $said['routers']['admin.example.com'][0]['middlewares'] = ['office-auth@file'];
+
+        return $said;
+    });
+    expect($import->fresh())->switch_state->toBe('failed')->switch_note->toBe('Every app stays on Dokploy. Each one’s row says why.')
+        ->and(ImportItem::query()->where('key', 'application:store')->value('route_note'))->toBe($why)
+        ->and(ImportItem::query()->where('key', 'application:admin')->value('route_note'))->toBe('Stays on Dokploy when the domains switch: Traefik runs middlewares for admin.example.com (office-auth@file).')
+        ->and(collect(dokploySwitchJobsSent())->pluck('env.MODE')->filter()->all())->toBe([]);
 });
 
 test('a copy that runs out of time while the apps join stops the switch at the check, before any route is written', function () {

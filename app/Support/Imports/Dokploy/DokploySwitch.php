@@ -586,7 +586,7 @@ final class DokploySwitch
         $services = self::services($snapshot);
         $names = self::dokployNames($services);
         $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
-        $databases = $items->filter(fn (ImportItem $item) => isset(DokployMove::DATABASES[explode(':', $item->key, 2)[0]]))->values()->all();
+        $databases = self::movedDatabases($items->all());
         // The databases that apps whose domains are on ServerOS use: their copies there take the writes now.
         $inUse = [];
         foreach ($items->where('routed', true) as $item) {
@@ -626,9 +626,75 @@ final class DokploySwitch
                 $candidates[$item->key] = $target;
             }
         }
-        [$candidates, $held] = self::wholeHosts($services, $candidates, $held);
+        do {
+            $before = count($candidates);
+            [$candidates, $held] = self::wholeHosts($services, $candidates, $held);
+            [$candidates, $held] = self::together($snapshot, $databases, $candidates, $held);
+        } while (count($candidates) !== $before);
 
         return ['targets' => array_values($candidates), 'held' => $held, 'copy' => array_values(array_unique($copy)), 'waiting' => $waiting];
+    }
+
+    /**
+     * The moved databases among an import's moved items.
+     *
+     * @param  array<int, ImportItem>  $items
+     * @return list<ImportItem>
+     */
+    private static function movedDatabases(array $items): array
+    {
+        return array_values(array_filter($items, fn (ImportItem $item) => $item->state === ImportItem::DONE && isset(DokployMove::DATABASES[explode(':', $item->key, 2)[0]])));
+    }
+
+    /**
+     * Holds back, until nothing changes, every app that may use a moved
+     * database (databasesOf()) that an app with a domain staying on Dokploy
+     * may use too: switched, the two would write to different copies of it,
+     * and a later switch would find ServerOS's copy in use and never copy
+     * over what the other wrote to Dokploy's meanwhile. Apps that share a
+     * database switch together or not at all. Redis isn't counted: it starts
+     * empty, as a cache, and is never copied.
+     *
+     * @param  array<string, mixed>  $snapshot
+     * @param  list<ImportItem>  $databases  the moved ones
+     * @param  array<string, Target>  $candidates
+     * @param  array<string, string>  $held
+     * @return array{0: array<string, Target>, 1: array<string, string>}
+     */
+    private static function together(array $snapshot, array $databases, array $candidates, array $held): array
+    {
+        $services = self::services($snapshot);
+        // Each database's apps with a domain, whether they moved or not: one that didn't stays on Dokploy.
+        $users = [];
+        foreach ($services as $key => $service) {
+            if (! in_array($service['kind'], ['application', 'compose'], true) || self::enabled($service['domains']) === []) {
+                continue;
+            }
+            foreach (self::databasesOf($snapshot, $key, $databases) as $database) {
+                if (! str_starts_with($database->key, 'redis:')) {
+                    $users[$database->id] ??= ['name' => (string) $database->service, 'apps' => []];
+                    $users[$database->id]['apps'][] = $key;
+                }
+            }
+        }
+        do {
+            $changed = false;
+            foreach ($users as $database) {
+                $staying = array_values(array_filter($database['apps'], fn (string $key) => ! isset($candidates[$key])));
+                if ($staying === []) {
+                    continue;
+                }
+                foreach ($database['apps'] as $key) {
+                    if (isset($candidates[$key])) {
+                        $held[$key] = self::say('Stays on Dokploy when the domains switch: :app stays there and may use :database too, so the two would write to different copies of it. They switch together or not at all.', ['app' => $services[$staying[0]]['name'], 'database' => $database['name']]);
+                        unset($candidates[$key]);
+                        $changed = true;
+                    }
+                }
+            }
+        } while ($changed);
+
+        return [$candidates, $held];
     }
 
     /**
@@ -1215,7 +1281,9 @@ final class DokploySwitch
             $routers = false;
         }
 
-        $services = self::services($import->snapshot ?? []);
+        $snapshot = $import->snapshot ?? [];
+        $services = self::services($snapshot);
+        $databases = self::movedDatabases($import->items()->whereNotNull('service')->orderBy('id')->get()->all());
         $plan = $this->plan($import, $machine);
         $candidates = [];
         foreach ($plan['targets'] as $target) {
@@ -1243,6 +1311,8 @@ final class DokploySwitch
                 }
             }
             [$candidates, $wholeHeld] = self::wholeHosts($services, $candidates, [...$snapshotHeld, ...$held], $others);
+            // An app Traefik holds keeps the apps that share a database with it there too.
+            [$candidates, $wholeHeld] = self::together($snapshot, $databases, $candidates, $wholeHeld);
             $held = array_diff_key($wholeHeld, $snapshotHeld);
         } while (count($candidates) !== $before);
 

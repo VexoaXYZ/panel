@@ -7163,6 +7163,7 @@
     "Stays on :version, even when a newer one is out.": "Bleibt auf :version, auch wenn eine neuere verfügbar ist.",
     "Stays on Dokploy": "Bleibt auf Dokploy",
     "Stays on Dokploy until the data of :names is copied again. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.": "Bleibt auf Dokploy, bis die Daten von :names erneut kopiert sind. Die Apps von Dokploy nehmen bis zum Umstellen Schreibzugriffe an, daher gilt eine Kopie :minutes Minuten.",
+    "Stays on Dokploy when the domains switch: :app stays there and may use :database too, so the two would write to different copies of it. They switch together or not at all.": "Bleibt beim Umstellen der Domains auf Dokploy: :app bleibt dort und nutzt vielleicht auch :database, also würden beide in verschiedene Kopien davon schreiben. Sie werden zusammen umgestellt oder gar nicht.",
     "Stays on Dokploy when the domains switch: :host also serves :path from a service that stays there.": "Bleibt beim Umstellen der Domains auf Dokploy: :host liefert auch :path von einem Dienst aus, der dort bleibt.",
     "Stays on Dokploy when the domains switch: :host comes in on its own entry point (:name).": "Bleibt beim Umstellen der Domains auf Dokploy: :host kommt über einen eigenen Entry Point herein (:name).",
     "Stays on Dokploy when the domains switch: :host isn’t a plain domain ServerOS can route.": "Bleibt beim Umstellen der Domains auf Dokploy: :host ist keine einfache Domain, die ServerOS routen kann.",
