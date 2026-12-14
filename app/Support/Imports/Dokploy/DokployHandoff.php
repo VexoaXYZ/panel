@@ -53,9 +53,10 @@ use Throwable;
  * goes back: another one-off container stops ServerOS's proxy and starts
  * Traefik, restarting as it did before, and checks Traefik has the ports.
  * Handing back does the same, then puts the switched apps back on Dokploy's
- * network, where Traefik's routes reach them. Unless other apps on the
- * machine have domains on ServerOS's proxy by then, which Traefik has no
- * route for: the proxy keeps the ports, and the handoff ends failed, saying
+ * network, where Traefik's routes reach them. Unless apps on the machine
+ * have domains on ServerOS's proxy by then that Traefik has no route for
+ * (other apps', or one the import's own apps were given since): the proxy
+ * keeps the ports, and the handoff ends failed, saying
  * which, for a person to deal with and hand back. A handoff that stalls once
  * Traefik may be stopped is handed back by the watchdog
  * (imports:watch-handoffs), or as soon as the machine is back when it went
@@ -747,23 +748,30 @@ final class DokployHandoff
     }
 
     /**
-     * Domains apps on the machine serve that aren't this import's: given
-     * since the handoff, on ServerOS's proxy, and those of other machines'
-     * apps it's an edge proxy for.
+     * Domains on ServerOS's proxy that Dokploy's Traefik has no route for:
+     * other apps' on the machine, any of the import's own apps has besides
+     * the ones the handoff gives it (one added since the handoff, say), and
+     * those of other machines' apps it's an edge proxy for.
      *
      * @return list<string>
      */
     private function otherDomains(Import $import, Machine $machine): array
     {
-        $ours = $import->items()->whereNotNull('service')->pluck('service')->all();
+        $services = self::services($import->snapshot ?? []);
+        // The handoff gives each of the import's apps its domains in Dokploy, which Traefik routes: any other is the proxy's alone.
+        $given = [];
+        foreach ($import->items()->whereNotNull('service')->get() as $item) {
+            $given[(string) $item->service] = self::given($item, $services[$item->key]['domains'] ?? []);
+        }
         $domains = [];
-        foreach (Placement::taken($machine)['services'] as $app) {
-            if (in_array($app, $ours, true) || self::isStep($machine, $app)) {
+        foreach (array_unique([...Placement::taken($machine)['services'], ...array_keys($given)]) as $app) {
+            if (self::isStep($machine, $app)) {
                 continue;
             }
             foreach ((array) (Placement::latestDeploy($machine, $app)?->command['job']['domains'] ?? []) as $domain) {
-                if (is_string($domain) && ! str_ends_with($domain, '.'.self::PLACEHOLDER)) {
-                    $domains[] = strtolower($domain);
+                $domain = is_string($domain) ? strtolower($domain) : null;
+                if ($domain !== null && ! str_ends_with($domain, '.'.self::PLACEHOLDER) && ! in_array($domain, $given[$app] ?? [], true)) {
+                    $domains[] = $domain;
                 }
             }
         }
@@ -997,8 +1005,9 @@ final class DokployHandoff
      * Puts each app the handoff took off Dokploy's network back on it, once
      * Traefik has the ports again: the routes the switch wrote in Traefik
      * reach each app by its name there. Each is deployed from its latest
-     * deploy with only that changed, and without its domains, which
-     * Traefik serves again (ServerOS's proxy is stopped). Only the apps
+     * deploy with only that changed, and without the domains the handoff
+     * gave it, which Traefik serves again (ServerOS's proxy is stopped):
+     * any other domain it has stays its own. Only the apps
      * still marked $from: none after a hand back, "unjoined" when one
      * didn't make it and Hand back tries again.
      *
@@ -1025,12 +1034,13 @@ final class DokployHandoff
         $jobs = [];
         foreach ($items as $item) {
             $mine = fn () => ImportItem::query()->whereKey($item->id)->where(fn ($q) => $from === null ? $q->whereNull('handoff_state') : $q->where('handoff_state', $from));
+            $given = self::given($item, $services[$item->key]['domains'] ?? []);
             if ($item->route_from !== null) {
                 $target = $targets[$item->id] ?? null;
                 // On Dokploy's network already (deployed so since), or Switch domains wouldn't route it now: nothing to put back.
-                $spec = $target === null || $target['joined'] ? null : [...$target['rejoin'], 'domains' => [], 'https' => false];
+                $spec = $target === null || $target['joined'] ? null : self::withoutGiven($target['rejoin'], $given)[0];
             } else {
-                $spec = $this->unrouted($machine, $item, $services[$item->key]['domains'] ?? []);
+                $spec = $this->unrouted($machine, $item, $given);
             }
             if ($spec === null) {
                 if ($from !== null) {
@@ -1062,27 +1072,52 @@ final class DokployHandoff
     }
 
     /**
-     * An app's latest deploy without the domains a handoff gave it: its
-     * domains in Dokploy, and the placeholder it waited on behind basic
-     * auth. Any other domain stays. Null when it has none of them.
+     * An app's latest deploy without the domains a handoff gave it. Null
+     * when it has none of them.
      *
-     * @param  list<Domain>  $domains  its domains in Dokploy
+     * @param  list<string>  $given  what the handoff gave it (given())
      * @return array<string, mixed>|null
      */
-    private function unrouted(Machine $machine, ImportItem $item, array $domains): ?array
+    private function unrouted(Machine $machine, ImportItem $item, array $given): ?array
     {
         $spec = Placement::latestDeploy($machine, (string) $item->service)?->command['job'] ?? null;
         if (! is_array($spec)) {
             return null;
         }
-        $given = array_filter([...array_map(fn (array $domain) => DokploySwitch::host($domain), $domains), $item->handoff_host]);
+        [$without, $took] = self::withoutGiven($spec, $given);
+
+        return $took ? $without : null;
+    }
+
+    /**
+     * The domains a handoff gives one of the import's apps, as the proxy
+     * has them: its domains Dokploy routes, and the placeholder it waits on
+     * behind basic auth. Any other domain the app has is someone's own.
+     *
+     * @param  list<Domain>  $domains  its domains in Dokploy
+     * @return list<string>
+     */
+    private static function given(ImportItem $item, array $domains): array
+    {
+        $hosts = array_map(fn (array $domain) => DokploySwitch::host($domain), DokploySwitch::enabled($domains));
+
+        return array_values(array_filter([...$hosts, $item->handoff_host === null ? null : strtolower($item->handoff_host)]));
+    }
+
+    /**
+     * A deploy spec without the domains the handoff gave its app, keeping
+     * every other one, and whether it had any of them.
+     *
+     * @param  array<string, mixed>  $spec
+     * @param  list<string>  $given
+     * @return array{0: array<string, mixed>, 1: bool}
+     */
+    private static function withoutGiven(array $spec, array $given): array
+    {
         $had = array_values(array_filter((array) ($spec['domains'] ?? []), 'is_string'));
         $kept = array_values(array_filter($had, fn (string $domain) => ! in_array(strtolower($domain), $given, true)));
-        if (count($kept) === count($had)) {
-            return null;
-        }
 
-        return [...$spec, 'domains' => $kept, ...($kept === [] ? ['https' => false] : [])];
+        return [[...$spec, 'domains' => $kept, ...($kept === [] ? ['https' => false] : [])], count($kept) !== count($had)];
     }
 
     /** A deploy putting an app back on Dokploy's network, or taking the handoff's domains off it, finished. */

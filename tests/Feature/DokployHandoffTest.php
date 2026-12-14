@@ -3798,3 +3798,78 @@ test('a handoff’s one-off step isn’t recorded as a deploy that finished or f
     expect($steps)->toHaveCount(1)
         ->and(Activity::query()->whereIn('action', ['service.deploy_done', 'service.deploy_failed'])->pluck('subject')->all())->toBe(['storefront']);
 });
+
+/**
+ * One of the import's own apps deployed again with these domains, a second later: what it has on ServerOS's proxy now.
+ *
+ * @param  list<string>  $domains
+ */
+function handoffOwnAppDomains(Machine $machine, string $app, array $domains): DaemonJob
+{
+    test()->travel(1)->seconds();
+    $latest = Placement::latestDeploy($machine, $app);
+
+    return DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $machine->id, 'user_id' => $machine->workspace->owner_id, 'kind' => 'deploy', 'service' => $app,
+        'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => [...$latest->command['job'], 'domains' => $domains]]]);
+}
+
+test('a domain one of the import’s own apps was given since the handoff keeps the ports with ServerOS’s proxy: Hand back refuses, and the watchdog leaves them there', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffHanded($workspace, $import);
+    // The moved storefront gets www.shop.example.com as well, on ServerOS's proxy: Traefik has no route for it.
+    $www = handoffOwnAppDomains($machine, 'storefront', ['shop.example.com', 'www.shop.example.com']);
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
+        ->assertSessionHasErrors(['import' => 'Other apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
+    expect($import->fresh()->handoff_state)->toBe('handed')
+        ->and(handoffRestoresSent())->toBe(0);
+
+    // The watchdog's own tries leave the ports with the proxy too, and say why.
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'updated_at' => now()->subHour()]);
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(handoffRestoresSent())->toBe(0)
+        ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
+        ->and($import->fresh()->handoff_note)->toContain('Other apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back')
+        ->and($import->fresh()->handoff_facts['settled'] ?? null)->toBeTrue();
+
+    // Taken off again, it hands back.
+    $www->forceFill(['command' => ['job' => [...$www->command['job'], 'domains' => ['shop.example.com']]]])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect(handoffRestoresSent())->toBe(1);
+});
+
+test('a handoff that stalls goes back by itself only while none of the import’s own apps has a domain the handoff didn’t give it', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    // The edge app, still waiting its turn, was given a domain of its own meanwhile.
+    handoffOwnAppDomains($machine, 'edge', ['www.shop.example.com']);
+    DaemonJob::query()->whereKey(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id)
+        ->update(['state' => 'running', 'created_at' => now()->subHour(), 'updated_at' => now()->subHour()]);
+    Import::query()->whereKey($import->id)->update(['updated_at' => now()->subMinutes(10)]);
+    $machine->forceFill(['last_seen_at' => now()])->save();
+
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect(handoffRestoresSent())->toBe(0)
+        ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
+        ->and($import->fresh()->handoff_note)->toBe("It stalled partway.\nOther apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.")
+        ->and(Activity::query()->where('action', 'import.handoff_stalled')->exists())->toBeFalse();
+});
+
+test('a hand back takes only the domains the handoff gave each app off it: one it was given since stays', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffJoined($import, $machine);
+    handoffHanded($workspace, $import);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    // Given while the hand back runs, by deploys that keep the handoff's domains.
+    handoffOwnAppDomains($machine, 'storefront', ['shop.example.com', 'www.shop.example.com']);
+    handoffOwnAppDomains($machine, 'admin', ['admin.example.com', 'login.example.com']);
+
+    $sent = count(dokployHandoffJobsSent());
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    $back = collect(dokployHandoffJobsSent())->slice($sent)->keyBy('service');
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and($back['storefront'])->toMatchArray(['network' => 'dokploy-network', 'domains' => ['www.shop.example.com'], 'https' => true])
+        ->and($back['admin'])->toMatchArray(['domains' => ['login.example.com']])
+        ->and($back['edge']['domains'])->toBe([]);
+});
