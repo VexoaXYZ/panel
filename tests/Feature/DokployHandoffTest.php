@@ -3977,3 +3977,35 @@ test('a restore the machine never says a word of is sent again within minutes, n
         ->handoff_job_id->not->toBe($restore->id)
         ->and(handoffRestoresSent())->toBe(2);
 });
+
+test('the panel hands back by itself as the workspace’s owner once whoever made the import has left, or may no longer hand the ports over', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    $admin = User::factory()->create();
+    $workspace->members()->attach($admin, ['role' => 'admin']);
+    $import->forceFill(['user_id' => $admin->id])->save();
+    $failed = function () use ($import, $machine) {
+        Import::query()->whereKey($import->id)->update(['handoff_state' => 'failed', 'handoff_job_id' => null, 'handed_at' => now()->subHour(),
+            'handoff_note' => 'Couldn’t give the ports back to Dokploy’s Traefik: gave up after 150s',
+            'handoff_facts' => json_encode(['restart' => 'always', 'dashboard' => []]), 'updated_at' => now()->subHour()]);
+        $machine->forceFill(['last_seen_at' => now()])->save();
+        test()->artisan('imports:watch-handoffs')->assertSuccessful();
+
+        return DaemonJob::query()->findOrFail($import->fresh()->handoff_job_id)->user_id;
+    };
+
+    // Still an admin there: as them.
+    expect($failed())->toBe($admin->id);
+
+    // Made a member, who can't hand the ports over: as the owner.
+    $workspace->members()->updateExistingPivot($admin->id, ['role' => 'member']);
+    expect($failed())->toBe($workspace->owner_id);
+
+    // Gone from the workspace, or deleted: as the owner too, and when the machine comes back.
+    $workspace->members()->detach($admin->id);
+    expect($failed())->toBe($workspace->owner_id);
+    $admin->delete();
+    Import::query()->whereKey($import->id)->update(['handoff_state' => 'awaiting', 'handoff_job_id' => null]);
+    app(DokployHandoff::class)->machineBack($machine->fresh());
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and(DaemonJob::query()->findOrFail($import->fresh()->handoff_job_id)->user_id)->toBe($workspace->owner_id);
+});

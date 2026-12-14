@@ -2,6 +2,7 @@
 
 namespace App\Support\Imports\Dokploy;
 
+use App\Enums\WorkspacePermission;
 use App\Http\Middleware\TrustCloudflare;
 use App\Mcp\Tools\Service\ServiceView;
 use App\Models\Activity;
@@ -878,7 +879,7 @@ final class DokployHandoff
         if ($import === null) {
             return;
         }
-        $user = $job->user ?? $import->user;
+        $user = self::runner($import, $job->user);
         $ok = $job->state === 'succeeded' && ($job->kind !== 'service_exec' || (int) ($job->result['exit_code'] ?? -1) === 0);
         $why = self::why($job);
 
@@ -940,7 +941,7 @@ final class DokployHandoff
                 // It may have stopped Traefik before it failed: start it again.
                 if ($this->record($import, $job, 'freeing', ['handoff_state' => 'restoring', 'handoff_job_id' => null, 'handed_at' => $import->handed_at ?? now()])) {
                     $note = self::t('Couldn’t stop Dokploy’s Traefik: :why', ['why' => $why]);
-                    $this->restore($import, $user ?? $import->user, $note, $note);
+                    $this->restore($import, $user, $note, $note);
                 }
 
                 return;
@@ -973,7 +974,7 @@ final class DokployHandoff
             $unserved = self::unserved($job);
             $why = $unserved === [] ? $why : implode("\n", array_map(fn (string $domain, string $reason) => "{$domain}: {$reason}", array_keys($unserved), $unserved));
             if ($this->record($import, $job, 'verifying', ['handoff_state' => 'restoring', 'handoff_job_id' => null])) {
-                $this->restore($import, $user ?? $import->user, self::t("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\n:domains", ['domains' => $why]),
+                $this->restore($import, $user, self::t("These domains didn’t answer from ServerOS’s proxy, so Dokploy’s Traefik has the ports again:\n:domains", ['domains' => $why]),
                     self::t("These domains didn’t answer from ServerOS’s proxy:\n:domains", ['domains' => $why]));
             }
 
@@ -1225,7 +1226,7 @@ final class DokployHandoff
             ->where(fn ($q) => $q->whereIn('handoff_state', [...self::STOPPED, 'restoring', 'awaiting'])
                 ->orWhere(fn ($q) => $q->where('handoff_state', 'failed')->whereNotNull('handed_at')))
             ->when($off, fn ($q) => $q->whereNotNull('handed_at'))
-            ->with('machine', 'user')->get();
+            ->with('machine', 'user', 'workspace.owner')->get();
         foreach ($imports as $import) {
             $acted += $this->watchOne($import) ? 1 : 0;
         }
@@ -1262,7 +1263,7 @@ final class DokployHandoff
     private function watchOne(Import $import): bool
     {
         $machine = $import->machine;
-        $user = $import->user;
+        $user = self::runner($import);
         // Nothing to send it to, or as: Hand back stays open on the page.
         if ($machine === null || $user === null || $machine->workspace_id !== $import->workspace_id) {
             return false;
@@ -1340,9 +1341,9 @@ final class DokployHandoff
     public function machineBack(Machine $machine): void
     {
         foreach (Import::query()->where('machine_id', $machine->id)->where('handoff_state', 'awaiting')->with('user')->get() as $import) {
-            if ($import->user !== null && $import->workspace_id === $machine->workspace_id) {
+            if (($user = self::runner($import)) !== null && $import->workspace_id === $machine->workspace_id) {
                 $import->setRelation('machine', $machine);
-                $this->resume($import, $import->user);
+                $this->resume($import, $user);
             }
         }
     }
@@ -1605,7 +1606,7 @@ final class DokployHandoff
         if ($import->handoff_state !== 'routing') {
             return;
         }
-        $user = $job->user ?? $import->user;
+        $user = self::runner($import, $job->user);
         // What sends its next job, or the next app, checks the handoff is still on this attempt.
         $attempt = $import->handoff_attempt;
         $ok = $job->state === 'succeeded';
@@ -2142,7 +2143,7 @@ final class DokployHandoff
                 || in_array($import?->handoff_state, self::BUSY, true)) {
                 continue;
             }
-            $user = $import->user ?? $machine->workspace?->owner;
+            $user = $import === null ? $machine->workspace?->owner : self::runner($import);
             if ($user === null) {
                 continue;
             }
@@ -3108,6 +3109,26 @@ final class DokployHandoff
             ->update(['handoff_host' => $label.'-'.bin2hex(random_bytes(8)).'.'.self::PLACEHOLDER]);
 
         return (string) $item->refresh()->handoff_host;
+    }
+
+    /**
+     * Who the panel carries a handoff on, or hands back, as by itself:
+     * whoever sent its last step, or else whoever made the import, while
+     * they may still hand the ports over in its workspace (managing its
+     * settings and its machines). Otherwise the workspace's owner, so
+     * someone who left, or lost that, doesn't leave Traefik stopped.
+     */
+    private static function runner(Import $import, ?User $user = null): ?User
+    {
+        $workspace = $import->workspace;
+        foreach ([$user, $import->user] as $candidate) {
+            if ($candidate !== null && $workspace->allows($candidate, WorkspacePermission::ManageSettings)
+                && $workspace->allows($candidate, WorkspacePermission::ManageMachines)) {
+                return $candidate;
+            }
+        }
+
+        return $workspace->owner;
     }
 
     /** A new handoff attempt's token. */
