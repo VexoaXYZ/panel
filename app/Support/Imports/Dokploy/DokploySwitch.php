@@ -1710,7 +1710,8 @@ final class DokploySwitch
                 continue;
             }
             try {
-                $job = $this->queue->deploy($machine, $user, $left);
+                // Marked as a switch back's: it goes ahead without a plan, as clean-up.
+                $job = $this->queue->deploy($machine, $user, $left, trigger: self::BACK);
             } catch (RuntimeException $e) {
                 $this->leaveFailed($import, $item, $e->getMessage());
 

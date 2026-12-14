@@ -1867,6 +1867,34 @@ test('switching back puts each app the switch joined to Dokploy’s network back
     'a network of its own' => ['serveros'],
 ]);
 
+test('a workspace whose plan has lapsed can still switch back: the routes come out and the apps leave Dokploy’s network', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
+    foreach (ImportItem::query()->whereNotNull('route_job_id')->pluck('route_job_id') as $id) {
+        finishSwitchJob($id, 'succeeded');
+    }
+    finishSwitchCheck($import);
+    finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live new', 'Switched 2 domains to ServerOS.']);
+
+    $workspace->forceFill(['plan' => null, 'billing_interval' => null, 'trial_ends_at' => now()->subDay()])->save();
+    $machine = $machine->fresh();
+    expect($machine->workspace->isActive())->toBeFalse()
+        // Anything else run in a container, or deployed, still needs a plan.
+        ->and(fn () => app(DaemonJobQueue::class)->queue($machine, $workspace->owner, 'service_exec', ['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => 'true'], 'docker:tr1'))->toThrow(RuntimeException::class, 'needs a plan');
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch", ['back' => true])->assertSessionHasNoErrors();
+    dokploySwitchLooked($import);
+    $revert = DaemonJob::query()->find($import->fresh()->switch_job_id);
+    expect($revert)->kind->toBe('service_exec')->state->toBe('queued')->trigger->toBe(DokploySwitch::BACK);
+    finishSwitchJob($revert->id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
+
+    expect($import->fresh()->switch_state)->toBe('reverted');
+    $leaving = DaemonJob::query()->where('kind', 'deploy')->where('trigger', DokploySwitch::BACK)->orderBy('service')->get();
+    expect($leaving->pluck('service')->all())->toBe(['edge', 'storefront'])
+        ->and($leaving->pluck('state')->unique()->all())->toBe(['queued'])
+        ->and(collect(dokploySwitchJobsSent())->where('type', 'deploy')->where('service', 'storefront')->last()['network'])->toBe('serveros');
+});
+
 test('an app that couldn’t leave Dokploy’s network says so, and switching back again takes it off', function () {
     [$workspace, , $import] = dokploySwitchImport(traefikManaged: true);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();

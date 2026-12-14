@@ -115,11 +115,19 @@ class DaemonJobQueue
         return null;
     }
 
-    /** @param  array<string, mixed>  $job */
-    public static function needsPlan(Machine $machine, string $kind, array $job = []): ?string
+    /**
+     * @param  array<string, mixed>  $job
+     * @param  string|null  $trigger  what started it (daemon_jobs.trigger)
+     */
+    public static function needsPlan(Machine $machine, string $kind, array $job = [], ?string $trigger = null): ?string
     {
         // A package's own machine is paid for by the package (agent time on ServerOS's machines).
         if (! in_array($kind, self::NEEDS_PLAN, true) || $machine->hosted_by !== null || $machine->workspace->isActive()) {
+            return null;
+        }
+        // Switching an import's domains back to Dokploy (ServerOS's routes out of its Traefik, the apps off its
+        // network) is clean-up too, and the way back: only DokploySwitch marks its jobs so.
+        if (in_array($trigger, [DokploySwitch::BACK, DokploySwitch::BACK_ANYWAY], true)) {
             return null;
         }
         // Fewer of an app's copies for another machine (stopping them, or
@@ -177,7 +185,7 @@ class DaemonJobQueue
         }
         $record->forceFill(['held' => false, 'phase' => null, 'log' => [...($record->log ?? []), 'The deploy before it finished: starting now.']])->save();
 
-        $reason = self::needsPlan($record->machine, $record->kind)
+        $reason = self::needsPlan($record->machine, $record->kind, trigger: $record->trigger)
             ?? ($record->kind === 'deploy' ? MachineMoves::deployRefusal($record->machine, $record->service) : null);
         if ($reason !== null) {
             $record->forceFill(['state' => 'refused', 'error' => ['phase' => 'queue', 'message' => $reason], 'finished_at' => now()])->save();
@@ -209,7 +217,7 @@ class DaemonJobQueue
      */
     public function queue(Machine $machine, User $user, string $kind, array $job, ?string $service, int $timeoutSecs = 300, ?array $then = null, array $meta = [], bool $hold = false, ?string $trigger = null, bool $audit = true, array $secretEnv = []): DaemonJob
     {
-        if (($reason = self::needsPlan($machine, $kind, $job)) !== null) {
+        if (($reason = self::needsPlan($machine, $kind, $job, $trigger)) !== null) {
             throw new RuntimeException($reason);
         }
         // Copies of another machine's app change only with that app.
@@ -453,7 +461,7 @@ class DaemonJobQueue
     public function retry(DaemonJob $job, User $user): DaemonJob
     {
         $command = $job->command ?? throw new RuntimeException('This deploy can’t be retried.');
-        if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []))) !== null
+        if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->trigger)) !== null
             || ($reason = AppNodes::copyRefusal($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->service)) !== null) {
             throw new RuntimeException($reason);
         }
