@@ -18,6 +18,7 @@ use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Monitors\MonitorAlerts;
 use App\Support\Projects\Placement;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\IpUtils;
@@ -1507,16 +1508,16 @@ final class DokployHandoff
     /**
      * Sends the next app waiting for the proxy, the ones without a login
      * first (the simplest way to get the proxy going), unless one is on its
-     * way still, or one didn't take its domains. Decided under a lock on the
-     * import, so two apps finishing at the same moment send one between them.
+     * way still, or one didn't take its domains. Decided and sent under a
+     * lock on the import, so two apps finishing at the same moment send one
+     * between them, and none goes once a hand back has taken over.
      *
      * @param  list<Target>  $targets
      */
     private function sendNext(Import $import, Machine $machine, User $user, array $targets): void
     {
         $order = collect($targets)->sortBy(fn (array $t) => $t['auth'] === null ? 0 : 1)->values();
-        $next = DB::transaction(function () use ($import, $order) {
-            Import::query()->whereKey($import->id)->lockForUpdate()->first();
+        $job = $this->whileRouting($import, $import->handoff_attempt, function () use ($import, $order, $machine, $user) {
             if ($import->items()->whereIn('handoff_state', ['sending', 'guarding', 'locking', 'routing', 'failed'])->exists()) {
                 return null;
             }
@@ -1525,11 +1526,40 @@ final class DokployHandoff
 
             // Taken off the waiting list here, so it's sent once.
             return $next !== null && ImportItem::query()->whereKey($next['item']->id)->where('handoff_state', 'waiting')
-                ->update(['handoff_state' => 'sending', 'handoff_job_id' => null]) === 1 ? $next : null;
+                ->update(['handoff_state' => 'sending', 'handoff_job_id' => null]) === 1 ? $this->send($machine, $user, $next) : null;
         });
-        if ($next !== null && ($job = $this->send($machine, $user, $next)) !== null) {
+        if ($job !== null) {
             $this->settle($job);
         }
+    }
+
+    /**
+     * Sends one of the apps' jobs only while the handoff still routes them,
+     * on the attempt that read it so, as the import's row says under a lock.
+     * A hand back taking the handoff over writes its own state and attempt
+     * to that row in one statement, so it either waits for this to be sent,
+     * and its restore goes after, or went first, and nothing more is sent.
+     * Each job sent counts as the handoff moving on, for the watchdog.
+     *
+     * @template T
+     *
+     * @param  \Closure(): (T|null)  $send
+     * @return T|null null when it wasn't sent
+     */
+    private function whileRouting(Import $import, ?string $attempt, \Closure $send): mixed
+    {
+        return DB::transaction(function () use ($import, $attempt, $send) {
+            $row = Import::query()->whereKey($import->id)->lockForUpdate()->first();
+            if ($row === null || $row->handoff_state !== 'routing' || $row->handoff_attempt !== $attempt) {
+                return null;
+            }
+            $sent = $send();
+            if ($sent !== null) {
+                Import::query()->whereKey($import->id)->update(['updated_at' => now()]);
+            }
+
+            return $sent;
+        });
     }
 
     /**
@@ -1569,6 +1599,8 @@ final class DokployHandoff
             return;
         }
         $user = $job->user ?? $import->user;
+        // What sends its next job, or the next app, checks the handoff is still on this attempt.
+        $attempt = $import->handoff_attempt;
         $ok = $job->state === 'succeeded';
         $state = (string) $item->handoff_state;
         $machine = $import->machine;
@@ -1591,23 +1623,28 @@ final class DokployHandoff
             $stored = [...SiteSwitches::stored($machine, (string) $item->service), 'user' => $target['auth']['user'] ?? 'admin', 'hash' => password_hash((string) ($target['auth']['password'] ?? ''), PASSWORD_BCRYPT)];
             try {
                 $this->machine($import);
-                $next = $this->queue->queue($machine, $user, SiteSwitches::KIND, SiteSwitches::job((string) $item->service, $stored), (string) $item->service, 120);
+                $next = $this->whileRouting($import, $attempt, fn () => $this->queue->queue($machine, $user, SiteSwitches::KIND, SiteSwitches::job((string) $item->service, $stored), (string) $item->service, 120));
                 // Read again under a lock: another app's login, written while this one was being sent, stays.
-                DB::transaction(function () use ($machine, $item, $stored, $next) {
-                    $locked = Machine::query()->whereKey($machine->id)->lockForUpdate()->firstOrFail();
-                    $settings = $locked->app_settings ?? [];
-                    $settings[(string) $item->service] = [...($settings[(string) $item->service] ?? []), 'site' => $stored, 'site_job' => $next->id];
-                    $locked->forceFill(['app_settings' => $settings])->save();
-                });
-                $machine->refresh();
-                $this->advance($item, $job, $state, 'locking', $next);
+                if ($next !== null) {
+                    DB::transaction(function () use ($machine, $item, $stored, $next) {
+                        $locked = Machine::query()->whereKey($machine->id)->lockForUpdate()->firstOrFail();
+                        $settings = $locked->app_settings ?? [];
+                        $settings[(string) $item->service] = [...($settings[(string) $item->service] ?? []), 'site' => $stored, 'site_job' => $next->id];
+                        $locked->forceFill(['app_settings' => $settings])->save();
+                    });
+                    $machine->refresh();
+                    $this->advance($item, $job, $state, 'locking', $next);
+                }
             } catch (RuntimeException $e) {
                 $fail($e->getMessage());
             }
         } elseif ($state === 'locking') {
             try {
                 $this->machine($import);
-                $this->advance($item, $job, $state, 'routing', $this->queue->deploy($machine, $user, $target['deploy']));
+                $next = $this->whileRouting($import, $attempt, fn () => $this->queue->deploy($machine, $user, $target['deploy']));
+                if ($next !== null) {
+                    $this->advance($item, $job, $state, 'routing', $next);
+                }
             } catch (RuntimeException $e) {
                 $fail($e->getMessage());
             }
@@ -2836,10 +2873,16 @@ final class DokployHandoff
         if (! in_array($import->handoff_state, self::BUSY, true) || $import->handoff_state === 'awaiting') {
             return false;
         }
-        $longAgo = $import->updated_at === null || $import->updated_at->lt(now()->subMinutes(5));
-        $ids = $import->handoff_state === 'routing'
+        $routing = $import->handoff_state === 'routing';
+        $ids = $routing
             ? $import->items()->whereIn('handoff_state', ['guarding', 'locking', 'routing'])->whereNotNull('handoff_job_id')->pluck('handoff_job_id')->all()
             : array_filter([$import->handoff_job_id]);
+        // Quiet since it last moved on: each app's job sent touches the import, and a job that just finished counts until
+        // what follows it is sent. Between two apps (one done, the next being sent, or waiting its turn) no job runs.
+        $linked = $routing ? $import->items()->whereNotNull('handoff_job_id')->pluck('handoff_job_id')->all() : $ids;
+        $heard = DaemonJob::query()->whereKey($linked)->max('updated_at');
+        $last = collect([$import->updated_at, is_string($heard) ? Carbon::parse($heard) : null])->filter()->max();
+        $longAgo = $last === null || $last->lt(now()->subMinutes(5));
         if ($ids === []) {
             return $longAgo;
         }

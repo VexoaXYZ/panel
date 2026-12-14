@@ -455,9 +455,10 @@ test('a stuck handoff can be handed back, and only by an admin', function () {
     $workspace->members()->attach($member, ['role' => 'member']);
     $this->actingAs($member)->post($workspace->url()."/imports/{$import->id}/handoff")->assertForbidden();
 
+    // Its word never moved the handoff on, ten minutes ago.
+    $this->travel(-10)->minutes();
     $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy']]]);
-    $this->travel(-10)->minutes();
     $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => $old->id])->save();
     $this->travelBack();
 
@@ -631,9 +632,10 @@ test('an import of only apps behind basic auth hands over without a switch, taki
 
 test('a stuck stop taken over by a hand back that fails can still be handed back', function () {
     [$workspace, , $import] = dokployHandoffImport();
+    // Its word never moved the handoff on, ten minutes ago.
+    $this->travel(-10)->minutes();
     $old = DaemonJob::query()->create(['id' => (string) Str::uuid(), 'machine_id' => $import->machine_id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'trigger' => DokployHandoff::STEP_TRIGGER,
         'service' => "dokploy-handoff-{$import->id}", 'state' => 'failed', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy']]]);
-    $this->travel(-10)->minutes();
     $import->forceFill(['handoff_state' => 'freeing', 'handoff_job_id' => $old->id])->save();
     $this->travelBack();
 
@@ -3872,4 +3874,74 @@ test('a hand back takes only the domains the handoff gave each app off it: one i
         ->and($back['storefront'])->toMatchArray(['network' => 'dokploy-network', 'domains' => ['www.shop.example.com'], 'https' => true])
         ->and($back['admin'])->toMatchArray(['domains' => ['login.example.com']])
         ->and($back['edge']['domains'])->toBe([]);
+});
+
+test('a handoff whose first app takes more than five minutes, installing the proxy, isn’t handed back as its word comes, nor while the next app is sent', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    $first = ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id;
+
+    // Six minutes on, it's still running, and says so.
+    $this->travel(6)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    DaemonJob::query()->whereKey($first)->update(['state' => 'running', 'updated_at' => now()->subSeconds(20)]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('routing');
+
+    // It has finished, and its word is on its way to the handoff.
+    DaemonJob::query()->whereKey($first)->update(['state' => 'succeeded', 'finished_at' => now(), 'updated_at' => now()]);
+    $this->artisan('imports:watch-handoffs')->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('routing')
+        ->and(handoffRestoresSent())->toBe(0);
+
+    // Its word comes, and the watchdog looks again while the next app is being sent, with no job of its own yet.
+    Http::swap(new Factory);
+    Http::fake(['127.0.0.1:8090/*' => function (GatewayRequest $request) {
+        if ((json_decode($request->body(), true)['command']['job']['service'] ?? null) === 'edge') {
+            test()->artisan('imports:watch-handoffs')->assertSuccessful();
+        }
+
+        return Http::response(['queued' => true], 202);
+    }]);
+    app(DokployHandoff::class)->jobFinished(DaemonJob::query()->findOrFail($first));
+    expect($import->fresh()->handoff_state)->toBe('routing')
+        ->and(handoffRestoresSent())->toBe(0)
+        ->and(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'routed', 'edge' => 'routing', 'admin' => 'waiting']);
+});
+
+test('once a hand back has taken the handoff over, no app’s job goes out after it, though what sends it read the handoff before', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    $handoff = app(DokployHandoff::class);
+
+    // The storefront took its domains, and the next app is about to go, as the handoff read it, when a hand back takes over.
+    $read = $import->fresh();
+    ImportItem::query()->where('service', 'storefront')->update(['handoff_state' => 'routed']);
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and(handoffRestoresSent())->toBe(1);
+    $sent = count(dokployHandoffJobsSent());
+    (fn () => $this->release($read, $workspace->owner))->call($handoff);
+    expect(count(dokployHandoffJobsSent()))->toBe($sent)
+        ->and(ImportItem::query()->where('service', 'edge')->sole()->handoff_state)->toBe('waiting');
+});
+
+test('once a hand back has taken the handoff over, an app behind basic auth doesn’t get its domains after it, though what sends them read the handoff before', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    handoffStopped($workspace, $import);
+    $handoff = app(DokployHandoff::class);
+    // Its login is in, and its domains would follow.
+    finishHandoffJob(ImportItem::query()->where('service', 'storefront')->sole()->handoff_job_id, 'succeeded');
+    finishHandoffJob(ImportItem::query()->where('service', 'edge')->sole()->handoff_job_id, 'succeeded');
+    finishHandoffJob(ImportItem::query()->where('service', 'admin')->sole()->handoff_job_id, 'succeeded');
+    $admin = ImportItem::query()->where('service', 'admin')->sole();
+    expect($admin->handoff_state)->toBe('locking');
+    $admin->setRelation('import', $import->fresh());
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $sent = count(dokployHandoffJobsSent());
+    $login = DaemonJob::query()->findOrFail($admin->handoff_job_id);
+    $login->forceFill(['state' => 'succeeded', 'finished_at' => now()])->save();
+    (fn () => $this->itemFinished($admin, $login))->call($handoff);
+    expect(count(dokployHandoffJobsSent()))->toBe($sent)
+        ->and($admin->fresh()->handoff_state)->toBe('locking');
 });
