@@ -95,8 +95,11 @@ final class DokployHandoff
     /** Partway, with Traefik stopped or about to be: the watchdog hands these back once they stall. */
     private const STOPPED = ['freeing', 'routing', 'verifying'];
 
-    /** What runs the one-off steps: the Docker CLI, with the machine's Docker socket. */
-    private const HELPER_IMAGE = 'docker:27-cli';
+    /**
+     * What runs the one-off steps: the Docker CLI, with the machine's Docker socket, privileged for the stop and a hand
+     * back. Pinned to the multi-platform index docker:27-cli pointed at (27.5.1), so a tag that moves can't change what runs.
+     */
+    private const HELPER_IMAGE = 'docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c';
 
     /** Each proxy ServerOS runs, by its systemd unit. */
     private const UNITS = ['caddy' => 'caddy', 'nginx' => 'nginx', 'apache' => 'apache2', 'traefik' => 'traefik'];

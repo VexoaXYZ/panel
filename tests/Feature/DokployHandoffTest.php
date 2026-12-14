@@ -230,6 +230,8 @@ test('handing over asks Traefik what it serves, stops it, and puts each app’s 
     $helper = Yaml::parse($free['files']['compose.yaml'])['services']['handoff'];
     $stop = DokployHandoff::stopCommand(DokployHandoff::fingerprint(traefikAnswer(dokployRouters())), 'always', 'caddy', "/marks/proxy-{$import->id}");
     expect($free)->toMatchArray(['type' => 'deploy', 'service' => "dokploy-handoff-{$import->id}", 'compose_file' => 'compose.yaml', 'port' => 47100])
+        // The Docker CLI, pinned by digest: it runs privileged, so a tag that moves can't change what does.
+        ->and($helper['image'])->toBe('docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c')
         // The Docker socket, and where each step leaves its mark on the machine, so it never runs twice.
         ->and($helper['volumes'])->toBe(['/var/run/docker.sock:/var/run/docker.sock', '/var/lib/serveros-dokploy-handoff:/marks'])
         // It says it's done on the machine's loopback, where the deploy's health check asks for as long as the stop may take.
@@ -1917,7 +1919,7 @@ test('a handoff that stalls once Traefik may have stopped is handed back by itse
     $restore = collect(dokployHandoffJobsSent())->last();
     expect($import->fresh())->handoff_state->toBe('restoring')
         ->and($import->fresh()->handoff_note)->toBe('It stalled partway, so Dokploy’s Traefik got the ports back by itself.')
-        ->and(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'])->toMatchArray(['privileged' => true])
+        ->and(Yaml::parse($restore['files']['compose.yaml'])['services']['handoff'])->toMatchArray(['privileged' => true, 'image' => 'docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c'])
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'import.handoff_stalled')->sole()))
         ->toContain('handed ports 80 and 443 back to Dokploy by itself, after the handoff stalled, for the import from https://dokploy.example.com');
 
