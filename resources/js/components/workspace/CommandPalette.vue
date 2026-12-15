@@ -65,6 +65,10 @@ type Command = {
     run: () => void;
 };
 
+const { manageShortcut = true } = defineProps<{
+    manageShortcut?: boolean;
+}>();
+
 const open = defineModel<boolean>('open', { default: false });
 
 const page = usePage<{ workspace?: Workspace }>();
@@ -346,8 +350,16 @@ function onWindowKeydown(event: KeyboardEvent): void {
     }
 }
 
-onMounted(() => window.addEventListener('keydown', onWindowKeydown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown));
+onMounted(() => {
+    if (manageShortcut) {
+        window.addEventListener('keydown', onWindowKeydown);
+    }
+});
+onBeforeUnmount(() => {
+    if (manageShortcut) {
+        window.removeEventListener('keydown', onWindowKeydown);
+    }
+});
 </script>
 
 <template>

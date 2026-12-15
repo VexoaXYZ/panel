@@ -20,7 +20,6 @@ import {
 import NotchToaster from '@/components/workspace/NotchToaster.vue';
 import type AssistantPanelComponent from '@/components/workspace/AssistantPanel.vue';
 import WorkspacePageSkeleton from '@/components/workspace/WorkspacePageSkeleton.vue';
-import AgentsSidebar from '@/components/agents/AgentsSidebar.vue';
 import AppHeader from '@/components/workspace/shell/AppHeader.vue';
 import AppSidebar from '@/components/workspace/shell/AppSidebar.vue';
 import ThemeDraftBar from '@/components/workspace/ThemeDraftBar.vue';
@@ -29,7 +28,11 @@ import { useCommandPalette } from '@/composables/useCommandPalette';
 import { useDashShell } from '@/composables/useDashShell';
 import { useWorkspaceSwitch } from '@/composables/useWorkspaceSwitch';
 import { usePanelUpdates } from '@/composables/usePanelUpdates';
+import { preloadWorkspacePages } from '@/lib/pages';
 
+const AgentsSidebar = defineAsyncComponent(
+    () => import('@/components/agents/AgentsSidebar.vue'),
+);
 const AssistantPanel = defineAsyncComponent(
     () => import('@/components/workspace/AssistantPanel.vue'),
 );
@@ -80,6 +83,9 @@ const {
     activity: assistantActivity,
 } = useAssistant();
 
+const assistantLoaded = ref(assistantOpen.value);
+const paletteLoaded = ref(searching.value);
+
 const isDesktop = ref(false);
 let desktopQuery: MediaQueryList | undefined;
 function syncDesktop(): void {
@@ -95,14 +101,24 @@ const assistantSheet =
     );
 
 function onShortcut(event: KeyboardEvent): void {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'j') {
+    if (!event.metaKey && !event.ctrlKey) {
+        return;
+    }
+
+    const key = event.key.toLowerCase();
+
+    if (key === 'j') {
         event.preventDefault();
         toggleAssistant();
+    } else if (key === 'k') {
+        event.preventDefault();
+        searching.value = !searching.value;
     }
 }
 
 watch(assistantOpen, (open) => {
     if (open) {
+        assistantLoaded.value = true;
         mobileOpen.value = false;
         setTimeout(() => {
             assistantPanel.value?.focus();
@@ -113,6 +129,7 @@ watch(assistantOpen, (open) => {
 
 watch(searching, (open) => {
     if (open) {
+        paletteLoaded.value = true;
         mobileOpen.value = false;
     }
 });
@@ -126,6 +143,8 @@ onMounted(() => {
     try {
         collapsed.value = window.localStorage.getItem(COLLAPSED_KEY) === '1';
     } catch {}
+
+    preloadWorkspacePages();
 });
 onBeforeUnmount(() => {
     window.removeEventListener('keydown', onShortcut);
@@ -266,6 +285,7 @@ watch(
                     "
                 >
                     <AssistantPanel
+                        v-if="assistantLoaded"
                         ref="assistantPanel"
                         @close="assistantOpen = false"
                     />
@@ -316,13 +336,18 @@ watch(
                         }}
                     </SheetDescription>
                     <AssistantPanel
+                        v-if="assistantLoaded"
                         ref="assistantSheet"
                         @close="assistantOpen = false"
                     />
                 </SheetContent>
             </Sheet>
 
-            <CommandPalette v-model:open="searching" />
+            <CommandPalette
+                v-if="paletteLoaded"
+                v-model:open="searching"
+                :manage-shortcut="false"
+            />
             <WhatsNewDialog />
             <NotchToaster />
             <ThemeDraftBar />

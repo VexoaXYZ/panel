@@ -25,6 +25,16 @@ for (const [path, load] of Object.entries(own)) {
     pages[path.slice('../pages/'.length, -'.vue'.length)] = load;
 }
 
+const preloaded = new Set<string>();
+
+const WORKSPACE_CORE_PAGES = [
+    'workspace/Home',
+    'workspace/Projects',
+    'workspace/Machines',
+    'workspace/Services',
+    'workspace/Monitors',
+];
+
 export async function resolvePanelPage(name: string): Promise<DefineComponent> {
     const load = pages[name];
 
@@ -32,5 +42,46 @@ export async function resolvePanelPage(name: string): Promise<DefineComponent> {
         throw new Error(`Page not found: ${name}`);
     }
 
+    preloaded.add(name);
+
     return (await load()).default;
+}
+
+export function preloadPanelPage(name: string): void {
+    if (preloaded.has(name)) {
+        return;
+    }
+
+    const load = pages[name];
+
+    if (!load) {
+        return;
+    }
+
+    preloaded.add(name);
+    void load().catch(() => {
+        preloaded.delete(name);
+    });
+}
+
+let workspacePreloadScheduled = false;
+
+export function preloadWorkspacePages(): void {
+    if (workspacePreloadScheduled || typeof window === 'undefined') {
+        return;
+    }
+
+    workspacePreloadScheduled = true;
+
+    const warm = (): void => {
+        for (const name of WORKSPACE_CORE_PAGES) {
+            preloadPanelPage(name);
+        }
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(warm, { timeout: 2000 });
+    } else {
+        setTimeout(warm, 800);
+    }
 }
