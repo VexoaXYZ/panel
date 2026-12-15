@@ -9,6 +9,12 @@ const { groups } = defineProps<{ groups: Group[] }>();
 const links = computed(() =>
     groups.filter((group) => group.inSidebar).flatMap((group) => group.items),
 );
+
+function canPrefetch(href: string): boolean {
+    const path = href.split(/[?#]/, 1)[0];
+
+    return !path.endsWith('/settings/domains') && !path.endsWith('/settings/security');
+}
 </script>
 
 <template>
@@ -21,6 +27,10 @@ const links = computed(() =>
                 v-for="link in links"
                 :key="link.href"
                 :href="link.href"
+                :prefetch="canPrefetch(link.href) || undefined"
+                :cache-for="
+                    canPrefetch(link.href) ? ['15s', '60s'] : undefined
+                "
                 class="flex h-[30px] shrink-0 items-center gap-2 rounded-[8px] px-2.5 text-[13px]/5 tracking-[-0.01em] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--ds-ring)"
                 :class="
                     link.current
