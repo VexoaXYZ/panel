@@ -49,3 +49,17 @@ test('the tags migration preserves distinct full legacy labels and their referen
     }
     $this->artisan('migrate')->assertSuccessful();
 });
+
+test('a migrated long tag can keep its name while changing color and description', function () {
+    $workspace = Workspace::factory()->create();
+    $name = str_repeat('k', 40).':'.str_repeat('v', 100);
+    $tag = $workspace->tags()->create(['name' => $name, 'key' => $name, 'color' => 'gray']);
+    $url = $workspace->url().'/tags/'.$tag->id;
+
+    $this->actingAs($workspace->owner)->patch($url, ['name' => $name, 'color' => 'blue', 'description' => 'Preserved legacy label'])->assertSessionHasNoErrors();
+    expect($tag->fresh())->name->toBe($name)->color->toBe('blue')->description->toBe('Preserved legacy label');
+    $this->patch($url, ['name' => str_repeat('x', 101)])->assertSessionHasErrors('name');
+    $this->patch($url, ['name' => str_repeat('k', 40).':'.str_repeat('v', 99).'b'])->assertSessionHasErrors('name');
+    $this->patch($url, ['name' => 'Shorter name'])->assertSessionHasNoErrors();
+    expect($tag->fresh()->name)->toBe('Shorter name');
+});
