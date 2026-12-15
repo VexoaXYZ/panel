@@ -9,7 +9,7 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('daemon_jobs', function (Blueprint $table) {
-            $table->index(['machine_id', 'kind', 'state']);
+            $table->index(['machine_id', 'kind', 'created_at']);
         });
 
         Schema::table('machine_vulnerabilities', function (Blueprint $table) {
@@ -24,7 +24,7 @@ return new class extends Migration
     public function down(): void
     {
         Schema::table('daemon_jobs', function (Blueprint $table) {
-            $table->dropIndex(['machine_id', 'kind', 'state']);
+            $table->dropIndex(['machine_id', 'kind', 'created_at']);
         });
 
         Schema::table('machine_vulnerabilities', function (Blueprint $table) {
