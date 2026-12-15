@@ -44,6 +44,7 @@ final readonly class ServiceTemplate
         public ?int $healthRetries = null,
         public ?string $compose = null,
         public ?string $build = null,
+        public ?string $cloudflareUrl = null,
     ) {}
 
     /**
@@ -88,6 +89,7 @@ final readonly class ServiceTemplate
             healthRetries: isset($data['health_retries']) ? (int) $data['health_retries'] : null,
             compose: $kind === self::KIND_APP && isset($data['compose']) ? (string) $data['compose'] : null,
             build: $kind === self::KIND_APP && ($data['build'] ?? null) === self::BUILD_RAILPACK ? self::BUILD_RAILPACK : null,
+            cloudflareUrl: isset($data['cloudflare_url']) ? (string) $data['cloudflare_url'] : null,
         );
     }
 
@@ -149,6 +151,7 @@ final readonly class ServiceTemplate
             'description' => $this->description,
             'icon' => $this->icon,
             'kind' => $this->kind,
+            'cloudflareUrl' => $this->cloudflareUrl,
             'port' => $this->port,
             'web' => $this->web,
             'portEditable' => $this->portEditable,

@@ -129,6 +129,11 @@ const deployBlocked = computed<{ label: string; hint: string } | null>(() => {
                   }),
     };
 });
+const cloudflareTemplates = computed(() =>
+    canManage.value
+        ? props.templates.filter((template) => template.cloudflareUrl)
+        : [],
+);
 
 const waitingForScan = computed(() => props.machines.some((m) => !m.scanned));
 
@@ -653,8 +658,25 @@ onBeforeUnmount(() => {
     <Head :title="$t('Services')" />
 
     <DashHeader :crumbs="[{ label: $t('Services') }]">
-        <template v-if="machines.length" #actions>
-            <DropdownMenu v-if="deployTargets.length > 1">
+        <template v-if="machines.length || cloudflareTemplates.length" #actions>
+            <template
+                v-if="deployTargets.length === 0 && cloudflareTemplates.length"
+            >
+                <DashButton
+                    v-for="template in cloudflareTemplates"
+                    :key="template.slug"
+                    variant="primary"
+                    :label="$t('Deploy to Cloudflare')"
+                    :aria-label="
+                        $t('Deploy :name to Cloudflare', {
+                            name: template.name,
+                        })
+                    "
+                    :href="template.cloudflareUrl ?? undefined"
+                    external
+                />
+            </template>
+            <DropdownMenu v-else-if="deployTargets.length > 1">
                 <DropdownMenuTrigger as-child>
                     <DashButton
                         variant="primary"
