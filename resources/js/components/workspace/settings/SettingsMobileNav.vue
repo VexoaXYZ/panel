@@ -10,8 +10,11 @@ const links = computed(() =>
     groups.filter((group) => group.inSidebar).flatMap((group) => group.items),
 );
 
+// Pages whose load changes something: GitHub App writes a one-time setup state into the session,
+// so a prefetched copy could carry a state the session no longer holds.
 const NO_PREFETCH = new Set([
     'workspace/settings/Domains',
+    'workspace/settings/GitHubApp',
     'workspace/settings/Security',
 ]);
 </script>
