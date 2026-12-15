@@ -1,6 +1,7 @@
 <?php
 
 use App\Mcp\ToolError;
+use App\Mcp\Tools\Deploy\ListTemplates;
 use App\Mcp\Tools\Deploy\RefResolver;
 use App\Models\AppInstall;
 use App\Models\Machine;
@@ -139,7 +140,9 @@ test('OrangePost offers Cloudflare setup and deploys a persistent local SMTP ins
     $template = app(ServiceTemplateCatalog::class)->find('orangepost');
 
     expect($template->toPageProps()['cloudflareUrl'])
-        ->toBe('https://deploy.workers.cloudflare.com/?url=https://github.com/0xpratzyy/orangepost')
+        ->toBe('https://deploy.workers.cloudflare.com/?url=https://github.com/0xpratzyy/orangepost/tree/60ce0d9d5a2f8b56d92c9594efed2cffd8364480')
+        ->and($template->toPageProps()['cloudflareNotes'])->toContain('OrangePost', 'D1')
+        ->and(implode(' ', $template->toPageProps()['setupWarnings']))->toContain('No published image', '1 to 2 GB', 'public HTTPS domain', 'email links will not work')
         ->and(app(ServiceTemplateCatalog::class)->search('orangepost')[0]['slug'])->toBe('orangepost');
 
     $response = $this->actingAs($workspace->owner)->postJson($url, [
@@ -740,4 +743,27 @@ test('Laravel Rust and Laravel Go apps are told apart from plain Rust and Go', f
             ->and(array_column($template->env, 'key'))->toContain('APP_KEY', 'APP_URL', 'DATABASE_URL')
             ->and($template->files['.serveros/Dockerfile'])->toContain('SERVER_HOST=0.0.0.0', 'migrate --force');
     }
+});
+
+test('Cloudflare setup copy belongs to its template and is optional for other apps', function () {
+    $data = require resource_path('service-templates/orangepost.php');
+    $data['name'] = 'Another app';
+    $data['cloudflare_notes'] = 'Deploy Another app with its own bindings.';
+    $data['setup_warnings'] = ['This app needs its own public domain.'];
+    $template = ServiceTemplate::fromArray('another-app', $data);
+    expect($template->toPageProps())
+        ->cloudflareNotes->toBe('Deploy Another app with its own bindings.')
+        ->setupWarnings->toBe(['This app needs its own public domain.']);
+    expect(ListTemplates::full($template))
+        ->cloudflareNotes->toBe($template->cloudflareNotes)
+        ->setupWarnings->toBe($template->setupWarnings);
+    unset($data['cloudflare_notes'], $data['setup_warnings']);
+    expect(ServiceTemplate::fromArray('plain-app', $data)->toPageProps())
+        ->cloudflareNotes->toBeNull()->setupWarnings->toBe([]);
+});
+
+test('both OrangePost deployment destinations use the same immutable upstream revision', function () {
+    $data = require resource_path('service-templates/orangepost.php');
+    preg_match('#orangepost/tar.gz/([a-f0-9]{40})#', $data['files']['Dockerfile'], $revision);
+    expect($data['cloudflare_url'])->toEndWith('/tree/'.$revision[1]);
 });

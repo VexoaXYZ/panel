@@ -116,6 +116,8 @@ export type ServiceTemplate = {
     kind: 'compose' | 'app' | 'image';
     /** Optional official Cloudflare setup, alongside the local installation. */
     cloudflareUrl?: string | null;
+    cloudflareNotes?: string | null;
+    setupWarnings?: string[];
     /** How it builds: null for ready-made stacks. */
     build?: 'railpack' | 'dockerfile' | 'template' | 'compose' | 'image' | null;
     /** The page's machine is too old for it. */
@@ -2629,20 +2631,19 @@ watch(
                                     {{ $t('Install to Cloudflare') }}
                                 </h3>
                             </div>
-                            <p class="text-[13px]/5 text-fg-tertiary">
-                                {{
-                                    $t(
-                                        'Run OrangePost in your Cloudflare account with D1, Queues and Email Service. Cloudflare guides you through setup. A sending domain and Workers Paid are needed to email arbitrary recipients.',
-                                    )
-                                }}
-                            </p>
-                            <a
-                                :href="selected.cloudflareUrl ?? undefined"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="dash-button dash-button--primary self-start"
-                                >{{ $t('Deploy to Cloudflare') }}</a
+                            <p
+                                v-if="selected.cloudflareNotes"
+                                class="text-[13px]/5 text-fg-tertiary"
                             >
+                                {{ $t(selected.cloudflareNotes) }}
+                            </p>
+                            <DashButton
+                                variant="primary"
+                                class="self-start"
+                                :href="selected.cloudflareUrl ?? undefined"
+                                :label="$t('Deploy to Cloudflare')"
+                                external
+                            />
                         </section>
                         <section
                             class="flex flex-col gap-3 rounded-lg border border-(--ds-border) p-4"
@@ -2651,18 +2652,14 @@ watch(
                                 {{ $t('Install on your server') }}
                             </h3>
                             <p class="text-[13px]/5 text-fg-tertiary">
-                                {{
-                                    $t(
-                                        'Keep the dashboard and data on your server. Add your SMTP provider to send email. Storage, scheduled jobs and webhook retries run locally.',
-                                    )
-                                }}
+                                {{ $t(selected.description) }}
                             </p>
-                            <p class="text-[12px]/5 text-fg-muted">
-                                {{
-                                    $t(
-                                        'Inbound email, delivery feedback, gradual broadcasts and broadcasts to more than 100 recipients require Cloudflare.',
-                                    )
-                                }}
+                            <p
+                                v-for="warning in selected.setupWarnings ?? []"
+                                :key="warning"
+                                class="text-[12px]/5 text-fg-muted"
+                            >
+                                {{ $t(warning) }}
                             </p>
                             <DashButton
                                 variant="primary"
@@ -2692,6 +2689,14 @@ watch(
                             :message="dockerMessage"
                             @installed="dockerInstalled"
                         />
+
+                        <p
+                            v-for="warning in selected.setupWarnings ?? []"
+                            :key="warning"
+                            class="text-[12px]/5 text-fg-muted"
+                        >
+                            {{ $t(warning) }}
+                        </p>
 
                         <p
                             v-if="selected.needsUpdate"

@@ -113,6 +113,54 @@ void test('webhook retries persist over restarts, respect delay, and acknowledge
     );
 });
 
+void test('exhausted webhook jobs expire after seven days without removing pending retries', async (t) => {
+    const store = database(t);
+    let now = 1000;
+    const retention = 7 * 24 * 60 * 60 * 1000;
+    let calls = 0;
+    const queue = durableQueue(
+        store.db,
+        async (batch) => {
+            calls++;
+            batch.messages[0].retry({ delaySeconds: 0 });
+        },
+        { now: () => now },
+    );
+    await queue.send({ deliveryId: 'exhausted' });
+    for (let attempt = 0; attempt < 9; attempt++) await queue.drain();
+    expectDead();
+    assert.equal(calls, 9);
+    const resumed = durableQueue(
+        store.reopen(),
+        async () => {
+            assert.fail('dead or not-yet-due jobs must not be delivered');
+        },
+        { now: () => now },
+    );
+    now += retention - 1;
+    await resumed.drain();
+    expectDead();
+    await resumed.send({ deliveryId: 'pending' }, { delaySeconds: 3600 });
+    now++;
+    await resumed.drain();
+    const jobs = store.db.sqlite
+        .prepare('SELECT body, dead FROM _serveros_queue')
+        .all();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].dead, 0);
+    assert.deepEqual(JSON.parse(jobs[0].body), { deliveryId: 'pending' });
+    function expectDead() {
+        assert.equal(
+            store.db.sqlite
+                .prepare(
+                    'SELECT count(*) n FROM _serveros_queue WHERE dead = 1',
+                )
+                .get().n,
+            1,
+        );
+    }
+});
+
 void test('upstream contact events fan out to signed webhooks and retry successfully after restart', async (t) => {
     const store = database(t);
     let now = Date.now();

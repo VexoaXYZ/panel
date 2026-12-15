@@ -6,6 +6,11 @@ export function durableQueue(db, handler, { now = Date.now } = {}) {
         id TEXT PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         available_at INTEGER NOT NULL, dead INTEGER NOT NULL DEFAULT 0
     )`);
+    db.sqlite.exec(
+        'CREATE INDEX IF NOT EXISTS _serveros_queue_due ON _serveros_queue (dead, available_at)',
+    );
+    // Terminal jobs keep their payload for seven days after the final attempt.
+    const deadRetention = 7 * 24 * 60 * 60 * 1000;
     let draining = false;
     function enqueue(messages) {
         db.sqlite.exec('BEGIN IMMEDIATE');
@@ -37,6 +42,11 @@ export function durableQueue(db, handler, { now = Date.now } = {}) {
             if (draining) return;
             draining = true;
             try {
+                db.sqlite
+                    .prepare(
+                        'DELETE FROM _serveros_queue WHERE dead = 1 AND available_at <= ?',
+                    )
+                    .run(now() - deadRetention);
                 const jobs = db.sqlite
                     .prepare(
                         'SELECT * FROM _serveros_queue WHERE dead = 0 AND available_at <= ? ORDER BY available_at LIMIT 25',
@@ -78,7 +88,9 @@ export function durableQueue(db, handler, { now = Date.now } = {}) {
                             )
                             .run(
                                 attempts,
-                                now() + delaySeconds * 1000,
+                                attempts >= 9
+                                    ? now()
+                                    : now() + delaySeconds * 1000,
                                 attempts >= 9 ? 1 : 0,
                                 job.id,
                             );

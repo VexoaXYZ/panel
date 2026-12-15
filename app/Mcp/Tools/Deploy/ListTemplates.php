@@ -120,6 +120,8 @@ final class ListTemplates extends Tool
             'healthPath' => $template->health,
             'notes' => $template->notesFor(null),
             'cloudflareUrl' => $template->cloudflareUrl,
+            'cloudflareNotes' => $template->cloudflareNotes,
+            'setupWarnings' => $template->setupWarnings,
             'settings' => array_map(function (array $field): array {
                 $default = (string) ($field['default'] ?? '');
                 $generated = str_starts_with($default, '{');

@@ -15,6 +15,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: OrangePost changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      orangepost: ${{ steps.filter.outputs.orangepost }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            orangepost:
+              - 'resources/service-templates/orangepost/**'
+              - 'resources/service-templates/orangepost.php'
+              - '.github/workflows/ci.yml'
+
   actionlint:
     name: actionlint
     runs-on: ubuntu-24.04
@@ -158,6 +180,8 @@ jobs:
           php artisan test --parallel
 
   orangepost:
+    needs: changes
+    if: needs.changes.outputs.orangepost == 'true' || github.event_name == 'workflow_dispatch'
     name: OrangePost local runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -167,9 +191,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          coverage: none
       - name: Check the pinned upstream release
         env:
           ORANGEPOST_SOURCE: ${{ runner.temp }}/orangepost
@@ -191,7 +219,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [actionlint, zizmor, dependency-review, tests, orangepost]
+    needs: [changes, actionlint, zizmor, dependency-review, tests, orangepost]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

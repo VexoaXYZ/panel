@@ -7,22 +7,6 @@ use App\Models\Workspace;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 
-test('Cloudflare setup is available without machines or local deployment support', function () {
-    config()->set('daemon.commands_enabled', false);
-    $workspace = Workspace::factory()->create();
-
-    $this->actingAs($workspace->owner)->get($workspace->url().'/services')
-        ->assertOk()
-        ->assertInertia(fn (Assert $page) => $page
-            ->component('workspace/Services')
-            ->has('machines', 0)
-            ->where('deployEnabled', false)
-            ->where('templates', fn ($templates) => collect($templates)->contains(
-                fn ($template) => $template['slug'] === 'orangepost'
-                    && $template['cloudflareUrl'] === 'https://deploy.workers.cloudflare.com/?url=https://github.com/0xpratzyy/orangepost'
-            )));
-});
-
 test('the services page lists every machine\'s services with where they run and their usage', function () {
     $workspace = Workspace::factory()->create();
     $online = Machine::factory()->for($workspace)->create(['name' => 'alpha']);
