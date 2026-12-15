@@ -28,14 +28,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+      - name: Filter OrangePost paths
         id: filter
-        with:
-          filters: |
-            orangepost:
-              - 'resources/service-templates/orangepost/**'
-              - 'resources/service-templates/orangepost.php'
-              - '.github/workflows/ci.yml'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "orangepost=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed_paths="$RUNNER_TEMP/orangepost-changed-paths"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$changed_paths"
+            # The API caps this list at 3,000 files; run conservatively at its limit.
+            if [ "$(wc -l < "$changed_paths")" -ge 3000 ]; then
+              echo "orangepost=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            git ls-tree -r --name-only HEAD > "$changed_paths"
+          else
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
+            git diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA" > "$changed_paths"
+          fi
+          if grep -Eq '^(resources/service-templates/orangepost(/|\.php$)|\.github/workflows/ci\.yml$)' "$changed_paths"; then
+            echo "orangepost=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "orangepost=false" >> "$GITHUB_OUTPUT"
+          fi
 
   actionlint:
     name: actionlint
