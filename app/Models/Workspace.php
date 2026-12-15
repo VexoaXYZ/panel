@@ -388,7 +388,7 @@ class Workspace extends Model
 
         $request = app('request');
 
-        return $request instanceof Request && $request->isMethodSafe() && $request->route('workspace') === $this;
+        return $request->isMethodSafe() && $request->route('workspace') === $this;
     }
 
     public function allows(User $user, WorkspacePermission $permission): bool

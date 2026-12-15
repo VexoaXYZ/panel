@@ -79,9 +79,9 @@ export function preloadWorkspacePages(): void {
         }
     };
 
-    if ('requestIdleCallback' in window) {
+    if (typeof window.requestIdleCallback === 'function') {
         window.requestIdleCallback(warm, { timeout: 2000 });
     } else {
-        window.setTimeout(warm, 800);
+        setTimeout(warm, 800);
     }
 }
