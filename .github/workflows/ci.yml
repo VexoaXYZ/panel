@@ -160,7 +160,7 @@ jobs:
   orangepost:
     name: OrangePost local runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -182,6 +182,9 @@ jobs:
           npm ci
           npx esbuild "$ORANGEPOST_SOURCE/src/worker/index.ts" --bundle --platform=node --format=esm --outfile="$ORANGEPOST_SOURCE/worker.mjs"
           node --test runtime.test.mjs
+      - name: Smoke test the shipped image
+        working-directory: resources/service-templates/orangepost
+        run: node --test image-smoke.test.mjs
 
   # The one check the main branch ruleset requires. Add new jobs to `needs`
   # instead of adding them to the ruleset.
