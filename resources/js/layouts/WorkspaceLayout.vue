@@ -39,6 +39,7 @@ import { useDashShell } from '@/composables/useDashShell';
 import { useWorkspaceSwitch } from '@/composables/useWorkspaceSwitch';
 import { usePageLoading } from '@/composables/usePageLoading';
 import { usePanelUpdates } from '@/composables/usePanelUpdates';
+import { focusWhenReady } from '@/lib/focusWhenReady';
 import { preloadWorkspacePages } from '@/lib/pages';
 
 // Dialogs and panels an extension shows over any workspace page (opened from its menu items).
@@ -141,14 +142,21 @@ function onShortcut(event: KeyboardEvent): void {
     }
 }
 
+// On first open the panel's code may still be loading when the slide-in ends, so focus
+// waits for whichever comes last instead of a fixed timer.
+let cancelAssistantFocus: (() => void) | undefined;
+
 watch(assistantOpen, (open) => {
+    cancelAssistantFocus?.();
+    cancelAssistantFocus = undefined;
+
     if (open) {
         assistantLoaded.value = true;
         mobileOpen.value = false;
-        setTimeout(() => {
-            assistantPanel.value?.focus();
-            assistantSheet.value?.focus();
-        }, 220);
+        cancelAssistantFocus = focusWhenReady(
+            () => assistantPanel.value ?? assistantSheet.value,
+            220,
+        );
     }
 });
 
@@ -180,6 +188,7 @@ onMounted(() => {
     preloadWorkspacePages();
 });
 onBeforeUnmount(() => {
+    cancelAssistantFocus?.();
     markDesign(false);
     window.removeEventListener('keydown', onShortcut);
     desktopQuery?.removeEventListener('change', syncDesktop);
