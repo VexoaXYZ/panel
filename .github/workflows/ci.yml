@@ -157,12 +157,38 @@ jobs:
           php artisan config:clear --ansi
           php artisan test --parallel
 
+  orangepost:
+    name: OrangePost local runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Check the pinned upstream release
+        env:
+          ORANGEPOST_SOURCE: ${{ runner.temp }}/orangepost
+        run: |
+          orangepost_revision=$(node -e "const fs = require('node:fs'); console.log(fs.readFileSync('resources/service-templates/orangepost/Dockerfile', 'utf8').match(/orangepost\\/tar.gz\\/([a-f0-9]{40})/)[1])")
+          mkdir -p "$ORANGEPOST_SOURCE"
+          curl --fail --silent --show-error --location "https://codeload.github.com/0xpratzyy/orangepost/tar.gz/$orangepost_revision" | tar -xz --strip-components=1 -C "$ORANGEPOST_SOURCE"
+          npm ci --omit=dev --ignore-scripts --prefix "$ORANGEPOST_SOURCE"
+          cd resources/service-templates/orangepost
+          npm ci
+          npx esbuild "$ORANGEPOST_SOURCE/src/worker/index.ts" --bundle --platform=node --format=esm --outfile="$ORANGEPOST_SOURCE/worker.mjs"
+          node --test runtime.test.mjs
+
   # The one check the main branch ruleset requires. Add new jobs to `needs`
   # instead of adding them to the ruleset.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [actionlint, zizmor, dependency-review, tests]
+    needs: [actionlint, zizmor, dependency-review, tests, orangepost]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

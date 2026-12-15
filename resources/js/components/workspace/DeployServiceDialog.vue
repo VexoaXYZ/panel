@@ -114,6 +114,8 @@ export type ServiceTemplate = {
     description: string;
     icon: string;
     kind: 'compose' | 'app' | 'image';
+    /** Optional official Cloudflare setup, alongside the local installation. */
+    cloudflareUrl?: string | null;
     /** How it builds: null for ready-made stacks. */
     build?: 'railpack' | 'dockerfile' | 'template' | 'compose' | 'image' | null;
     /** The page's machine is too old for it. */
@@ -195,7 +197,9 @@ function request(url: string, body?: unknown): Promise<Response> {
 const sleep = (ms: number) =>
     new Promise((resolve) => window.setTimeout(resolve, ms));
 
-const step = ref<'pick' | 'configure' | 'follow' | 'done'>('pick');
+const step = ref<'pick' | 'destination' | 'configure' | 'follow' | 'done'>(
+    'pick',
+);
 
 // The machine it deploys to, and what its daemon can do.
 const target = ref(props.machineId);
@@ -1318,8 +1322,16 @@ function choose(
         baseDir?: string | null;
         name?: string;
     } | null = null,
+    local = false,
 ): void {
     if (!template) {
+        return;
+    }
+
+    if (template.cloudflareUrl && !local) {
+        selected.value = template;
+        step.value = 'destination';
+
         return;
     }
 
@@ -1484,6 +1496,11 @@ watch(
 );
 
 function back(): void {
+    if (step.value === 'configure' && selected.value?.cloudflareUrl) {
+        step.value = 'destination';
+
+        return;
+    }
     if (props.backCloses) {
         open.value = false;
 
@@ -1854,7 +1871,7 @@ watch(
                     class="flex shrink-0 flex-wrap items-center gap-x-3.5 gap-y-3 border-b-[0.5px] border-[#e8e8e8] py-[18px] pr-[18px] pl-5 dark:border-[#262626]"
                 >
                     <button
-                        v-if="step === 'configure'"
+                        v-if="step === 'configure' || step === 'destination'"
                         type="button"
                         :class="iconButton"
                         :aria-label="
@@ -1908,7 +1925,11 @@ watch(
                             :stroke-width="2"
                         />
                         <TemplateLogo
-                            v-else-if="step === 'configure' && selected"
+                            v-else-if="
+                                (step === 'configure' ||
+                                    step === 'destination') &&
+                                selected
+                            "
                             :icon="selected.icon"
                         />
                         <FilledIcon
@@ -1922,7 +1943,13 @@ watch(
                         <DialogTitle
                             class="truncate text-[15px]/[22px] font-medium tracking-[-0.01em] text-fg-primary"
                         >
-                            <template v-if="step === 'configure' && selected">
+                            <template
+                                v-if="
+                                    (step === 'configure' ||
+                                        step === 'destination') &&
+                                    selected
+                                "
+                            >
                                 {{
                                     fromScan && detection
                                         ? $t('Deploy :name', {
@@ -1976,7 +2003,12 @@ watch(
                         <DialogDescription
                             class="truncate text-[13px]/[18px] tracking-[-0.005em] text-fg-tertiary"
                         >
-                            <template v-if="step === 'configure' && selected">
+                            <template v-if="step === 'destination'">
+                                {{ $t('Choose where to install it.') }}
+                            </template>
+                            <template
+                                v-else-if="step === 'configure' && selected"
+                            >
                                 {{
                                     fromScan
                                         ? $t(
@@ -2567,6 +2599,65 @@ watch(
                                 </div>
                             </template>
                         </div>
+                    </div>
+                </div>
+
+                <div
+                    v-else-if="step === 'destination' && selected"
+                    class="min-h-0 flex-1 overflow-y-auto px-5 py-5"
+                >
+                    <div class="mx-auto flex max-w-[640px] flex-col gap-5">
+                        <section
+                            class="flex flex-col gap-3 rounded-lg border border-(--ds-border) p-4"
+                        >
+                            <div class="flex items-center gap-2">
+                                <BrandLogo name="cloudflare" :size="20" />
+                                <h3 class="text-[14px]/5 font-medium">
+                                    {{ $t('Install to Cloudflare') }}
+                                </h3>
+                            </div>
+                            <p class="text-[13px]/5 text-fg-tertiary">
+                                {{
+                                    $t(
+                                        'Run OrangePost in your Cloudflare account with D1, Queues and Email Service. Cloudflare guides you through setup. A sending domain and Workers Paid are needed to email arbitrary recipients.',
+                                    )
+                                }}
+                            </p>
+                            <a
+                                :href="selected.cloudflareUrl ?? undefined"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="dash-button dash-button--primary self-start"
+                                >{{ $t('Deploy to Cloudflare') }}</a
+                            >
+                        </section>
+                        <section
+                            class="flex flex-col gap-3 rounded-lg border border-(--ds-border) p-4"
+                        >
+                            <h3 class="text-[14px]/5 font-medium">
+                                {{ $t('Install on your server') }}
+                            </h3>
+                            <p class="text-[13px]/5 text-fg-tertiary">
+                                {{
+                                    $t(
+                                        'Keep the dashboard and data on your server. Add your SMTP provider to send email. Storage, scheduled jobs and webhook retries run locally.',
+                                    )
+                                }}
+                            </p>
+                            <p class="text-[12px]/5 text-fg-muted">
+                                {{
+                                    $t(
+                                        'Inbound email, delivery feedback, gradual broadcasts and broadcasts to more than 100 recipients require Cloudflare.',
+                                    )
+                                }}
+                            </p>
+                            <DashButton
+                                variant="primary"
+                                class="self-start"
+                                :label="$t('Set up on your server')"
+                                @click="choose(selected, null, true)"
+                            />
+                        </section>
                     </div>
                 </div>
 
@@ -3296,6 +3387,12 @@ watch(
                 <footer
                     class="flex h-[60px] shrink-0 items-center gap-2.5 border-t-[0.5px] border-[#e8e8e8] bg-[#fafafa] pr-3.5 pl-5 dark:border-[#262626] dark:bg-[#151515]"
                 >
+                    <p
+                        v-if="step === 'destination'"
+                        class="text-[12px]/5 text-fg-muted"
+                    >
+                        {{ $t('Cloudflare setup opens in a new tab.') }}
+                    </p>
                     <template v-if="step === 'pick' || step === 'configure'">
                         <template v-if="step === 'configure' && selected">
                             <span

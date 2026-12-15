@@ -119,6 +119,7 @@ final class ListTemplates extends Tool
             ...self::row($template),
             'healthPath' => $template->health,
             'notes' => $template->notesFor(null),
+            'cloudflareUrl' => $template->cloudflareUrl,
             'settings' => array_map(function (array $field): array {
                 $default = (string) ($field['default'] ?? '');
                 $generated = str_starts_with($default, '{');
