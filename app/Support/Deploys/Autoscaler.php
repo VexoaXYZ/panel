@@ -55,29 +55,29 @@ final class Autoscaler
      * Each copy's CPU, as a percentage of what it may use, by sample time
      * (rounded to the minute when `$perMinute`), averaged over the copies.
      *
-     * @param  list<string>  $keys
+     * @param  list<array{0: Machine, 1: list<string>}>  $groups  each machine's copies
      * @return array<int, float>
      */
-    private static function series(Machine $machine, string $app, array $keys, int $since, bool $perMinute): array
+    private static function series(Machine $entry, string $app, array $groups, int $since, bool $perMinute): array
     {
-        if ($keys === []) {
-            return [];
-        }
-        $cores = max(1, (int) ($machine->facts['cpu_cores'] ?? 1));
-        $allowed = AppLimits::setting($machine, $app)['cpus'] ?? null;
-        $allowed = $allowed !== null && $allowed > 0 ? min($allowed, $cores) : 1.0;
-
-        $rows = ServiceSample::query()
-            ->where('machine_id', $machine->id)
-            ->whereIn('service', $keys)
-            ->where('ts', '>=', $since)
-            ->whereNotNull('cpu')
-            ->get(['service', 'ts', 'cpu']);
-
+        $limit = AppLimits::setting($entry, $app)['cpus'] ?? null;
         $buckets = [];
-        foreach ($rows as $row) {
-            $at = $perMinute ? intdiv($row->ts, 60) * 60 : intdiv($row->ts, ServiceSample::EVERY_SECONDS) * ServiceSample::EVERY_SECONDS;
-            $buckets[$at][$row->service][] = ((float) $row->cpu) * $cores / 100 / $allowed * 100;
+        foreach ($groups as [$machine, $keys]) {
+            if ($keys === []) {
+                continue;
+            }
+            $cores = max(1, (int) ($machine->facts['cpu_cores'] ?? 1));
+            $allowed = $limit !== null && $limit > 0 ? min($limit, $cores) : 1.0;
+            $rows = ServiceSample::query()
+                ->where('machine_id', $machine->id)
+                ->whereIn('service', $keys)
+                ->where('ts', '>=', $since)
+                ->whereNotNull('cpu')
+                ->get(['service', 'ts', 'cpu']);
+            foreach ($rows as $row) {
+                $at = $perMinute ? intdiv($row->ts, 60) * 60 : intdiv($row->ts, ServiceSample::EVERY_SECONDS) * ServiceSample::EVERY_SECONDS;
+                $buckets[$at][$machine->id.'|'.$row->service][] = ((float) $row->cpu) * $cores / 100 / $allowed * 100;
+            }
         }
         ksort($buckets);
 
@@ -88,14 +88,31 @@ final class Autoscaler
     }
 
     /**
+     * The app's copies on each machine: its own, and others' it runs on.
+     *
+     * @return list<array{0: Machine, 1: list<string>}>
+     */
+    public static function groups(Machine $entry, string $app): array
+    {
+        $groups = [[$entry, AppScaling::containers($entry, $app)]];
+        foreach (AppNodes::rows($entry, $app) as $row) {
+            if ($row->replicas > 0 && ! in_array($row->state, ['failed', 'lost'], true)) {
+                $groups[] = [$row->node, AppScaling::containers($row->node, $app)];
+            }
+        }
+
+        return $groups;
+    }
+
+    /**
      * Average CPU a copy used since `$since`, as a percentage of what it
      * may use. Null without any usage.
      *
-     * @param  list<string>  $keys
+     * @param  list<array{0: Machine, 1: list<string>}>  $groups
      */
-    public static function utilization(Machine $machine, string $app, array $keys, int $since): ?float
+    public static function utilization(Machine $entry, string $app, array $groups, int $since): ?float
     {
-        $series = self::series($machine, $app, $keys, $since, false);
+        $series = self::series($entry, $app, $groups, $since, false);
 
         return $series === [] ? null : round(array_sum($series) / count($series), 1);
     }
@@ -103,11 +120,11 @@ final class Autoscaler
     /**
      * The busiest minute since `$since`.
      *
-     * @param  list<string>  $keys
+     * @param  list<array{0: Machine, 1: list<string>}>  $groups
      */
-    public static function peak(Machine $machine, string $app, array $keys, int $since): ?float
+    public static function peak(Machine $entry, string $app, array $groups, int $since): ?float
     {
-        $series = self::series($machine, $app, $keys, $since, true);
+        $series = self::series($entry, $app, $groups, $since, true);
 
         return $series === [] ? null : round(max($series), 1);
     }
@@ -124,7 +141,7 @@ final class Autoscaler
         if ($setting['mode'] !== 'auto') {
             return null;
         }
-        $from = AppScaling::running($machine, $app);
+        $from = AppScaling::total($machine, $app);
         $hold = fn (string $reason, ?array $metrics = null) => ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason, 'metrics' => $metrics];
 
         if (($reason = AppScaling::unavailable($machine, $app, AppDeploys::spec($machine, $app))) !== null) {
@@ -139,7 +156,7 @@ final class Autoscaler
         if (($busy = AppDeploys::busy($machine, $app)) !== null) {
             return $hold('Holding steady: the app is '.($busy->kind === 'rollback' ? 'rolling back' : 'deploying').'.');
         }
-        if (AppScaling::pending($machine, $app) !== null) {
+        if (AppScaling::changing($machine, $app)) {
             return $hold('Holding steady: the last change is still being made.');
         }
 
@@ -149,7 +166,9 @@ final class Autoscaler
         $last = AppScalingEvent::query()->with('job')->where('machine_id', $machine->id)->where('service', $app)
             ->whereIn('action', AppScalingEvent::CHANGES)->whereColumn('from_replicas', '!=', 'to_replicas')->latest('id')->first();
         $changedAt = $last === null ? null : ($last->job !== null && $last->job->finished_at !== null ? $last->job->finished_at : $last->created_at)?->getTimestamp();
-        $deployedAt = DaemonJob::query()->where('machine_id', $machine->id)->where('service', $app)->whereIn('kind', DaemonJob::LONG_KINDS)
+        // Copies elsewhere move to a new version after it: those count too.
+        $machines = [$machine->id, ...AppNodes::rows($machine, $app)->pluck('node_machine_id')->all()];
+        $deployedAt = DaemonJob::query()->whereIn('machine_id', $machines)->where('service', $app)->whereIn('kind', DaemonJob::LONG_KINDS)
             ->where('state', 'succeeded')->max('finished_at');
         if ($deployedAt !== null) {
             $changedAt = max($changedAt ?? 0, CarbonImmutable::parse($deployedAt)->getTimestamp());
@@ -165,24 +184,29 @@ final class Autoscaler
         }
 
         $keys = AppScaling::containers($machine, $app);
+        $groups = self::groups($machine, $app);
         if ($from < $setting['min']) {
             return $this->up($machine, $app, $from, $setting['min'], $keys, "Below the minimum of {$setting['min']}.", null);
         }
 
-        if (count($keys) < $from) {
-            return $hold('Holding steady: usage is missing for '.($from - count($keys)).' of '.$from.' '.($from === 1 ? 'copy' : 'copies').'.');
+        $seen = array_sum(array_map(fn (array $group) => count($group[1]), $groups));
+        if ($seen < $from) {
+            return $hold('Holding steady: usage is missing for '.($from - $seen).' of '.$from.' '.($from === 1 ? 'copy' : 'copies').'.');
         }
-        $latest = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
-            ->where('ts', '>=', $now - self::FRESH)->distinct()->pluck('service')->all();
-        if (count($latest) < count($keys)) {
-            $missing = count($keys) - count($latest);
+        $fresh = 0;
+        foreach ($groups as [$host, $hostKeys]) {
+            $fresh += $hostKeys === [] ? 0 : ServiceSample::query()->where('machine_id', $host->id)->whereIn('service', $hostKeys)
+                ->where('ts', '>=', $now - self::FRESH)->distinct()->count('service');
+        }
+        if ($fresh < $seen) {
+            $missing = $seen - $fresh;
 
-            return $hold('Holding steady: no recent usage from '.$missing.' of '.count($keys).' '.(count($keys) === 1 ? 'copy' : 'copies').'.');
+            return $hold('Holding steady: no recent usage from '.$missing.' of '.$seen.' '.($seen === 1 ? 'copy' : 'copies').'.');
         }
 
         $target = $setting['cpuTarget'];
-        $cpu = self::utilization($machine, $app, $keys, max($now - self::UP_WINDOW, $changedAt ?? 0));
-        $peak = self::peak($machine, $app, $keys, max($now - self::DOWN_WINDOW, $changedAt ?? 0));
+        $cpu = self::utilization($machine, $app, $groups, max($now - self::UP_WINDOW, $changedAt ?? 0));
+        $peak = self::peak($machine, $app, $groups, max($now - self::DOWN_WINDOW, $changedAt ?? 0));
         if ($cpu === null || $peak === null) {
             return $hold('Holding steady: no usage reported yet.');
         }
@@ -204,11 +228,14 @@ final class Autoscaler
             }
             // Every copy has to have reported in nearly every one of the ten
             // minutes: a gap would hide a busy minute.
-            $minutes = ServiceSample::query()->where('machine_id', $machine->id)->whereIn('service', $keys)
-                ->where('ts', '>', $now - self::DOWN_WINDOW)->whereNotNull('cpu')->get(['service', 'ts'])
-                ->groupBy('service')->map(fn ($rows) => $rows->map(fn (ServiceSample $s) => intdiv($now - $s->ts, 60))->unique()->count());
+            $minutes = collect();
+            foreach ($groups as [$host, $hostKeys]) {
+                $minutes = $minutes->concat($hostKeys === [] ? [] : ServiceSample::query()->where('machine_id', $host->id)->whereIn('service', $hostKeys)
+                    ->where('ts', '>', $now - self::DOWN_WINDOW)->whereNotNull('cpu')->get(['service', 'ts'])
+                    ->groupBy('service')->map(fn ($rows) => $rows->map(fn (ServiceSample $s) => intdiv($now - $s->ts, 60))->unique()->count())->values());
+            }
             $wanted = intdiv(self::DOWN_WINDOW, 60) - 1;
-            if ($minutes->count() < count($keys) || $minutes->min() < $wanted) {
+            if ($minutes->count() < $seen || $minutes->min() < $wanted) {
                 return $hold('Holding steady: usage doesn’t cover the last 10 minutes yet, so it can’t tell one fewer copy would do.', $metrics);
             }
 
@@ -239,7 +266,12 @@ final class Autoscaler
         if ($other !== null) {
             return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason." Holding steady: {$other->service} is being scaled on {$machine->name}.", 'metrics' => $metrics];
         }
-        $fits = AppScaling::fits($machine, $app, $keys);
+        // Over several machines, as far as their memory goes together.
+        $spread = AppScaling::setting($machine, $app)['nodes'] !== [] || AppNodes::rows($machine, $app)->isNotEmpty();
+        $fits = $spread ? max(0, AppScaling::plan($machine, $app, $to)['total'] - $from) : AppScaling::fits($machine, $app, $keys);
+        if ($spread && $fits === 0) {
+            return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason.' Holding steady: none of its machines has the memory for another copy.', 'metrics' => $metrics];
+        }
         if ($fits !== null && $to - $from > $fits) {
             if ($fits === 0) {
                 return ['action' => 'hold', 'from' => $from, 'to' => $from, 'reason' => $reason.' Holding steady: '.$machine->name.' hasn’t the memory for another copy (about '.AppScaling::perCopyMb($machine, $app, $keys).' MB).', 'metrics' => $metrics];
@@ -259,6 +291,12 @@ final class Autoscaler
     public function run(): array
     {
         $counts = ['up' => 0, 'down' => 0, 'held' => 0];
+        // Copies on machines that stopped reporting stop being sent requests.
+        try {
+            app(AppNodes::class)->checkNodes();
+        } catch (Throwable $e) {
+            report($e);
+        }
         Machine::query()->whereNotNull('app_settings')->with('workspace')->each(function (Machine $machine) use (&$counts) {
             foreach (array_keys($machine->app_settings ?? []) as $app) {
                 try {

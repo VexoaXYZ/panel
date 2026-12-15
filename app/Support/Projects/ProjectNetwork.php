@@ -2,6 +2,7 @@
 
 namespace App\Support\Projects;
 
+use App\Models\AppRemote;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\Project;
@@ -10,6 +11,7 @@ use App\Models\ProjectMachine;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
 use Illuminate\Support\Collection;
 use RuntimeException;
 
@@ -24,7 +26,10 @@ class ProjectNetwork
     {
         $machines = $project->nodes()
             ->whereHas('machine', fn ($query) => $query->where('workspace_id', $project->workspace_id))
-            ->pluck('machine_id')->unique()->values();
+            ->pluck('machine_id')
+            // Machines an app of the project runs copies on join too.
+            ->concat(self::copyMachines($project))
+            ->unique()->values();
 
         foreach ($project->members()->whereNotIn('machine_id', $machines)->with('machine')->get() as $gone) {
             $this->leave($gone, $user);
@@ -59,6 +64,9 @@ class ProjectNetwork
         }
 
         if ($job->state !== 'succeeded') {
+            if ($job->user !== null) {
+                app(AppNodes::class)->networkFinished($job, $job->user);
+            }
             $member->forceFill([
                 'state' => 'failed',
                 'error' => mb_substr((string) ($job->error['message'] ?? 'The machine couldn’t set up the private network.'), 0, 500),
@@ -87,6 +95,42 @@ class ProjectNetwork
         }
 
         $this->links->retry($project, $user);
+        app(AppNodes::class)->networkFinished($job, $user);
+    }
+
+    /**
+     * Machines the project's apps may run copies on, from each app's scaling.
+     *
+     * @return Collection<int, int>
+     */
+    public static function copyMachines(Project $project): Collection
+    {
+        $ids = collect();
+        foreach ($project->nodes()->with('machine')->get() as $node) {
+            $nodes = $node->machine?->app_settings[$node->name]['scaling']['nodes'] ?? [];
+            $ids = $ids->concat(array_filter(is_array($nodes) ? $nodes : [], 'is_int'));
+        }
+        $ids = $ids->concat(AppRemote::query()->whereIn('machine_id', $project->nodes()->select('machine_id'))->pluck('node_machine_id'));
+
+        return Machine::query()->whereIn('id', $ids->unique())->where('workspace_id', $project->workspace_id)->pluck('id');
+    }
+
+    /**
+     * Brings the network on one machine of the project up again, with what
+     * it offers now. Null when no job could be sent.
+     */
+    public function refresh(Project $project, Machine $machine, User $user): ?DaemonJob
+    {
+        $member = $project->members()->where('machine_id', $machine->id)->with(['machine', 'project'])->first();
+        if ($member === null) {
+            // Joining sends every member its network, this machine's too.
+            $this->sync($project, $user);
+
+            return DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'network')
+                ->whereIn('state', ['queued', 'running'])->latest()->first();
+        }
+
+        return $this->send($member, $user);
     }
 
     /** @return array<string, mixed> */
@@ -132,9 +176,13 @@ class ProjectNetwork
         return $used->concat($copied)
             ->filter(fn (ProjectNode $resource) => $resource->machine_id === $member->machine_id)
             ->unique('id')
+            ->toBase()
             ->map(fn (ProjectNode $resource) => $this->links->port($resource))
+            // App copies here, for another machine's proxy.
+            ->concat(AppNodes::exposedOn($member->project_id, $member->machine_id))
             ->filter()
             ->unique()
+            ->values()
             ->map(fn (int $port) => ['port' => $port, 'target' => "127.0.0.1:{$port}"]);
     }
 
@@ -172,22 +220,24 @@ class ProjectNetwork
         return $member;
     }
 
-    private function send(ProjectMachine $member, User $user): void
+    private function send(ProjectMachine $member, User $user): ?DaemonJob
     {
         $machine = $member->machine;
         if ($machine->workspace_id !== $member->project->workspace_id) {
-            return;
+            return null;
         }
         if ($this->queue->unavailable($machine) !== null) {
             $member->forceFill(['state' => $member->public_key === null ? 'offline' : $member->state])->save();
 
-            return;
+            return null;
         }
 
         try {
-            $this->queue->queue($machine, $user, 'network', $this->spec($member), null, 300);
+            return $this->queue->queue($machine, $user, 'network', $this->spec($member), null, 300);
         } catch (RuntimeException $e) {
             $member->forceFill(['state' => 'failed', 'error' => mb_substr($e->getMessage(), 0, 500)])->save();
+
+            return null;
         }
     }
 

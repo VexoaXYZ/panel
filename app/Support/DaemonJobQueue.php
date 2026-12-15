@@ -485,6 +485,12 @@ class DaemonJobQueue
         return self::atLeast($machine, (string) config('daemon.resolve_ref_since'));
     }
 
+    /** Whether the daemon runs copies for another machine's proxy, and serves copies elsewhere. */
+    public static function canRunElsewhere(Machine $machine): bool
+    {
+        return self::atLeast($machine, (string) config('daemon.multi_server_since'));
+    }
+
     /** Whether the daemon runs an app as several copies (the scale job). */
     public static function canScale(Machine $machine): bool
     {
