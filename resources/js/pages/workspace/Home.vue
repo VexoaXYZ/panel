@@ -322,7 +322,10 @@ onBeforeUnmount(() => {
                     <HomeBackups :backups="backups" />
                 </div>
             </template>
-            <HomeRecentDeploys :deploys="recentDeploys" />
+            <HomeRecentDeploys
+                :slug="workspace.slug"
+                :deploys="recentDeploys"
+            />
         </div>
     </div>
 

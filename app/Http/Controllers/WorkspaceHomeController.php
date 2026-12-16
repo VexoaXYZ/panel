@@ -25,6 +25,7 @@ use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\Health\WorkspaceHealth;
 use App\Support\Licensing\SupportAsk;
+use App\Support\Projects\Placement;
 use App\Support\Updates\PanelUpdates;
 use App\Support\Workflows\AgentRuns;
 use Carbon\CarbonImmutable;
@@ -163,10 +164,31 @@ class WorkspaceHomeController extends Controller
             ->latest()
             ->orderByDesc('id')
             ->limit(5)
-            ->get(['id', 'machine_id', 'user_id', 'impersonation_session_id', 'kind', 'service', 'state', 'held', 'trigger', 'command', 'created_at', 'updated_at']);
+            ->get(['id', 'machine_id', 'user_id', 'impersonation_session_id', 'kind', 'service', 'state', 'held', 'phase', 'progress', 'trigger', 'command', 'created_at', 'updated_at']);
 
-        return array_values($jobs->map(function (DaemonJob $job) use ($byId): array {
+        // Check the same specs as the Deploys tab, in one query for up to five apps.
+        $candidates = null;
+        foreach ($jobs->unique(fn (DaemonJob $job) => [$job->machine_id, $job->service]) as $job) {
+            $query = AppDeploys::currentCandidates($byId[$job->machine_id], (string) $job->service)
+                ->select(['machine_id', 'service', 'command']);
+            $candidates = $candidates === null ? $query : $candidates->unionAll($query);
+        }
+
+        $apps = [];
+        foreach ($candidates?->get() ?? [] as $candidate) {
+            if (AppDeploys::isApp($candidate->command['job'] ?? null)) {
+                $apps[$candidate->machine_id][$candidate->service] = true;
+            }
+        }
+
+        return array_values($jobs->map(function (DaemonJob $job) use ($byId, $apps): array {
             $machine = $byId[$job->machine_id];
+            $app = (string) $job->service;
+            $serviceKey = null;
+            if (isset($apps[$machine->id][$app])) {
+                $container = AppReleases::find($machine, $app) ?? Placement::containers($machine, $app)[0] ?? null;
+                $serviceKey = $container === null ? "app:{$app}" : AppReleases::routeKey($machine, $container);
+            }
 
             return [
                 'id' => $job->id,
@@ -177,7 +199,10 @@ class WorkspaceHomeController extends Controller
                 'trigger' => AppDeploys::trigger($job),
                 'by' => $job->startedByName(),
                 'createdAt' => $job->created_at?->toIso8601String(),
-                'href' => "/machines/{$machine->id}/services/app:{$job->service}/deploys",
+                'machineId' => $machine->id,
+                'serviceKey' => $serviceKey,
+                'phase' => $job->phase,
+                'progress' => $job->progress,
             ];
         })->all());
     }
