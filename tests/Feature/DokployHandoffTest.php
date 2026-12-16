@@ -3071,10 +3071,13 @@ test('apps a switch holds back for a copy don’t hand over without one', functi
     expect($import->fresh()->handoff_state)->toBeNull()
         ->and(dokployHandoffJobsSent())->toBe([]);
 
-    // Copied: now they'd switch, and the switch comes first.
+    // Copied: admin, behind basic auth, stays on Dokploy when the domains switch and may use shop-db too, so the switch holds
+    // the shop's apps with it, and there's nothing to switch first. The handoff gives all three their domains at once.
     $db->forceFill(['data_at' => now()->subMinutes(5)])->save();
-    $this->actingAs($workspace->owner)->post($url)
-        ->assertSessionHasErrors(['import' => 'Switch the domains first, so each one has answered from ServerOS before Dokploy’s Traefik stops.']);
+    expect(app(DokploySwitch::class)->plan($import->fresh(), $machine))->targets->toBe([])->waiting->toBe([])
+        ->held->toHaveKeys(['application:admin', 'application:store', 'compose:edge']);
+    $this->actingAs($workspace->owner)->post($url)->assertSessionHasNoErrors();
+    expect($import->fresh()->handoff_state)->toBe('checking');
 });
 
 test('the page’s look every few seconds says while apps a hand back sent are getting back on Dokploy’s network', function () {
