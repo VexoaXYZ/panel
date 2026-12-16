@@ -112,7 +112,8 @@ test('locked paid features on a self-hosted install say they need a license, not
     $this->actingAs($workspace->owner)->put(fixesUrl($workspace, '/settings/status-page'), ['enabled' => true, 'public' => true, 'slug' => 'acme-fleet', 'title' => 'Acme', 'description' => null, 'notice' => null, 'notice_kind' => null, 'show_uptime' => true, 'machines' => null])
         ->assertSessionHasErrors(['enabled' => 'One status page for every machine needs a ServerOS license.']);
     $this->actingAs($workspace->owner)->post(fixesUrl($workspace, '/settings/roles'), ['name' => 'Ops', 'permissions' => ['manage-machines']])
-        ->assertForbidden();
+        ->assertSessionHasNoErrors();
+    expect($workspace->customRoles()->count())->toBe(1);
 
     $text = json_encode(mcpCall($workspace, mcpKey($workspace), 'get_fleet_status_page')['data']);
     expect($text)->toContain('needs a ServerOS license')->not->toContain('Scale');

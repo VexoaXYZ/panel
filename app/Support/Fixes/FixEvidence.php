@@ -5,7 +5,9 @@ namespace App\Support\Fixes;
 use App\Models\DaemonJob;
 use App\Models\LogEntry;
 use App\Models\Machine;
+use App\Models\Workflow;
 use App\Support\Logs\LogStore;
+use App\Support\Workflows\AgentRuns;
 use Throwable;
 
 final class FixEvidence
@@ -17,7 +19,7 @@ final class FixEvidence
     public const FAILED_JOBS = 5;
 
     /**
-     * @return array{machine: array<string, mixed>, service: array<string, mixed>|null, services: list<array<string, mixed>>, logs: list<string>, errors: list<string>, jobs: list<array<string, mixed>>}
+     * @return array{machine: array<string, mixed>, service: array<string, mixed>|null, services: list<array<string, mixed>>, logs: list<string>, errors: list<string>, jobs: list<array<string, mixed>>, workflows: list<array<string, mixed>>}
      */
     public static function gather(Machine $machine, ?string $serviceKey): array
     {
@@ -57,6 +59,12 @@ final class FixEvidence
                     'error' => is_array($j->error) ? mb_substr((string) ($j->error['message'] ?? ''), 0, 300) : null,
                     'log' => array_map(fn ($l) => mb_substr((string) $l, 0, 300), array_slice(array_values(array_filter($j->log ?? [], 'is_string')), -12)),
                 ])->all()),
+            'workflows' => array_values(FixActions::workflows($machine->workspace)->map(fn (Workflow $w) => array_filter([
+                'id' => $w->id,
+                'name' => $w->name,
+                'description' => $w->description,
+                'steps' => array_map(fn (array $step) => $step['title'], AgentRuns::stepsOf($w->graph)),
+            ], fn ($v) => $v !== null))->all()),
         ];
     }
 

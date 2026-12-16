@@ -6,7 +6,7 @@ The panel never refers to a package. Each one registers itself from its service 
 
 ## What a workspace may use
 
-Ask the workspace, never the plan: `$workspace->hasFeature(Feature::Sso)`, `$workspace->limitOf(Limit::Machines)`, `$workspace->isActive()`. `App\Support\Entitlements` answers from the plan on serveros.com (`SERVEROS_EDITION=cloud`) and from the edition on a self-hosted install (`SERVEROS_EDITION=self-hosted`).
+Ask the workspace, never the plan: `$workspace->hasFeature(Feature::CustomDomains)`, `$workspace->limitOf(Limit::Machines)`, `$workspace->isActive()`. `App\Support\Entitlements` answers from the plan on serveros.com (`SERVEROS_EDITION=cloud`) and from the edition on a self-hosted install (`SERVEROS_EDITION=self-hosted`).
 
 On a self-hosted install with panel-ee, a workspace's ServerOS Business license adds to the free edition: panel-ee puts its `LicenseEntitlements` in front of `SelfHostedEntitlements` (with `$app->extend`), adding the key's features and machine allowance. Keys are signed by serveros.com's license server and checked offline.
 
@@ -23,7 +23,7 @@ $this->app->make(Extensions::class)->routes(Extensions::WORKSPACE, function () {
 | Slot                     | Loaded                                                                              | You get                                                                                                                                                                    |
 | ------------------------ | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Extensions::WORKSPACE`  | Inside the workspace group in `routes/web.php` (`<dashboard host>/{workspace}/...`) | Its middleware (signed in, verified, can view the workspace, SSO, two-factor and so on) and the `{workspace}` binding. Name routes `workspace.*`.                          |
-| `Extensions::SIGN_IN`    | With the panel's own sign-in routes in `routes/web.php`                             | Every host, with the `web` middleware group, ahead of the docs, feedback and workspace hosts (panel-ee's `sso/*`).                                                         |
+| `Extensions::SIGN_IN`    | With the panel's own sign-in routes in `routes/web.php`                             | Every host, with the `web` middleware group, ahead of the docs, feedback and workspace hosts (the panel's own `sso/*` use it too).                                         |
 | `Extensions::WEB`        | At the end of `routes/web.php`                                                      | The main domain, with the `web` middleware group.                                                                                                                          |
 | `Extensions::API`        | At the end of `routes/api.php`                                                      | The `api` prefix and middleware group. Add `AuthenticateApiKey` yourself for the public API.                                                                               |
 | `Extensions::ADMIN`      | At the end of the admin group in `routes/web.php`                                   | Prefix `admin`, names `admin.*`, signed in, verified and `can:viewAdmin`.                                                                                                  |
@@ -111,9 +111,9 @@ $extensions->addSharedProps(fn (Request $request) => [
 ]);
 ```
 
-They come after the panel's own shared props, so they never move or replace one. Give a closure as a value to work it out only when it's sent.
+They come after the panel's own shared props, so they never move or replace one. Give a closure as a value to work it out only when it's sent. When two packages share the same prop, the later one's value is used; if both give closures and the later one's comes to null, the earlier one's stays.
 
-One shared prop the panel reads itself: `workspaceNotice` (`{text, action, href, image?}` or null; `image` is a background URL). When a package sends one, the bar at the top of the workspace shows it, in the brand colour with a link out, ahead of any billing notice.
+One shared prop the panel reads itself: `workspaceNotice` (`{text, action, href, image?, tone?, newTab?, dismiss?}` or null; `image` is a background URL). When a package sends one, the bar at the top of the workspace shows it with a link out, ahead of any billing notice. `tone` is `brand` (the default, the brand colour) or `calm` (the plain panel colour); `newTab: true` opens the link in a new tab; `dismiss: {key, days}` adds a close button that hides it for that many days, remembered in the browser under `key` (so every workspace on the same address shares it).
 
 ## What a token can be for: OAuth audiences
 
@@ -151,11 +151,12 @@ An event no package describes shows its name.
 
 The panel dispatches Laravel events where a package needs to act on something core does. Listen with `Event::listen` from the provider:
 
-| Event                          | When                                                                                                                                                                      |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `App\Events\DeployQueued`      | A deploy was handed to a machine's daemon, with the domains it asked for. Listeners run before the deploy call returns.                                                   |
-| `App\Events\WorkspaceCreated`  | A workspace was made for its owner (signing up, from the switcher, or by an admin). Listeners run before `CreateWorkspace` returns it.                                    |
-| `App\Events\EmailUnsubscribed` | Someone asked to stop getting email at an address, with the link in an email (`Unsubscribes::add`), the address normalised. Listeners run before the page says it's done. |
+| Event                          | When                                                                                                                                                                                                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `App\Events\DeployQueued`      | A deploy was handed to a machine's daemon, with the domains it asked for. Listeners run before the deploy call returns.                                                                                                                                 |
+| `App\Events\WorkspaceCreated`  | A workspace was made for its owner (signing up, from the switcher, or by an admin). Listeners run before `CreateWorkspace` returns it.                                                                                                                  |
+| `App\Events\EmailUnsubscribed` | Someone asked to stop getting email at an address, with the link in an email (`Unsubscribes::add`), the address normalised. Listeners run before the page says it's done.                                                                               |
+| `App\Events\MachinesSwapped`   | A move of a whole machine swapped the hardware two machine rows describe: each now has the other's daemon, address and provider. Listeners run in the transaction that swaps them, so a package's own links to the hardware (a cloud server) follow it. |
 
 ## The upgrade link
 
@@ -257,16 +258,25 @@ $extensions->addMemberProps(fn (Workspace $workspace, array $userIds) => [/* id 
 
 The page shows them through an `<ExtensionSlot name="..." :parts="slotParts">` (`resources/js/components/ExtensionSlot.vue`): every package component in `resources/js/slots/{name}/*.vue` renders there, in file name order, with the slot's attributes as props. Read the page's props, including the ones you added, with `usePage()`. The page finds the parts itself, with an eager `import.meta.glob` of `vendor/serveroshq/*/resources/js/slots/{page}/**/*.vue`, so they're in the page's own chunk and render with it. Slots so far:
 
-| Page                          | Slot                                               | Gets                                                                |
-| ----------------------------- | -------------------------------------------------- | ------------------------------------------------------------------- |
-| `workspace/settings/Members`  | `workspace/settings/Members/after-invitations`     | `workspaceName`, `roleOptions` (the roles people can be given here) |
-| `workspace/settings/Security` | `workspace/settings/Security/after-google-sign-in` | `workspaceName`                                                     |
-| `auth/Login`                  | `auth/Login/notices`                               | nothing                                                             |
-| `auth/Login`                  | `auth/Login/sign-in-options`                       | `lastUsed`                                                          |
+| Page                            | Slot                                               | Gets                                                                |
+| ------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------- |
+| `workspace/settings/Members`    | `workspace/settings/Members/after-invitations`     | `workspaceName`, `roleOptions` (the roles people can be given here) |
+| `workspace/settings/Security`   | `workspace/settings/Security/after-google-sign-in` | `workspaceName`                                                     |
+| `settings/Appearance`           | `settings/Appearance/end`                          | nothing                                                             |
+| `workspace/settings/Appearance` | `workspace/settings/Appearance/end`                | nothing                                                             |
+| `auth/Login`                    | `auth/Login/notices`                               | nothing                                                             |
+| `auth/Login`                    | `auth/Login/sign-in-options`                       | `lastUsed`                                                          |
 
 The Connect a machine dialog (`resources/js/components/workspace/ConnectMachineButton.vue`) has `workspace/ConnectMachine/footer`, at the bottom of the dialog. It gets nothing.
 
-The sign-in layout (`resources/js/layouts/auth/AuthPanelLayout.vue`) has one too, `layouts/AuthPanelLayout/art`: what a package puts there shows beside the form on every sign-in page. With nothing in it, the form sits in the middle of the page.
+The places that ask for a first server have one each too, and none of them gets anything:
+
+| Where                                                                | Slot                       | Shows                                                       |
+| -------------------------------------------------------------------- | -------------------------- | ----------------------------------------------------------- |
+| The welcome steps' connect step (`welcome/Welcome`)                  | `welcome/Welcome/connect`  | Under the command and its progress, until a server connects |
+| Home with no machines (`resources/js/components/home/HomeEmpty.vue`) | `workspace/Home/empty`     | Under the buttons                                           |
+| The start card on that Home (`HomeStartCard.vue`)                    | `workspace/Home/start`     | Under the card's buttons                                    |
+| Machines with none yet (`workspace/Machines`)                        | `workspace/Machines/empty` | Under the Connect button                                    |
 
 Add a slot to a page, and a `pagePropsFor` call to its controller, when a package needs one. Give the page `defineOptions({ inheritAttrs: false })`, so props it doesn't declare don't land on its root element.
 
@@ -281,7 +291,7 @@ Middleware goes into a slot that keeps its place in a list, in the order package
 
 | Slot                            | Runs                                                                                                                              |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `Extensions::WORKSPACE_SIGN_IN` | In the workspace group's sign-in checks, after the Google sign-in check and before two-factor (panel-ee's SSO requirement).       |
+| `Extensions::WORKSPACE_SIGN_IN` | In the workspace group's sign-in checks, after the Google sign-in check and before two-factor (the panel's SSO requirement).      |
 | `Extensions::WORKSPACE`         | In the workspace group's middleware, after two-factor and before the visit is recorded.                                           |
 | `Extensions::WEB`               | On every request with the `web` group, after `AccountGuard` (through `RunPackageWebMiddleware`, since that group is set earlier). |
 | `Extensions::WEB_END`           | On every request with the `web` group, last in it.                                                                                |
@@ -291,7 +301,7 @@ So the workspace group runs: signed in, verified, can view the workspace, Google
 
 ## Signing in and out
 
-Extend `App\Support\Extensions\SignInHooks` and override what you need, then `$extensions->addSignInHooks(new MySignInHooks)`. The panel asks every one: `signInRoutes()` (a package's sign-in routes, for the account's history), `refuseSocialSignIn()` (turn down Google or GitHub), `signedIn()`, `challenged()` (at the code prompt), `signingOut()` (where to send the browser after), `meetsTwoFactor()` (a session that meets a workspace's two-factor requirement your way) and `handoff()` / `receiveHandoff()` (what a session carries to a workspace's own domain). panel-ee's single sign-on uses all of them.
+Extend `App\Support\Extensions\SignInHooks` and override what you need, then `$extensions->addSignInHooks(new MySignInHooks)`. The panel asks every one: `signInRoutes()` (a package's sign-in routes, for the account's history), `refuseSocialSignIn()` (turn down Google or GitHub), `signedIn()`, `challenged()` (at the code prompt), `signingOut()` (where to send the browser after), `meetsTwoFactor()` (a session that meets a workspace's two-factor requirement your way), `refuseWorkspace()` (why a sign-in isn't enough for a workspace: asked with the request when an app is connected, and with none when a key or token is used, so say whether its owner could get in at all) and `handoff()` / `receiveHandoff()` (what a session carries to a workspace's own domain). The panel's single sign-on (`app/Sso`) uses all of them.
 
 ## Signing up
 
@@ -324,6 +334,16 @@ $extensions->addModelCasts(Workspace::class, ['ledger_synced_at' => 'datetime'])
 ```
 
 The model's `casts()` puts them before its own, so the panel's always win. `Workspace` asks for them; add the call to another model's `casts()` when a package needs it there.
+
+## Load balancer drivers
+
+A package can register its own load balancer driver for scaled apps (such as a managed partner load balancer) without the panel knowing about it:
+
+```php
+$extensions->addLoadBalancerDriver(new MyLoadBalancerDriver);
+```
+
+Extend `App\Support\Deploys\LoadBalancing\LoadBalancerDriver` and return its key, name, description, `available()`, `sync()` and `remove()`. It appears alongside the built-in drivers on every app's Scaling tab.
 
 ## Everything else
 

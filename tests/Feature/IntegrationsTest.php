@@ -70,7 +70,7 @@ test('the page lists the whole catalogue by category, with nothing connected in 
         ->assertOk()
         ->assertInertia(fn (Assert $page) => $page
             ->component('workspace/Integrations')
-            ->has('integrations', 26)
+            ->has('integrations', 28)
             ->has('categories', 4)
             ->where('categories.0.key', 'developer')
             ->where('categories.3.icon', 'sparkle-fill')
@@ -82,8 +82,10 @@ test('the page lists the whole catalogue by category, with nothing connected in 
 
     $items = integrationsByKey($workspace);
     expect(collect($items)->where('connected', true))->toBeEmpty()
-        ->and(collect($items)->countBy('category')->all())->toBe(['developer' => 5, 'communication' => 6, 'cloud' => 9, 'ai' => 6])
+        ->and(collect($items)->countBy('category')->all())->toBe(['developer' => 6, 'communication' => 6, 'cloud' => 10, 'ai' => 6])
         ->and($items['teams']['initials'])->toBe('MT')
+        ->and($items['netbird']['logo'])->toBe('netbird')
+        ->and($items['netbird']['initials'])->toBeNull()
         ->and($items['openrouter']['logo'])->toBe('openrouter')
         ->and($items['slack']['action'])->toBe(['label' => 'Connect', 'alerts' => true])
         ->and($items['docker-hub']['action'])->toBe(['label' => 'Connect', 'connect' => 'docker-hub'])
@@ -100,7 +102,7 @@ test('integrations nobody has connected are never shown as connected and offer C
 
     $items = integrationsByKey($workspace);
 
-    foreach (['hetzner', 'digitalocean', 'vultr', 'aws', 'ovhcloud', 'proxmox', 'gitlab', 'sentry', 'pagerduty', 'linear', 'tailscale', 'backblaze', 'r2', 'n8n', 'grafana', 'teams'] as $key) {
+    foreach (['hetzner', 'digitalocean', 'vultr', 'aws', 'ovhcloud', 'proxmox', 'gitlab', 'sentry', 'pagerduty', 'linear', 'tailscale', 'backblaze', 'r2', 'n8n', 'grafana', 'teams', 'openbao'] as $key) {
         expect($items[$key]['connected'])->toBeFalse($key)
             ->and($items[$key]['action'])->toBe(['label' => 'Connect', 'connect' => $key], $key);
     }
@@ -286,30 +288,6 @@ test('people without the permission a setting needs see the page read-only', fun
         ->and(integrationsProps($workspace, $keeper)['providers'])->toHaveKey('anthropic')->not->toHaveKey('gitlab')
         ->and($items['telegram']['action'])->toBeNull()
         ->and($items['docker-hub']['action'])->toBeNull();
-});
-
-test('the Integrations card shows on Home for people who can connect, until they dismiss it or follow it', function () {
-    $workspace = Workspace::factory()->create();
-    $owner = $workspace->owner;
-    $owner->forceFill(['integrations_promo_seen_at' => null])->save();
-    $viewer = integrationsMember($workspace, 'viewer');
-    $home = fn (User $user) => $this->actingAs($user)->get($workspace->url().'/')->assertOk();
-
-    $home($owner)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $home($viewer)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
-
-    $this->actingAs($owner)->post(integrationsUrl($workspace, '/integrations/promo/dismiss'))->assertRedirect();
-    expect($owner->fresh()->integrations_promo_seen_at)->not->toBeNull();
-    $home($owner)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
-
-    $member = integrationsMember($workspace, 'member');
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $this->actingAs($member)->get(integrationsUrl($workspace))->assertOk();
-    expect($member->fresh()->integrations_promo_seen_at)->toBeNull();
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', true));
-    $this->actingAs($member)->get(integrationsUrl($workspace).'?from=promo')->assertOk();
-    expect($member->fresh()->integrations_promo_seen_at)->not->toBeNull();
-    $home($member)->assertInertia(fn (Assert $page) => $page->where('integrationsPromo', false));
 });
 
 test('Integrations sits in the main sidebar under Activity, and stays lit on an account page', function () {

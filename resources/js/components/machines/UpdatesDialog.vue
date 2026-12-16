@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { usePage } from '@inertiajs/vue3';
+import { router, usePage } from '@inertiajs/vue3';
 import { trans } from 'laravel-vue-i18n';
 import { LoaderCircle } from '@lucide/vue';
 import { SolarPower as Power } from '@/lib/solarIcons';
@@ -21,9 +21,20 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import AppButton from '@/components/workspace/AppButton.vue';
+import StaleServicesNote from '@/components/machines/StaleServicesNote.vue';
+import UpdateRestartsNote from '@/components/machines/UpdateRestartsNote.vue';
+import type { Restarts } from '@/components/machines/StaleServicesNote.vue';
 import TickBox from '@/components/workspace/TickBox.vue';
 import { errorMessage, failIfBad, jobReason } from '@/lib/errors';
 import { onWorkspace } from '@/lib/workspaceRoute';
+import { allPicked, toggle, uniqueUpdates } from '@/lib/updatePicks';
+import {
+    heldBack,
+    listUnits,
+    mayRestart,
+    restartsKnown,
+} from '@/lib/updateRestarts';
+import type { HeldBack, UpdateService } from '@/lib/updateRestarts';
 import machinesRoutes from '@/routes/workspace/machines';
 import type { RouteDefinition } from '@/wayfinder';
 
@@ -40,11 +51,14 @@ type Package = {
     from: string | null;
     to: string | null;
     security: boolean;
+    archs?: string[];
+    services?: UpdateService[] | null;
 };
 type Report = {
     manager: string | null;
     packages: Package[];
     rebootRequired: boolean;
+    restarts?: Restarts | null;
     applied: boolean;
     held?: string[];
 };
@@ -52,9 +66,11 @@ type Snapshot = {
     checkedAt: string | null;
     complete: boolean;
     rebootRequired: boolean;
+    restarts: Restarts | null;
     held: string[];
     packages: Package[];
     canPick: boolean;
+    protected?: string[];
 };
 type JobStatus = {
     state: string;
@@ -63,6 +79,10 @@ type JobStatus = {
     log: string[];
     error: { message?: string; next_step?: string } | null;
     report: Report | null;
+    restarts: {
+        failed: { unit: string; message: string | null }[];
+        after: Restarts | null;
+    } | null;
 };
 
 type Step =
@@ -78,40 +98,54 @@ const report = ref<Report | null>(null);
 const log = ref<string[]>([]);
 const error = ref<string | null>(null);
 const installedSecurityOnly = ref(false);
+const doing = ref<'install' | 'restart'>('install');
 const refreshing = ref(false);
 const checkedAt = ref<string | null>(null);
 const held = ref<string[]>([]);
 const refreshError = ref<string | null>(null);
+const protectedUnits = ref<string[]>([]);
+const when = ref<'now' | 'later'>('now');
+const at = ref('');
+const sending = ref(false);
+const formError = ref<string | null>(null);
+// Updates that may restart a protected service, waiting for a yes by name.
+const heldConfirm = ref<HeldBack[] | null>(null);
 const logBox = useTemplateRef<HTMLElement>('logBox');
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let active = false;
 
-const security = computed(
-    () => report.value?.packages.filter((p) => p.security) ?? [],
-);
-const total = computed(() => report.value?.packages.length ?? 0);
+// One row per package name: the name is what installs, so it's the key.
+const sorted = computed(() => uniqueUpdates(report.value?.packages ?? []));
+const security = computed(() => sorted.value.filter((p) => p.security));
+const total = computed(() => sorted.value.length);
 
 const selected = ref<string[]>([]);
 const canPick = ref(false);
-const sorted = computed(() =>
-    [...(report.value?.packages ?? [])].sort(
-        (a, b) => Number(b.security) - Number(a.security),
-    ),
+const allSelected = computed(() => allPicked(selected.value, sorted.value));
+const picked = computed(() =>
+    canPick.value
+        ? sorted.value.filter((p) => selected.value.includes(p.name))
+        : sorted.value,
 );
-const allSelected = computed(
-    () => total.value > 0 && selected.value.length === total.value,
-);
+const pickedKnown = computed(() => restartsKnown(picked.value));
+const pickedRestarts = computed(() => mayRestart(picked.value));
+const pickedHeld = computed(() => heldBack(picked.value, protectedUnits.value));
+const and = computed(() => trans('and'));
+const heldUnits = computed(() => [
+    ...new Set((heldConfirm.value ?? []).flatMap((h) => h.units)),
+]);
+const minAt = computed(() => {
+    const d = new Date(Date.now() + 5 * 60_000);
+    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+    return d.toISOString().slice(0, 16);
+});
 
 function pick(name: string, on: boolean): void {
-    selected.value = on
-        ? [...new Set([...selected.value, name])]
-        : selected.value.filter((n) => n !== name);
+    selected.value = toggle(selected.value, name, on);
 }
 
 function pickAll(on: boolean): void {
-    selected.value = on
-        ? (report.value?.packages.map((p) => p.name) ?? [])
-        : [];
+    selected.value = on ? sorted.value.map((p) => p.name) : [];
 }
 
 function pickSecurity(): void {
@@ -204,6 +238,8 @@ async function snapshot(): Promise<Snapshot | null> {
 
 async function check(): Promise<void> {
     error.value = null;
+    formError.value = null;
+    heldConfirm.value = null;
     refreshError.value = null;
     const kept = await snapshot();
     if (!active) return;
@@ -212,12 +248,14 @@ async function check(): Promise<void> {
             manager: null,
             packages: kept.packages,
             rebootRequired: kept.rebootRequired,
+            restarts: kept.restarts,
             applied: false,
         };
-        selected.value = kept.packages.map((p) => p.name);
+        pickAll(true);
         canPick.value = kept.canPick;
         checkedAt.value = kept.checkedAt;
         held.value = kept.held;
+        protectedUnits.value = kept.protected ?? [];
         refreshing.value = true;
         step.value = 'ready';
     } else {
@@ -235,7 +273,7 @@ async function check(): Promise<void> {
             return;
         }
         report.value = status.report;
-        selected.value = status.report.packages.map((p) => p.name);
+        pickAll(true);
         canPick.value = status.canPick;
         checkedAt.value = new Date().toISOString();
         held.value = status.report.held ?? held.value;
@@ -253,26 +291,75 @@ async function check(): Promise<void> {
     }
 }
 
-async function install(): Promise<void> {
+async function requestInstall(
+    body: object,
+): Promise<{ jobId?: string; heldBack?: HeldBack[] }> {
+    const response = await fetch(
+        onWorkspace(machinesRoutes.updates.install(machineArgs())).url,
+        {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'X-CSRF-TOKEN': csrf(),
+            },
+            body: JSON.stringify(body),
+        },
+    );
+    if (response.status === 409) {
+        const json = await response
+            .clone()
+            .json()
+            .catch(() => ({}));
+        if (Array.isArray(json.heldBack)) return { heldBack: json.heldBack };
+    }
+    await failIfBad(response);
+    return (await response.json().catch(() => ({}))) as { jobId?: string };
+}
+
+async function install(confirmProtected = false): Promise<void> {
     const packages = allSelected.value ? null : [...selected.value];
     const onlySecurity =
         packages !== null &&
         security.value.length > 0 &&
         packages.length === security.value.length &&
         security.value.every((p) => packages.includes(p.name));
-    step.value = 'installing';
-    installedSecurityOnly.value = onlySecurity;
-    error.value = null;
-    log.value = [];
+    const later = when.value === 'later';
+    if (sending.value || (later && !at.value)) return;
+    sending.value = true;
+    formError.value = null;
     try {
-        const jobId = await post(
-            machinesRoutes.updates.install(machineArgs()),
-            packages
+        const sent = await requestInstall({
+            ...(packages
                 ? { security_only: onlySecurity, packages }
-                : { security_only: false },
-        );
-        if (!jobId) throw new Error('Couldn’t start the install.');
-        const status = await follow(jobId, (s) => (log.value = s.log));
+                : { security_only: false }),
+            ...(later ? { at: new Date(at.value).toISOString() } : {}),
+            ...(confirmProtected ? { confirm_protected: true } : {}),
+        });
+        if (sent.heldBack) {
+            heldConfirm.value = sent.heldBack;
+            return;
+        }
+        heldConfirm.value = null;
+        if (later) {
+            toast.success(
+                trans('Updates planned for :when on :machineName.', {
+                    when: new Date(at.value).toLocaleString(),
+                    machineName: String(props.machineName),
+                }),
+            );
+            open.value = false;
+            router.reload({ only: ['overview'] });
+            return;
+        }
+        if (!sent.jobId) throw new Error('Couldn’t start the install.');
+        step.value = 'installing';
+        doing.value = 'install';
+        installedSecurityOnly.value = onlySecurity;
+        error.value = null;
+        log.value = [];
+        const status = await follow(sent.jobId, (s) => (log.value = s.log));
         if (status.state !== 'succeeded') throw new Error(failure(status));
         report.value = status.report;
         step.value = 'done';
@@ -283,7 +370,73 @@ async function install(): Promise<void> {
         );
     } catch (cause) {
         if (!active) return;
-        error.value = errorMessage(cause);
+        if (step.value === 'ready') {
+            formError.value = errorMessage(cause);
+        } else {
+            error.value = errorMessage(cause);
+            step.value = 'failed';
+        }
+    } finally {
+        sending.value = false;
+    }
+}
+
+async function restartServices(): Promise<void> {
+    const before = report.value;
+    step.value = 'installing';
+    doing.value = 'restart';
+    error.value = null;
+    log.value = [];
+    try {
+        const jobId = await post(machinesRoutes.updates.restart(machineArgs()));
+        if (!jobId) throw new Error('Couldn’t start the restart.');
+        const status = await follow(jobId, (s) => (log.value = s.log));
+        const after = status.restarts?.after ?? null;
+        const failed = status.restarts?.failed ?? [];
+        if (status.state !== 'succeeded') {
+            // A restart that failed part way still says what's left and what didn't come back.
+            if (before && after) {
+                report.value = {
+                    ...before,
+                    restarts: after,
+                    rebootRequired: after.reboot.length > 0,
+                };
+            }
+            throw new Error(
+                failed.length
+                    ? `${failure(status)} ${trans(
+                          'These didn’t come back up: :units',
+                          { units: failed.map((f) => f.unit).join(', ') },
+                      )}`
+                    : failure(status),
+            );
+        }
+        if (before) {
+            report.value = {
+                ...before,
+                restarts: after,
+                rebootRequired: after
+                    ? after.reboot.length > 0
+                    : before.rebootRequired,
+            };
+        }
+        step.value = 'done';
+        if (failed.length) {
+            toast.error(
+                trans('These didn’t come back up: :units', {
+                    units: failed.map((f) => f.unit).join(', '),
+                }),
+            );
+        } else {
+            toast.success(
+                trans('Services restarted on :machineName.', {
+                    machineName: String(props.machineName),
+                }),
+            );
+        }
+    } catch (cause) {
+        if (!active) return;
+        error.value = (cause as Error).message;
         step.value = 'failed';
     }
 }
@@ -481,6 +634,11 @@ onBeforeUnmount(() => {
                                     pkg.name
                                 }}</span>
                                 <span
+                                    v-if="(pkg.archs?.length ?? 0) > 1"
+                                    class="hidden shrink-0 font-ui-mono text-[11px]/5 text-(--ds-text-faint) sm:inline"
+                                    >{{ pkg.archs!.join(', ') }}</span
+                                >
+                                <span
                                     v-if="pkg.security"
                                     class="shrink-0 rounded-[4px] bg-(--ds-amber)/12 px-1.5 text-[11px]/4.5 font-medium text-(--ds-amber)"
                                     >{{ $t('Security') }}</span
@@ -508,8 +666,14 @@ onBeforeUnmount(() => {
                         )
                     }}
                 </p>
+                <StaleServicesNote
+                    v-if="report.restarts"
+                    :restarts="report.restarts"
+                    :busy="refreshing"
+                    @restart="restartServices"
+                />
                 <p
-                    v-if="report.rebootRequired"
+                    v-else-if="report.rebootRequired"
                     class="text-[13px]/5 text-(--ds-amber)"
                 >
                     {{
@@ -518,6 +682,40 @@ onBeforeUnmount(() => {
                             'An earlier update is waiting for a restart to finish.',
                         ) +
                         ' '
+                    }}
+                </p>
+                <template v-if="total && pickedKnown">
+                    <UpdateRestartsNote :restarts="pickedRestarts" />
+                    <p
+                        v-if="!pickedRestarts.some((r) => r.running)"
+                        class="text-[13px]/5 text-(--ds-text-muted)"
+                    >
+                        {{
+                            $t('Nothing running here belongs to these updates.')
+                        }}
+                    </p>
+                </template>
+                <p
+                    v-for="h in heldConfirm ? [] : pickedHeld"
+                    :key="h.name"
+                    class="text-[13px]/5 text-(--ds-amber)"
+                >
+                    {{
+                        when === 'later'
+                            ? $t(
+                                  'Held back: :name, because it may restart :units',
+                                  {
+                                      name: h.name,
+                                      units: listUnits(h.units, and),
+                                  },
+                              )
+                            : $t(
+                                  ':name may restart :units, which this machine protects. You’ll be asked to confirm.',
+                                  {
+                                      name: h.name,
+                                      units: listUnits(h.units, and),
+                                  },
+                              )
                     }}
                 </p>
                 <p
@@ -535,7 +733,84 @@ onBeforeUnmount(() => {
                     >
                 </p>
 
-                <div class="flex flex-wrap items-center justify-end gap-2">
+                <div
+                    v-if="heldConfirm"
+                    class="flex flex-col gap-2 rounded-[10px] border border-(--ds-amber)/40 px-3.5 py-3 text-[13px]/5"
+                    role="alert"
+                >
+                    <p class="font-medium">
+                        {{
+                            $t(
+                                'This may restart :units, which this machine protects.',
+                                { units: listUnits(heldUnits, and) },
+                            )
+                        }}
+                    </p>
+                    <p class="text-(--ds-text-muted)">
+                        {{
+                            $t(
+                                'Install anyway, or go back and leave those updates out.',
+                            )
+                        }}
+                    </p>
+                    <div class="flex flex-wrap justify-end gap-2">
+                        <AppButton size="sm" @click="heldConfirm = null">
+                            {{ $t('Back') }}
+                        </AppButton>
+                        <AppButton
+                            size="sm"
+                            variant="primary"
+                            :disabled="sending"
+                            @click="install(true)"
+                        >
+                            {{
+                                $t('Restart :units and install', {
+                                    units: listUnits(heldUnits, and),
+                                })
+                            }}
+                        </AppButton>
+                    </div>
+                </div>
+
+                <div
+                    v-if="total && !heldConfirm"
+                    class="flex flex-wrap items-center gap-3 text-[13px]/5"
+                >
+                    <div class="ds-segments" role="group">
+                        <button
+                            type="button"
+                            class="cursor-pointer"
+                            :aria-pressed="when === 'now'"
+                            @click="when = 'now'"
+                        >
+                            {{ $t('Install now') }}
+                        </button>
+                        <button
+                            type="button"
+                            class="cursor-pointer"
+                            :aria-pressed="when === 'later'"
+                            @click="when = 'later'"
+                        >
+                            {{ $t('Install at…') }}
+                        </button>
+                    </div>
+                    <input
+                        v-if="when === 'later'"
+                        v-model="at"
+                        type="datetime-local"
+                        :min="minAt"
+                        :aria-label="$t('Install at')"
+                        class="h-8 rounded-[8px] border border-(--ds-border) bg-(--ds-field) px-2 text-[13px] tabular-nums outline-none focus-visible:border-(--ds-border-hover)"
+                    />
+                </div>
+                <p v-if="formError" class="text-[13px]/5 text-(--ds-red)">
+                    {{ formError }}
+                </p>
+
+                <div
+                    v-if="!heldConfirm"
+                    class="flex flex-wrap items-center justify-end gap-2"
+                >
                     <AppButton
                         v-if="report.rebootRequired"
                         size="sm"
@@ -551,22 +826,31 @@ onBeforeUnmount(() => {
                         v-if="total"
                         size="sm"
                         variant="primary"
-                        :disabled="selected.length === 0 || refreshing"
-                        @click="install"
+                        :disabled="
+                            selected.length === 0 ||
+                            refreshing ||
+                            sending ||
+                            (when === 'later' && !at)
+                        "
+                        @click="install()"
                     >
                         {{
                             selected.length === 0
                                 ? $t('Pick updates to install')
-                                : allSelected
-                                  ? total === 1
-                                      ? $t('Install update')
-                                      : $t('Install all :total', {
-                                            total: String(total),
-                                        })
-                                  : $t('Install :selectedCount of :total', {
-                                        selectedCount: String(selected.length),
-                                        total: String(total),
-                                    })
+                                : when === 'later'
+                                  ? $t('Plan the install')
+                                  : allSelected
+                                    ? total === 1
+                                        ? $t('Install update')
+                                        : $t('Install all :total', {
+                                              total: String(total),
+                                          })
+                                    : $t('Install :selectedCount of :total', {
+                                          selectedCount: String(
+                                              selected.length,
+                                          ),
+                                          total: String(total),
+                                      })
                         }}
                     </AppButton>
                     <AppButton v-else size="sm" @click="open = false">
@@ -588,11 +872,15 @@ onBeforeUnmount(() => {
                         aria-hidden="true"
                     />
                     <span class="font-medium">{{
-                        step === 'installing'
-                            ? installedSecurityOnly
-                                ? $t('Installing security updates…')
-                                : 'Installing updates…'
-                            : $t('Updates installed')
+                        doing === 'restart'
+                            ? step === 'installing'
+                                ? $t('Restarting services…')
+                                : $t('Services restarted')
+                            : step === 'installing'
+                              ? installedSecurityOnly
+                                  ? $t('Installing security updates…')
+                                  : 'Installing updates…'
+                              : $t('Updates installed')
                     }}</span>
                     <span
                         v-if="step === 'installing'"
@@ -604,8 +892,13 @@ onBeforeUnmount(() => {
                     ref="logBox"
                     class="max-h-64 min-h-24 overflow-auto rounded-[10px] bg-(--ds-code) px-3.5 py-3 font-ui-mono text-[11px]/4.5 whitespace-pre-wrap text-(--ds-text-secondary)"
                     >{{ log.join('\n') || $t('Starting…') }}</pre>
+                <StaleServicesNote
+                    v-if="step === 'done' && report?.restarts"
+                    :restarts="report.restarts"
+                    @restart="restartServices"
+                />
                 <p
-                    v-if="step === 'done' && report?.rebootRequired"
+                    v-else-if="step === 'done' && report?.rebootRequired"
                     class="text-[13px]/5 text-(--ds-amber)"
                 >
                     {{

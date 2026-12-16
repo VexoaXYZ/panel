@@ -134,7 +134,7 @@ test('connecting Cloudflare checks the token, lists its zones and keeps the toke
 
     $integration = Integration::query()->sole();
     expect($integration->label)->toBe('Acme')
-        ->and($integration->meta)->toBe(['account' => 'Acme', 'zones' => 2])
+        ->and($integration->meta)->toBe(['account' => 'Acme', 'account_id' => 'acc1', 'zones' => 2])
         ->and($integration->credential('token'))->toBe(FakeCloudflare::TOKEN)
         ->and(DB::table('integrations')->value('credentials'))->not->toContain(FakeCloudflare::TOKEN)
         ->and($cloudflare->called())->toBe(['GET user/tokens/verify', 'GET zones'])
@@ -146,7 +146,7 @@ test('connecting Cloudflare checks the token, lists its zones and keeps the toke
     $page->assertInertia(fn (Assert $p) => $p
         ->where('integration.summary', '2 zones')
         ->where('integration.facts.0', ['label' => 'Account', 'value' => 'Acme'])
-        ->has('provider.capabilities', 2));
+        ->has('provider.capabilities', 4));
     expect($page->getContent())->not->toContain(FakeCloudflare::TOKEN);
 });
 
@@ -154,7 +154,7 @@ test('a token Cloudflare turns down, or one that has expired, is never saved', f
     [$workspace, , $cloudflare] = cflareSetup();
 
     cflareConnect($workspace, 'wrong-token-0123456789abcdef')
-        ->assertSessionHasErrors(['credentials.token' => 'Cloudflare turned the token down. Check it’s copied in full and hasn’t been deleted.']);
+        ->assertSessionHasErrors(['credentials.token' => 'Cloudflare turned these details down. Check they’re copied in full and still valid.']);
 
     $cloudflare->tokenStatus = 'expired';
     cflareConnect($workspace)->assertSessionHasErrors(['credentials.token' => 'This token has expired. Make a new one in Cloudflare and connect it.']);

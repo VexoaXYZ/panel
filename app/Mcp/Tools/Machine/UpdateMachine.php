@@ -10,6 +10,7 @@ use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Support\Audit\AuditContext;
 use App\Support\Machines\MachineMetadata;
+use App\Support\Machines\MachineName;
 use App\Support\Machines\MachinePolicies;
 use App\Support\Tags\Tags;
 use Illuminate\Validation\Rule;
@@ -62,7 +63,7 @@ final class UpdateMachine extends Tool
     {
         $data = $this->validate(ServerWork::trimmed($arguments, 'name'), [
             'machine' => ['required', ServerWork::reference()],
-            'name' => ['sometimes', 'required', 'string', 'max:255'],
+            'name' => ['sometimes', 'required', 'string', 'max:255', MachineName::rule()],
             'environment' => ['sometimes', 'required', Rule::enum(MachineEnvironment::class)],
             'policy' => ['sometimes', 'required'],
             'provider' => ['sometimes', 'nullable', 'string', 'max:60'],

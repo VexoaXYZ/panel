@@ -7,13 +7,13 @@ use App\Models\Activity;
 use App\Models\Backup;
 use App\Models\DaemonJob;
 use App\Models\Machine;
-use App\Models\MachinePackageUpdate;
 use App\Models\MachineSample;
 use App\Models\MaintenanceWindow;
 use App\Models\ProjectNode;
 use App\Models\ServiceGroup;
 use App\Models\Workspace;
 use App\Support\Admin\Impersonation;
+use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
 use App\Support\ConsoleLock;
 use App\Support\Files\FileJobs;
@@ -22,6 +22,8 @@ use App\Support\Health\WorkspaceHealth;
 use App\Support\Imports\Dokploy\DokployInstalls;
 use App\Support\Integrations\Servers\CloudServers;
 use App\Support\Integrations\Tailscale\TailscaleDevices;
+use App\Support\Machines\MachineMoves;
+use App\Support\Machines\PackageUpdates;
 use App\Support\Machines\Readme\MachineReadmes;
 use App\Support\Machines\SshAccess;
 use App\Support\ScheduledTasks;
@@ -46,7 +48,10 @@ class MachineController extends Controller
 
         return Inertia::render('workspace/Machines', [
             'workspace' => $workspace->toPageProps($machines->count()),
-            'machines' => MachineResource::collection($machines)->resolve(),
+            'machines' => array_map(
+                fn (array $machine) => [...$machine, 'inventory' => MachineResource::listInventory($machine['inventory'])],
+                MachineResource::collection($machines)->resolve(),
+            ),
             'tags' => Tags::forPage($workspace),
             'fleetStatus' => ['live' => (bool) $workspace->fleetStatusPage?->live()],
         ]);
@@ -76,6 +81,7 @@ class MachineController extends Controller
                 ...(new MachineResource($machine))->resolve(),
                 'firewall' => Firewall::view($machine),
                 'serviceStats' => (object) $machine->serviceStatsNow(),
+                'otherProcesses' => $machine->otherProcessesNow(),
                 'plannedMaintenance' => MaintenanceWindow::query()
                     ->where('machine_id', $machine->id)
                     ->whereIn('state', ['scheduled', 'active'])
@@ -118,6 +124,8 @@ class MachineController extends Controller
             ],
             'consoleLock' => fn () => [
                 'twoFactorEnabled' => ! $console->requiresSetup($request->user()),
+                'authenticator' => $request->user()->hasEnabledTwoFactorAuthentication(),
+                'passkey' => $console->passkeyWorks($request->user()),
                 'unlockedUntil' => $console->unlockedUntil()?->toIso8601String(),
                 'minutes' => ConsoleLock::MINUTES,
             ],
@@ -180,20 +188,9 @@ class MachineController extends Controller
                 'count' => $machine->updates_count,
                 'security' => $machine->security_updates_count,
                 'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
-                'rebootRequired' => $machine->reboot_required,
-                'packages' => MachinePackageUpdate::query()
-                    ->where('machine_id', $machine->id)
-                    ->orderByDesc('security')
-                    ->orderBy('name')
-                    ->limit(200)
-                    ->get()
-                    ->map(fn (MachinePackageUpdate $update) => [
-                        'name' => $update->name,
-                        'from' => $update->installed,
-                        'to' => $update->candidate,
-                        'security' => $update->security,
-                    ])
-                    ->all(),
+                'rebootRequired' => $machine->needsReboot(),
+                'packages' => array_slice(PackageUpdates::sorted($packages = PackageUpdates::stored($machine)), 0, 200),
+                ...PackageUpdates::plan($machine, $packages),
             ],
             'backup' => [
                 'schedule' => $machine->backup_schedule,
@@ -232,6 +229,12 @@ class MachineController extends Controller
     {
         abort_unless($machine->workspace_id === $workspace->id, 404);
         Gate::authorize('manageMachines', $workspace);
+        if (($moving = MachineMoves::blocksRemoval($machine)) !== null) {
+            AuditContext::nothingChanged();
+            Inertia::flash('toast', ['type' => 'error', 'message' => $moving]);
+
+            return back();
+        }
 
         $name = $machine->name;
         Activity::record($workspace, 'machine.remove', $name);

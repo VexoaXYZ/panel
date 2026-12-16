@@ -6,7 +6,6 @@ use App\Enums\WorkspaceRole;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceCustomRole;
-use App\Support\Edition;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Validator;
@@ -48,7 +47,7 @@ class UpdateMemberRoleRequest extends FormRequest
 
                 if (str_starts_with($this->string('role')->toString(), 'custom:')) {
                     if (! $workspace->hasCustomRoles()) {
-                        $validator->errors()->add('role', Edition::selfHosted() ? 'Custom roles need a ServerOS license.' : 'Custom roles are on Scale.');
+                        $validator->errors()->add('role', 'Custom roles need a plan. Choose one first.');
 
                         return;
                     }
@@ -65,7 +64,7 @@ class UpdateMemberRoleRequest extends FormRequest
                 } elseif ($member->is($this->user())) {
                     $validator->errors()->add('role', 'You can’t change your own role.');
                 } elseif ($this->chosenRole()->isStaffRole() && ! $workspace->hasStaffRoles()) {
-                    $validator->errors()->add('role', 'Member and Viewer roles are on Pro and Scale.');
+                    $validator->errors()->add('role', 'Member and Viewer roles need a plan. Choose one first.');
                 } elseif (! $workspace->canGrant($this->user(), $workspace->permissionsOf($member))) {
                     $validator->errors()->add('role', 'They have access you don’t, so you can’t change their role.');
                 } elseif (! $workspace->canGrant($this->user(), Workspace::permissionsFor($this->chosenRole(), $this->chosenCustomRole()))) {

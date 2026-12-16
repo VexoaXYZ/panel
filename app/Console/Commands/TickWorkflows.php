@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Workflow;
 use App\Models\WorkflowRun;
+use App\Support\Workflows\AgentRuns;
 use App\Support\Workflows\WorkflowEngine;
 use App\Support\Workflows\WorkflowSchedule;
 use Illuminate\Console\Command;
@@ -32,6 +33,7 @@ class TickWorkflows extends Command
             });
 
         $moved = $engine->tick();
+        app(AgentRuns::class)->expire();
         $this->info("Started {$started}, moved {$moved}.");
 
         if ($this->option('prune')) {

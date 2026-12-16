@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\AccountVerificationController;
 use App\Http\Controllers\ActivityController;
 use App\Http\Controllers\AgentTaskController;
 use App\Http\Controllers\AppDeployController;
@@ -24,10 +25,12 @@ use App\Http\Controllers\DaemonInstallScriptController;
 use App\Http\Controllers\DaemonJobController;
 use App\Http\Controllers\DashboardRedirectController;
 use App\Http\Controllers\DeployKeyController;
+use App\Http\Controllers\DeploymentController;
 use App\Http\Controllers\DeploySourceController;
 use App\Http\Controllers\DiscordConnectionController;
 use App\Http\Controllers\DockerHubController;
 use App\Http\Controllers\DomainCheckController;
+use App\Http\Controllers\EvidenceController;
 use App\Http\Controllers\FixController;
 use App\Http\Controllers\GitHubAppSetupController;
 use App\Http\Controllers\GitHubConnectionController;
@@ -51,7 +54,9 @@ use App\Http\Controllers\MachineDiskUsageController;
 use App\Http\Controllers\MachineDockerController;
 use App\Http\Controllers\MachineFileController;
 use App\Http\Controllers\MachineFirewallController;
+use App\Http\Controllers\MachineHistoryController;
 use App\Http\Controllers\MachineMetadataController;
+use App\Http\Controllers\MachineMoveController;
 use App\Http\Controllers\MachineReadmeController;
 use App\Http\Controllers\MachineScanController;
 use App\Http\Controllers\MachineServerController;
@@ -61,10 +66,16 @@ use App\Http\Controllers\MachineSshAccessController;
 use App\Http\Controllers\MachineTrafficController;
 use App\Http\Controllers\MachineTunnelController;
 use App\Http\Controllers\MachineUpdatesController;
+use App\Http\Controllers\MailDiagnosticsController;
 use App\Http\Controllers\MaintenanceController;
+use App\Http\Controllers\MarketplaceController;
 use App\Http\Controllers\Mcp\OAuthAuthorizeController;
 use App\Http\Controllers\MonitorController;
 use App\Http\Controllers\N8nController;
+use App\Http\Controllers\OpenBaoAddressController;
+use App\Http\Controllers\OpenBaoPathsController;
+use App\Http\Controllers\PanelBackupController;
+use App\Http\Controllers\PanelInstallScriptController;
 use App\Http\Controllers\PanelUpdateController;
 use App\Http\Controllers\PanelVersionController;
 use App\Http\Controllers\ProjectController;
@@ -72,6 +83,7 @@ use App\Http\Controllers\PublicStatusController;
 use App\Http\Controllers\RobotsTxtController;
 use App\Http\Controllers\SavedViewController;
 use App\Http\Controllers\SearchController;
+use App\Http\Controllers\ServerlessAppController;
 use App\Http\Controllers\ServiceController;
 use App\Http\Controllers\ServiceDetectController;
 use App\Http\Controllers\ServiceGroupController;
@@ -80,6 +92,7 @@ use App\Http\Controllers\SlackLinkController;
 use App\Http\Controllers\StartWithAgentsController;
 use App\Http\Controllers\StatusIncidentController;
 use App\Http\Controllers\StatusSubscriptionController;
+use App\Http\Controllers\SupportBundleController;
 use App\Http\Controllers\TagController;
 use App\Http\Controllers\TailnetController;
 use App\Http\Controllers\ThemeShareController;
@@ -106,6 +119,7 @@ use App\Http\Controllers\WorkspaceMemberController;
 use App\Http\Controllers\WorkspaceOnboardingController;
 use App\Http\Controllers\WorkspacePinController;
 use App\Http\Controllers\WorkspaceRegistryController;
+use App\Http\Controllers\WorkspaceServiceAccountController;
 use App\Http\Controllers\WorkspaceSettingsController;
 use App\Http\Controllers\WorkspaceStatusPageController;
 use App\Http\Controllers\WorkspaceSwitchController;
@@ -122,6 +136,7 @@ use App\Models\Workspace;
 use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\Licensing\CommunityLicense;
+use App\Support\PanelCa;
 use App\Support\Workspaces\Dashboard;
 use App\Support\WorkspaceSlugs;
 use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
@@ -152,6 +167,16 @@ Route::get('_domain/handoff/{token}', [WorkspaceDomainController::class, 'handof
 Route::get('/', fn (Request $request) => Edition::home($request))->name('home');
 
 Route::get('install.sh', DaemonInstallScriptController::class)->middleware('throttle:60,1')->name('daemon.install-script');
+
+// The install command checks this against its SHA-256 before trusting it.
+Route::get('panel-ca.crt', function () {
+    $pem = PanelCa::pem();
+    abort_if($pem === null, 404);
+
+    return response($pem, 200, ['Content-Type' => 'application/x-x509-ca-cert', 'X-Content-Type-Options' => 'nosniff']);
+})->middleware('throttle:60,1')->name('daemon.panel-ca');
+
+Route::get('panel.sh', PanelInstallScriptController::class)->middleware('throttle:60,1')->name('panel.install-script');
 
 Route::get('robots.txt', RobotsTxtController::class)->middleware('throttle:60,1')->name('robots');
 
@@ -270,7 +295,8 @@ Route::domain(Dashboard::host())
         Route::post('machines/{machine}/service-groups/{group}/icon', [ServiceGroupController::class, 'updateIcon'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.service-groups.icon.update');
         Route::delete('machines/{machine}/service-groups/{group}/icon', [ServiceGroupController::class, 'destroyIcon'])->withoutScopedBindings()->name('workspace.service-groups.icon.destroy');
         Route::get('machines/{machine}', [MachineController::class, 'show'])->name('workspace.machines.show');
-        Route::get('machines/{machine}/{tab}', [MachineController::class, 'show'])->whereIn('tab', ['overview', 'readme', 'services', 'system-updates', 'backups', 'firewall', 'access', 'terminal', 'scheduled', 'usage', 'ports', 'files', 'specs', 'deployments']);
+        Route::get('machines/{machine}/history/entries', [MachineHistoryController::class, 'index'])->middleware('throttle:120,1')->name('workspace.machines.history');
+        Route::get('machines/{machine}/{tab}', [MachineController::class, 'show'])->whereIn('tab', ['overview', 'readme', 'services', 'system-updates', 'backups', 'firewall', 'access', 'history', 'terminal', 'scheduled', 'usage', 'ports', 'files', 'specs', 'deployments']);
         Route::delete('machines/{machine}', [MachineController::class, 'destroy'])->name('workspace.machines.destroy');
         Route::post('machines/{machine}/readme', [MachineReadmeController::class, 'write'])->middleware('throttle:10,1')->name('workspace.machines.readme.write');
         Route::post('machines/{machine}/readme/github', [MachineReadmeController::class, 'commit'])->middleware('throttle:10,1')->name('workspace.machines.readme.github');
@@ -294,20 +320,20 @@ Route::domain(Dashboard::host())
         Route::put('machines/{machine}/backups', [BackupController::class, 'update'])->name('workspace.machines.backups.update');
         Route::post('machines/{machine}/backups/run', [BackupController::class, 'run'])->middleware('throttle:10,1')->name('workspace.machines.backups.run');
         Route::post('backups/{backup}/restore', [BackupController::class, 'restore'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.backups.restore');
-        Route::post('backup-destinations', [BackupDestinationController::class, 'store'])->middleware('throttle:20,1')->name('workspace.backup-destinations.store');
-        Route::put('backup-destinations/{destination}', [BackupDestinationController::class, 'update'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.backup-destinations.update');
+        Route::post('backup-destinations', [BackupDestinationController::class, 'store'])->name('workspace.backup-destinations.store');
+        Route::put('backup-destinations/{destination}', [BackupDestinationController::class, 'update'])->withoutScopedBindings()->name('workspace.backup-destinations.update');
         Route::post('backup-destinations/{destination}/retry', [BackupDestinationController::class, 'retry'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.backup-destinations.retry');
         Route::delete('backup-destinations/{destination}', [BackupDestinationController::class, 'destroy'])->withoutScopedBindings()->name('workspace.backup-destinations.destroy');
         Route::get('services', [ServiceController::class, 'index'])->name('workspace.services.index');
+        Route::get('deployments', [DeploymentController::class, 'index'])->name('workspace.deployments.index');
         Route::get('projects', [ProjectController::class, 'index'])->name('workspace.projects.index');
         Route::post('projects', [ProjectController::class, 'store'])->name('workspace.projects.store');
         Route::post('imports', [ImportController::class, 'store'])->middleware('throttle:10,1')->name('workspace.imports.store');
         Route::get('imports/{import}', [ImportController::class, 'show'])->withoutScopedBindings()->name('workspace.imports.show');
         Route::patch('imports/{import}', [ImportController::class, 'update'])->withoutScopedBindings()->name('workspace.imports.update');
-        Route::post('imports/{import}/switch', [ImportController::class, 'switchDomains'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.switch');
-        Route::post('imports/{import}/handoff', [ImportController::class, 'handoff'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.handoff');
         Route::post('imports/{import}/data', [ImportController::class, 'copyData'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.data');
         Route::post('imports/{import}/move', [ImportController::class, 'move'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.move');
+        Route::post('imports/{import}/read', [ImportController::class, 'read'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.imports.read');
         Route::delete('imports/{import}', [ImportController::class, 'destroy'])->withoutScopedBindings()->name('workspace.imports.destroy');
         Route::get('projects/{project}', [ProjectController::class, 'show'])->withoutScopedBindings()->name('workspace.projects.show');
         Route::patch('projects/{project}', [ProjectController::class, 'update'])->withoutScopedBindings()->name('workspace.projects.update');
@@ -327,8 +353,12 @@ Route::domain(Dashboard::host())
         Route::get('logs', [LogController::class, 'index'])->name('workspace.logs.index');
         Route::get('activity', [ActivityController::class, 'index'])->name('workspace.activity.index');
         Route::get('activity/export', [ActivityController::class, 'export'])->name('workspace.activity.export');
+        Route::get('marketplace', [MarketplaceController::class, 'index'])->name('workspace.marketplace.index');
+        Route::post('marketplace/submissions', [MarketplaceController::class, 'submit'])->middleware('throttle:10,1')->name('workspace.marketplace.submit');
+        Route::get('evidence', [EvidenceController::class, 'index'])->name('workspace.evidence.index');
+        Route::get('evidence/download', [EvidenceController::class, 'download'])->middleware('throttle:10,1')->name('workspace.evidence.download');
+        Route::post('evidence/reviews', [EvidenceController::class, 'storeReview'])->middleware('throttle:20,1')->name('workspace.evidence.reviews.store');
         Route::get('integrations', [IntegrationController::class, 'index'])->name('workspace.integrations');
-        Route::post('integrations/promo/dismiss', [IntegrationController::class, 'dismissPromo'])->name('workspace.integrations.promo.dismiss');
         Route::get('integrations/discord/install', [DiscordConnectionController::class, 'install'])->middleware('throttle:10,1')->name('workspace.integrations.discord.install');
         Route::put('integrations/{integration}/discord', [DiscordConnectionController::class, 'channels'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.discord.channels');
         Route::post('integrations/{integration}/discord/test', [DiscordConnectionController::class, 'test'])->whereNumber('integration')->middleware('throttle:5,1')->name('workspace.integrations.discord.test');
@@ -352,6 +382,8 @@ Route::domain(Dashboard::host())
         Route::post('integrations/{integration}/test-event', [IntegrationRoutingController::class, 'test'])->whereNumber('integration')->middleware('throttle:5,1')->name('workspace.integrations.test');
         Route::post('integrations/{integration}/events/{event}/retry', [IntegrationRoutingController::class, 'retry'])->whereNumber('integration')->whereNumber('event')->middleware('throttle:20,1')->name('workspace.integrations.events.retry');
         Route::post('integrations/{integration}/tailnet/machines', [TailnetController::class, 'join'])->whereNumber('integration')->middleware('throttle:10,1')->name('workspace.integrations.tailnet.join');
+        Route::put('integrations/{integration}/openbao-address', [OpenBaoAddressController::class, 'update'])->whereNumber('integration')->middleware('throttle:10,1')->name('workspace.integrations.openbao-address.update');
+        Route::put('integrations/{integration}/openbao-paths', [OpenBaoPathsController::class, 'update'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.openbao-paths.update');
         Route::put('integrations/{integration}/tailnet', [TailnetController::class, 'update'])->whereNumber('integration')->middleware('throttle:20,1')->name('workspace.integrations.tailnet.update');
         Route::get('integrations/{integration}/n8n/workflows', [N8nController::class, 'workflows'])->whereNumber('integration')->middleware('throttle:60,1')->name('workspace.integrations.n8n.workflows');
         Route::post('integrations/{integration}/n8n/workflows/{workflow}/activate', [N8nController::class, 'activate'])->whereNumber('integration')->where('workflow', '[A-Za-z0-9_-]{1,64}')->middleware('throttle:20,1')->name('workspace.integrations.n8n.activate');
@@ -401,10 +433,27 @@ Route::domain(Dashboard::host())
         Route::get('workflows/{workflow}', [WorkflowController::class, 'show'])->withoutScopedBindings()->name('workspace.workflows.show');
         Route::put('workflows/{workflow}', [WorkflowController::class, 'update'])->withoutScopedBindings()->middleware('throttle:60,1')->name('workspace.workflows.update');
         Route::delete('workflows/{workflow}', [WorkflowController::class, 'destroy'])->withoutScopedBindings()->name('workspace.workflows.destroy');
+        Route::put('workflows/{workflow}/agent-access', [WorkflowController::class, 'agentAccess'])->withoutScopedBindings()->middleware('throttle:30,1')->name('workspace.workflows.agent-access');
         Route::post('workflows/{workflow}/run', [WorkflowController::class, 'run'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.run');
         Route::post('workflows/{workflow}/runs/{run}/rollback/{node}', [WorkflowController::class, 'rollback'])->withoutScopedBindings()->middleware('throttle:10,1')->where('node', '[A-Za-z0-9_-]{1,64}')->name('workspace.workflows.rollback');
+        Route::post('workflows/{workflow}/runs/{run}/approve', [WorkflowController::class, 'approve'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.approve');
+        Route::post('workflows/{workflow}/runs/{run}/decline', [WorkflowController::class, 'decline'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.workflows.decline');
+        Route::post('workflows/{workflow}/runs/{run}/undo/{node}', [WorkflowController::class, 'undo'])->withoutScopedBindings()->middleware('throttle:10,1')->where('node', '[A-Za-z0-9_-]{1,64}')->name('workspace.workflows.undo');
         Route::post('workflows/{workflow}/runs/{run}/cancel', [WorkflowController::class, 'cancel'])->withoutScopedBindings()->name('workspace.workflows.cancel');
         Route::post('workflows/{workflow}/webhook', [WorkflowController::class, 'rotateWebhook'])->withoutScopedBindings()->middleware('throttle:10,1')->name('workspace.workflows.webhook');
+        Route::get('serverless', [ServerlessAppController::class, 'index'])->name('workspace.serverless.index');
+        Route::post('serverless', [ServerlessAppController::class, 'store'])->middleware('throttle:20,1')->name('workspace.serverless.store');
+        Route::get('serverless/detect', [ServerlessAppController::class, 'detect'])->middleware('throttle:30,1')->name('workspace.serverless.detect');
+        Route::get('serverless/{app}', [ServerlessAppController::class, 'show'])->whereNumber('app')->withoutScopedBindings()->name('workspace.serverless.show');
+        Route::put('serverless/{app}', [ServerlessAppController::class, 'update'])->whereNumber('app')->withoutScopedBindings()->name('workspace.serverless.update');
+        Route::delete('serverless/{app}', [ServerlessAppController::class, 'destroy'])->whereNumber('app')->withoutScopedBindings()->name('workspace.serverless.destroy');
+        Route::post('serverless/{app}/deploys', [ServerlessAppController::class, 'deploy'])->whereNumber('app')->withoutScopedBindings()->middleware('throttle:30,1')->name('workspace.serverless.deploy');
+        Route::get('serverless/{app}/deploys/{deployment}', [ServerlessAppController::class, 'deployment'])->whereNumber('app')->withoutScopedBindings()->middleware('throttle:240,1')->name('workspace.serverless.deployment');
+        Route::post('serverless/{app}/deploys/{deployment}/rollback', [ServerlessAppController::class, 'rollback'])->whereNumber('app')->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.serverless.rollback');
+        Route::post('serverless/{app}/deploys/{deployment}/cancel', [ServerlessAppController::class, 'cancel'])->whereNumber('app')->withoutScopedBindings()->name('workspace.serverless.cancel');
+        Route::post('serverless/{app}/domains', [ServerlessAppController::class, 'storeDomain'])->whereNumber('app')->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.serverless.domains.store');
+        Route::post('serverless/{app}/domains/{domain}/check', [ServerlessAppController::class, 'checkDomain'])->whereNumber('app')->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.serverless.domains.check');
+        Route::delete('serverless/{app}/domains/{domain}', [ServerlessAppController::class, 'destroyDomain'])->whereNumber('app')->withoutScopedBindings()->name('workspace.serverless.domains.destroy');
         Route::get('monitors', [MonitorController::class, 'index'])->name('workspace.monitors.index');
         Route::post('monitors', [MonitorController::class, 'store'])->middleware('throttle:30,1')->name('workspace.monitors.store');
         Route::put('monitor-alerts', [MonitorController::class, 'updateAlerts'])->middleware('throttle:20,1')->name('workspace.monitors.alerts.update');
@@ -445,6 +494,12 @@ Route::domain(Dashboard::host())
         Route::put('machines/{machine}/apps/{service}/limits', [AppVersionController::class, 'limits'])->middleware('throttle:20,1')->name('workspace.apps.limits');
         Route::put('machines/{machine}/apps/{service}/scaling', [AppScalingController::class, 'update'])->middleware('throttle:20,1')->name('workspace.apps.scaling.update');
         Route::get('machines/{machine}/apps/{service}/scaling', [AppScalingController::class, 'show'])->middleware('throttle:120,1')->name('workspace.apps.scaling.show');
+        Route::put('machines/{machine}/apps/{service}/scaling/load-balancer', [AppScalingController::class, 'updateLoadBalancer'])->middleware('throttle:20,1')->name('workspace.apps.scaling.lb.update');
+        Route::post('machines/{machine}/apps/{service}/scaling/load-balancer/sync', [AppScalingController::class, 'syncLoadBalancer'])->middleware('throttle:20,1')->name('workspace.apps.scaling.lb.sync');
+        Route::put('machines/{machine}/apps/{service}/scaling/elastic', [AppScalingController::class, 'updateElastic'])->middleware('throttle:20,1')->name('workspace.apps.scaling.elastic.update');
+        Route::post('machines/{machine}/apps/{service}/scaling/elastic/provision', [AppScalingController::class, 'provisionElastic'])->middleware('throttle:10,1')->name('workspace.apps.scaling.elastic.provision');
+        Route::delete('machines/{machine}/apps/{service}/scaling/elastic/{elasticNode}', [AppScalingController::class, 'terminateElastic'])->middleware('throttle:20,1')->name('workspace.apps.scaling.elastic.terminate');
+        Route::get('machines/{machine}/apps/{service}/scaling/elastic/options/{integration}', [AppScalingController::class, 'elasticOptions'])->middleware('throttle:60,1')->name('workspace.apps.scaling.elastic.options');
         Route::get('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'variables'])->middleware('throttle:60,1')->name('workspace.apps.variables');
         Route::put('machines/{machine}/apps/{service}/variables', [AppVersionController::class, 'updateVariables'])->middleware('throttle:20,1')->name('workspace.apps.variables.update');
         Route::put('machines/{machine}/apps/{service}/build', [AppDeployController::class, 'build'])->middleware('throttle:20,1')->name('workspace.apps.build');
@@ -457,6 +512,7 @@ Route::domain(Dashboard::host())
         Route::put('machines/{machine}/apps/{service}/schedules', [AppDeployController::class, 'schedules'])->middleware('throttle:20,1')->name('workspace.apps.schedules');
         Route::post('machines/{machine}/deploy', MachineDeployController::class)->middleware('throttle:10,1')->name('workspace.machines.deploy');
         Route::get('machines/{machine}/deploy/taken', [MachineDeployController::class, 'taken'])->middleware('throttle:60,1')->name('workspace.machines.deploy.taken');
+        Route::get('machines/{machine}/deploy/templates', [MachineDeployController::class, 'templates'])->middleware('throttle:60,1')->name('workspace.machines.deploy.templates');
         Route::post('machines/{machine}/deploy/image', [DockerHubController::class, 'deploy'])->middleware('throttle:10,1')->name('workspace.machines.deploy.image');
         Route::post('machines/{machine}/deploy/key', [DeployKeyController::class, 'key'])->middleware('throttle:20,1')->name('workspace.machines.deploy.key');
         Route::post('machines/{machine}/deploy/resolve', [DeployKeyController::class, 'resolve'])->middleware('throttle:30,1')->name('workspace.machines.deploy.resolve');
@@ -468,6 +524,7 @@ Route::domain(Dashboard::host())
         Route::post('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purge'])->middleware('throttle:10,1')->name('workspace.apps.purge');
         Route::put('machines/{machine}/apps/{service}/purge', [CloudflareDomainController::class, 'purgeSetting'])->middleware('throttle:20,1')->name('workspace.apps.purge.setting');
         Route::post('console/unlock', [ConsoleLockController::class, 'unlock'])->middleware('throttle:5,1')->name('workspace.console.unlock');
+        Route::post('console/unlock/passkey', [ConsoleLockController::class, 'passkey'])->middleware('throttle:5,1')->name('workspace.console.unlock.passkey');
         Route::post('console/lock', [ConsoleLockController::class, 'lock'])->name('workspace.console.lock');
         Route::post('machines/{machine}/files', [MachineFileController::class, 'store'])->middleware('throttle:120,1')->name('workspace.machines.files.store');
         Route::get('machines/{machine}/files/{job}', [MachineFileController::class, 'show'])->middleware('throttle:600,1')->name('workspace.machines.files.show');
@@ -519,10 +576,19 @@ Route::domain(Dashboard::host())
             ->name('workspace.machines.services.log-lines');
         Route::post('machines/{machine}/scan', [MachineScanController::class, 'store'])->middleware('throttle:10,1')->name('workspace.machines.scan.store');
         Route::post('machines/{machine}/refresh', [MachineScanController::class, 'discover'])->middleware('throttle:20,1')->name('workspace.machines.refresh');
+        Route::get('machines/{machine}/machine-file', [MachineMoveController::class, 'file'])->middleware('throttle:20,1')->name('workspace.machines.machine-file');
+        Route::post('machines/{machine}/move-check', [MachineMoveController::class, 'check'])->middleware('throttle:20,1')->name('workspace.machines.move-check');
+        Route::post('machines/{machine}/moves', [MachineMoveController::class, 'store'])->middleware('throttle:5,1')->name('workspace.machines.moves.store');
+        Route::get('machines/{machine}/moves/{move}', [MachineMoveController::class, 'show'])->whereNumber('move')->name('workspace.machines.moves.show');
+        foreach (['switch' => 'switchOver', 'rollback' => 'rollBack', 'finish' => 'finish', 'cancel' => 'cancel', 'retry' => 'retry'] as $step => $action) {
+            Route::post("machines/{machine}/moves/{move}/{$step}", [MachineMoveController::class, $action])->whereNumber('move')->middleware('throttle:10,1')->name("workspace.machines.moves.{$step}");
+        }
         Route::post('machines/{machine}/disk-usage', [MachineDiskUsageController::class, 'store'])->middleware('throttle:10,1')->name('workspace.machines.disk-usage.store');
         Route::get('machines/{machine}/disk-usage/{job}', [MachineDiskUsageController::class, 'show'])->name('workspace.machines.disk-usage.show');
         Route::post('machines/{machine}/updates/check', [MachineUpdatesController::class, 'check'])->middleware('throttle:10,1')->name('workspace.machines.updates.check');
         Route::post('machines/{machine}/updates', [MachineUpdatesController::class, 'install'])->middleware('throttle:5,1')->name('workspace.machines.updates.install');
+        Route::post('machines/{machine}/updates/restart', [MachineUpdatesController::class, 'restart'])->middleware('throttle:5,1')->name('workspace.machines.updates.restart');
+        Route::put('machines/{machine}/updates/protected', [MachineUpdatesController::class, 'protect'])->middleware('throttle:20,1')->name('workspace.machines.updates.protect');
         Route::get('machines/{machine}/updates', [MachineUpdatesController::class, 'snapshot'])->name('workspace.machines.updates.snapshot');
         Route::get('machines/{machine}/updates/{job}', [MachineUpdatesController::class, 'show'])->name('workspace.machines.updates.show');
         Route::post('machines/{machine}/docker', [MachineDockerController::class, 'store'])->middleware('throttle:10,1')->name('workspace.machines.docker.store');
@@ -580,6 +646,11 @@ Route::domain(Dashboard::host())
         Route::get('settings/panel-update', [PanelUpdateController::class, 'show'])->middleware('throttle:60,1')->name('workspace.panel-update.show');
         Route::post('settings/panel-update', [PanelUpdateController::class, 'store'])->middleware('throttle:10,1')->name('workspace.panel-update.store');
         Route::post('settings/panel-update/check', [PanelUpdateController::class, 'check'])->middleware('throttle:10,1')->name('workspace.panel-update.check');
+        Route::post('settings/mail/test', [MailDiagnosticsController::class, 'test'])->middleware('throttle:5,1')->name('workspace.mail.test');
+        Route::put('settings/panel-backups', [PanelBackupController::class, 'update'])->middleware('throttle:10,1')->name('workspace.panel-backups.update');
+        Route::post('settings/panel-backups/key', [PanelBackupController::class, 'key'])->middleware('throttle:5,1')->name('workspace.panel-backups.key');
+        Route::post('settings/panel-backups/key/confirm', [PanelBackupController::class, 'confirmKey'])->middleware('throttle:10,1')->name('workspace.panel-backups.confirm-key');
+        Route::get('settings/support-bundle', SupportBundleController::class)->middleware('throttle:5,1')->name('workspace.support-bundle');
         Route::delete('settings/github/{installation}', [GitHubConnectionController::class, 'destroy'])->withoutScopedBindings()->name('workspace.github.destroy');
         Route::post('settings/registries', [WorkspaceRegistryController::class, 'store'])->middleware('throttle:20,1')->name('workspace.registries.store');
         Route::delete('settings/registries/{registry}', [WorkspaceRegistryController::class, 'destroy'])->withoutScopedBindings()->name('workspace.registries.destroy');
@@ -606,6 +677,10 @@ Route::domain(Dashboard::host())
         Route::get('settings/members', [WorkspaceMemberController::class, 'index'])->name('workspace.members.index');
         Route::patch('settings/members/{member}', [WorkspaceMemberController::class, 'update'])->name('workspace.members.update');
         Route::delete('settings/members/{member}', [WorkspaceMemberController::class, 'destroy'])->name('workspace.members.destroy');
+        Route::post('settings/accounts/{user}/verify', [AccountVerificationController::class, 'store'])->withoutScopedBindings()->middleware('throttle:30,1')->name('workspace.accounts.verify');
+        Route::post('settings/service-accounts', [WorkspaceServiceAccountController::class, 'store'])->middleware('throttle:20,1')->name('workspace.service-accounts.store');
+        Route::post('settings/service-accounts/{account}/keys', [WorkspaceServiceAccountController::class, 'storeKey'])->withoutScopedBindings()->middleware('throttle:20,1')->name('workspace.service-accounts.keys.store');
+        Route::delete('settings/service-accounts/{account}', [WorkspaceServiceAccountController::class, 'destroy'])->withoutScopedBindings()->name('workspace.service-accounts.destroy');
         Route::post('settings/roles', [WorkspaceCustomRoleController::class, 'store'])->name('workspace.roles.store');
         Route::put('settings/roles/{role}', [WorkspaceCustomRoleController::class, 'update'])->name('workspace.roles.update');
         Route::delete('settings/roles/{role}', [WorkspaceCustomRoleController::class, 'destroy'])->name('workspace.roles.destroy');

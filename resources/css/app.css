@@ -168,160 +168,6 @@
     --sidebar: #141414;
 }
 
-.auth-form {
-    & [data-slot='input'] {
-        @apply h-9 rounded-lg border-(--ds-border-strong) bg-(--ds-field) text-[14px] text-(--ds-text) shadow-none placeholder:text-(--ds-text-faint) focus-visible:border-[#14130E] focus-visible:ring-[#14130E]/10 md:text-[14px];
-    }
-
-    & [data-slot='label'] {
-        @apply text-[13px] font-medium text-(--ds-text-secondary);
-    }
-
-    & [data-slot='checkbox'] {
-        @apply rounded-[4px] border-(--ds-border-hover) bg-(--ds-field);
-    }
-
-    & [data-slot='checkbox'][data-state='checked'] {
-        @apply border-[#14130E] bg-[#14130E] text-white;
-    }
-
-    & [data-slot='slug-input'] {
-        @apply h-9 rounded-lg text-[14px];
-    }
-
-    & [data-slot='input'][aria-invalid='true'] {
-        @apply border-(--ds-red) ring-3 ring-(--ds-red)/15 focus-visible:border-(--ds-red) focus-visible:ring-(--ds-red)/20;
-    }
-}
-
-.auth-compact {
-    & [data-slot='input'],
-    & [data-slot='slug-input'] {
-        @apply h-9 rounded-lg px-3 text-[14px] md:text-[14px];
-    }
-
-    & [data-slot='label'] {
-        @apply text-[13px]/4;
-    }
-
-    & .grid.gap-2 {
-        @apply gap-1.5;
-    }
-
-    & .grid.gap-6,
-    & .flex.gap-6 {
-        @apply gap-5;
-    }
-
-    & button:not([data-slot='checkbox']),
-    & a[class*='inline-flex'] {
-        @apply h-9 min-h-9 rounded-lg text-[14px];
-    }
-}
-
-html .auth-page.auth-page.ds-root {
-    color-scheme: light;
-    --auth-ground: #fafafa;
-    --auth-ink: #151515;
-    --auth-muted: #6b6b66;
-    --auth-faint: #8e8e88;
-    --auth-link: #3f3f3c;
-    --auth-link-line: #d4d4d0;
-    --ds-frame: #ffffff;
-    --ds-panel: #ffffff;
-    --ds-subtle: #f7f7f7;
-    --ds-field: #ffffff;
-    --ds-hover: #f4f4f4;
-    --ds-divider: #e6e6e6;
-    --ds-border: #e6e6e6;
-    --ds-border-strong: #dadada;
-    --ds-border-stronger: #cccccc;
-    --ds-border-hover: #cccccc;
-    --ds-text: #000000;
-    --ds-text-secondary: #4d4d4d;
-    --ds-text-muted: #666666;
-    --ds-text-faint: #999999;
-    --ds-ring: #1c4bb0;
-    --ds-amber: #b45309;
-    --ds-amber-bg: #fef6e0;
-    --ds-green: #15803d;
-    --ds-green-bg: #e9f8ee;
-    --ds-red: #b42318;
-    --ds-red-bg: #feeceb;
-
-    & [class*='bg-[#3B7BFF]'] {
-        background: #14130e;
-    }
-
-    & :is(a, button)[class*='bg-[#1C4BB0]'] {
-        border-color: #14130e;
-        background: #14130e;
-        font-weight: 400;
-
-        &:hover {
-            border-color: #2a2924;
-            background: #2a2924;
-        }
-    }
-}
-
-html.dark .auth-page.auth-page.ds-root {
-    color-scheme: dark;
-    --auth-ground: #161616;
-    --auth-ink: #ededed;
-    --auth-muted: #aaaaa7;
-    --auth-faint: #8d8d8a;
-    --auth-link: #c8c8c5;
-    --auth-link-line: #454545;
-    --ds-frame: #161616;
-    --ds-panel: #161616;
-    --ds-subtle: #1d1d1d;
-    --ds-field: #1f1f1f;
-    --ds-hover: #242424;
-    --ds-divider: #2b2b2b;
-    --ds-border: #2b2b2b;
-    --ds-border-strong: #323232;
-    --ds-border-stronger: #3b3b3b;
-    --ds-border-hover: #454545;
-    --ds-text: #ededed;
-    --ds-text-secondary: #c8c8c5;
-    --ds-text-muted: #aaaaa7;
-    --ds-text-faint: #8d8d8a;
-    --ds-ring: #8ab4ff;
-    --ds-amber: #fbbf24;
-    --ds-amber-bg: #33260b;
-    --ds-green: #4ade80;
-    --ds-green-bg: #12291c;
-    --ds-red: #f87171;
-    --ds-red-bg: #331c1c;
-
-    & [class*='bg-[#3B7BFF]'] {
-        background: #ededed;
-    }
-
-    & :is(a, button)[class*='bg-[#1C4BB0]'] {
-        border-color: #ededed;
-        background: #ededed;
-        color: #161616;
-
-        &:hover {
-            border-color: #d4d4d4;
-            background: #d4d4d4;
-        }
-    }
-
-    & .auth-form [data-slot='input']:focus-visible {
-        border-color: #8d8d8a;
-        --tw-ring-color: rgb(255 255 255 / 0.1);
-    }
-
-    & .auth-form [data-slot='checkbox'][data-state='checked'] {
-        border-color: #ededed;
-        background: #ededed;
-        color: #161616;
-    }
-}
-
 html:has(.marketing-page) {
     background-color: var(--ds-frame);
     scrollbar-color: var(--ds-border-stronger) var(--ds-frame);
@@ -1079,6 +925,13 @@ html:has(.marketing-page)::-webkit-scrollbar-thumb:active {
     --dash-shadow-badge: 0 1px 3px rgb(0 0 0 / 0.08);
     --dash-shadow-tile: 0 1px 2px rgb(0 0 0 / 0.12);
     --dash-shadow-field: inset 0 1px 2px rgb(0 0 0 / 0.06);
+
+    /* The new dashboard: pages sit on a panel above a darker ground. */
+    --dash-bg-ground: color-mix(in oklab, var(--dash-bg-sidebar), #0b0d1a 4%);
+    --dash-edge-panel: color-mix(in oklab, var(--dash-edge-card), #0b0d1a 3%);
+    --dash-shadow-panel:
+        0 1px 2px rgb(16 18 40 / 0.05), 0 2px 8px rgb(16 18 40 / 0.04);
+    --dash-ground-hover: rgb(16 18 40 / 0.045);
 }
 
 .dark {
@@ -1142,6 +995,11 @@ html:has(.marketing-page)::-webkit-scrollbar-thumb:active {
     --dash-shadow-badge: 0 1px 3px rgb(0 0 0 / 0.35);
     --dash-shadow-tile: 0 1px 2px rgb(0 0 0 / 0.5);
     --dash-shadow-field: inset 0 1px 2px rgb(0 0 0 / 0.45);
+
+    --dash-bg-ground: color-mix(in oklab, var(--dash-bg-sidebar), #000 48%);
+    --dash-edge-panel: color-mix(in oklab, var(--dash-edge-card), #fff 4%);
+    --dash-shadow-panel: 0 0 2px rgb(0 0 0 / 0.5), 0 1px 4px rgb(0 0 0 / 0.45);
+    --dash-ground-hover: rgb(255 255 255 / 0.045);
 }
 
 @theme inline {
@@ -1169,6 +1027,8 @@ html:has(.marketing-page)::-webkit-scrollbar-thumb:active {
     --color-surface-pill: var(--dash-bg-pill);
     --color-surface-tray: var(--dash-bg-tray);
     --color-surface-tray-panel: var(--dash-bg-tray-panel);
+    --color-surface-ground: var(--dash-bg-ground);
+    --color-surface-ground-hover: var(--dash-ground-hover);
 
     --color-edge: var(--dash-edge);
     --color-edge-cell: var(--dash-edge-cell);
@@ -1183,6 +1043,7 @@ html:has(.marketing-page)::-webkit-scrollbar-thumb:active {
     --color-edge-tile: var(--dash-edge-tile);
     --color-edge-checkbox: var(--dash-edge-checkbox);
     --color-edge-checkbox-hover: var(--dash-edge-checkbox-hover);
+    --color-edge-panel: var(--dash-edge-panel);
 
     --color-dash-blue: var(--dash-blue);
     --color-status-live: var(--dash-live);
@@ -1195,6 +1056,7 @@ html:has(.marketing-page)::-webkit-scrollbar-thumb:active {
     --shadow-badge: var(--dash-shadow-badge);
     --shadow-tile: var(--dash-shadow-tile);
     --shadow-field: var(--dash-shadow-field);
+    --shadow-panel: var(--dash-shadow-panel);
 }
 
 @layer components {
@@ -3415,4 +3277,1176 @@ html.dark {
     --tag-indigo: #a5b4fc;
     --tag-purple: #c084fc;
     --tag-pink: #f472b6;
+}
+
+/* Tiles and trays from before the dashboard redesign take the Home trays' look: the same
+   colours, edge, corners and shadow, so an older card and a DashTray side by side are one
+   design. A tile on its own is the tray; a tile inside a tray is the tray's inner panel.
+   This comes last so it wins over the earlier looks above. The fallbacks are for pages
+   outside the dashboard's tokens. */
+.ds-tile,
+.dark .ds-tile {
+    --tile-bg: var(--dash-bg-tray, #f6f6f6);
+    --tile-head: transparent;
+    --tile-inner: var(--dash-bg-tray-panel, #ffffff);
+    --tile-edge: var(--dash-edge-tray, #e3e3e3);
+    --tile-rule: var(--dash-edge-row, #ececec);
+
+    border-radius: 14px;
+    background-color: var(--tile-bg);
+    box-shadow:
+        var(--tile-edge) 0 0 0 0.5px,
+        var(--dash-shadow-card, 0 1px 2px rgb(0 0 0 / 0.08));
+}
+
+.ds-tile-danger,
+.dark .ds-tile-danger {
+    --tile-edge: color-mix(in srgb, var(--ds-red) 35%, transparent);
+}
+
+.ds-tray,
+.dark .ds-tray {
+    background-color: var(--dash-bg-tray, #f6f6f6);
+    box-shadow:
+        var(--dash-edge-tray, #e3e3e3) 0 0 0 0.5px,
+        var(--dash-shadow-card, 0 1px 2px rgb(0 0 0 / 0.08));
+}
+
+.ds-tray > .ds-tile,
+.dark .ds-tray > .ds-tile {
+    --tile-bg: var(--dash-bg-tray-panel, #ffffff);
+    --tile-edge: var(--dash-edge-tray-panel, #e3e3e3);
+
+    border-radius: 10px;
+    box-shadow:
+        var(--tile-edge) 0 0 0 0.5px,
+        0 -0.5px 0 var(--dash-tray-panel-lip, rgb(0 0 0 / 0.06));
+}
+
+/*
+ * The new dashboard in serveros.com's colours: the site's ink and white, its blue (#4455d9) for the
+ * main buttons, and greys with a little of the ink's violet in them. Set on <html> so menus and
+ * dialogs, which render outside the page, get them too. A workspace's own theme still wins: it's
+ * added last, at the same weight.
+ */
+.dash-new {
+    --dash-fg-primary: #14131e;
+    --dash-fg-secondary: #3b3a46;
+    --dash-fg-tertiary: #5c5b68;
+    --dash-fg-muted: #73727e;
+    --dash-fg-faint: #a2a1ac;
+
+    --dash-bg-sidebar: #f4f4f8;
+    --dash-bg-ground: #f4f4f8;
+    --dash-bg-main: #ffffff;
+    --dash-bg-canvas: #fafafc;
+    --dash-bg-card: #ffffff;
+    --dash-bg-card-footer: #fafafc;
+    --dash-bg-raised: #ececf2;
+    --dash-bg-hover: #f5f5f9;
+    --dash-bg-well: #f5f5f9;
+    --dash-bg-field: #ffffff;
+    --dash-bg-field-readonly: #f7f7fa;
+    --dash-bg-control: #ffffff;
+    --dash-bg-tile: #f0f0f5;
+    --dash-bg-badge: #efeff4;
+    --dash-bg-checkbox: #ffffff;
+    --dash-bg-avatar: #ececf2;
+    --dash-bg-pill: #ffffff;
+    --dash-bg-tray: #f6f6f9;
+    --dash-bg-tray-panel: #ffffff;
+
+    --dash-edge: #e5e5ec;
+    --dash-edge-cell: #ececf2;
+    --dash-edge-tabs: #e5e5ec;
+    --dash-edge-card: #e3e3ea;
+    --dash-edge-row: #ececf2;
+    --dash-edge-control: #dcdce4;
+    --dash-edge-field: #dedee6;
+    --dash-edge-strong: #d4d4dd;
+    --dash-edge-tray: #e3e3ea;
+    --dash-edge-tray-panel: #e3e3ea;
+    --dash-edge-tile: #d0d0da;
+    --dash-edge-checkbox: #c8c8d2;
+    --dash-edge-checkbox-hover: #a8a8b4;
+    --dash-edge-panel: #e2e2ea;
+    --dash-tree: #d6d6de;
+    --dash-underline: #14131e;
+
+    --dash-blue: #4455d9;
+    --dash-blue-from: #5163e0;
+    --dash-blue-to: #4455d9;
+    --dash-blue-hover-from: #5a6be4;
+    --dash-blue-hover-to: #4a5bdc;
+    --dash-shadow-panel:
+        0 1px 2px rgb(20 19 30 / 0.05), 0 2px 8px rgb(20 19 30 / 0.04);
+    --dash-ground-hover: rgb(20 19 30 / 0.045);
+
+    --ds-primary-bg: #4455d9;
+    --ds-primary-bg-hover: #3646c9;
+    --ds-primary-border: rgb(68 85 217 / 0.6);
+    --ds-primary-border-hover: #5566e3;
+    --ds-frame: #f7f7fa;
+    --ds-panel: #ffffff;
+    --ds-card: #ffffff;
+    --ds-field: #ffffff;
+    --ds-subtle: #f4f4f8;
+    --ds-hover: #f0f0f5;
+    --ds-row-hover: #fafafc;
+    --ds-active: #e9e9f0;
+    --ds-avatar: #e4e4ec;
+    --ds-segment-track: #ededf2;
+    --ds-segment-thumb: #ffffff;
+    --ds-divider: #efeff4;
+    --ds-border: #e6e6ed;
+    --ds-border-strong: #dedee6;
+    --ds-border-stronger: #d6d6df;
+    --ds-border-hover: #c9c9d3;
+    --ds-border-focus: #b5b5c0;
+    --ds-text: #14131e;
+    --ds-text-strong: #14131e;
+    --ds-text-secondary: #3e3d49;
+    --ds-text-muted: #6b6a77;
+    --ds-text-faint: #8e8d99;
+    --ds-text-subtle: #9a99a5;
+    --ds-inverse: #14131e;
+    --ds-code: #f7f7fa;
+    --ds-ring: #4455d9;
+    --ds-blue: #4455d9;
+    --ds-blue-strong: #3646c9;
+    --ds-blue-bg: #eef0ff;
+    --ds-blue-border: #c9cff8;
+    --ds-panel-ring: #e2e2ea;
+    --ds-overlay: rgb(20 19 30 / 0.32);
+    --ds-scrollbar: #d6d6df;
+    --ds-shimmer-base: #efeff4;
+}
+
+.dash-new:where(.dark) {
+    --dash-fg-primary: #ededed;
+    --dash-fg-secondary: #b6b5c0;
+    --dash-fg-tertiary: #9b9aa7;
+    --dash-fg-muted: #81808d;
+    --dash-fg-faint: #5e5d6a;
+
+    --dash-bg-sidebar: #0e0d14;
+    --dash-bg-ground: #0e0d14;
+    --dash-bg-main: #16151c;
+    --dash-bg-canvas: #1a1920;
+    --dash-bg-card: #19181f;
+    --dash-bg-card-footer: #1c1b23;
+    --dash-bg-raised: #22212a;
+    --dash-bg-hover: #1e1d26;
+    --dash-bg-well: #121118;
+    --dash-bg-field: #111017;
+    --dash-bg-field-readonly: #15141b;
+    --dash-bg-control: #1b1a22;
+    --dash-bg-tile: #2a2933;
+    --dash-bg-badge: #24232c;
+    --dash-bg-checkbox: #1b1a22;
+    --dash-bg-avatar: #23222b;
+    --dash-bg-pill: #23222b;
+    --dash-bg-tray: #1d1c24;
+    --dash-bg-tray-panel: #16151c;
+
+    --dash-edge: #23222b;
+    --dash-edge-cell: #25242d;
+    --dash-edge-tabs: #26252e;
+    --dash-edge-card: #2a2933;
+    --dash-edge-row: #27262f;
+    --dash-edge-control: #302f39;
+    --dash-edge-field: #2c2b35;
+    --dash-edge-strong: #36353f;
+    --dash-edge-tray: #2b2a34;
+    --dash-edge-tray-panel: #2a2933;
+    --dash-edge-tile: #3c3b46;
+    --dash-edge-checkbox: #3a3944;
+    --dash-edge-checkbox-hover: #4a4955;
+    --dash-edge-panel: #2a2933;
+    --dash-tree: #34333d;
+    --dash-underline: #ededed;
+
+    --dash-blue: #5566e3;
+    --dash-blue-from: #5566e3;
+    --dash-blue-to: #4455d9;
+    --dash-blue-hover-from: #6070ea;
+    --dash-blue-hover-to: #4e5fe0;
+    --dash-button-from: #24232c;
+    --dash-button-to: #1c1b23;
+    --dash-button-hover-from: #2a2933;
+    --dash-button-hover-to: #21202a;
+    --dash-shadow-panel: 0 0 2px rgb(0 0 0 / 0.5), 0 1px 4px rgb(0 0 0 / 0.45);
+    --dash-ground-hover: rgb(255 255 255 / 0.045);
+
+    --ds-primary-bg: #4455d9;
+    --ds-primary-bg-hover: #5566e3;
+    --ds-primary-border: rgb(85 102 227 / 0.6);
+    --ds-primary-border-hover: #7684ee;
+    --ds-frame: #1a1920;
+    --ds-panel: #16151c;
+    --ds-card: #19181f;
+    --ds-field: #111017;
+    --ds-subtle: #15141b;
+    --ds-hover: #1f1e27;
+    --ds-row-hover: #1d1c24;
+    --ds-active: #25242d;
+    --ds-avatar: #23222b;
+    --ds-segment-track: #121118;
+    --ds-segment-thumb: #23222b;
+    --ds-divider: #23222b;
+    --ds-border: #27262f;
+    --ds-border-strong: #2c2b35;
+    --ds-border-stronger: #302f39;
+    --ds-border-hover: #3c3b46;
+    --ds-border-focus: #4c4b57;
+    --ds-text: #ededed;
+    --ds-text-strong: #ededed;
+    --ds-text-secondary: #b6b5c0;
+    --ds-text-muted: #9b9aa7;
+    --ds-text-faint: #81808d;
+    --ds-text-subtle: #5e5d6a;
+    --ds-inverse: #ededed;
+    --ds-code: #111017;
+    --ds-inverse-text: #16151c;
+    --ds-ring: #6a78f0;
+    --ds-blue: #8c98ff;
+    --ds-blue-strong: #aab3ff;
+    --ds-blue-bg: #191b3a;
+    --ds-blue-border: #2c3270;
+    --ds-panel-ring: #23222b;
+    --ds-overlay: rgb(8 7 14 / 0.65);
+    --ds-scrollbar: #34333d;
+    --ds-shimmer-base: #1d1c24;
+
+    --background: #16151c;
+    --card: #19181f;
+    --popover: #1a1920;
+    --secondary: #22212a;
+    --muted: #22212a;
+    --accent: #22212a;
+    --border: #27262f;
+    --input: #2c2b35;
+    --ring: #6a78f0;
+    --sidebar-background: #0e0d14;
+    --sidebar: #0e0d14;
+    --sidebar-accent: #22212a;
+    --sidebar-border: #23222b;
+}
+
+/*
+ * The new dashboard puts each page on a rounded panel, so a page's own tables sit in a frame set in
+ * from its edges, in line with the toolbar and the header above them. Tables inside a card keep
+ * the card's edges.
+ */
+.dash-new #main .dash-table:not(.dash-card .dash-table, .dash-table-bare) {
+    margin: 0 1.25rem 1.25rem;
+    border: 0.5px solid var(--dash-edge-card);
+    border-radius: 10px;
+    background: var(--dash-bg-card);
+
+    & > table > tbody > tr:last-child > td {
+        border-bottom-color: transparent;
+    }
+}
+
+/*
+ * On a phone a table is too wide to read, so the new dashboard draws each row as a short card: the
+ * first cell is its title, and the other cells sit under it with their column's name (DashTable.vue
+ * puts the name on each cell). Nothing is cut off at the panel's edge.
+ */
+@media (width < 40rem) {
+    .dash-new #main .dash-table:not(.dash-card .dash-table, .dash-table-bare) {
+        margin: 0 1rem 1rem;
+    }
+
+    .dash-new .dash-table {
+        overflow-x: visible;
+
+        & > table {
+            display: block;
+            min-width: 0;
+        }
+
+        & > table > thead {
+            display: none;
+        }
+
+        & > table > tbody {
+            display: block;
+        }
+
+        & > table > tbody > tr {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: 10px 22px;
+            padding: 12px 16px;
+            border-bottom: 0.5px solid var(--dash-edge-row);
+        }
+
+        & > table > tbody > tr:last-child {
+            border-bottom: 0;
+        }
+
+        & > table > tbody > tr > td {
+            display: block;
+            width: auto !important;
+            min-width: 0 !important;
+            max-width: 100%;
+            padding: 0;
+            border: 0 !important;
+        }
+
+        & > table > tbody > tr > td:first-child {
+            flex-basis: 100%;
+        }
+
+        & > table > tbody > tr > td:empty,
+        & > table > tbody > tr > td[data-blank] {
+            display: none;
+        }
+
+        & > table > tbody > tr > td > div {
+            height: auto !important;
+            min-height: 0 !important;
+            padding: 0 !important;
+            white-space: normal;
+        }
+
+        &
+            > table
+            > tbody
+            > tr
+            > td:not(:first-child):not([data-label=''])[data-label]::before {
+            content: attr(data-label);
+            display: block;
+            margin-bottom: 3px;
+            font-size: 11px;
+            line-height: 14px;
+            color: var(--dash-fg-muted);
+        }
+    }
+}
+
+/*
+ * The new dashboard in dark: dialogs and menus (.ds-modal) in the ink panel colour, and the
+ * neutral greys some components set by hand given the same touch of violet as the palette above.
+ * Unlayered, so it wins over the utility classes it re-tints; the classic dashboard is untouched.
+ */
+.dash-new {
+    --ds-modal-bg: #ffffff;
+}
+
+.dash-new:where(.dark) {
+    --ds-modal-bg: linear-gradient(180deg, #17161d 50%, #1a1920);
+    /* Menus and dropdowns in the same ink as dialogs, not the classic neutral grey. */
+    --ds-menu: #1c1b23;
+    --ds-menu-icon: #9897a4;
+    --ds-menu-rule: #2a2933;
+    --ds-menu-hover: #26252f;
+}
+
+.dash-new.dark .ds-modal {
+    box-shadow:
+        #2c2b35 0 0.8px 0 inset,
+        rgb(255 255 255 / 0.08) 0 1px 2px -1px inset,
+        rgb(0 0 0 / 0.5) 0 2px 4px -1px,
+        rgb(0 0 0 / 0.55) 0 24px 64px -12px;
+}
+
+.dash-new.dark .dark\:bg-\[\#101010\] {
+    background-color: #100f17;
+}
+.dash-new.dark .dark\:bg-\[\#131313\] {
+    background-color: #13121a;
+}
+.dash-new.dark .dark\:bg-\[\#141414\] {
+    background-color: #14131b;
+}
+.dash-new.dark .dark\:bg-\[\#151515\] {
+    background-color: #15141c;
+}
+.dash-new.dark .dark\:bg-\[\#161616\] {
+    background-color: #16151d;
+}
+.dash-new.dark .dark\:bg-\[\#171717\] {
+    background-color: #17161e;
+}
+.dash-new.dark .dark\:bg-\[\#181818\] {
+    background-color: #18171f;
+}
+.dash-new.dark .dark\:bg-\[\#191919\] {
+    background-color: #191820;
+}
+.dash-new.dark .dark\:bg-\[\#1a1a1a\] {
+    background-color: #1a1921;
+}
+.dash-new.dark .dark\:bg-\[\#1b1b1b\] {
+    background-color: #1b1a22;
+}
+.dash-new.dark .dark\:bg-\[\#1c1c1c\] {
+    background-color: #1c1b23;
+}
+.dash-new.dark .dark\:bg-\[\#1d1d1d\] {
+    background-color: #1d1c24;
+}
+.dash-new.dark .dark\:bg-\[\#1e1e1e\] {
+    background-color: #1e1d25;
+}
+.dash-new.dark .dark\:bg-\[\#1f1f1f\] {
+    background-color: #1f1e26;
+}
+.dash-new.dark .dark\:bg-\[\#202020\] {
+    background-color: #201f27;
+}
+.dash-new.dark .dark\:bg-\[\#212121\] {
+    background-color: #212028;
+}
+.dash-new.dark .dark\:bg-\[\#232323\] {
+    background-color: #23222a;
+}
+.dash-new.dark .dark\:bg-\[\#242424\] {
+    background-color: #24232b;
+}
+.dash-new.dark .dark\:bg-\[\#262626\] {
+    background-color: #26252d;
+}
+.dash-new.dark .dark\:bg-\[\#272727\] {
+    background-color: #27262e;
+}
+.dash-new.dark .dark\:bg-\[\#292929\] {
+    background-color: #292830;
+}
+.dash-new.dark .dark\:bg-\[\#2a2a2a\] {
+    background-color: #2a2931;
+}
+.dash-new.dark .dark\:bg-\[\#2b2b2b\] {
+    background-color: #2b2a32;
+}
+.dash-new.dark .dark\:bg-\[\#2d2d2d\] {
+    background-color: #2d2c34;
+}
+.dash-new.dark .dark\:bg-\[\#2e2e2e\] {
+    background-color: #2e2d35;
+}
+.dash-new.dark .dark\:bg-\[\#3a3a3a\] {
+    background-color: #3a3941;
+}
+.dash-new.dark .dark\:bg-\[\#3d3d3d\] {
+    background-color: #3d3c44;
+}
+.dash-new.dark .dark\:border-\[\#232323\] {
+    border-color: #23222a;
+}
+.dash-new.dark .dark\:border-\[\#262626\] {
+    border-color: #26252d;
+}
+.dash-new.dark .dark\:border-\[\#292929\] {
+    border-color: #292830;
+}
+.dash-new.dark .dark\:border-\[\#2a2a2a\] {
+    border-color: #2a2931;
+}
+.dash-new.dark .dark\:border-\[\#2c2c2c\] {
+    border-color: #2c2b33;
+}
+.dash-new.dark .dark\:border-\[\#2d2d2d\] {
+    border-color: #2d2c34;
+}
+.dash-new.dark .dark\:border-\[\#2e2e2e\] {
+    border-color: #2e2d35;
+}
+.dash-new.dark .dark\:border-\[\#303030\] {
+    border-color: #302f37;
+}
+.dash-new.dark .dark\:border-\[\#323232\] {
+    border-color: #323139;
+}
+.dash-new.dark .dark\:border-\[\#343434\] {
+    border-color: #34333b;
+}
+.dash-new.dark .dark\:border-\[\#353535\] {
+    border-color: #35343c;
+}
+.dash-new.dark .dark\:border-\[\#363636\] {
+    border-color: #36353d;
+}
+.dash-new.dark .dark\:border-\[\#383838\] {
+    border-color: #38373f;
+}
+.dash-new.dark .dark\:border-\[\#3d3d3d\] {
+    border-color: #3d3c44;
+}
+.dash-new.dark .dark\:border-\[\#404040\] {
+    border-color: #403f47;
+}
+.dash-new.dark .dark\:from-\[\#1e1e1e\] {
+    --tw-gradient-from: #1e1d25;
+}
+.dash-new.dark .dark\:from-\[\#292929\] {
+    --tw-gradient-from: #292830;
+}
+.dash-new.dark .dark\:from-\[\#2e2e2e\] {
+    --tw-gradient-from: #2e2d35;
+}
+.dash-new.dark .dark\:stroke-\[\#262626\] {
+    stroke: #26252d;
+}
+.dash-new.dark .dark\:stroke-\[\#2a2a2a\] {
+    stroke: #2a2931;
+}
+.dash-new.dark .dark\:stroke-\[\#3a3a3a\] {
+    stroke: #3a3941;
+}
+.dash-new.dark .dark\:to-\[\#202020\] {
+    --tw-gradient-to: #201f27;
+}
+.dash-new.dark .dark\:to-\[\#232323\] {
+    --tw-gradient-to: #23222a;
+}
+
+.dash-new.dark
+    .dark\:bg-\[linear-gradient\(164\.5deg\,\#222222_14\.286\%\,\#161616_85\.714\%\)\] {
+    background-image: linear-gradient(
+        164.5deg,
+        #222129 14.286%,
+        #16151d 85.714%
+    );
+}
+
+/*
+ * The "New" badge on a sidebar row: a blue pill with a sheen that passes over it now and then.
+ * Still for anyone who asks for less motion.
+ */
+.nav-new-badge {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #4a73ff 0%, #3361ff 45%, #6d4bff 100%);
+    box-shadow:
+        inset 0 0.5px 0 rgb(255 255 255 / 0.35),
+        0 1px 2px rgb(20 30 120 / 0.35);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: 0.01em;
+
+    &::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(
+            105deg,
+            transparent 30%,
+            rgb(255 255 255 / 0.55) 48%,
+            rgb(255 255 255 / 0.15) 56%,
+            transparent 70%
+        );
+        transform: translateX(-120%);
+        animation: nav-new-sheen 3.6s ease-in-out 1s infinite;
+    }
+}
+
+@keyframes nav-new-sheen {
+    0% {
+        transform: translateX(-120%);
+    }
+    35%,
+    100% {
+        transform: translateX(120%);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .nav-new-badge::after {
+        animation: none;
+        opacity: 0;
+    }
+}
+
+/*
+ * The new dashboard draws every older control like its own, so pages that still use them match
+ * the rest: raised buttons as dashboard buttons, a search box made from one as a sunken field,
+ * segmented filters as filter pills, and inputs, selects and text areas as dashboard fields.
+ * Unlayered, so it wins over the utility classes on them; the classic dashboard is untouched.
+ */
+.dash-new .ds-raised-button {
+    height: 32px;
+    gap: 7px;
+    padding: 0 11px 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: linear-gradient(
+        180deg,
+        var(--dash-button-from),
+        var(--dash-button-to)
+    );
+    color: var(--dash-fg-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    box-shadow: var(--dash-button-inset), var(--dash-button-shadow);
+
+    &:hover {
+        background: linear-gradient(
+            180deg,
+            var(--dash-button-hover-from),
+            var(--dash-button-hover-to)
+        );
+        color: var(--dash-fg-primary);
+    }
+}
+
+.dash-new label.ds-raised-button {
+    border: 0.5px solid var(--dash-edge-field);
+    background: var(--dash-bg-well);
+    box-shadow: var(--dash-shadow-field);
+    color: var(--dash-fg-primary);
+    font-weight: 400;
+
+    &:hover {
+        background: var(--dash-bg-well);
+    }
+
+    &:focus-within {
+        border-color: var(--dash-edge-checkbox-hover);
+        outline: none;
+    }
+
+    & kbd {
+        border: 0.5px solid var(--dash-edge-field);
+        border-radius: 5px;
+        background: var(--dash-bg-field);
+        color: var(--dash-fg-tertiary);
+    }
+}
+
+.dash-new .ds-segments {
+    height: 31px;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 0.5px solid var(--dash-edge-row);
+    border-radius: 8px;
+    background: var(--dash-bg-well);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.06);
+
+    & > a,
+    & > button {
+        height: 25px;
+        padding: 0 10px;
+        border-radius: 6px;
+        color: var(--dash-fg-tertiary);
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 16px;
+        letter-spacing: -0.005em;
+
+        &:hover {
+            color: var(--dash-fg-secondary);
+        }
+
+        &[aria-current='page'],
+        &[aria-pressed='true'],
+        &[role='tab'][aria-selected='true'] {
+            background: var(--dash-bg-pill);
+            color: var(--dash-fg-primary);
+            box-shadow:
+                0 1px 2px rgb(0 0 0 / 0.12),
+                0 0 0 0.5px rgb(0 0 0 / 0.06);
+        }
+    }
+}
+
+.dash-new.dark .ds-segments {
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.4);
+
+    & > a,
+    & > button {
+        &[aria-current='page'],
+        &[aria-pressed='true'],
+        &[role='tab'][aria-selected='true'] {
+            box-shadow:
+                0 1px 1.5px rgb(0 0 0 / 0.5),
+                inset 0 1px 0 rgb(255 255 255 / 0.05);
+        }
+    }
+}
+
+.dash-new
+    :is(
+        [data-slot='input'],
+        [data-slot='select-trigger'],
+        [data-slot='textarea'],
+        .ds-select,
+        select.ds-field
+    ) {
+    border: 0.5px solid var(--dash-edge-field);
+    border-radius: 8px;
+    background-color: var(--dash-bg-field);
+    box-shadow: var(--dash-shadow-field);
+    color: var(--dash-fg-primary);
+    font-size: 13px;
+
+    &:focus-visible,
+    &:focus {
+        border-color: var(--dash-edge-checkbox-hover);
+    }
+
+    &::placeholder {
+        color: var(--dash-fg-faint);
+    }
+}
+
+.dash-new :is([data-slot='input'], [data-slot='select-trigger'], .ds-select) {
+    height: 32px;
+}
+
+/* The admin's pages are built from the classic tile. In the admin's new frame a tile is drawn as the
+   new dashboard draws its cards: a hairline edge on the panel's own colour, with rows ruled in the
+   table's ink. */
+.admin-shell .ds-tile,
+.admin-shell.dark .ds-tile,
+.dark .admin-shell .ds-tile {
+    --tile-bg: var(--dash-bg-card);
+    --tile-head: var(--dash-bg-card);
+    --tile-inner: var(--dash-bg-canvas);
+    --tile-edge: var(--dash-edge-card);
+    --tile-rule: var(--dash-edge-row);
+
+    border-radius: 12px;
+    box-shadow: var(--tile-edge) 0 0 0 0.5px;
+}
+
+/* Settings › Profile › Blur IP addresses (lib/blurIps.ts). The text goes clear and its shadow is
+   the blur; where a browser draws no shadow on a highlight, the tint alone still covers it. Fields
+   holding an IP blur their text the same way until you click into them. */
+::highlight(blurred-ip) {
+    color: transparent;
+    background-color: rgb(128 128 128 / 0.16);
+    text-shadow: 0 0 7px rgb(0 0 0 / 0.75);
+}
+
+.dark ::highlight(blurred-ip) {
+    text-shadow: 0 0 7px rgb(255 255 255 / 0.75);
+}
+
+[data-blur-ips] [data-blur-ip]:not(:focus) {
+    color: transparent !important;
+    text-shadow: 0 0 7px rgb(0 0 0 / 0.75) !important;
+}
+
+[data-blur-ips] [data-blur-ip]:is(.dark *):not(:focus) {
+    text-shadow: 0 0 7px rgb(255 255 255 / 0.75) !important;
+}
+
+/* ---------- Sign-in pages (AuthPanelLayout), as serveros.com draws them ----------
+   The navy split from the site's ColourAuth: the form on #14131e, the pixel band and the dashboard beside it.
+   Pages use the au-* classes; shared pieces (the Google, GitHub, SSO and passkey buttons, Input, PasswordInput)
+   take the look from the tokens and the rules under them, so they need no changes of their own. */
+.au {
+    --au-ground: #14131e;
+    --au-sunk: #0f0e18;
+    --au-royal: #4455d9;
+    --au-royal-hover: #5566e3;
+    --au-ink: #edeef0;
+    --au-soft: #b4b6c0;
+    --au-muted: #8b8e98;
+    --au-danger: #ff9592;
+    --au-ok: #34d399;
+    --au-ease: cubic-bezier(0.23, 1, 0.32, 1);
+
+    /* The panel's own buttons and fields, retinted for the navy */
+    --ds-primary-bg: var(--au-royal);
+    --ds-primary-border: var(--au-royal);
+    --ds-primary-text: #fff;
+    --ds-primary-bg-hover: var(--au-royal-hover);
+    --ds-primary-border-hover: var(--au-royal-hover);
+    --ds-field: #232232;
+    --ds-hover: #2a2939;
+    --ds-border: rgb(255 255 255 / 0.1);
+    --ds-border-strong: #343349;
+    --ds-border-hover: #403f57;
+    --ds-divider: rgb(255 255 255 / 0.08);
+    --ds-text: var(--au-ink);
+    --ds-text-secondary: var(--au-soft);
+    --ds-text-muted: var(--au-muted);
+    --ds-text-faint: var(--au-muted);
+    --ds-ring: var(--au-muted);
+    --ds-red: var(--au-danger);
+    --ds-green: var(--au-ok);
+
+    color-scheme: dark;
+    color: var(--au-ink);
+    background: var(--au-ground);
+}
+
+/* The page behind the split (overscroll, anything taller than the screen) is the same navy */
+html:has(.au),
+html:has(.au) body {
+    background-color: #14131e;
+}
+
+.au-title {
+    font-size: 24px;
+    line-height: 30px;
+    font-weight: 500;
+    letter-spacing: -0.03em;
+    text-wrap: balance;
+    color: var(--au-ink);
+}
+.au-lede {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--au-muted);
+    text-wrap: pretty;
+}
+.au-alert,
+.au-notice {
+    margin-top: 24px;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 20px;
+}
+.au-alert {
+    background: rgb(255 149 146 / 0.1);
+    color: var(--au-danger);
+    box-shadow: inset 0 0 0 0.5px rgb(255 149 146 / 0.25);
+}
+.au-notice {
+    background: rgb(52 211 153 / 0.1);
+    color: var(--au-ok);
+    box-shadow: inset 0 0 0 0.5px rgb(52 211 153 / 0.25);
+}
+.au-error {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--au-danger);
+}
+.au-or {
+    margin-block: 16px;
+    text-align: center;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--au-muted);
+}
+.au-foot {
+    margin-top: 24px;
+    text-align: center;
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--au-muted);
+}
+.au-link {
+    color: var(--au-ink);
+    text-decoration: underline;
+    text-decoration-color: rgb(255 255 255 / 0.25);
+    text-underline-offset: 3px;
+    cursor: pointer;
+    transition: text-decoration-color 150ms var(--au-ease);
+}
+.au-link:hover {
+    text-decoration-color: rgb(255 255 255 / 0.7);
+}
+.au-quiet {
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--au-muted);
+    cursor: pointer;
+    transition: color 150ms var(--au-ease);
+}
+.au-quiet:hover {
+    color: var(--au-ink);
+}
+.au-pill {
+    border-radius: 999px;
+    background: rgb(255 255 255 / 0.08);
+    padding-inline: 6px;
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    letter-spacing: normal;
+    color: var(--au-soft);
+}
+
+/* Buttons: 0.5px edge, short crisp drop, squeeze on press; the panel's own (appButtonClasses) match */
+.au-btn,
+.au :is(a, button)[class*='bg-(--ds-field)'],
+.au :is(a, button)[class*='bg-(--ds-primary-bg)'] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 36px;
+    min-height: 36px;
+    padding-inline: 14px;
+    border-radius: 8px;
+    border: 0.5px solid transparent;
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow:
+        0 1px 2px rgb(0 0 0 / 0.45),
+        0 3px 4px -2px rgb(0 0 0 / 0.3);
+    transition:
+        background 150ms var(--au-ease),
+        filter 150ms var(--au-ease),
+        scale 150ms var(--au-ease);
+}
+.au-btn {
+    width: 100%;
+}
+.au-btn:active,
+.au :is(a, button)[class*='bg-(--ds-field)']:active,
+.au :is(a, button)[class*='bg-(--ds-primary-bg)']:active {
+    scale: 0.97;
+}
+.au-btn:disabled {
+    cursor: default;
+    opacity: 0.6;
+}
+.au-btn-primary,
+.au :is(a, button)[class*='bg-(--ds-primary-bg)'] {
+    color: #fff;
+    background: var(--au-royal);
+    border-color: var(--au-royal);
+    box-shadow:
+        inset 0 1px 0 rgb(255 255 255 / 0.14),
+        0 1px 2px rgb(0 0 0 / 0.45),
+        0 3px 4px -2px rgb(0 0 0 / 0.3);
+}
+.au-btn-secondary,
+.au :is(a, button)[class*='bg-(--ds-field)'] {
+    color: #fff;
+    background: linear-gradient(to bottom, #262536, #1f1e2d);
+    border-color: #343349;
+}
+@media (hover: hover) and (pointer: fine) {
+    .au-btn-primary:hover:not(:disabled),
+    .au :is(a, button)[class*='bg-(--ds-primary-bg)']:hover {
+        background: var(--au-royal-hover);
+        border-color: var(--au-royal-hover);
+    }
+    .au-btn-secondary:hover:not(:disabled),
+    .au :is(a, button)[class*='bg-(--ds-field)']:hover {
+        background: linear-gradient(to bottom, #2c2b3e, #252434);
+    }
+}
+@media (pointer: coarse) {
+    .au-btn {
+        height: 44px;
+    }
+}
+.au-btn:focus-visible,
+.au-link:focus-visible,
+.au-quiet:focus-visible,
+.au-icon-btn:focus-visible {
+    outline: 2px solid var(--au-muted);
+    outline-offset: 2px;
+}
+/* "Last used" inside the royal button */
+.au-btn-primary .au-pill {
+    color: #fff;
+    background: rgb(255 255 255 / 0.18);
+}
+
+/* Fields: a well sunk into the page, 36px with a mouse and 44px with 16px text to a finger */
+.au-field,
+.au [data-slot='input'] {
+    display: block;
+    width: 100%;
+    height: 36px;
+    padding-inline: 12px;
+    border-radius: 8px;
+    border: 0.5px solid rgb(255 255 255 / 0.1);
+    background-color: var(--au-sunk);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.45);
+    color: var(--au-ink);
+    font-size: 13px;
+    letter-spacing: -0.01em;
+    transition:
+        border-color 150ms var(--au-ease),
+        background-color 150ms var(--au-ease);
+}
+.au-field::placeholder,
+.au [data-slot='input']::placeholder {
+    color: var(--au-muted);
+}
+.au-field:focus,
+.au [data-slot='input']:focus {
+    outline: none;
+    border-color: rgb(255 255 255 / 0.26);
+    background-color: #191826;
+    --tw-ring-shadow: 0 0 #0000;
+}
+.au-field:focus-visible,
+.au [data-slot='input']:focus-visible {
+    outline: 2px solid var(--au-muted);
+    outline-offset: 2px;
+}
+.au-field[aria-invalid='true'],
+.au [data-slot='input'][aria-invalid='true'] {
+    border-color: transparent;
+    box-shadow:
+        inset 0 1px 2px rgb(0 0 0 / 0.45),
+        0 0 0 1px var(--au-danger);
+}
+.au-field[readonly],
+.au [data-slot='input'][readonly] {
+    color: var(--au-soft);
+}
+.au-field:autofill,
+.au [data-slot='input']:autofill {
+    -webkit-text-fill-color: var(--au-ink);
+    caret-color: var(--au-ink);
+    transition: background-color 0s 100000s;
+}
+@media (hover: hover) and (pointer: fine) {
+    .au-field:hover:not(:focus),
+    .au [data-slot='input']:hover:not(:focus) {
+        border-color: rgb(255 255 255 / 0.18);
+    }
+}
+@media (pointer: coarse) {
+    .au-field,
+    .au [data-slot='input'] {
+        height: 44px;
+        font-size: 16px;
+    }
+}
+.au-code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    letter-spacing: 0.2em;
+    font-variant-numeric: tabular-nums;
+}
+.au-code::placeholder {
+    font-family: var(--font-ui, inherit);
+    letter-spacing: -0.01em;
+}
+/* A small square button inside a field, at its right edge (show password, passkey) */
+.au-icon-btn {
+    position: absolute;
+    top: 50%;
+    right: 6px;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    translate: 0 -50%;
+    border-radius: 6px;
+    color: var(--au-muted);
+    cursor: pointer;
+    transition:
+        color 150ms var(--au-ease),
+        background-color 150ms var(--au-ease),
+        scale 150ms var(--au-ease);
+}
+.au-icon-btn:hover {
+    color: var(--au-ink);
+    background: rgb(255 255 255 / 0.06);
+}
+.au-icon-btn:active {
+    scale: 0.92;
+}
+/* The workspace address field and labels that shared pieces draw */
+.au [data-slot='slug-input'] {
+    height: 36px;
+    border-radius: 8px;
+    border: 0.5px solid rgb(255 255 255 / 0.1);
+    background-color: var(--au-sunk);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.45);
+    --tw-ring-shadow: 0 0 #0000;
+}
+.au [data-slot='slug-input']:focus-within {
+    border-color: rgb(255 255 255 / 0.26);
+    background-color: #191826;
+}
+.au [data-slot='label'] {
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--au-soft);
+}
+
+/* The phone layout (html.mobile-ui, SERVEROS_MOBILE). Under 768px every dialog is a bottom sheet:
+   full width, rising from the bottom edge, sitting on the keyboard when one is open
+   (--keyboard-inset, set by useKeyboardInset), with a handle to drag it closed (DialogContent.vue).
+   The handle stays at the top while a long sheet scrolls under it. */
+[data-slot='dialog-grab'] {
+    display: none;
+}
+
+@media (max-width: 767px) {
+    html.mobile-ui [data-slot='dialog-content'] {
+        top: auto !important;
+        bottom: var(--keyboard-inset, 0px) !important;
+        left: 0 !important;
+        right: 0 !important;
+        translate: none !important;
+        width: 100% !important;
+        max-width: none !important;
+        max-height: calc(
+            var(--visual-height, 100dvh) - env(safe-area-inset-top, 0px) - 12px
+        ) !important;
+        overflow-y: auto !important;
+        overscroll-behavior: contain;
+        border-width: 0.5px 0 0 !important;
+        border-radius: 18px 18px 0 0 !important;
+        box-shadow: 0 -12px 40px rgb(0 0 0 / 0.18) !important;
+        --tw-enter-scale: 1 !important;
+        --tw-exit-scale: 1 !important;
+        --tw-enter-opacity: 1 !important;
+        --tw-exit-opacity: 1 !important;
+        --tw-enter-translate-y: 100% !important;
+        --tw-exit-translate-y: 100% !important;
+        animation-duration: 340ms !important;
+        animation-timing-function: cubic-bezier(0.32, 0.72, 0, 1) !important;
+    }
+
+    html.mobile-ui [data-slot='dialog-content'][data-state='closed'] {
+        animation-duration: 220ms !important;
+        animation-timing-function: cubic-bezier(0.4, 0, 1, 1) !important;
+    }
+
+    /* Clear of the home indicator, unless the keyboard is already covering it. */
+    html.mobile-ui [data-slot='dialog-content']::after {
+        content: '';
+        display: block;
+        flex-shrink: 0;
+        height: max(
+            0px,
+            env(safe-area-inset-bottom, 0px) - var(--keyboard-inset, 0px)
+        );
+    }
+
+    html.mobile-ui [data-slot='dialog-grab'] {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        display: flex;
+        justify-content: center;
+        height: 20px;
+        padding-top: 7px;
+        /* No background, as iOS draws its own: the handle floats over a sheet that scrolls under it. */
+        touch-action: none;
+        cursor: grab;
+    }
+
+    html.mobile-ui [data-slot='dialog-grab'] > span {
+        width: 36px;
+        height: 5px;
+        border-radius: 999px;
+        background: var(--color-edge-strong);
+    }
 }

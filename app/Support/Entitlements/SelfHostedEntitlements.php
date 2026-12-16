@@ -8,7 +8,7 @@ use App\Models\Workspace;
 
 class SelfHostedEntitlements implements Entitlements
 {
-    public const array FREE_FEATURES = [Feature::StaffRoles, Feature::StatusPages, Feature::Automations];
+    public const array FREE_FEATURES = [Feature::StaffRoles, Feature::CustomRoles, Feature::Sso, Feature::Scim, Feature::StatusPages, Feature::Automations, Feature::LoadBalancing, Feature::ElasticScaling];
 
     public function active(Workspace $workspace): bool
     {
@@ -24,6 +24,7 @@ class SelfHostedEntitlements implements Entitlements
     {
         $value = config('serveros.self_hosted.'.$limit->value);
 
-        return $value === null ? null : (int) $value;
+        // Set but empty in .env: not set.
+        return $value === null || $value === '' ? null : (int) $value;
     }
 }

@@ -3,6 +3,8 @@
 namespace App\Models;
 
 use App\Casts\WorkflowGraph;
+use App\Support\Deploys\HostControl;
+use App\Support\Workflows\AgentAccess;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -16,7 +18,9 @@ use Illuminate\Support\Str;
  * @property string $name
  * @property string|null $description
  * @property bool $enabled
+ * @property string $agent_access
  * @property bool $internal
+ * @property bool $host_control
  * @property string $trigger
  * @property array{nodes: list<array<string, mixed>>, edges: list<array<string, mixed>>} $graph
  * @property string|null $webhook_hash
@@ -38,11 +42,28 @@ class Workflow extends Model
 
     protected $hidden = ['webhook_token', 'webhook_hash'];
 
+    /**
+     * Its steps run for whoever saved it last, so what they may do to a
+     * machine is theirs too: saved through a connection that can't run
+     * commands, it deploys nothing that controls a machine (HostControl).
+     */
+    protected static function booted(): void
+    {
+        static::saving(function (Workflow $workflow) {
+            if (! $workflow->exists || $workflow->isDirty(['graph', 'run_as'])) {
+                $workflow->host_control = HostControl::allowed();
+            }
+            // A step that stops or destroys something holds agents to asking first.
+            $workflow->agent_access = AgentAccess::clamp($workflow->agent_access, $workflow->graph);
+        });
+    }
+
     protected function casts(): array
     {
         return [
             'enabled' => 'boolean',
             'internal' => 'boolean',
+            'host_control' => 'boolean',
             'graph' => WorkflowGraph::class,
             'webhook_token' => 'encrypted',
             'next_run_at' => 'datetime',

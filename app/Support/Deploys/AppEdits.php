@@ -4,6 +4,7 @@ namespace App\Support\Deploys;
 
 use App\Models\Machine;
 use App\Support\DaemonJobQueue;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Projects\AppSettings;
 use Illuminate\Validation\ValidationException;
 
@@ -34,6 +35,11 @@ final class AppEdits
                 : 'An app built from code can’t switch to a prebuilt image. Deploy the image as a new app instead.']);
         }
         $next->check($machine, $prefix, ! $image);
+        // Refused here, as a mistake in the form, rather than when the
+        // deploy it starts reaches the queue.
+        if (DaemonJobQueue::hasReadOnlyVolume($next->volumes) && ($reason = DaemonJobQueue::featureRefusal($machine, 'read_only_volumes')) !== null) {
+            throw ValidationException::withMessages([$prefix.'volumes' => $reason]);
+        }
         if ($next->method === BuildSettings::COMPOSE && $next->port === null && ($spec['domains'] ?? []) !== []) {
             throw ValidationException::withMessages([$prefix.'port' => 'Give the port your Compose file publishes, so the domain has somewhere to send visitors.']);
         }
@@ -78,9 +84,16 @@ final class AppEdits
             if (preg_match(EnvFile::NAME_PATTERN, (string) $name) !== 1) {
                 throw ValidationException::withMessages(['set' => "{$name} isn’t a setting name: use letters, digits and underscores, not starting with a digit."]);
             }
+            if (isset($set[$name]) && SettingNames::refused((string) $name)) {
+                throw ValidationException::withMessages(['set' => SettingNames::reason((string) $name)]);
+            }
             if (isset($managed[$name])) {
                 throw ValidationException::withMessages(['set' => "{$name} comes from the connection to {$managed[$name]}. Disconnect it to change it yourself."]);
             }
+        }
+        // A secret reference outside the paths its OpenBao account allows is refused here, and again as it's deployed.
+        if (($reason = SecretReferences::refusal($machine->workspace, $set)) !== null) {
+            throw ValidationException::withMessages(['set' => $reason]);
         }
         if (($both = array_intersect(array_map('strval', array_keys($set)), $remove)) !== []) {
             throw ValidationException::withMessages(['remove' => implode(', ', $both).' can’t be both changed and removed.']);

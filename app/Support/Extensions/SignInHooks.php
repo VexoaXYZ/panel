@@ -33,6 +33,15 @@ abstract class SignInHooks
         return false;
     }
 
+    /**
+     * Why this sign-in isn't enough to act in the workspace, in words for the person. With no request, the question
+     * is about a key or token used for them: could they get in at all?
+     */
+    public function refuseWorkspace(Workspace $workspace, User $user, ?Request $request): ?string
+    {
+        return null;
+    }
+
     /** @return array<string, mixed> */
     public function handoff(Request $request): array
     {

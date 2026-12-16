@@ -4,7 +4,6 @@ namespace App\Support;
 
 use App\Models\User;
 use App\Models\Workspace;
-use App\Support\Extensions\Extensions;
 use Illuminate\Support\Facades\DB;
 
 final class SetupGuide
@@ -131,18 +130,6 @@ final class SetupGuide
                 ],
             ],
         ];
-
-        $upgrade = app(Extensions::class)->upgradeLink();
-        if ($upgrade !== null && ! Edition::selfHosted()) {
-            $groups[] = [
-                'key' => 'plan',
-                'title' => self::t('Choose a plan'),
-                'locked' => $hasMachine ? null : self::t('Unlocks once a machine is connected'),
-                'steps' => [
-                    self::step('plan', 'Pick a plan', 'Priced by how many machines you connect.', $upgrade->path($workspace), $workspace->plan !== null),
-                ],
-            ];
-        }
 
         $steps = array_merge(...array_column($groups, 'steps'));
         $done = count(array_filter($steps, fn (array $step) => $step['done']));

@@ -21,4 +21,11 @@ enum Feature: string
     case StatusPages = 'status_pages';
 
     case Automations = 'automations';
+
+    case LoadBalancing = 'load_balancing';
+
+    case ElasticScaling = 'elastic_scaling';
+
+    /** SOC 2 and ISO 27001 evidence packs, and the access reviews that go in them. */
+    case EvidencePacks = 'evidence_packs';
 }

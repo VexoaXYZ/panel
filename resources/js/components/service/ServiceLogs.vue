@@ -46,7 +46,6 @@ const props = defineProps<{
     canFetch: boolean;
     machineJob: MachineJob;
     historyUrl: string;
-    planLabel: string | null;
 }>();
 
 const emit = defineEmits<{ fetch: [lines: number] }>();
@@ -288,16 +287,10 @@ const footer = computed(() => {
                     shown: count.toLocaleString(),
                 });
     const days = props.summary.retentionDays;
-    const kept = props.planLabel
-        ? days === 1
-            ? trans(':plan keeps logs for 1 day.', { plan: props.planLabel })
-            : trans(':plan keeps logs for :days days.', {
-                  plan: props.planLabel,
-                  days: String(days),
-              })
-        : days === 1
-          ? trans('Logs are kept for 1 day.')
-          : trans('Logs are kept for :days days.', { days: String(days) });
+    const kept =
+        days === 1
+            ? trans('Logs are kept for 1 day.')
+            : trans('Logs are kept for :days days.', { days: String(days) });
 
     return `${shown} ${kept}`;
 });
@@ -417,7 +410,7 @@ const select =
 
         <div
             ref="viewer"
-            class="relative min-h-80 flex-1 basis-0 overflow-auto rounded-[10px] border-[0.5px] border-edge-card bg-surface-field py-3 font-ui-mono text-[12px]/[18px] shadow-field"
+            class="relative min-h-80 flex-1 basis-0 overflow-auto rounded-[14px] border-[0.5px] border-edge-tray bg-surface-tray py-3 font-ui-mono text-[12px]/[18px] shadow-card"
             role="log"
             :aria-label="$t('Service logs')"
             aria-live="off"

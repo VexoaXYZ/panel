@@ -11,6 +11,10 @@ interface Billing
 
     public function currency(Workspace $workspace): ?Currency;
 
-    /** @return array{subscriptionStatus: string|null, hasBillingPortal: bool, contract: array{key: string, label: string, machines: int, included: int, extra: int, price: int, extraPrice: int, interval: string}|null} */
+    /**
+     * `planLabel` names what a workspace with no plan is on, where there is such a thing.
+     *
+     * @return array{subscriptionStatus: string|null, hasBillingPortal: bool, contract: array{key: string, label: string, machines: int, included: int, extra: int, price: int, extraPrice: int, interval: string}|null, planLabel?: string}
+     */
     public function summary(Workspace $workspace): array;
 }

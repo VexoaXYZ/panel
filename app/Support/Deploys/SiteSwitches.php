@@ -8,6 +8,7 @@ use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\LoadBalancing\AppLoadBalancing;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -223,6 +224,9 @@ final class SiteSwitches
         $settings = $machine->app_settings ?? [];
         $settings[$app] = [...($settings[$app] ?? []), 'site' => $next, 'site_job' => $record->id];
         $machine->forceFill(['app_settings' => $settings])->save();
+
+        // Fan out password protection, maintenance mode, and redirects to any active edge/multi-entry proxies.
+        app(AppLoadBalancing::class)->syncIfActive($machine, $app, $user);
 
         Activity::record($machine->workspace_id, 'app.site', $app, $machine, $user, self::changes($before, $next));
 

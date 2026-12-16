@@ -1,4 +1,5 @@
 import type { DefineComponent } from 'vue';
+import { loadInBackground } from '@/lib/backgroundLoad';
 
 type PageModule = { default: DefineComponent };
 type PageLoader = () => Promise<PageModule>;
@@ -67,21 +68,11 @@ export function preloadPanelPage(name: string): void {
 let workspacePreloadScheduled = false;
 
 export function preloadWorkspacePages(): void {
-    if (workspacePreloadScheduled || typeof window === 'undefined') {
+    if (workspacePreloadScheduled) {
         return;
     }
 
-    workspacePreloadScheduled = true;
-
-    const warm = (): void => {
-        for (const name of WORKSPACE_CORE_PAGES) {
-            preloadPanelPage(name);
-        }
-    };
-
-    if (typeof window.requestIdleCallback === 'function') {
-        window.requestIdleCallback(warm, { timeout: 2000 });
-    } else {
-        setTimeout(warm, 800);
-    }
+    workspacePreloadScheduled = loadInBackground(
+        WORKSPACE_CORE_PAGES.map((name) => () => preloadPanelPage(name)),
+    );
 }

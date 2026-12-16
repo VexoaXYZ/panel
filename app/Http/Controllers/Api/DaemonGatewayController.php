@@ -12,10 +12,13 @@ use App\Models\MachineSample;
 use App\Models\ServiceSample;
 use App\Models\StatusPage;
 use App\Models\TrafficRollup;
+use App\Support\Audit\JobOutcomes;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonFacts;
 use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
+use App\Support\Deploys\AppNodes;
+use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\Files\FileJobs;
@@ -23,25 +26,30 @@ use App\Support\Fixes\FixRunner;
 use App\Support\Health\JobAlerts;
 use App\Support\Images\ImageUpdates;
 use App\Support\Imports\Dokploy\DokployData;
-use App\Support\Imports\Dokploy\DokployHandoff;
-use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use App\Support\Integrations\GitLab\GitLabHooks;
+use App\Support\Integrations\OpenBao\SecretReferences;
+use App\Support\Integrations\OpenBao\SecretRotation;
 use App\Support\Integrations\Sentry\SentryReleases;
 use App\Support\Integrations\Slack\SlackChat;
 use App\Support\Logs\LogIngest;
 use App\Support\Logs\LogSkipRules;
 use App\Support\Machines\CloudflareTunnel;
 use App\Support\Machines\DaemonUpdateNotices;
+use App\Support\Machines\InventoryShape;
+use App\Support\Machines\MachineClones;
 use App\Support\Machines\MachineDisks;
 use App\Support\Machines\MachineMetadata;
+use App\Support\Machines\MachineMoves;
 use App\Support\Machines\MachineVitals;
 use App\Support\Machines\PackageUpdates;
 use App\Support\Machines\Readme\MachineReadmes;
 use App\Support\Machines\SshAccess;
+use App\Support\Machines\StaleServices;
 use App\Support\Projects\ProjectData;
 use App\Support\Projects\ProjectLinks;
 use App\Support\Projects\ProjectNetwork;
+use App\Support\Serverless\ServerlessDeploys;
 use App\Support\Traffic\ExistingSites;
 use App\Support\Traffic\TrafficSwitch;
 use App\Support\Workflows\WorkflowEngine;
@@ -55,9 +63,14 @@ use function Illuminate\Support\defer;
 
 class DaemonGatewayController extends Controller
 {
+    /** A group of other processes is listed once it uses this much CPU (percent of the machine) or memory. */
+    private const OTHER_PROCESS_CPU = 0.5;
+
+    private const OTHER_PROCESS_MEMORY = 64 * 1024 * 1024;
+
     private const FINISHED_JOB_STATES = ['succeeded', 'failed', 'cancelled', 'timed_out', 'refused'];
 
-    private const RESCAN_AFTER = ['deploy', 'rollback', 'service_remove', 'service_repair', 'service_action', 'service_clone', 'adopt', 'image_update', 'docker_prune', 'docker_install'];
+    private const RESCAN_AFTER = ['deploy', 'rollback', 'service_remove', 'service_repair', 'service_action', 'service_clone', 'adopt', 'unadopt', 'image_update', 'docker_prune', 'docker_install'];
 
     private function authorised(Request $request): bool
     {
@@ -88,6 +101,8 @@ class DaemonGatewayController extends Controller
             'hello.updates_automatic' => ['nullable', 'boolean'],
             'hello.pinned_version' => ['nullable', 'string', 'max:40'],
             'hello.proxy' => ['nullable', 'string', 'in:caddy,nginx,apache,traefik,none'],
+            'hello.deploy_secrets' => ['nullable', 'boolean'],
+            'hello.deploy_secrets_path' => ['nullable', 'boolean'],
         ]);
         $machine = Machine::query()->where('certificate_serial', $data['serial'])->where('uid', $data['hello']['machine_id'])->first();
         if ($machine === null) {
@@ -97,11 +112,16 @@ class DaemonGatewayController extends Controller
             return response()->json(['error' => 'The daemon protocol is unsupported.', 'code' => 'protocol_unsupported'], 422);
         }
 
+        AppNodes::reported();
         $versionBefore = $machine->daemon_version;
         $machine->forceFill([
             'name' => self::nameAfterHello($machine, $data['hello']['facts']),
             ...MachineMetadata::fromFacts($machine, $data['hello']['facts'], DaemonFacts::provider($data['hello']['facts'])),
             'daemon_version' => $data['hello']['daemon_version'],
+            // Older daemons leave it out, and would deploy without the settings `secrets` fills.
+            'deploy_secrets' => ($data['hello']['deploy_secrets'] ?? null) === true,
+            // Older daemons leave it out, and would unwrap without asking OpenBao where a token was made.
+            'deploy_secrets_path' => ($data['hello']['deploy_secrets_path'] ?? null) === true,
             'facts' => $data['hello']['facts'],
             'ip_address' => DaemonFacts::address($data['hello']['facts'], $machine->ip_address),
             'last_seen_at' => now(),
@@ -114,6 +134,14 @@ class DaemonGatewayController extends Controller
 
         if (is_string($versionBefore) && $versionBefore !== $machine->daemon_version) {
             app(DaemonUpdateNotices::class)->updated($machine, $versionBefore, $machine->daemon_version);
+        }
+
+        // A machine back from restarting with another's copy takes that machine's row now,
+        // before it reports anything, so its reports land there.
+        try {
+            $machine = app(MachineMoves::class)->saidHello($machine);
+        } catch (Throwable $e) {
+            report($e);
         }
 
         $reported = array_filter(
@@ -170,6 +198,8 @@ class DaemonGatewayController extends Controller
             'envelopes.*.payload' => ['required', 'array'],
         ]);
 
+        // After a gap in every machine's reports, all get time to come back.
+        AppNodes::reported();
         $changes = ['last_seen_at' => now(), 'disconnected_at' => null];
         $traffic = [];
         $firstInventory = $machine->inventory === null;
@@ -184,6 +214,14 @@ class DaemonGatewayController extends Controller
                     break;
                 case 'logs':
                     LogIngest::store($machine, $payload);
+                    break;
+                case 'event':
+                    match ($payload['kind'] ?? null) {
+                        SecretReferences::TOKEN_USED => SecretReferences::tokenUsed($machine, $payload),
+                        SecretReferences::TOKEN_MISMATCH => SecretReferences::tokenMismatch($machine, $payload),
+                        SecretReferences::TOKEN_INVALID => SecretReferences::tokenInvalid($machine, $payload),
+                        default => null,
+                    };
                     break;
                 case 'facts':
                     $changes['facts'] = $payload;
@@ -225,6 +263,10 @@ class DaemonGatewayController extends Controller
                         // The sites the machine's own web server configs serve, all of them.
                         $changes['traffic_sites'] = ExistingSites::stored($payload['traffic_sites']);
                     }
+                    if (is_array($payload['other'] ?? null)) {
+                        // What runs outside the services, measured beside them.
+                        $changes['other_processes'] = self::otherProcesses($payload['other']);
+                    }
                     if ($services !== []) {
                         $changes['service_stats'] = array_slice($services, 0, 200, true);
                         $this->recordServiceHistory($machine, $changes['service_stats']);
@@ -236,7 +278,9 @@ class DaemonGatewayController extends Controller
                     }
                     break;
                 case 'inventory':
-                    if (! isset($payload['services']) || ! is_array($payload['services']) || ! isset($payload['listeners']) || ! is_array($payload['listeners'])) {
+                    // Kept as the protocol says it is, whatever was sent: everything that reads an inventory relies on its shape.
+                    $payload = InventoryShape::clean($payload);
+                    if ($payload === null) {
                         return response()->json(['error' => 'Invalid inventory report.', 'code' => 'inventory_invalid'], 422);
                     }
                     if (($payload['scanned_at'] ?? 0) >= ($machine->inventory_scanned_at === null ? 0 : $machine->inventory_scanned_at->timestamp)) {
@@ -285,6 +329,8 @@ class DaemonGatewayController extends Controller
                         'result' => is_array($payload['result'] ?? null) ? FileJobs::seal($job, $payload['result']) : $job->result,
                         'error' => is_array($payload['error'] ?? null) ? $payload['error'] : ($late && $state === 'succeeded' ? null : $job->error),
                         'finished_at' => in_array($state, self::FINISHED_JOB_STATES, true) ? now() : null,
+                        // Any report, even only that it was accepted: the machine has the job.
+                        'acknowledged_at' => $job->acknowledged_at ?? now(),
                     ])->save();
 
                     if (in_array($state, self::FINISHED_JOB_STATES, true)) {
@@ -296,9 +342,17 @@ class DaemonGatewayController extends Controller
                         if ($job->kind === 'image_update') {
                             ImageUpdates::finished($job);
                         }
+                        try {
+                            SecretRotation::deployed($job);
+                        } catch (Throwable $e) {
+                            // The job is already saved as finished, so a resend would be dropped: what follows still has to run.
+                            report($e);
+                        }
                         if ($job->kind === SshAccess::KIND) {
                             SshAccess::finished($job);
                         }
+                        StaleServices::ingest($job);
+                        JobOutcomes::record($job);
                     }
 
                     if ($job->kind === 'backup_to') {
@@ -331,6 +385,11 @@ class DaemonGatewayController extends Controller
                             $changes['inventory'] = $this->withoutService($inventory, $job->service);
                             $changes['services_count'] = ServiceLabels::shownCount($machine, $changes['inventory']['services'] ?? []);
                             try {
+                                AppScaling::removed($machine, $job->service, $inventory, $job->user);
+                            } catch (Throwable $e) {
+                                report($e);
+                            }
+                            try {
                                 if (app(GitLabHooks::class)->removed($machine, $job->service, $inventory, $changes['inventory'])) {
                                     SyncGitLabHooks::dispatch($machine->workspace_id);
                                 }
@@ -344,10 +403,10 @@ class DaemonGatewayController extends Controller
                         $changes['proxy'] = $payload['result']['proxy'];
                     }
 
-                    if ($state === 'succeeded' && $job->kind === 'firewall_rule' && is_array($payload['result']['firewall'] ?? null)) {
+                    if ($state === 'succeeded' && $job->kind === 'firewall_rule' && ($firewall = InventoryShape::firewall($payload['result']['firewall'] ?? null)) !== null) {
                         $inventory = $changes['inventory'] ?? $machine->inventory;
                         if (is_array($inventory)) {
-                            $changes['inventory'] = [...$inventory, 'firewall' => $payload['result']['firewall']];
+                            $changes['inventory'] = [...$inventory, 'firewall' => $firewall];
                         }
                     }
 
@@ -564,6 +623,38 @@ class DaemonGatewayController extends Controller
         ];
     }
 
+    /**
+     * @param  array<array-key, mixed>  $other
+     * @return array{cpu: float, memUsed: int, processes: int, at: int, top: list<array{name: string, user: string, kernel: bool, cpu: float, memUsed: int, processes: int}>}
+     */
+    private static function otherProcesses(array $other): array
+    {
+        $usage = fn (array $from) => [
+            'cpu' => is_numeric($from['cpu_percent'] ?? null) ? round(max(0, min(100, (float) $from['cpu_percent'])), 2) : 0.0,
+            'memUsed' => is_numeric($from['mem_used'] ?? null) ? max(0, (int) $from['mem_used']) : 0,
+            'processes' => is_numeric($from['processes'] ?? null) ? max(0, (int) $from['processes']) : 0,
+        ];
+
+        $top = [];
+        foreach (array_slice(is_array($other['top'] ?? null) ? $other['top'] : [], 0, 30) as $group) {
+            if (! is_array($group) || ! is_string($group['name'] ?? null) || $group['name'] === '') {
+                continue;
+            }
+            $row = [
+                'name' => mb_substr($group['name'], 0, 64),
+                'user' => is_string($group['user'] ?? null) ? mb_substr($group['user'], 0, 64) : '',
+                'kernel' => ($group['kernel'] ?? false) === true,
+                ...$usage($group),
+            ];
+            // Idle shells and session helpers say nothing about what is using the machine.
+            if ($row['cpu'] >= self::OTHER_PROCESS_CPU || $row['memUsed'] >= self::OTHER_PROCESS_MEMORY) {
+                $top[] = $row;
+            }
+        }
+
+        return [...$usage($other), 'at' => now()->getTimestamp(), 'top' => $top];
+    }
+
     public function closed(Request $request, string $uid): JsonResponse
     {
         if (! $this->authorised($request)) {
@@ -580,6 +671,8 @@ class DaemonGatewayController extends Controller
 
     private function afterJob(DaemonJob $job): void
     {
+        // Always, not only when the whole report was taken: the job is saved already, and the machine doesn't send a report
+        // the panel turned down again, so what follows the job would never run.
         defer(function () use ($job) {
             app(DaemonJobQueue::class)->followUp($job);
             if ($job->kind === 'network') {
@@ -588,21 +681,35 @@ class DaemonGatewayController extends Controller
             if (in_array($job->kind, ['deploy', 'rollback'], true) && is_string($job->service)) {
                 app(DeployOnPush::class)->release($job->machine, $job->service);
             }
+            // Copies on other machines move on; their trouble never stops what follows.
+            if (in_array($job->kind, ['deploy', 'rollback', 'scale', 'upstreams', 'retire'], true)) {
+                try {
+                    app(AppNodes::class)->jobFinished($job);
+                } catch (Throwable $e) {
+                    report($e);
+                }
+            }
             if ($job->kind === 'deploy') {
                 app(ProjectLinks::class)->deployFinished($job);
                 app(ProjectData::class)->deployFinished($job);
                 Imports::jobFinished($job);
-                app(DokploySwitch::class)->jobFinished($job);
             }
             if ($job->kind === 'service_exec') {
                 app(ProjectData::class)->jobFinished($job);
             }
-            if ($job->kind === 'service_exec' || $job->kind === 'adopt') {
-                app(DokployData::class)->jobFinished($job);
-                app(DokploySwitch::class)->jobFinished($job);
+            if ($job->kind === 'serverless_build') {
+                app(ServerlessDeploys::class)->jobFinished($job);
             }
-            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options', 'adopt'], true)) {
-                app(DokployHandoff::class)->jobFinished($job);
+            if (in_array($job->kind, ['service_exec', 'adopt', 'unadopt'], true)) {
+                app(DokployData::class)->jobFinished($job);
+            }
+            // A move moves on, and its trouble never stops what follows either.
+            if (in_array($job->kind, ['backup_receiver', 'deploy', 'backup_to', 'restore', 'service_action', 'service_remove', 'firewall_rule', 'tunnel', ...MachineClones::KINDS], true)) {
+                try {
+                    app(MachineMoves::class)->jobFinished($job);
+                } catch (Throwable $e) {
+                    report($e);
+                }
             }
             PointCloudflareDomains::afterJob($job);
             app(SentryReleases::class)->jobFinished($job);
@@ -621,7 +728,7 @@ class DaemonGatewayController extends Controller
                     ['machine_id' => $machine->id, 'machine' => $machine->name, 'service' => $job->service, 'outcome' => $outcome, 'job_id' => $job->id]);
                 app(JobAlerts::class)->deployFinished($job);
             }
-        });
+        })->always();
     }
 
     /**
@@ -633,6 +740,9 @@ class DaemonGatewayController extends Controller
         $disks = [];
         foreach (array_slice($samples, 0, 64) as $disk) {
             if (! is_array($disk) || ! is_string($disk['mount'] ?? null) || ! is_numeric($disk['used_bytes'] ?? null) || ! is_numeric($disk['free_bytes'] ?? null)) {
+                continue;
+            }
+            if ((float) $disk['used_bytes'] + (float) $disk['free_bytes'] >= MachineDisks::ABSURD) {
                 continue;
             }
             $mount = substr($disk['mount'], 0, 200);

@@ -30,6 +30,7 @@ import MachineAccessTab from '@/components/machines/access/MachineAccessTab.vue'
 import type { MachineAccess } from '@/components/machines/access/access';
 import type { DaemonJob } from '@/components/machines/JobLogDialog.vue';
 import MachineBackupsTab from '@/components/machines/MachineBackupsTab.vue';
+import MachineHistoryTab from '@/components/machines/MachineHistoryTab.vue';
 import MachineConsole from '@/components/machines/MachineConsole.vue';
 import MachineIssues from '@/components/machines/MachineIssues.vue';
 import MachineOverview from '@/components/machines/MachineOverview.vue';
@@ -39,6 +40,7 @@ import type {
     MachineTraffic,
     UsagePoint,
 } from '@/components/machines/MachineOverview.vue';
+import type { OtherProcesses } from '@/components/machines/serviceFormat';
 import MachineServicesTab from '@/components/machines/MachineServicesTab.vue';
 import type { ScheduledTask } from '@/components/machines/MachineServicesTab.vue';
 import MachineUpdatesTab from '@/components/machines/MachineUpdatesTab.vue';
@@ -98,7 +100,10 @@ const DeployServiceDialog = defineAsyncComponent(
 
 const props = defineProps<{
     workspace: Workspace;
-    machine: Machine & { serviceStats?: Record<string, ServiceStat> };
+    machine: Machine & {
+        serviceStats?: Record<string, ServiceStat>;
+        otherProcesses?: OtherProcesses | null;
+    };
     jobs: DaemonJob[];
     deployEnabled: boolean;
     deployWorkflows: { available: boolean; count: number };
@@ -115,6 +120,8 @@ const props = defineProps<{
     files: { places: FilePlace[]; maxWrite: number; maxRead: number };
     consoleLock: {
         twoFactorEnabled: boolean;
+        authenticator: boolean;
+        passkey: boolean;
         unlockedUntil: string | null;
         minutes: number;
     };
@@ -186,6 +193,7 @@ type TabKey =
     | 'backups'
     | 'firewall'
     | 'access'
+    | 'history'
     | 'terminal';
 
 const ALIASES: Record<string, TabKey> = {
@@ -207,6 +215,7 @@ const tab = usePathTab(
         'backups',
         'firewall',
         'access',
+        'history',
         'terminal',
         'scheduled',
         'deployments',
@@ -235,6 +244,7 @@ const tabs = computed<{ key: TabKey; label: string; icon: FilledIconName }[]>(
         { key: 'backups', label: trans('Backups'), icon: 'activity-fill' },
         { key: 'firewall', label: trans('Firewall'), icon: 'settings-fill' },
         { key: 'access', label: trans('Access'), icon: 'key-fill' },
+        { key: 'history', label: trans('History'), icon: 'history' },
         { key: 'terminal', label: trans('Terminal'), icon: 'terminal-fill' },
     ],
 );
@@ -359,7 +369,7 @@ const visibleServiceCount = computed(
 
 const hasPlan = computed(
     () =>
-        props.workspace.billing.plan !== null ||
+        props.workspace.billing.active ||
         props.workspace.billing.selfHosted === true,
 );
 const canDeploy = computed(
@@ -725,12 +735,6 @@ onBeforeUnmount(() => {
                     </DropdownMenuItem>
                 </DropdownMenuContent>
             </DropdownMenu>
-            <DashButton
-                v-if="canManage"
-                icon="terminal-fill"
-                :label="$t('Terminal')"
-                @click="go('terminal')"
-            />
             <TooltipProvider :delay-duration="100">
                 <Tooltip :disabled="deployBlocked === null">
                     <TooltipTrigger as-child>
@@ -757,14 +761,14 @@ onBeforeUnmount(() => {
                         }}</template>
                         <template v-else>{{
                             $t(
-                                'Your plan has ended, so deploys are paused. Everything already running keeps running.',
+                                'Billing needs attention, so deploys are paused. Everything already running keeps running.',
                             )
                         }}</template>
                         <Link
                             v-if="deployBlocked === 'plan' && upgrade"
                             :href="upgrade.href"
                             class="mt-1 block font-semibold underline underline-offset-2"
-                            >{{ $t('Resubscribe in Billing') }}</Link
+                            >{{ $t('Open billing') }}</Link
                         >
                     </TooltipContent>
                 </Tooltip>
@@ -867,7 +871,7 @@ onBeforeUnmount(() => {
                     <p class="text-[13px]/5 text-fg-secondary">
                         {{
                             $t(
-                                'Dokploy runs on this machine. ServerOS can read its projects and show what each one becomes here.',
+                                'Dokploy runs on this machine. ServerOS can read its projects and preview what each one becomes here. Nothing on the machine changes yet.',
                             )
                         }}
                     </p>
@@ -931,7 +935,8 @@ onBeforeUnmount(() => {
         />
 
         <MachineUpdatesTab
-            v-else-if="current === 'system-updates'"
+            v-else-if="current === 'system-updates' && machine.id"
+            :machine-id="machine.id"
             :updates="overview.updates"
             :can-manage="canManage"
             :connected="!!machine.uid"
@@ -949,16 +954,16 @@ onBeforeUnmount(() => {
             @changed="refresh"
         />
 
-        <div v-else-if="current === 'firewall' && machine.id" class="px-6 py-4">
-            <FirewallPanel
-                :machine-id="machine.id"
-                :machine-name="machine.name"
-                :firewall="machine.firewall ?? null"
-                :warnings="machine.inventory?.warnings ?? []"
-                :can-manage="canManage"
-                :online="online"
-            />
-        </div>
+        <FirewallPanel
+            v-else-if="current === 'firewall' && machine.id"
+            class="grow"
+            :machine-id="machine.id"
+            :machine-name="machine.name"
+            :firewall="machine.firewall ?? null"
+            :warnings="machine.inventory?.warnings ?? []"
+            :can-manage="canManage"
+            :online="online"
+        />
 
         <MachineAccessTab
             v-else-if="current === 'access' && machine.id && access"
@@ -969,6 +974,14 @@ onBeforeUnmount(() => {
             :machine-id="machine.id"
             :machine-name="machine.name"
             @tab="go"
+        />
+
+        <MachineHistoryTab
+            v-else-if="current === 'history' && machine.id"
+            class="grow"
+            :workspace-slug="workspace.slug"
+            :machine-id="machine.id"
+            :machine-name="machine.name"
         />
 
         <div

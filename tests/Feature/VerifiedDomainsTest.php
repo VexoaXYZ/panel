@@ -53,8 +53,9 @@ test('verified domains show on Pro and Scale without Google sign-in set up', fun
         ->where('emailDomains.domains.0.record.name', '_serveros-verify.acme.com'));
 })->with([Plan::Pro, Plan::Business]);
 
-test('verified domains aren’t shown below Pro or to people who can’t manage settings', function () {
-    $essential = Workspace::factory()->onPlan(Plan::Essential)->create();
+test('verified domains aren’t shown without a plan or to people who can’t manage settings', function () {
+    config(['serveros.hard_paywall' => false]);
+    $essential = Workspace::factory()->trialExpired()->create();
     vdSecurity($essential)->assertInertia(fn (Assert $page) => $page->where('emailDomains', null));
 
     $business = Workspace::factory()->onPlan(Plan::Business)->create();

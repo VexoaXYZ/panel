@@ -94,6 +94,7 @@ final class WorkspaceIntegrations
             $integrations[] = [
                 ...$entry,
                 'connected' => $connected,
+                'attention' => in_array(true, array_column($state['accounts'] ?? [], 'failing'), true),
                 'action' => $this->action($state, $connected, $allowed, $canConnect),
                 'note' => $state['note'] ?? null,
             ];
@@ -199,15 +200,18 @@ final class WorkspaceIntegrations
         $states = [];
 
         foreach (app(IntegrationProviders::class)->all() as $key => $provider) {
-            $accounts = array_values($connected->get($key, collect())->map(fn (Integration $integration) => [
-                'id' => $integration->id,
-                'label' => $integration->label,
-                'href' => '/integrations/'.$integration->id,
-                'detail' => $integration->status === Integration::FAILING
-                    ? self::t('Needs a new token')
-                    : $provider->summary($integration),
-                'failing' => $integration->status === Integration::FAILING,
-            ])->all());
+            $accounts = array_values($connected->get($key, collect())->map(function (Integration $integration) use ($provider): array {
+                // What the provider says first: an address to change comes before a new token, which wouldn't help yet.
+                $attention = $provider->attention($integration) ?? ($integration->status === Integration::FAILING ? self::t('Needs a new token') : null);
+
+                return [
+                    'id' => $integration->id,
+                    'label' => $integration->label,
+                    'href' => '/integrations/'.$integration->id,
+                    'detail' => $attention ?? $provider->summary($integration),
+                    'failing' => $attention !== null,
+                ];
+            })->all());
             $first = $accounts[0] ?? null;
             if ($first === null && ! $provider->available()) {
                 continue;

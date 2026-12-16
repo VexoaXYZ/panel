@@ -35,8 +35,12 @@ defineEmits<{ act: [integration: Integration] }>();
                 >
                 <StatusBadge
                     v-if="integration.connected"
-                    status="live"
-                    :label="$t('Connected')"
+                    :status="integration.attention ? 'down' : 'live'"
+                    :label="
+                        integration.attention
+                            ? $t('Needs attention')
+                            : $t('Connected')
+                    "
                 />
             </div>
             <p class="text-[12px]/[17px] text-fg-muted">

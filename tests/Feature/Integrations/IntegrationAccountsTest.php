@@ -81,7 +81,7 @@ test('a token Hetzner turns down is never saved, and the form says why', functio
     $workspace = Workspace::factory()->create();
 
     hzConnect($workspace, 'wrong-token-0123456789abcdef')
-        ->assertSessionHasErrors(['credentials.token' => 'Hetzner turned the token down. Check it’s copied in full and hasn’t been deleted.']);
+        ->assertSessionHasErrors(['credentials.token' => 'Hetzner Cloud turned these details down. Check they’re copied in full and still valid.']);
     hzConnect($workspace, '')->assertSessionHasErrors('credentials.token');
 
     expect(Integration::query()->count())->toBe(0)
@@ -130,7 +130,7 @@ test('the Integrations page shows Hetzner as connectable, then as a real account
             ->where('providers.hetzner.fields.0.key', 'token')
             ->where('providers.hetzner.fields.0.secret', true)
             ->where('providers.hetzner.fields.0.link', 'https://console.hetzner.com/projects')
-            ->has('providers.hetzner.capabilities', 6));
+            ->has('providers.hetzner.capabilities', 7));
     $hetzner = collect(hzIndexProps($workspace)['integrations'])->firstWhere('key', 'hetzner');
     expect($hetzner['action'])->toBe(['label' => 'Connect', 'connect' => 'hetzner'])
         ->and($hetzner['connected'])->toBeFalse();

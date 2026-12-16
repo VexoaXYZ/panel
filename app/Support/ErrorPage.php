@@ -21,6 +21,7 @@ class ErrorPage
         $status = $response->getStatusCode();
 
         if (! in_array($status, self::STATUSES, true)
+            || $request->attributes->get(Extensions::RENDERED) === true
             || $request->expectsJson()
             || $request->is('api/*', 'scim/*')
             || ($status >= 500 && config('app.debug'))) {

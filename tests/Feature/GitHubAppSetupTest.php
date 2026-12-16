@@ -89,7 +89,7 @@ test('a self-hosted owner without an app is offered setup, with a manifest GitHu
             ->where('manifest.redirect_url', "{$base}/github/app/created")
             ->where('manifest.callback_urls', ["{$base}/github/setup"])
             ->where('manifest.request_oauth_on_install', true)
-            ->where('manifest.default_permissions', ['contents' => 'write', 'pull_requests' => 'write', 'metadata' => 'read'])
+            ->where('manifest.default_permissions', ['contents' => 'write', 'pull_requests' => 'write', 'metadata' => 'read', 'members' => 'read'])
             ->where('manifest.default_events', ['push', 'pull_request'])
             ->where('webhooks', true));
 });

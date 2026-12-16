@@ -10,6 +10,8 @@ use App\Models\ProjectEnvironment;
 use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\BuildSettings;
+use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Workflows\ReleaseSpec;
 use Illuminate\Database\UniqueConstraintViolationException;
 use RuntimeException;
@@ -186,8 +188,9 @@ class Previews
 
                 continue;
             }
+            // A preview opened before its build stopped getting Production's secrets still holds them.
+            $spec = self::withoutSecrets($spec);
             $spec['commit'] = $head;
-            $spec['env'] = (object) (array) ($spec['env'] ?? []);
             try {
                 $this->queue->deploy($app->machine, $user, $spec);
             } catch (RuntimeException $e) {
@@ -261,16 +264,68 @@ class Previews
             $spec['domains'] = [$address];
         }
 
-        $env = array_map('strval', (array) ($spec['env'] ?? []));
-        foreach ($env as $name => $value) {
-            if (self::secret($name) || self::secretValue($value)) {
-                unset($env[$name]);
+        $hadKey = array_key_exists('APP_KEY', (array) ($spec['env'] ?? []));
+        $spec = self::withoutSecrets($spec);
+        if ($hadKey) {
+            $spec['env'] = (object) [...(array) $spec['env'], 'APP_KEY' => 'base64:'.base64_encode(random_bytes(32))];
+        }
+
+        return $spec;
+    }
+
+    /**
+     * A deploy spec with no secret left anywhere a pull request's code can
+     * read it: the running app's settings, what its build is given (build
+     * arguments and the build's env file, which the pull request's own
+     * Dockerfile reads), and commands with a secret typed into them.
+     *
+     * @param  array<string, mixed>  $spec
+     * @return array<string, mixed>
+     */
+    public static function withoutSecrets(array $spec): array
+    {
+        $keep = fn (mixed $values): array => array_filter(
+            array_map('strval', is_object($values) ? (array) $values : (is_array($values) ? $values : [])),
+            fn (string $value, int|string $name) => ! self::secret((string) $name) && ! self::secretValue($value),
+            ARRAY_FILTER_USE_BOTH,
+        );
+        $spec['env'] = (object) $keep($spec['env'] ?? []);
+
+        if (is_array($spec['build'] ?? null)) {
+            $args = $keep($spec['build']['args'] ?? []);
+            if ($args === []) {
+                unset($spec['build']['args']);
+            } else {
+                $spec['build']['args'] = $args;
+            }
+            foreach (['install_command', 'build_command', 'start_command'] as $command) {
+                if (is_string($spec['build'][$command] ?? null) && self::secretValue($spec['build'][$command])) {
+                    unset($spec['build'][$command]);
+                }
             }
         }
-        if (array_key_exists('APP_KEY', (array) ($spec['env'] ?? []))) {
-            $env['APP_KEY'] = 'base64:'.base64_encode(random_bytes(32));
+        foreach (['release_command', 'post_deploy_command'] as $command) {
+            if (is_string($spec[$command] ?? null) && self::secretValue($spec[$command])) {
+                unset($spec[$command]);
+            }
         }
-        $spec['env'] = (object) $env;
+
+        // The build's env file repeats the settings a framework bakes into its pages.
+        $files = is_object($spec['files'] ?? null) ? (array) $spec['files'] : (is_array($spec['files'] ?? null) ? $spec['files'] : []);
+        $file = BuildSettings::BUILD_ENV_FILE;
+        if (is_string($files[$file] ?? null)) {
+            $lines = array_filter(explode("\n", $files[$file]), function (string $line): bool {
+                [$name, $value] = [...explode('=', $line, 2), ''];
+
+                return trim($line) !== '' && ! self::secret($name) && ! self::secretValue(trim($value, '"'));
+            });
+            if ($lines === []) {
+                unset($files[$file]);
+            } else {
+                $files[$file] = implode("\n", $lines)."\n";
+            }
+            $spec['files'] = (object) $files;
+        }
 
         return $spec;
     }
@@ -282,7 +337,9 @@ class Previews
 
     public static function secretValue(string $value): bool
     {
-        return preg_match('#[a-z][a-z0-9+.\-]*://[^/\s@]+@#i', $value) === 1
+        // A setting that points at a secret in OpenBao: the machine would be handed a token for it.
+        return str_starts_with($value, SecretReferences::SCHEME)
+            || preg_match('#[a-z][a-z0-9+.\-]*://[^/\s@]+@#i', $value) === 1
             || preg_match('#hooks\.slack\.com/|discord(app)?\.com/api/webhooks/|-----BEGIN [A-Z ]*PRIVATE KEY#i', $value) === 1
             || preg_match('/(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(sk|rk)_(live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]+)/', $value) === 1;
     }

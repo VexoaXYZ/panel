@@ -14,7 +14,9 @@ use App\Support\Domains\CustomDomains;
 use App\Support\Extensions\Extensions;
 use App\Support\Extensions\SignInHooks;
 use App\Support\Workspaces\Dashboard;
+use Illuminate\Cache\Events\RetrievingKey;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -132,6 +134,33 @@ test('a live domain serves the dashboard, and links point at it, except MCP', fu
     $this->get('https://ops.acme.test/machines')->assertRedirect('https://ops.acme.test/login');
 
     $this->get('https://elsewhere.acme.test/machines')->assertNotFound();
+});
+
+test('a page reads the domain map once, however many workspaces the switcher lists', function () {
+    [$workspace] = domainWorkspace();
+    liveDomain($workspace);
+    $member = User::factory()->create();
+    $workspace->members()->attach($member, ['role' => 'member']);
+    foreach (Workspace::factory()->count(5)->create() as $other) {
+        $other->members()->attach($member, ['role' => 'member']);
+    }
+
+    // A warm cache, as on every request after the first, and nothing kept from this one.
+    CustomDomains::map();
+    app()->forgetScopedInstances();
+
+    $reads = 0;
+    Event::listen(RetrievingKey::class, function (RetrievingKey $event) use (&$reads) {
+        if (str_starts_with($event->key, 'workspace-domains:')) {
+            $reads++;
+        }
+    });
+
+    $this->actingAs($member)->get('https://ops.acme.test/projects')
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page->component('workspace/Projects')->has('workspaces', 6)->where('workspace.host', 'ops.acme.test'));
+
+    expect($reads)->toBe(1);
 });
 
 test('a domain serves its own workspace at its root, and no other workspace', function () {

@@ -9,12 +9,13 @@ import HomeAttention from '@/components/home/HomeAttention.vue';
 import HomeBackups from '@/components/home/HomeBackups.vue';
 import HomeBusiest from '@/components/home/HomeBusiest.vue';
 import HomeEmpty from '@/components/home/HomeEmpty.vue';
+import HomeInfra from '@/components/home/HomeInfra.vue';
+import type { InfraMachine } from '@/components/home/HomeInfra.vue';
 import HomeIssues from '@/components/home/HomeIssues.vue';
 import HomeNotice from '@/components/home/HomeNotice.vue';
 import HomeOverview from '@/components/home/HomeOverview.vue';
 import HomeSecurity from '@/components/home/HomeSecurity.vue';
 import HomeStartCard from '@/components/home/HomeStartCard.vue';
-import IntegrationsPromo from '@/components/home/IntegrationsPromo.vue';
 import type {
     HomeBackups as Backups,
     HomeBusy,
@@ -25,8 +26,10 @@ import type {
 import MachineConnector from '@/components/home/MachineConnector.vue';
 import NewProjectDialog from '@/components/home/NewProjectDialog.vue';
 import SupportAsk from '@/components/workspace/SupportAsk.vue';
+import { useFreshNav } from '@/composables/useFreshNav';
 import { useWhenVisible } from '@/composables/useWhenVisible';
 import { onWorkspace } from '@/lib/workspaceRoute';
+import marketplaceRoutes from '@/routes/workspace/marketplace';
 import settingsRoutes from '@/routes/workspace/settings';
 import type { Workspace, WorkspaceAccess } from '@/types';
 
@@ -38,13 +41,18 @@ type Props = {
     security: Security;
     backups: Backups;
     panelUpdate: { version: string; current: string } | null;
-    supportAsk: { donateUrl: string; licenseUrl: string } | null;
-    integrationsPromo: boolean;
+    supportAsk: {
+        donateUrl: string;
+        licenseUrl: string;
+        licensePrice: string | null;
+    } | null;
     licenseMachines?: {
         allowed: number;
         connected: number;
         over: number;
     } | null;
+    /** The new dashboard only: every machine and what runs on it. */
+    infra?: { machines: InfraMachine[]; more: number } | null;
 };
 
 const props = defineProps<Props>();
@@ -106,8 +114,16 @@ const updateHref = computed(
     () => `${onWorkspace(settingsRoutes.general(slug.value)).url}#updates`,
 );
 
+// The Marketplace is new: say so on Home until it's been opened (the sidebar's New badge goes then too).
+const freshNav = useFreshNav();
+const showMarketplace = computed(() => freshNav.isFresh('marketplace'));
+const marketplaceHref = computed(
+    () => onWorkspace(marketplaceRoutes.index(slug.value)).url,
+);
+
 const hasNotices = computed(
     () =>
+        showMarketplace.value ||
         props.panelUpdate !== null ||
         props.supportAsk !== null ||
         props.issues.length > 0,
@@ -137,6 +153,7 @@ function poll(): void {
                         'busiest',
                         'security',
                         'backups',
+                        'infra',
                     ],
                     onFinish: poll,
                 });
@@ -176,6 +193,17 @@ onBeforeUnmount(() => {
 
     <div v-if="!hasMachines" class="flex min-h-full flex-col">
         <div v-if="hasNotices" class="flex flex-col gap-3 px-6 pt-6">
+            <HomeNotice
+                v-if="showMarketplace"
+                :href="marketplaceHref"
+                :title="$t('New: the Marketplace')"
+                :detail="
+                    $t(
+                        'Hundreds of apps, databases and automations, ready to deploy in a click',
+                    )
+                "
+                :action="$t('Take a look')"
+            />
             <HomeNotice
                 v-if="panelUpdate"
                 :href="updateHref"
@@ -227,6 +255,17 @@ onBeforeUnmount(() => {
 
         <div class="flex min-w-0 flex-col gap-3">
             <HomeNotice
+                v-if="showMarketplace"
+                :href="marketplaceHref"
+                :title="$t('New: the Marketplace')"
+                :detail="
+                    $t(
+                        'Hundreds of apps, databases and automations, ready to deploy in a click',
+                    )
+                "
+                :action="$t('Take a look')"
+            />
+            <HomeNotice
                 v-if="panelUpdate"
                 :href="updateHref"
                 :title="$t('Update available')"
@@ -243,31 +282,46 @@ onBeforeUnmount(() => {
                 :ask="supportAsk"
                 :workspace-id="workspace.id"
             />
-            <HomeOverview
-                :overview="overview"
-                :workspace="workspace"
-                :license-machines="licenseMachines"
-            />
-            <div class="flex min-w-0 flex-col gap-3 @4xl:flex-row">
-                <HomeAttention
+            <template v-if="infra">
+                <HomeOverview
+                    bare
+                    :overview="overview"
+                    :workspace="workspace"
+                    :license-machines="licenseMachines"
+                />
+                <HomeIssues
+                    v-if="issues.length"
                     :issues="issues"
                     :can-dismiss="canManage"
-                    class="@4xl:flex-1"
                 />
-                <HomeBusiest
-                    :machines="busiest"
-                    class="@4xl:w-[430px] @4xl:shrink-0"
+                <HomeInfra :infra="infra" :slug="workspace.slug" />
+            </template>
+            <template v-else>
+                <HomeOverview
+                    :overview="overview"
+                    :workspace="workspace"
+                    :license-machines="licenseMachines"
                 />
-            </div>
-            <div class="grid min-w-0 gap-3 @3xl:grid-cols-2">
-                <HomeSecurity :security="security" />
-                <HomeBackups :backups="backups" />
-            </div>
+                <div class="flex min-w-0 flex-col gap-3 @4xl:flex-row">
+                    <HomeAttention
+                        :issues="issues"
+                        :can-dismiss="canManage"
+                        class="@4xl:flex-1"
+                    />
+                    <HomeBusiest
+                        :machines="busiest"
+                        class="@4xl:w-[430px] @4xl:shrink-0"
+                    />
+                </div>
+                <div class="grid min-w-0 gap-3 @3xl:grid-cols-2">
+                    <HomeSecurity :security="security" />
+                    <HomeBackups :backups="backups" />
+                </div>
+            </template>
         </div>
     </div>
 
-    <IntegrationsPromo v-if="integrationsPromo && hasMachines" />
-    <HomeStartCard v-else-if="!hasMachines && canManage" @connect="connect" />
+    <HomeStartCard v-if="!hasMachines && canManage" @connect="connect" />
     <MachineConnector v-if="canManage" ref="connector" />
     <NewProjectDialog v-if="canManage" v-model:open="creating" />
 </template>

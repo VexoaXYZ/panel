@@ -32,8 +32,9 @@ test('a Scale workspace can make a role and give it to someone', function () {
         ->and($workspace->fresh()->allows($sam, WorkspacePermission::ManageMachines))->toBeFalse();
 });
 
-test('custom roles need Scale, and fall back to the base role off it', function () {
-    $workspace = Workspace::factory()->onPlan(Plan::Pro)->create();
+test('custom roles need a plan, and fall back to the base role without one', function () {
+    config(['serveros.hard_paywall' => false]);
+    $workspace = Workspace::factory()->trialExpired()->create();
 
     $this->actingAs($workspace->owner)->post(onHost($workspace, '/settings/roles'), [
         'name' => 'Ops', 'permissions' => ['manage-machines'],

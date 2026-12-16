@@ -11,6 +11,7 @@
         "types:check": "vue-tsc --noEmit"
     },
     "dependencies": {
+        "@databuddy/sdk": "^3.12.0",
         "@inertiajs/react": "^3.8.0",
         "@inertiajs/vite": "^3.0.0",
         "@inertiajs/vue3": "^3.0.0",
@@ -23,7 +24,7 @@
         "canvas-confetti": "^1.9.4",
         "class-variance-authority": "^0.7.1",
         "clsx": "^2.1.1",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.1",
         "echarts": "^6.1.0",
         "glimm": "^0.4.0",
         "gsap": "^3.15.0",
@@ -78,7 +79,7 @@
         "laravel-react-i18n": {
             "react": "$react"
         },
-        "minimatch": "^11.0.7",
+        "minimatch": "^11.0.10",
         "vite": "npm:@voidzero-dev/vite-plus-core@1.6.0"
     }
 }

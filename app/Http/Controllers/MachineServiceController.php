@@ -5,7 +5,6 @@ namespace App\Http\Controllers;
 use App\Http\Resources\MachineResource;
 use App\Models\Activity;
 use App\Models\DaemonJob;
-use App\Models\DeploySource;
 use App\Models\LogEntry;
 use App\Models\Machine;
 use App\Models\ProjectLink;
@@ -21,6 +20,8 @@ use App\Support\DaemonJobQueue;
 use App\Support\Databases\DatabaseConsole;
 use App\Support\Deploys\AppDatabase;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Deploys\AppDomainChange;
+use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppPage;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppVersions;
@@ -44,6 +45,7 @@ use App\Support\Traffic\ExistingSites;
 use App\Support\Traffic\SiteTraffic;
 use App\Support\Traffic\TrafficSwitch;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
@@ -57,6 +59,7 @@ use Inertia\Inertia;
 use Inertia\Response;
 use PDOException;
 use RuntimeException;
+use Throwable;
 
 class MachineServiceController extends Controller
 {
@@ -146,8 +149,7 @@ class MachineServiceController extends Controller
                 'repo' => str_contains((string) ($deploy->command['job']['repo'] ?? ''), '/api/deploy-sources/') ? null : ($deploy->command['job']['repo'] ?? null),
                 'domains' => $deploy->command['job']['domains'] ?? [],
                 'mentions' => AppVersionController::mentions($deploy),
-                'canMove' => filled($deploy->command['job']['repo'] ?? null) && ! str_contains((string) $deploy->command['job']['repo'], '/api/deploy-sources/')
-                    || (DeploySource::fromRepoUrl($deploy->command['job']['repo'] ?? null)?->usable() ?? false),
+                'canMove' => AppDomainChange::possible((array) $deploy->command['job'], $workspace->id),
                 'deployedAt' => $deploy->created_at?->toIso8601String(),
                 'snapshotBefore' => $machine->snapshotsBeforeDeploy($deploy->service),
                 'deployOnPush' => DeployOnPush::supports($workspace, is_string($deploy->command['job']['repo'] ?? null) ? $deploy->command['job']['repo'] : null) ? DeployOnPush::setting($machine, (string) $deploy->service) : null,
@@ -182,6 +184,8 @@ class MachineServiceController extends Controller
             ],
             'consoleLock' => fn () => [
                 'twoFactorEnabled' => ! $console->requiresSetup($request->user()),
+                'authenticator' => $request->user()->hasEnabledTwoFactorAuthentication(),
+                'passkey' => $console->passkeyWorks($request->user()),
                 'unlockedUntil' => $console->unlockedUntil()?->toIso8601String(),
                 'minutes' => ConsoleLock::MINUTES,
             ],
@@ -278,6 +282,21 @@ class MachineServiceController extends Controller
         if (in_array($data['action'], ['exec', 'repair'], true) && ! $found['container']) {
             return response()->json(['error' => 'That only works for container services.'], 409);
         }
+        // An app that never ran has nothing on the machine to remove: the panel forgets it.
+        if ($data['action'] === 'remove' && $found['missing']) {
+            $app = (string) $found['name'];
+            try {
+                $forgotten = AppDeploys::forget($machine, $app);
+            } catch (LockTimeoutException) {
+                return response()->json(['error' => 'A push deploy of it is being started. Try again in a moment.'], 409);
+            }
+            if (! $forgotten) {
+                return response()->json(['error' => 'It’s deploying now. Cancel the deploy, or wait for it to finish, then remove it.'], 409);
+            }
+            Activity::record($workspace, 'service.remove', $app, $machine, meta: ['never_ran' => true]);
+
+            return response()->json(['removed' => true]);
+        }
         if ($data['action'] === 'remove' && ! self::removable($machine, $found)) {
             return response()->json(['error' => str_starts_with($service, 'systemd:')
                 ? 'This machine’s daemon is too old to remove a systemd service. Update it with “sudo serverosd update” on the server.'
@@ -309,6 +328,11 @@ class MachineServiceController extends Controller
             default => ['service_action', ['type' => 'service_action', 'service' => $service, 'action' => $data['action']]],
         };
 
+        // A copy of another machine's app changes only with that app.
+        if (($reason = AppNodes::copyRefusal($machine, $kind, $job, $service)) !== null) {
+            return response()->json(['error' => $reason], 409);
+        }
+
         try {
             if ($data['action'] === 'remove' && $found['app'] !== null) {
                 foreach (Placement::containers($machine, $found['app']) as $older) {
@@ -323,6 +347,13 @@ class MachineServiceController extends Controller
                 : $queue->queue($machine, $request->user(), $kind, $job, $service);
         } catch (RuntimeException $e) {
             return response()->json(['error' => $e->getMessage()], 503);
+        }
+        // Removing or stopping an app stops its copies on other machines too,
+        // once that's on its way.
+        try {
+            app(AppNodes::class)->serviceAction($machine, $found, $data['action'], $request->user());
+        } catch (Throwable $e) {
+            report($e);
         }
 
         return response()->json(['jobId' => $record->id, 'state' => 'queued'], 202);
@@ -950,6 +981,7 @@ class MachineServiceController extends Controller
         $key = (string) ($found['key'] ?? '');
 
         return ($found['container'] ?? false) === true
+            || ($found['missing'] ?? false) === true
             || (str_starts_with($key, 'systemd:') && DaemonJobQueue::canRemoveSystemd($machine));
     }
 }

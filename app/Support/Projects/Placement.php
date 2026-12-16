@@ -21,11 +21,17 @@ final class Placement
         return $name;
     }
 
-    public static function freePort(Machine $machine, int $port): int
+    /**
+     * The first port from $port that no deploy on the machine has taken, nor
+     * one of $avoid (what else listens there, say).
+     *
+     * @param  list<int>  $avoid
+     */
+    public static function freePort(Machine $machine, int $port, array $avoid = []): int
     {
-        $used = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->get(['command'])
+        $used = [...DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->get(['command'])
             ->map(fn (DaemonJob $job) => (int) ($job->command['job']['port'] ?? 0))
-            ->all();
+            ->all(), ...$avoid];
         while (in_array($port, $used, true)) {
             $port++;
         }

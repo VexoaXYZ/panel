@@ -2,6 +2,7 @@
 
 namespace App\Support\Imports;
 
+use App\Jobs\MoveImport;
 use App\Jobs\ReadImport;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -11,9 +12,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
-use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployPreview;
-use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
 use App\Support\Projects\ProjectNetwork;
 use RuntimeException;
@@ -24,6 +23,32 @@ use RuntimeException;
  */
 final class Imports
 {
+    /** How long an import is kept: what it read includes every app's secrets, and it's a step on the way to moving, not a record. */
+    public const KEEP_DAYS = 7;
+
+    /** How long a moved import keeps what it read (every app's env and passwords) for the steps after moving. */
+    public const KEEP_MOVED_DAYS = 30;
+
+    /** How long a read may say it's reading before it counts as stopped. */
+    public const READ_MINUTES = 10;
+
+    /**
+     * What a deploy an import's move sends is marked with (daemon_jobs.trigger,
+     * 16 characters), so it's told apart from anyone's own deploy of a
+     * service with the same name.
+     */
+    public static function trigger(Import|int $import): string
+    {
+        return 'import:'.($import instanceof Import ? $import->id : $import);
+    }
+
+    /** Whether the workspace has a read underway: one at a time, since each can be large. */
+    public static function reading(Workspace $workspace): bool
+    {
+        return Import::query()->where('workspace_id', $workspace->id)->where('status', Import::READING)
+            ->where('updated_at', '>=', now()->subMinutes(self::READ_MINUTES))->exists();
+    }
+
     /**
      * Keeps what the import was given and reads it in the background. The
      * caller records it, as the page or the MCP tool it came from.
@@ -48,6 +73,21 @@ final class Imports
     }
 
     /**
+     * Reads an import again with what it's given anew (the key or the
+     * passphrase isn't kept once it's read), keeping what it read until the
+     * new read is in. Changes made in Dokploy since show in what would move.
+     *
+     * @param  array{url: string, key: string}|array{bundle: string, passphrase: string}  $credentials
+     */
+    public static function readAgain(Import $import, array $credentials): Import
+    {
+        $import->forceFill(['status' => Import::READING, 'credentials' => $credentials, 'error' => null, 'error_field' => null])->save();
+        ReadImport::dispatch($import->id);
+
+        return $import->refresh();
+    }
+
+    /**
      * The workspace's recent imports, newest first.
      *
      * @return list<array<string, mixed>>
@@ -58,7 +98,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, readAt: string|null, switch: array{state: string, note: string|null, at: string|null}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -71,23 +111,30 @@ final class Imports
             'errorField' => $import->error_field,
             'version' => $import->version,
             'machine' => $import->machine_id,
+            'cleared' => self::cleared($import),
+            // A move queued or running, before any of its services is deploying: the page keeps looking until it's over.
+            'moving' => MoveImport::underway($import),
             'readAt' => $import->read_at?->toIso8601String(),
-            'switch' => $import->switch_state === null ? null : [
-                'state' => $import->switch_state,
-                'note' => $import->switch_note,
-                'at' => $import->switched_at?->toIso8601String(),
-                // Stuck partway: Switch back, or Switch domains again, takes it over.
-                'stale' => in_array($import->switch_state, DokploySwitch::BUSY, true) && app(DokploySwitch::class)->stuck($import),
-            ],
-            'handoff' => $import->handoff_state === null ? null : [
-                'state' => $import->handoff_state,
-                'note' => $import->handoff_note,
-                'at' => $import->handed_at?->toIso8601String(),
-                // Stuck partway: Hand over ports, or Hand back, takes it over.
-                'stale' => app(DokployHandoff::class)->stale($import),
-            ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];
+    }
+
+    /**
+     * Whether what a read import read has been cleared (a month after it
+     * moved: it holds every app's secrets), so it has to be read again
+     * before anything more moves. Asked of the stored column, so the
+     * snapshot isn't decrypted to find out.
+     */
+    public static function cleared(Import $import): bool
+    {
+        return $import->status === Import::READY && $import->getRawOriginal('snapshot') === null;
+    }
+
+    public static function clearedMessage(): string
+    {
+        $line = __('What it read was cleared after :days days, since it holds every app’s secrets. Read it again, then move the rest.', ['days' => (string) self::KEEP_MOVED_DAYS]);
+
+        return is_string($line) ? $line : 'What it read was cleared after '.self::KEEP_MOVED_DAYS.' days. Read it again, then move the rest.';
     }
 
     /**
@@ -101,7 +148,50 @@ final class Imports
             return null;
         }
 
-        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine, self::own($import)))->build();
+        return (new DokployPreview($import->snapshot, $import->workspace, $import->machine, self::own($import), self::pinned($import)))->build();
+    }
+
+    /**
+     * The name each service this import is moving, or has moved, has on the
+     * machine, by its preview key: it keeps that name on every run, and
+     * nothing else in the import gets it. One that failed keeps its name too,
+     * so trying it again replaces what it left rather than making a "-2"
+     * beside it, unless the name isn't its own any more.
+     *
+     * @return array<string, string>
+     */
+    public static function pinned(Import $import): array
+    {
+        $machine = $import->machine;
+        $pinned = [];
+        $items = $import->items()->whereNotNull('service')->whereIn('state', [ImportItem::DEPLOYING, ImportItem::DONE, ImportItem::FAILED])
+            ->where('key', 'not like', 'project:%')->where('key', 'not like', 'environment:%')->get(['key', 'service', 'state', 'daemon_job_id']);
+        foreach ($items as $item) {
+            if (is_string($item->service) && ($item->state !== ImportItem::FAILED || ($machine !== null && self::stillItsName($machine, $item)))) {
+                $pinned[$item->key] = $item->service;
+            }
+        }
+
+        return $pinned;
+    }
+
+    /**
+     * Whether a service that failed to move can be tried again under its
+     * name: its own deploy was the last to that name (or none went out and
+     * nothing else has it), and what it left isn't still being taken off,
+     * which would take a new copy's data with it.
+     */
+    private static function stillItsName(Machine $machine, ImportItem $item): bool
+    {
+        $name = (string) $item->service;
+        $latest = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->where('service', $name)->latest()->first(['id']);
+        if ($latest !== null ? $latest->id !== $item->daemon_job_id : in_array($name, Placement::taken($machine)['services'], true)) {
+            return false;
+        }
+        $left = array_column(Placement::containers($machine, $name), 'key');
+
+        return $left === [] || ! DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'service_remove')
+            ->whereIn('state', ['queued', 'running'])->whereIn('service', $left)->exists();
     }
 
     /**
@@ -140,9 +230,24 @@ final class Imports
     }
 
     /**
+     * Whether a deploy was cancelled too recently to be sure it stopped: the
+     * panel may have stopped waiting while the machine kept going, so it's
+     * not taken off until its time is up.
+     */
+    public static function justCancelled(DaemonJob $job): bool
+    {
+        return $job->state === 'cancelled' && $job->updated_at?->gt(now()->subSeconds(DaemonJobQueue::DEPLOY_TIMEOUT_SECS + 60)) === true;
+    }
+
+    /**
      * A deploy an import started has finished: the service has moved, or it
      * failed and is taken back off its project and the machine, so Dokploy's
      * copy stays the only one and running the import again retries it.
+     *
+     * A deploy of the service sent since (a retry from the job page, once
+     * this one was cancelled) carries the move on, and says how it went: one
+     * that worked has moved it, and nothing is taken off; one still going, or
+     * cancelled too recently to be sure it stopped, is waited for.
      */
     public static function jobFinished(DaemonJob $job): void
     {
@@ -150,14 +255,28 @@ final class Imports
         if ($item === null || $item->state !== ImportItem::DEPLOYING) {
             return;
         }
+        if ($job->state !== 'succeeded') {
+            $later = DaemonJob::query()->where('machine_id', $job->machine_id)->where('kind', 'deploy')->where('service', $job->service)
+                ->whereKeyNot($job->id)->where('created_at', '>=', $job->created_at)->latest()->get();
+            $next = $later->firstWhere('state', 'succeeded') ?? $later->first(fn (DaemonJob $next) => $next->isActive()) ?? $later->first();
+            if ($next !== null && ($next->isActive() || self::justCancelled($next))) {
+                // Its word settles it, or, cancelled moments ago and maybe still running, a later tidy does.
+                $item->forceFill(['daemon_job_id' => $next->id])->save();
+
+                return;
+            }
+            $job = $next ?? $job;
+        }
         if ($job->state === 'succeeded') {
-            $item->forceFill(['state' => ImportItem::DONE, 'error' => null])->save();
+            // Its error was cleared when it went out: one given since (its database moved port) stays.
+            $item->forceFill(['state' => ImportItem::DONE, 'daemon_job_id' => $job->id])->save();
 
             return;
         }
 
         $message = is_string($job->error['message'] ?? null) ? $job->error['message'] : __('The deploy didn’t finish.');
-        $item->forceFill(['state' => ImportItem::FAILED, 'error' => is_string($message) ? mb_substr($message, 0, 1000) : null])->save();
+        // Followed from the last deploy that went out, so trying it again keeps its name.
+        $item->forceFill(['state' => ImportItem::FAILED, 'daemon_job_id' => $job->id, 'error' => is_string($message) ? mb_substr($message, 0, 1000) : null])->save();
         $user = $job->user ?? $item->import->user ?? $item->import->workspace->owner;
         $node = $item->node;
         if ($node !== null && $user !== null) {

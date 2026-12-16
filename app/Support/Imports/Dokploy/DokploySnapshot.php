@@ -12,7 +12,7 @@ namespace App\Support\Imports\Dokploy;
  * @phpstan-type Domain array{host: string, path: string, port: int|null, https: bool, service: string|null}
  * @phpstan-type Mount array{type: string, name: string|null, hostPath: string|null, filePath: string|null, content: string|null, mountPath: string}
  * @phpstan-type Port array{published: int, target: int, protocol: string}
- * @phpstan-type Service array{id: string, kind: string, name: string, appName: string, server: string|null, source: string|null, repo: string|null, branch: string|null, path: string|null, gitProvider: bool, image: string|null, build: string|null, dockerfile: string|null, composeType: string|null, composeFile: string|null, composePath: string|null, env: string, domains: list<Domain>, mounts: list<Mount>, ports: list<Port>, replicas: int, redirects: int, security: int, auth?: list<array{user: string, password: string}>, previews: bool, registry: bool, database: array<string, string>, externalPort: int|null}
+ * @phpstan-type Service array{id: string, kind: string, name: string, appName: string, server: string|null, source: string|null, repo: string|null, branch: string|null, path: string|null, gitProvider: bool, image: string|null, build: string|null, dockerfile: string|null, composeType: string|null, composeFile: string|null, composePath: string|null, env: string, domains: list<Domain>, mounts: list<Mount>, ports: list<Port>, replicas: int, redirects: int, security: int, previews: bool, registry: bool, database: array<string, string>, externalPort: int|null}
  * @phpstan-type Environment array{id: string, name: string, env: string, services: list<Service>}
  * @phpstan-type Project array{id: string, name: string, env: string, tags: list<array{name: string, color: string|null}>, environments: list<Environment>}
  * @phpstan-type Server array{id: string, name: string, ip: string|null}
@@ -24,6 +24,9 @@ final class DokploySnapshot
 
     /** The most services one import reads. */
     public const MAX_SERVICES = 300;
+
+    /** The most an import keeps, as JSON: every service's settings and env, which is a few kilobytes each. */
+    public const MAX_BYTES = 8 * 1024 * 1024;
 
     /**
      * @param  list<array<string, mixed>>  $trees  one per project: a project row with its environments, and the services as export files list them (each with its kind and environmentId)
@@ -186,12 +189,6 @@ final class DokploySnapshot
             'replicas' => is_int($row['replicas'] ?? null) ? max(1, $row['replicas']) : 1,
             'redirects' => count((array) ($row['redirects'] ?? [])),
             'security' => count((array) ($row['security'] ?? [])),
-            // Basic auth's logins, to put the same ones on ServerOS's proxy when it takes the domains over.
-            'auth' => array_values(array_filter(array_map(
-                fn ($login) => is_array($login) && is_string($login['username'] ?? null) && is_string($login['password'] ?? null) && $login['username'] !== ''
-                    ? ['user' => $login['username'], 'password' => $login['password']] : null,
-                (array) ($row['security'] ?? []),
-            ))),
             'previews' => ($row['isPreviewDeploymentsActive'] ?? false) === true,
             'registry' => array_filter([$row['registryId'] ?? null, $row['registry'] ?? null, $row['registryUrl'] ?? null]) !== [],
             'database' => array_filter([

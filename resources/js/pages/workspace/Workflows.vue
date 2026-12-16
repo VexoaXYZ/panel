@@ -22,7 +22,7 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { EVENTS } from '@/components/workflows/kinds';
-import type { Graph, Options } from '@/components/workflows/kinds';
+import type { AgentRun, Graph, Options } from '@/components/workflows/kinds';
 import TemplatePicker from '@/components/workflows/TemplatePicker.vue';
 import type { Template } from '@/components/workflows/TemplatePicker.vue';
 import WorkflowPreview from '@/components/workflows/WorkflowPreview.vue';
@@ -47,9 +47,19 @@ type WorkflowRow = {
     nextRunAt: string | null;
 };
 
+type Approval = {
+    id: number;
+    workflowId: number;
+    workflow: string;
+    agent: AgentRun;
+    by: string | null;
+    at: string;
+};
+
 const props = defineProps<{
     workspace: Workspace;
     workflows: WorkflowRow[];
+    approvals: Approval[];
     templates: Template[];
     planAllows: boolean;
     preview: { graph: Graph; options: Options } | null;
@@ -93,6 +103,15 @@ function create(key: string): void {
             onFinish: () => (creating.value = null),
         },
     );
+}
+
+function approvalHref(row: Approval): string {
+    return onWorkspace(
+        workflowsRoutes.show(
+            { workspace: props.workspace.slug, workflow: row.workflowId },
+            { query: { run: row.id } },
+        ),
+    ).url;
 }
 
 function showHref(row: WorkflowRow): string {
@@ -215,6 +234,7 @@ function ago(iso: string | null): string {
 }
 
 const runLook: Record<string, { status: DashStatus; label: string }> = {
+    approval: { status: 'pending', label: trans('Waiting for approval') },
     running: { status: 'deploying', label: trans('Running') },
     succeeded: { status: 'live', label: trans('Succeeded') },
     failed: { status: 'down', label: trans('Failed') },
@@ -307,6 +327,68 @@ const runLook: Record<string, { status: DashStatus; label: string }> = {
                     )
                 }}</span>
             </div>
+
+            <template v-if="approvals.length">
+                <h2
+                    class="border-t-[0.5px] border-edge-tabs px-5 pt-4 pb-2 text-[13px]/5 font-medium text-fg-primary"
+                >
+                    {{ $t('Waiting for your approval') }}
+                </h2>
+                <DashTable class="border-t-[0.5px] border-edge-tabs">
+                    <template #head>
+                        <DashTh icon="branch-fill" :width="300" first>{{
+                            $t('Workflow')
+                        }}</DashTh>
+                        <DashTh icon="user-fill" :width="220">{{
+                            $t('Asked by')
+                        }}</DashTh>
+                        <DashTh icon="activity-fill" :width="300">{{
+                            $t('Why')
+                        }}</DashTh>
+                        <DashTh icon="history" fill>{{ $t('Asked') }}</DashTh>
+                    </template>
+                    <DashTr
+                        v-for="a in approvals"
+                        :key="a.id"
+                        clickable
+                        @click="router.visit(approvalHref(a))"
+                    >
+                        <DashTd first>
+                            <a
+                                :href="approvalHref(a)"
+                                class="truncate font-medium tracking-[-0.01em] text-fg-primary"
+                                @click.prevent
+                                >{{ a.workflow }}</a
+                            >
+                        </DashTd>
+                        <DashTd>
+                            <span class="truncate">{{ a.agent.name }}</span>
+                            <span
+                                v-if="a.by"
+                                class="truncate text-[12px]/4 text-fg-faint"
+                                >{{ $t('for :name', { name: a.by }) }}</span
+                            >
+                        </DashTd>
+                        <DashTd>
+                            <span
+                                class="truncate text-fg-secondary"
+                                :title="a.agent.reason ?? undefined"
+                                >{{ a.agent.reason ?? '' }}</span
+                            >
+                        </DashTd>
+                        <DashTd>
+                            <span class="text-[12px]/4 text-fg-tertiary">{{
+                                ago(a.at)
+                            }}</span>
+                        </DashTd>
+                    </DashTr>
+                </DashTable>
+                <h2
+                    class="border-t-[0.5px] border-edge-tabs px-5 pt-4 pb-2 text-[13px]/5 font-medium text-fg-primary"
+                >
+                    {{ $t('Workflows') }}
+                </h2>
+            </template>
 
             <DashTable class="border-t-[0.5px] border-edge-tabs">
                 <template #head>
