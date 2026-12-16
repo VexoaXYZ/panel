@@ -4098,6 +4098,7 @@
     "Its policy keeps it on :version": "Su política la mantiene en :version",
     "Its policy keeps it on :version. This machine runs :current.": "Su política la mantiene en :version. Esta máquina usa :current.",
     "Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.": "Sus puertos 80 y 443 están entregados al proxy de ServerOS, o entregándose. Devuélvelos antes de descartarla.",
+    "Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back before reading it again.": "Sus puertos 80 y 443 están cedidos al proxy de ServerOS. Devuélvelos antes de volver a leerla.",
     "Its projects are listed when you deploy your own code.": "Sus proyectos aparecen cuando despliegas tu propio código.",
     "Its release in Sentry": "Su release en Sentry",
     "Its repositories are listed when you deploy an image.": "Its repositories are listed when you deploy an image.",

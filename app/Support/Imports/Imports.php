@@ -117,6 +117,10 @@ final class Imports
         if (in_array($import->handoff_state, DokployHandoff::BUSY, true)) {
             return __('It’s handing the ports over. Wait for it to finish, then read it again.');
         }
+        // Handed over, it's the ports that go back first: switching the domains back is refused until they have.
+        if ($import->handed_at !== null) {
+            return __('Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back before reading it again.');
+        }
         if (DokploySwitch::live($import)) {
             return __('Its domains are switched to ServerOS. Switch them back before reading it again.');
         }

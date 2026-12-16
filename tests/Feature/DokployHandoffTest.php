@@ -3,6 +3,7 @@
 use App\Enums\Plan;
 use App\Enums\WorkspacePermission;
 use App\Http\Controllers\ImportController;
+use App\Jobs\ReadImport;
 use App\Mcp\Scopes;
 use App\Models\Activity;
 use App\Models\DaemonJob;
@@ -35,6 +36,7 @@ use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Symfony\Component\Yaml\Yaml;
 
@@ -4054,4 +4056,21 @@ test('an import whose ports are handed over, or being handed over, isn’t disca
     $this->actingAs($workspace->owner)->delete($workspace->url()."/imports/{$import->id}")
         ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before discarding it.']);
     expect(Import::query()->whereKey($import->id)->exists())->toBeTrue();
+});
+
+test('an import whose ports are handed over isn’t read again, and says to hand them back first rather than switch its domains back', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    Queue::fake([ReadImport::class]);
+    $import->forceFill(['switch_state' => 'switched', 'switched_at' => now(), 'handoff_state' => 'handed', 'handed_at' => now()])->save();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['import' => 'Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back before reading it again.']);
+    expect(mcpCall($workspace, mcpKey($workspace), 'import_from_dokploy', ['import' => $import->id, 'api_key' => 'dk_good'])['text'])
+        ->toContain('Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back (hand_over_import_ports with back) before reading it again.');
+
+    // Switched only, it's the domains that go back first.
+    $import->forceFill(['handoff_state' => 'restored', 'handed_at' => null])->save();
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])
+        ->assertSessionHasErrors(['import' => 'Its domains are switched to ServerOS. Switch them back before reading it again.']);
+    Queue::assertNotPushed(ReadImport::class);
 });

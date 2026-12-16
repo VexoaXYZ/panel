@@ -99,6 +99,9 @@ final class ImportFromDokploy extends Tool
         if (in_array($import->handoff_state, DokployHandoff::BUSY, true)) {
             throw new ToolError('It’s handing the ports over. Wait for it to finish (get_import), then read it again.');
         }
+        if ($import->handed_at !== null) {
+            throw new ToolError('Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back (hand_over_import_ports with back) before reading it again.');
+        }
         if (DokploySwitch::live($import)) {
             throw new ToolError('Its domains are switched to ServerOS. Switch them back (switch_import_domains with back) before reading it again.');
         }

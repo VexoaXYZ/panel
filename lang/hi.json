@@ -4098,6 +4098,7 @@
     "Its policy keeps it on :version": "इसकी पॉलिसी इसे :version पर रखती है",
     "Its policy keeps it on :version. This machine runs :current.": "इसकी पॉलिसी इसे :version पर रखती है। यह मशीन :current चलाती है।",
     "Its ports 80 and 443 are handed over to ServerOS’s proxy, or being handed over. Hand them back before discarding it.": "इसके पोर्ट 80 और 443 ServerOS के प्रॉक्सी को सौंपे गए हैं, या सौंपे जा रहे हैं। इसे हटाने से पहले उन्हें वापस करें।",
+    "Its ports 80 and 443 are handed over to ServerOS’s proxy. Hand them back before reading it again.": "इसके पोर्ट 80 और 443 ServerOS के प्रॉक्सी को सौंपे गए हैं। इसे फिर से पढ़ने से पहले उन्हें वापस सौंपें।",
     "Its projects are listed when you deploy your own code.": "जब आप अपना कोड डिप्लॉय करते हैं, तो इसके प्रोजेक्ट लिस्ट में दिखते हैं।",
     "Its release in Sentry": "Sentry में इसकी रिलीज़",
     "Its repositories are listed when you deploy an image.": "Its repositories are listed when you deploy an image.",
