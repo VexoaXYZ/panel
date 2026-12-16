@@ -166,7 +166,11 @@ restore() {
     fi
     compose stop queue scheduler gateway web
     compose up -d db redis
-    compose exec -T db pg_restore -U serveros -d serveros --clean --if-exists --no-owner < "$source/database.dump"
+    # Check the archive before removing tables that newer migrations added.
+    compose exec -T db pg_restore --list < "$source/database.dump" > /dev/null
+    compose exec -T db psql -U serveros -d postgres -v ON_ERROR_STOP=1 \
+        -c 'DROP DATABASE IF EXISTS serveros' -c 'CREATE DATABASE serveros'
+    compose exec -T db pg_restore -U serveros -d serveros --no-owner < "$source/database.dump"
     compose run --rm --no-deps -T --entrypoint sh web -c 'tar xzf - -C /app' < "$source/storage.tar.gz"
     compose up -d
     wait_healthy
@@ -284,7 +288,10 @@ pull_images() {
 upgrade() {
     local version="${1:-}" target
     target="$(image)"
-    [ -z "$version" ] || target="${target%:*}:${version#v}"
+    if [ -n "$version" ]; then
+        [[ "${target##*/}" != *:* ]] || target="${target%:*}"
+        target="$target:${version#v}"
+    fi
     say "Backing up first"
     backup quiet
     pull_images "$target"

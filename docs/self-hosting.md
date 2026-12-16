@@ -404,7 +404,7 @@ In Settings › General, Updates defaults to the newest stable release. You can 
 
 If the check includes your version and the one before it, you can also choose **Roll back** and confirm. Only the preceding stable release is offered, even when you're up to date. This changes the image and leaves newer database migrations in place, so the older panel may fail to start. Keep a copy of the backup from **before the original update** outside the backups directory so retention cannot remove it. The backup made just before rolling back already includes those migrations.
 
-If you need the earlier data, run `serveros-panel restore <backup>` manually on the server with that earlier backup. This overwrites the database and storage, losing changes since that backup. The panel never restores data automatically.
+If you need the earlier data, run `serveros-panel restore <backup>` manually on the server with that earlier backup. This recreates the database and restores storage from the backup. You lose changes made since then. The panel never restores data automatically.
 
 The button needs the updater, which the install's cron runs every minute (`/etc/cron.d/serveros-panel`, logging to `/var/log/serveros-panel-update.log`). An install from before the updater gets it the night after its next `serveros-panel upgrade`, or right away with:
 

@@ -42,6 +42,7 @@ beforeEach(function () {
                 'exec -T web php artisan panel:update-finished 17') echo finished ;;
                 'exec -T web php artisan panel:update-finished 17 --failed='*) echo "$*" ;;
                 'exec -T web cat /app/VERSION') echo "${FAKE_DOCKER_VERSION:-2026.12.15.1}" ;;
+                'exec -T db '*) echo "$*" ;;
                 'ps -q web') echo web ;;
                 pull)
                     [ -z "$FAKE_DOCKER_PULL_STATUS" ] || exit "$FAKE_DOCKER_PULL_STATUS"
@@ -77,6 +78,14 @@ test('an upgrade pulls the new image and names it in .env', function () {
     expect($result->successful())->toBeTrue($result->errorOutput())
         ->and($result->output())->not->toContain('already here')
         ->and(File::get("{$this->install}/.env"))->toContain('SERVEROS_IMAGE=serveros/panel:3.12.0');
+})->onlyOnLinux();
+
+test('an upgrade keeps the registry port on an untagged image', function () {
+    File::put("{$this->install}/.env", "SERVEROS_IMAGE=registry.example:5000/team/panel\n");
+    $result = upgradeTo('2026.12.15.1', registry: 'registry.example:5000/team/panel:2026.12.15.1');
+
+    expect($result->successful())->toBeTrue($result->errorOutput())
+        ->and(File::get("{$this->install}/.env"))->toBe("SERVEROS_IMAGE=registry.example:5000/team/panel:2026.12.15.1\n");
 })->onlyOnLinux();
 
 test('an upgrade to an image built on the server uses the one already here', function () {
@@ -182,4 +191,17 @@ test('the updater reports a failed rollback when the newer version is still runn
 
     expect($result->successful())->toBeTrue($result->errorOutput())
         ->and($result->output())->toContain('panel:update-finished 17 --failed=The panel is running 2026.12.16. Expected 2026.12.15.1.');
+})->onlyOnLinux();
+
+test('a restore recreates the database before loading it', function () {
+    File::put("{$this->install}/database.dump", 'dump');
+    File::put("{$this->install}/storage.tar.gz", 'storage');
+
+    $result = Process::env([
+        'PATH' => "{$this->install}/bin:".getenv('PATH'),
+        'SERVEROS_DIR' => $this->install,
+    ])->run(['bash', "{$this->install}/serveros-panel", 'restore', $this->install]);
+
+    expect($result->successful())->toBeTrue($result->errorOutput())
+        ->and($result->output())->toContain('DROP DATABASE IF EXISTS serveros -c CREATE DATABASE serveros'.PHP_EOL.'exec -T db pg_restore -U serveros -d serveros --no-owner');
 })->onlyOnLinux();
