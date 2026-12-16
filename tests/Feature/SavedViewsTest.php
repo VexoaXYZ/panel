@@ -3,6 +3,7 @@
 use App\Models\SavedView;
 use App\Models\User;
 use App\Models\Workspace;
+use App\Support\Tags\Tags;
 use Inertia\Testing\AssertableInertia as Assert;
 
 /** @param  array<string, mixed>  $filters */
@@ -197,13 +198,17 @@ test('a workspace’s views go with it', function () {
 test('a machine view opens with its filters and stays separate from project views', function () {
     $workspace = Workspace::factory()->create();
     $project = savedView($workspace, $workspace->owner);
+    $team = (string) Tags::create($workspace, 'team:web')->id;
+    $live = (string) Tags::create($workspace, 'live')->id;
+    $tags = [$team, $live];
+    sort($tags, SORT_STRING);
     $filters = [
         'q' => 'web', 'env' => 'production', 'provider' => 'Hetzner', 'region' => 'fsn1', 'tier' => 'cx22',
-        'tags' => ['1', '2'], 'match' => 'all', 'group' => 'scope:team', 'sort' => 'memory',
+        'tags' => $tags, 'match' => 'all', 'group' => 'scope:team', 'sort' => 'memory',
     ];
 
     $response = $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
-        'page' => 'machines', 'name' => 'Web', 'filters' => [...$filters, 'tags' => ['2', '1', '2']],
+        'page' => 'machines', 'name' => 'Web', 'filters' => [...$filters, 'tags' => [$live, $team, $live]],
     ]);
 
     $view = SavedView::query()->where('page', 'machines')->sole();
@@ -249,6 +254,30 @@ test('machine views are private to their user and workspace', function () {
     }
 
     expect($view->fresh())->not->toBeNull();
+});
+
+test('machine views only accept tags from this workspace on create and update', function () {
+    $workspace = Workspace::factory()->create();
+    $local = Tags::create($workspace, 'web');
+    $foreign = Tags::create(Workspace::factory()->create(), 'web');
+    $missing = Tags::create($workspace, 'old');
+    $missing->delete();
+
+    $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
+        'page' => 'machines', 'name' => 'Web', 'filters' => ['tags' => [(string) $local->id]],
+    ])->assertRedirect();
+    $view = SavedView::query()->sole();
+
+    foreach ([$foreign, $missing] as $tag) {
+        $filters = ['tags' => [(string) $tag->id]];
+        $this->post($workspace->url('/saved-views'), [
+            'page' => 'machines', 'name' => 'Invalid', 'filters' => $filters,
+        ])->assertSessionHasErrors('filters.tags.0');
+        $this->patch($workspace->url("/saved-views/{$view->id}"), ['filters' => $filters])
+            ->assertSessionHasErrors('filters.tags.0');
+    }
+
+    expect(SavedView::query()->sole()->filters)->toBe($view->filters);
 });
 
 test('machine views reject invalid filters', function (array $filters, string $error) {

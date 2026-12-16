@@ -238,6 +238,7 @@ const detailFields = computed(() =>
                 ...new Set(
                     machines.value
                         .map((machine) => detailValue(machine, field))
+                        .concat(detailFilters.value[field] ?? null)
                         .filter((value): value is string => value !== null),
                 ),
             ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
@@ -282,7 +283,21 @@ watch(tagScopes, (scopes) => {
 const views = useSavedViews<MachineView>({
     page: 'machines',
     workspace: () => slug.value,
-    views: () => props.savedViews,
+    views: () =>
+        props.savedViews.map((view) => ({
+            ...view,
+            filters: {
+                ...view.filters,
+                tags: view.filters.tags.filter((id) =>
+                    props.tags.some((tag) => tag.id === Number(id)),
+                ),
+                group:
+                    view.filters.group?.startsWith('scope:') &&
+                    !tagScopes.value.includes(view.filters.group.slice(6))
+                        ? null
+                        : view.filters.group,
+            },
+        })),
     active: () => props.activeView,
     defaults: {
         q: null,
@@ -314,16 +329,9 @@ const views = useSavedViews<MachineView>({
             const value = filters[field];
             if (value) detailFilters.value[field] = value;
         }
-        tagFilter.value = filters.tags
-            .map(Number)
-            .filter((id) => props.tags.some((tag) => tag.id === id));
+        tagFilter.value = filters.tags.map(Number);
         tagMatch.value = filters.match;
-        const group = filters.group ?? 'none';
-        groupBy.value =
-            group.startsWith('scope:') &&
-            !tagScopes.value.includes(group.slice(6))
-                ? 'none'
-                : group;
+        groupBy.value = filters.group ?? 'none';
         sort.value = filters.sort;
     },
 });
@@ -1028,6 +1036,36 @@ function formatBytes(bytes: number | undefined): string {
         </template>
     </DashHeader>
 
+    <DashTabs v-if="machines.length || views.views.length">
+        <DashTab
+            v-for="tab in tabs"
+            :key="tab.value"
+            :label="tab.label"
+            :icon="environmentIcons[tab.value]"
+            :active="!views.active && environment === tab.value"
+            @click="pickTab(tab.value)"
+        >
+            <template #suffix>
+                <span class="ml-0.5 text-fg-faint tabular-nums">{{
+                    tab.count
+                }}</span>
+            </template>
+        </DashTab>
+        <SavedViewTab
+            v-for="view in views.views"
+            :key="view.id"
+            :view="view"
+            :views="views"
+        />
+        <template #after>
+            <SavedViewCreate
+                :views="views"
+                :name="viewName"
+                :summary="viewSummary"
+            />
+        </template>
+    </DashTabs>
+
     <div
         v-if="machines.length === 0"
         class="flex min-h-full flex-col items-center justify-center px-6 py-16 text-center"
@@ -1050,36 +1088,6 @@ function formatBytes(bytes: number | undefined): string {
     </div>
 
     <template v-else>
-        <DashTabs>
-            <DashTab
-                v-for="tab in tabs"
-                :key="tab.value"
-                :label="tab.label"
-                :icon="environmentIcons[tab.value]"
-                :active="!views.active && environment === tab.value"
-                @click="pickTab(tab.value)"
-            >
-                <template #suffix>
-                    <span class="ml-0.5 text-fg-faint tabular-nums">{{
-                        tab.count
-                    }}</span>
-                </template>
-            </DashTab>
-            <SavedViewTab
-                v-for="view in views.views"
-                :key="view.id"
-                :view="view"
-                :views="views"
-            />
-            <template #after>
-                <SavedViewCreate
-                    :views="views"
-                    :name="viewName"
-                    :summary="viewSummary"
-                />
-            </template>
-        </DashTabs>
-
         <div class="flex min-h-14 flex-wrap items-center gap-2 px-5 py-3">
             <SearchWell
                 ref="searchWell"

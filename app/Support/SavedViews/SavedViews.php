@@ -50,7 +50,7 @@ final class SavedViews
     }
 
     /** @return array<string, list<mixed>> */
-    public static function rules(string $page, bool $required = true): array
+    public static function rules(Workspace $workspace, string $page, bool $required = true): array
     {
         $fields = self::PAGES[$page]['filters'];
         $rules = ['filters' => [$required ? 'present' : 'sometimes', 'array:'.implode(',', array_keys($fields))]];
@@ -67,7 +67,10 @@ final class SavedViews
         }
 
         if ($page === 'machines') {
-            $rules['filters.tags.*'][] = 'regex:/^[1-9][0-9]*$/D';
+            $rules['filters.tags.*'] = [
+                'bail', ...$rules['filters.tags.*'], 'integer', 'regex:/^[1-9][0-9]*$/D',
+                Rule::exists('tags', 'id')->where('workspace_id', $workspace->id),
+            ];
             $rules['filters.group'][] = 'regex:/^(provider|region|tier|scope:[^:]+)$/D';
         }
 
