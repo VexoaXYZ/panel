@@ -267,9 +267,25 @@ test('minute ticks leave one pending queue heartbeat while the worker is stopped
     $job->run(app());
     $this->travel(1)->minute();
     $job->run(app());
-    $this->travel(2)->hours();
+    $this->travel(28)->minutes();
     $job->run(app());
     expect(json_decode(DB::table('jobs')->sole()->payload, true)['displayName'])->toBe(RecordQueueHeartbeat::class);
+});
+
+test('a cleared queue gets a new heartbeat before the worker would count as stopped', function () {
+    config(['queue.default' => 'database']);
+    require base_path('routes/console.php');
+    $job = collect(app(Schedule::class)->events())->where('description', 'queue-heartbeat')->sole();
+
+    $job->run(app());
+    DB::table('jobs')->delete();
+    $this->travel(29)->minutes();
+    $job->run(app());
+    expect(DB::table('jobs')->count())->toBe(0);
+
+    $this->travel(2)->minutes();
+    $job->run(app());
+    expect(DB::table('jobs')->count())->toBe(1);
 });
 
 test('queues without a worker skip probes and ignore stale worker heartbeats', function (string $connection) {
