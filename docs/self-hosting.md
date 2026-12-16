@@ -490,9 +490,11 @@ serveros-panel restart
 
 ## When something's wrong
 
-Open Settings › General › Panel health as an install admin. The panel warns you in Activity once a day for each problem it finds. It checks the volume holding the storage folder hourly and warns at 90% used. The scheduler and queue worker check in every minute. If either goes three minutes without a heartbeat, check its logs with `serveros-panel logs scheduler` or `serveros-panel logs queue`. A long job can delay a worker's heartbeat.
+Open Settings › General › Panel health as an install admin. The panel warns admins in Activity once a day for each problem. It checks the volume holding the storage folder hourly and warns at 90% used.
 
-If both stop, neither can send a warning. Run `serveros-panel artisan panel:check-health` to check them yourself.
+The scheduler checks in every minute and queues a small job to check the worker. If the scheduler misses three minutes, opening General records a warning. Check `serveros-panel logs scheduler`. The panel waits for the scheduler to resume before assessing the queue. The hourly check warns after 45 minutes without a completed heartbeat job, allowing time for long jobs. Check `serveros-panel logs queue`.
+
+Run `serveros-panel artisan panel:check-health` to check manually.
 
 - **The browser says the certificate is wrong, or the page won't load.** Check both DNS records point at the server, and that ports 80 and 443 are open: Let's Encrypt checks the name from the internet before it gives a certificate. `serveros-panel logs web` says what it tried.
 - **Machines won't connect.** Port 8443 must be open, and `serveros-panel logs gateway` should show the gateway listening. The install command only works for 15 minutes: make a new one if it's older.

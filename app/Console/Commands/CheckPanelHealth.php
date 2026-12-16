@@ -47,7 +47,7 @@ class CheckPanelHealth extends Command
             PanelHealth::warnAdmins('panel.disk_full', meta: ['percent' => $host['disk']['percent']]);
             $failed = true;
         }
-        if (! $host['scheduler']['ok']) {
+        if ($host['scheduler'] !== null && ! $host['scheduler']['ok']) {
             $this->warn('No recent scheduler heartbeat.');
             PanelHealth::warnAdmins('panel.scheduler_stopped');
             $failed = true;

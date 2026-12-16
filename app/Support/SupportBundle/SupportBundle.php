@@ -159,7 +159,7 @@ final class SupportBundle
             'driver' => (string) config('queue.default'),
             'waiting' => config('queue.default') === 'database' ? $count('jobs') : null,
             'failed' => $count('failed_jobs'),
-            'last_run' => Heartbeat::needsWorker() && Edition::selfHosted() ? Heartbeat::Worker->status()['last_run'] : 'not tracked',
+            'last_run' => 'not tracked',
         ];
     }
 

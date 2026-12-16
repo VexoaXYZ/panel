@@ -9,7 +9,7 @@ type Heartbeat = { ok: boolean; last_run: string | null };
 
 export type PanelHealthState = {
     disk: { percent: number | null; low: boolean };
-    scheduler: Heartbeat;
+    scheduler: Heartbeat | null;
     worker: Heartbeat | null;
     certificate: {
         status:
@@ -200,7 +200,7 @@ const rows = computed<Row[]>(() => {
         detail: trans('The volume that holds the panel’s storage folder.'),
         tone: disk.percent === null ? 'muted' : disk.low ? 'warn' : 'good',
     });
-    result.push(heartbeatRow(trans('Scheduler'), scheduler));
+    if (scheduler) result.push(heartbeatRow(trans('Scheduler'), scheduler));
     if (worker) result.push(heartbeatRow(trans('Queue worker'), worker));
     return result;
 });

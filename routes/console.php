@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\RecordQueueHeartbeat;
 use App\Jobs\Serverless\CheckServerlessDomains;
 use App\Models\ChatPost;
 use App\Support\Edition;
@@ -14,6 +15,10 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::call(Heartbeat::Scheduler->record(...))->everyMinute()->name('scheduler-heartbeat');
+if (Edition::selfHosted()) {
+    Schedule::job(new RecordQueueHeartbeat)->everyMinute()->name('queue-heartbeat')
+        ->before(fn () => Heartbeat::Worker->startMonitoring());
+}
 
 Schedule::command('backups:run-due')->hourly()->withoutOverlapping();
 Schedule::command('projects:tick')->everyMinute()->withoutOverlapping(5);
