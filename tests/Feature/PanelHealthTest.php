@@ -11,6 +11,7 @@ use App\Support\Health\PanelDisk;
 use App\Support\Health\PanelHealth;
 use App\Support\Health\TlsCertificates;
 use App\Support\Heartbeat;
+use App\Support\SchedulerHeartbeat;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
@@ -469,4 +470,8 @@ test('hosted installs skip panel warnings even on a manual run', function () {
     $this->artisan('panel:check-health')->assertSuccessful();
     expect($this->certs->asked)->toBe([])
         ->and(Activity::query()->whereLike('action', 'panel.%')->exists())->toBeFalse();
+});
+
+test('the old scheduler heartbeat key still names the scheduler’s heartbeat, for code outside this repo', function () {
+    expect(SchedulerHeartbeat::KEY)->toBe(Heartbeat::Scheduler->value);
 });
