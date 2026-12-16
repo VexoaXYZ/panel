@@ -7,6 +7,7 @@ use App\Mcp\Schema;
 use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Models\DaemonJob;
+use App\Support\Machines\PackageUpdates;
 
 final class GetUpdatesResult extends Tool
 {
@@ -22,7 +23,7 @@ final class GetUpdatesResult extends Tool
 
     public function description(): string
     {
-        return 'Follows an operating system updates job on a machine (from check_updates, install_updates or reboot_machine): its state (queued, running, succeeded, failed, or stale when the daemon has gone quiet), the last lines of its log, any error, and once it has a result, the report: package manager, every waiting package (name, from and to versions, security or not), how many are security updates, whether a reboot is needed, and whether they were installed. Leave job out for the machine’s latest check or install (a reboot needs its job id). canPick says whether install_updates can take a list of packages on this machine.';
+        return 'Follows an operating system updates job on a machine (from check_updates, install_updates or reboot_machine): its state (queued, running, succeeded, failed, or stale when the daemon has gone quiet), the last lines of its log, any error, and once it has a result, the report: package manager, every waiting package (name, from and to versions, security or not), how many are security updates, whether a reboot is needed, and whether they were installed. Leave job out for the machine’s latest check or install (a reboot needs its job id). canPick says whether install_updates can take a list of packages on this machine. Each package lists the services installing it may restart, when the daemon can tell (services is null when it can’t). waiting sums that up for the updates waiting now: mayRestart (certain when the package ships the service’s unit file), the services the machine protects, the updates held back from scheduled installs because of them, and installs scheduled for later.';
     }
 
     public function inputSchema(): array
@@ -56,6 +57,8 @@ final class GetUpdatesResult extends Tool
         return [
             'machine' => ['id' => $machine->id, 'name' => $machine->name],
             ...MachineView::updatesJob($machine, $job, (int) ($data['log_lines'] ?? 60)),
+            // What the waiting updates may restart, what's protected and held back, and installs planned for later.
+            'waiting' => PackageUpdates::plan($machine),
         ];
     }
 }

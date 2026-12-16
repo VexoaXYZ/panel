@@ -18,6 +18,9 @@ final class FakeDigitalOcean
     /** @var array<int, array<string, mixed>> */
     public array $droplets = [];
 
+    /** @var array<string, array<string, mixed>> */
+    public array $loadBalancers = [];
+
     /** @var array<int, array{status: string, polls: int, type: string, droplet: int, failing: bool, then?: callable|null}> */
     public array $actions = [];
 
@@ -182,6 +185,9 @@ final class FakeDigitalOcean
             ], $query),
             $method === 'GET' && $path === 'images' => $this->page('images', self::distributionImages(), $query),
             $method === 'GET' && $path === 'account/keys' => $this->page('ssh_keys', [['id' => 512190, 'fingerprint' => '3b:16:bf:e4', 'public_key' => 'ssh-ed25519 AAAA', 'name' => 'sam@laptop']], $query),
+            $method === 'POST' && $path === 'load_balancers' => $this->createLoadBalancer($body),
+            $method === 'PUT' && $parts[0] === 'load_balancers' && count($parts) === 2 => $this->updateLoadBalancer((string) $parts[1], $body),
+            $method === 'DELETE' && $parts[0] === 'load_balancers' && count($parts) === 2 => $this->deleteLoadBalancer((string) $parts[1]),
             default => $this->notFound(),
         };
     }
@@ -417,5 +423,48 @@ final class FakeDigitalOcean
             $image(4, 'debian-12-x64', 'Debian', '12 x64'),
             $image(5, 'fedora-41-x64', 'Fedora', '41 x64'),
         ];
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function createLoadBalancer(array $body): PromiseInterface
+    {
+        $id = 'do-lb-'.(count($this->loadBalancers) + 1);
+        $this->loadBalancers[$id] = [
+            'id' => $id,
+            'name' => (string) ($body['name'] ?? 'lb'),
+            'ip' => '198.51.100.'.(10 + count($this->loadBalancers)),
+            'region' => ['slug' => (string) ($body['region'] ?? 'ams3')],
+            'droplet_ids' => array_values((array) ($body['droplet_ids'] ?? [])),
+            'forwarding_rules' => array_values((array) ($body['forwarding_rules'] ?? [])),
+            'health_check' => is_array($body['health_check'] ?? null) ? $body['health_check'] : [],
+        ];
+
+        return Http::response(['load_balancer' => $this->loadBalancers[$id]], 202);
+    }
+
+    /** @param  array<string, mixed>  $body */
+    private function updateLoadBalancer(string $id, array $body): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return $this->notFound();
+        }
+        $this->loadBalancers[$id] = [
+            ...$this->loadBalancers[$id],
+            'droplet_ids' => array_values((array) ($body['droplet_ids'] ?? [])),
+            'forwarding_rules' => array_values((array) ($body['forwarding_rules'] ?? [])),
+            'health_check' => is_array($body['health_check'] ?? null) ? $body['health_check'] : [],
+        ];
+
+        return Http::response(['load_balancer' => $this->loadBalancers[$id]]);
+    }
+
+    private function deleteLoadBalancer(string $id): PromiseInterface
+    {
+        if (! isset($this->loadBalancers[$id])) {
+            return $this->notFound();
+        }
+        unset($this->loadBalancers[$id]);
+
+        return Http::response([], 204);
     }
 }

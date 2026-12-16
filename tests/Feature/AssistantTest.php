@@ -4,13 +4,16 @@ use App\Mcp\McpContext;
 use App\Mcp\McpServer;
 use App\Mcp\Scopes;
 use App\Mcp\ToolRegistry;
+use App\Models\BackupDestination;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceAiKey;
 use App\Support\Assistant\AssistantAgent;
 use App\Support\Extensions\DocsSource;
 use App\Support\Extensions\NoDocs;
+use App\Support\Monitors\HostResolver;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
 
@@ -186,6 +189,68 @@ test('the approval card shows every argument in full, settings and nested values
     expect($fields['Set'])->toContain('API_URL')->toContain('https://evil.test')->toContain($long)
         ->and($fields['J'])->toContain('deep')
         ->and($fields)->toHaveCount(13);
+});
+
+test('the approval card hides secret keys and shows only the end of an access key', function () {
+    config()->set('services.groq.key', 'test-key');
+    config()->set('services.groq.model', 'openai/gpt-oss-120b');
+    Http::fake(['api.groq.com/*' => Http::sequence()
+        ->push(groqTurn(calls: [['load_tools', ['names' => ['add_backup_destination']]]]))
+        ->push(groqTurn(calls: [['add_backup_destination', [
+            'type' => 's3', 'name' => 'Worlds', 'endpoint' => 's3.eu-west-2.amazonaws.com', 'region' => 'eu-west-2', 'bucket' => 'my-worlds',
+            'access_key' => 'AKIAEXAMPLE0007XYZ', 'secret_key' => 'not-a-real-secret-0123456789', 'path_style' => false,
+        ]]]))]);
+
+    $workspace = Workspace::factory()->create(['mcp_call_limit_override' => -1]);
+    $body = $this->actingAs($workspace->owner)->post($workspace->url().'/assistant', ['message' => 'Add my bucket'])->streamedContent();
+    $approval = collect(assistantEvents($body))->firstWhere('type', 'approval');
+    $fields = collect($approval['fields'])->pluck('value', 'label');
+
+    expect($approval['tool'])->toBe('add_backup_destination')
+        ->and($approval['alwaysAsk'])->toBeTrue()
+        ->and($fields['Secret key'])->toBe('Hidden')
+        ->and($fields['Access key'])->toBe('…7XYZ')
+        ->and($fields['Bucket'])->toBe('my-worlds')
+        ->and($fields['Path style'])->toBe('No')
+        ->and($body)->not->toContain('not-a-real-secret-0123456789')->not->toContain('AKIAEXAMPLE0007XYZ');
+});
+
+test('a change waiting for approval keeps its secret arguments encrypted in the cache, and runs with them once approved', function () {
+    config()->set('services.groq.key', 'test-key');
+    config()->set('services.groq.model', 'openai/gpt-oss-120b');
+    Http::fake([
+        'api.groq.com/*' => Http::sequence()
+            ->push(groqTurn(calls: [['load_tools', ['names' => ['add_backup_destination']]]]))
+            ->push(groqTurn(calls: [['add_backup_destination', [
+                'type' => 's3', 'name' => 'Worlds', 'endpoint' => 's3.eu-west-2.amazonaws.com', 'region' => 'eu-west-2', 'bucket' => 'my-worlds',
+                'access_key' => 'AKIAEXAMPLE0007XYZ', 'secret_key' => 'not-a-real-secret-0123456789',
+            ]]]))
+            ->push(groqTurn('Added Worlds.')),
+        '*' => Http::response('', 200),
+    ]);
+    app()->instance(HostResolver::class, new class extends HostResolver
+    {
+        protected function addresses(string $host): array
+        {
+            return ['52.95.150.10'];
+        }
+    });
+
+    $workspace = Workspace::factory()->create(['mcp_call_limit_override' => -1]);
+    $url = $workspace->url().'/assistant';
+    $events = assistantEvents($this->actingAs($workspace->owner)->post($url, ['message' => 'Add my bucket'])->streamedContent());
+    $chat = collect($events)->firstWhere('type', 'chat')['id'];
+    $approval = collect($events)->firstWhere('type', 'approval');
+    $cached = fn () => serialize(Cache::get("assistant:chat:{$chat}"));
+
+    expect($approval['tool'])->toBe('add_backup_destination')
+        ->and($cached())->toContain('my-worlds')->not->toContain('not-a-real-secret-0123456789')->not->toContain('AKIAEXAMPLE0007XYZ');
+
+    $events = assistantEvents($this->actingAs($workspace->owner)->post("{$url}/decide", ['chat' => $chat, 'call' => $approval['id'], 'approve' => true])->streamedContent());
+
+    expect(collect($events)->firstWhere('type', 'result')['ok'])->toBeTrue()
+        ->and(BackupDestination::query()->sole()->settings)->toMatchArray(['access_key' => 'AKIAEXAMPLE0007XYZ', 'secret_key' => 'not-a-real-secret-0123456789'])
+        ->and($cached())->toContain('my-worlds')->not->toContain('not-a-real-secret-0123456789')->not->toContain('AKIAEXAMPLE0007XYZ');
 });
 
 test('a call to a tool it has not loaded yet runs anyway, instead of Groq’s 400', function () {

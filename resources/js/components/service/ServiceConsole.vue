@@ -17,6 +17,7 @@ import {
     watch,
 } from 'vue';
 import InputError from '@/components/InputError.vue';
+import ConsolePasskeyUnlock from '@/components/machines/ConsolePasskeyUnlock.vue';
 import JobStatusBadge from '@/components/machines/JobStatusBadge.vue';
 import {
     InputOTP,
@@ -54,6 +55,8 @@ const props = defineProps<{
     jobs: ConsoleJob[];
     consoleLock: {
         twoFactorEnabled: boolean;
+        authenticator: boolean;
+        passkey: boolean;
         unlockedUntil: string | null;
         minutes: number;
     };
@@ -141,15 +144,19 @@ async function unlock(): Promise<void> {
 
             return;
         }
-        router.reload({
-            only: ['consoleLock'],
-            onFinish: () => nextTick(() => consoleInput.value?.focus()),
-        });
+        reloadUnlocked();
     } catch (cause) {
         unlockError.value = errorMessage(cause);
     } finally {
         unlocking.value = false;
     }
+}
+
+function reloadUnlocked(): void {
+    router.reload({
+        only: ['consoleLock'],
+        onFinish: () => nextTick(() => consoleInput.value?.focus()),
+    });
 }
 
 async function lock(): Promise<void> {
@@ -291,12 +298,12 @@ function output(job: ConsoleJob): string[] {
                     >
                         <div class="flex max-w-md flex-col gap-1.5">
                             <h2 class="text-base font-semibold">
-                                {{ $t('The console needs a plan') }}
+                                {{ $t('The console is paused') }}
                             </h2>
                             <p class="text-[13px]/5 text-fg-muted">
                                 {{
                                     $t(
-                                        ':displayName keeps running as it is. Choose a plan to run commands in it again.',
+                                        ':displayName keeps running as it is. Billing needs attention before you can run commands in it again.',
                                         { displayName },
                                     )
                                 }}
@@ -306,7 +313,7 @@ function output(job: ConsoleJob): string[] {
                             v-if="upgrade"
                             :href="upgrade.href"
                             class="ds-raised-button text-[13px]!"
-                            >{{ $t('Choose a plan') }}</Link
+                            >{{ $t('Open billing') }}</Link
                         >
                     </div>
 
@@ -356,38 +363,56 @@ function output(job: ConsoleJob): string[] {
                                 </h2>
                                 <p class="text-[13px]/5 text-fg-muted">
                                     {{
-                                        $t(
-                                            'Enter the 6-digit code from your authenticator app. The console stays unlocked for :minutes minutes on this device.',
-                                            {
-                                                minutes: String(
-                                                    consoleLock.minutes,
-                                                ),
-                                            },
-                                        )
+                                        consoleLock.authenticator
+                                            ? $t(
+                                                  'Enter the 6-digit code from your authenticator app. The console stays unlocked for :minutes minutes on this device.',
+                                                  {
+                                                      minutes: String(
+                                                          consoleLock.minutes,
+                                                      ),
+                                                  },
+                                              )
+                                            : $t(
+                                                  'Confirm it’s you with your passkey. The console stays unlocked for :minutes minutes on this device.',
+                                                  {
+                                                      minutes: String(
+                                                          consoleLock.minutes,
+                                                      ),
+                                                  },
+                                              )
                                     }}
                                 </p>
                             </div>
-                            <InputOTP
-                                v-model="unlockCode"
-                                :maxlength="6"
-                                :disabled="unlocking"
-                                autofocus
-                                @complete="unlock"
-                            >
-                                <InputOTPGroup>
-                                    <InputOTPSlot
-                                        v-for="index in 6"
-                                        :key="index"
-                                        :index="index - 1"
-                                    />
-                                </InputOTPGroup>
-                            </InputOTP>
-                            <InputError :message="unlockError ?? undefined" />
-                            <SubmitButton
-                                :label="$t('Unlock')"
-                                busy-label="Checking…"
-                                :processing="unlocking"
-                                :disabled="unlockCode.length !== 6"
+                            <template v-if="consoleLock.authenticator">
+                                <InputOTP
+                                    v-model="unlockCode"
+                                    :maxlength="6"
+                                    :disabled="unlocking"
+                                    autofocus
+                                    @complete="unlock"
+                                >
+                                    <InputOTPGroup>
+                                        <InputOTPSlot
+                                            v-for="index in 6"
+                                            :key="index"
+                                            :index="index - 1"
+                                        />
+                                    </InputOTPGroup>
+                                </InputOTP>
+                                <InputError
+                                    :message="unlockError ?? undefined"
+                                />
+                                <SubmitButton
+                                    :label="$t('Unlock')"
+                                    busy-label="Checking…"
+                                    :processing="unlocking"
+                                    :disabled="unlockCode.length !== 6"
+                                />
+                            </template>
+                            <ConsolePasskeyUnlock
+                                v-if="consoleLock.passkey"
+                                :primary="!consoleLock.authenticator"
+                                @unlocked="reloadUnlocked"
                             />
                         </form>
                     </div>

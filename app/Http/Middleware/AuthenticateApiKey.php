@@ -38,6 +38,7 @@ class AuthenticateApiKey
             $user->suspended_at !== null => 'This account is suspended.',
             $workspace->roleOf($user) === null => "The key’s owner is no longer a member of {$workspace->name}.",
             ! $workspace->satisfiesTwoFactor($user) => "{$workspace->name} requires two-factor sign-in, and the key’s owner hasn’t set it up.",
+            ($why = $workspace->signInRefusal($user)) !== null => $why,
             default => null,
         };
         if ($refusal !== null) {

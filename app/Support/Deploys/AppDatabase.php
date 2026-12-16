@@ -3,6 +3,7 @@
 namespace App\Support\Deploys;
 
 use App\Models\Machine;
+use App\Support\Integrations\OpenBao\SecretReferences;
 
 final class AppDatabase
 {
@@ -33,6 +34,8 @@ final class AppDatabase
      */
     public static function detect(Machine $machine, array $env): ?array
     {
+        // A setting that points at a secret in OpenBao (bao://…) holds no address the panel can read.
+        $env = array_filter($env, fn (mixed $value) => ! SecretReferences::isReference($value));
         $addresses = [];
         foreach (self::URLS as $name) {
             $url = is_string($env[$name] ?? null) ? parse_url($env[$name]) : false;

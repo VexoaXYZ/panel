@@ -82,6 +82,25 @@ export function status(service: Service): { dot: string; label: string } {
     );
 }
 
+/** What is using the machine outside its services, from daemons that report it. */
+export type OtherProcesses = {
+    cpu: number;
+    memUsed: number;
+    processes: number;
+    at: number;
+    top: {
+        name: string;
+        user: string;
+        kernel: boolean;
+        cpu: number;
+        memUsed: number;
+        processes: number;
+    }[];
+};
+
+export const processColumns =
+    'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 md:grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1.2fr)_5.5rem]';
+
 export const serviceColumns =
     'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 md:grid-cols-[minmax(0,2.2fr)_6.5rem_minmax(0,1.4fr)_minmax(0,1.2fr)_5.5rem_minmax(0,1fr)_1.75rem]';
 

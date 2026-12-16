@@ -10,6 +10,7 @@ import DashTh from '@/components/dash/DashTh.vue';
 import DashTr from '@/components/dash/DashTr.vue';
 import FilterPills from '@/components/dash/FilterPills.vue';
 import SearchWell from '@/components/dash/SearchWell.vue';
+import DokployReadAgainDialog from '@/components/imports/DokployReadAgainDialog.vue';
 import type {
     ImportData,
     ImportMove,
@@ -36,10 +37,9 @@ const props = defineProps<{
     summary: ImportSummary;
     preview: ImportPreview | null;
     moves?: Record<string, ImportMove>;
-    switchable?: number;
-    handable?: number;
-    handoffProblems?: string[];
     machines: { id: number; name: string }[];
+    // Copy data is switched on here.
+    canCopyData?: boolean;
 }>();
 
 const projectsUrl = computed(
@@ -64,108 +64,17 @@ const importArgs = computed(() => ({
 }));
 
 const moves = computed(() => props.moves ?? {});
-const SWITCHING = ['preparing', 'adopting', 'switching', 'reverting'];
-// A switch stuck partway (its job ended without word) can be switched back or started again.
-const switchStuck = computed(() => !!props.summary.switch?.stale);
-const switching = computed(
-    () =>
-        SWITCHING.includes(props.summary.switch?.state ?? '') &&
-        !switchStuck.value,
-);
-const HANDING = ['checking', 'freeing', 'routing', 'restoring'];
-// A handoff stuck partway can be handed back or started again.
-const handoffStuck = computed(() => !!props.summary.handoff?.stale);
-const handingOff = computed(
-    () =>
-        HANDING.includes(props.summary.handoff?.state ?? '') &&
-        !handoffStuck.value,
-);
-// ServerOS's proxy has the ports (or may, after a hand back that didn't finish).
-// Stuck before Traefik was touched: Hand back only stops the check.
-const cancelsCheck = computed(
-    () =>
-        handoffStuck.value &&
-        props.summary.handoff?.state === 'checking' &&
-        !props.summary.handoff?.at,
-);
-const handedOver = computed(
-    () =>
-        props.summary.handoff?.state === 'handed' ||
-        !!props.summary.handoff?.at,
-);
+// A move queued or running (before any service is deploying, or between
+// runs), a service still deploying, or a database's data being copied.
 const moving = computed(
     () =>
-        switching.value ||
-        handingOff.value ||
+        props.summary.moving ||
         Object.values(moves.value).some(
             (move) =>
                 move.state === 'deploying' ||
                 ['adopting', 'copying'].includes(move.data?.state ?? ''),
         ),
 );
-// With the domains on ServerOS (or maybe, after a switch back that didn't run), its databases take the writes.
-const switchedOver = computed(
-    () =>
-        props.summary.switch?.state === 'switched' ||
-        !!props.summary.switch?.at,
-);
-// Moved apps with a domain, which Switch domains sends to ServerOS.
-const switchable = computed(() => props.switchable ?? 0);
-// Moved apps with a domain Hand over ports would serve. Apps behind basic auth don't switch, so with only those it comes straight after moving.
-const handable = computed(() => props.handable ?? 0);
-// What has to be sorted out first, said where Hand over ports would be.
-const handoffProblems = computed(() => props.handoffProblems ?? []);
-const showHandoffProblems = computed(
-    () =>
-        handoffProblems.value.length > 0 &&
-        !handedOver.value &&
-        !handingOff.value &&
-        (props.summary.switch?.state === 'switched' ||
-            switchable.value === 0) &&
-        props.summary.status === 'ready',
-);
-const switchLook: Record<string, { label: string; tone: string }> = {
-    preparing: {
-        label: 'Getting the apps ready to switch',
-        tone: 'text-fg-muted',
-    },
-    adopting: { label: 'Switching the domains', tone: 'text-fg-muted' },
-    switching: { label: 'Switching the domains', tone: 'text-fg-muted' },
-    switched: {
-        label: 'Domains switched to ServerOS',
-        tone: 'text-status-live',
-    },
-    failed: { label: 'The domains didn’t switch', tone: 'text-status-down' },
-    reverting: { label: 'Switching the domains back', tone: 'text-fg-muted' },
-    reverted: {
-        label: 'Dokploy serves the domains again',
-        tone: 'text-fg-muted',
-    },
-};
-const handoffLook: Record<string, { label: string; tone: string }> = {
-    checking: {
-        label: 'Asking Dokploy’s Traefik what it serves',
-        tone: 'text-fg-muted',
-    },
-    freeing: { label: 'Stopping Dokploy’s Traefik', tone: 'text-fg-muted' },
-    routing: {
-        label: 'Putting the domains on ServerOS’s proxy',
-        tone: 'text-fg-muted',
-    },
-    handed: {
-        label: 'ServerOS’s proxy has ports 80 and 443',
-        tone: 'text-status-live',
-    },
-    failed: { label: 'The ports didn’t hand over', tone: 'text-status-down' },
-    restoring: {
-        label: 'Handing the ports back to Dokploy',
-        tone: 'text-fg-muted',
-    },
-    restored: {
-        label: 'Dokploy’s Traefik has the ports again',
-        tone: 'text-fg-muted',
-    },
-};
 // Databases that have moved, whose data Copy data copies.
 const DATABASE_KINDS = ['postgres', 'mysql', 'mariadb', 'mongo', 'redis'];
 const movedDatabases = computed(
@@ -196,14 +105,7 @@ function poll(): void {
     timer = setTimeout(
         () =>
             router.reload({
-                only: [
-                    'summary',
-                    'preview',
-                    'moves',
-                    'switchable',
-                    'handable',
-                    'handoffProblems',
-                ],
+                only: ['summary', 'preview', 'moves'],
                 onFinish: poll,
             }),
         2500,
@@ -287,13 +189,14 @@ const summaryLine = computed(() => {
     });
 });
 
-// Rows that need something open as they come to need it (a failed move
-// included), so what to do is in view; rows opened or closed by hand stay so.
+// Rows that need something open as they come to need it (a move that failed
+// or has something to say included), so what to do is in view; rows opened
+// or closed by hand stay so.
 const open = ref<Set<string>>(new Set());
 const attended = new Set<string>();
 const hasNotes = (row: ImportRow): boolean =>
     row.notes.length > 0 ||
-    moves.value[row.key]?.state === 'failed' ||
+    Boolean(moves.value[row.key]?.error) ||
     !!moves.value[row.key]?.data?.note;
 watch(
     () =>
@@ -301,7 +204,7 @@ watch(
             .filter(
                 (row) =>
                     (row.state !== 'ready' && row.notes.length) ||
-                    moves.value[row.key]?.state === 'failed' ||
+                    Boolean(moves.value[row.key]?.error) ||
                     moves.value[row.key]?.data?.state === 'failed',
             )
             .map((row) => row.key),
@@ -354,81 +257,8 @@ const dataLook: Record<ImportData['state'], { label: string; tone: string }> = {
     copying: { label: 'Copying data', tone: 'text-fg-muted' },
     copied: { label: 'Data copied', tone: 'text-status-live' },
     failed: { label: 'Data didn’t copy', tone: 'text-status-down' },
-    skipped: { label: 'Starts empty', tone: 'text-fg-muted' },
+    skipped: { label: 'Not copied', tone: 'text-fg-muted' },
 };
-
-const confirmingHandoff = ref<'over' | 'back' | null>(null);
-const handoffBusy = ref(false);
-
-function handOver(): void {
-    const back = confirmingHandoff.value === 'back';
-    router.post(
-        onWorkspace(importRoutes.handoff(importArgs.value)).url,
-        { back },
-        {
-            preserveScroll: true,
-            onStart: () => (handoffBusy.value = true),
-            onSuccess: () => {
-                confirmingHandoff.value = null;
-                setTimeout(
-                    () =>
-                        router.reload({
-                            only: [
-                                'summary',
-                                'moves',
-                                'switchable',
-                                'handable',
-                            ],
-                            onFinish: poll,
-                        }),
-                    1500,
-                );
-            },
-            onError: (errors) =>
-                toast.error(
-                    Object.values(errors)[0] ??
-                        trans('Couldn’t hand the ports over.'),
-                ),
-            onFinish: () => (handoffBusy.value = false),
-        },
-    );
-}
-
-const confirmingSwitch = ref<'switch' | 'back' | null>(null);
-const switchBusy = ref(false);
-
-function switchDomains(): void {
-    const back = confirmingSwitch.value === 'back';
-    router.post(
-        onWorkspace(importRoutes.switch(importArgs.value)).url,
-        { back },
-        {
-            preserveScroll: true,
-            onStart: () => (switchBusy.value = true),
-            onSuccess: () => {
-                confirmingSwitch.value = null;
-                setTimeout(
-                    () =>
-                        router.reload({
-                            only: [
-                                'summary',
-                                'moves',
-                                'switchable',
-                                'handable',
-                            ],
-                            onFinish: poll,
-                        }),
-                    1500,
-                );
-            },
-            onError: (errors) =>
-                toast.error(
-                    Object.values(errors)[0] ?? trans('Couldn’t switch them.'),
-                ),
-            onFinish: () => (switchBusy.value = false),
-        },
-    );
-}
 
 const confirmingCopy = ref(false);
 const copyBusy = ref(false);
@@ -444,16 +274,7 @@ function copyData(): void {
                 confirmingCopy.value = false;
                 toast.success(trans('Copying started.'));
                 setTimeout(
-                    () =>
-                        router.reload({
-                            only: [
-                                'moves',
-                                'switchable',
-                                'handable',
-                                'handoffProblems',
-                            ],
-                            onFinish: poll,
-                        }),
+                    () => router.reload({ only: ['moves'], onFinish: poll }),
                     1500,
                 );
             },
@@ -481,22 +302,10 @@ function move(): void {
         {
             preserveScroll: true,
             onStart: () => (moveBusy.value = true),
+            // The page comes back saying it's moving, and looks again until it's over.
             onSuccess: () => {
                 confirmingMove.value = false;
                 toast.success(trans('Moving started.'));
-                setTimeout(
-                    () =>
-                        router.reload({
-                            only: [
-                                'moves',
-                                'switchable',
-                                'handable',
-                                'handoffProblems',
-                            ],
-                            onFinish: poll,
-                        }),
-                    1500,
-                );
             },
             onError: (errors) =>
                 toast.error(
@@ -507,12 +316,20 @@ function move(): void {
     );
 }
 
+const readingAgain = ref(false);
 const discarding = ref(false);
 const discardBusy = ref(false);
 
 function discard(): void {
     router.delete(onWorkspace(importRoutes.destroy(importArgs.value)).url, {
         onStart: () => (discardBusy.value = true),
+        // Refused while a copy holds one of Dokploy's containers: it says so.
+        onError: (errors) => {
+            discarding.value = false;
+            toast.error(
+                Object.values(errors)[0] ?? trans('Couldn’t discard it.'),
+            );
+        },
         onFinish: () => (discardBusy.value = false),
     });
 }
@@ -528,6 +345,19 @@ function discard(): void {
         ]"
     >
         <template #actions>
+            <DashButton
+                v-if="
+                    summary.status !== 'reading' &&
+                    !(
+                        summary.status === 'failed' &&
+                        summary.errorField === 'url'
+                    )
+                "
+                :label="$t('Read again')"
+                class="max-sm:hidden"
+                data-test="import-read-again"
+                @click="readingAgain = true"
+            />
             <DashButton :label="$t('Discard')" @click="discarding = true" />
         </template>
     </DashHeader>
@@ -547,6 +377,26 @@ function discard(): void {
                 <template v-if="summary.version">
                     · {{ $t('Dokploy :version', { version: summary.version }) }}
                 </template>
+                <!-- On a phone the header has room for Discard only. -->
+                <template
+                    v-if="
+                        summary.status !== 'reading' &&
+                        !(
+                            summary.status === 'failed' &&
+                            summary.errorField === 'url'
+                        )
+                    "
+                >
+                    <span class="sm:hidden"> · </span>
+                    <button
+                        type="button"
+                        class="font-medium text-fg-primary underline underline-offset-2 sm:hidden"
+                        data-test="import-read-again-phone"
+                        @click="readingAgain = true"
+                    >
+                        {{ $t('Read again') }}
+                    </button>
+                </template>
             </p>
             <p
                 v-if="summary.status === 'ready' && preview"
@@ -555,80 +405,29 @@ function discard(): void {
             >
                 {{ summaryLine }}
             </p>
-            <div
-                v-if="summary.switch"
-                class="flex flex-col gap-0.5 pt-1"
-                data-test="switch-state"
+            <p
+                v-if="
+                    summary.status === 'ready' &&
+                    summary.error &&
+                    summary.errorField === 'move'
+                "
+                class="max-w-prose text-[13px]/5 text-status-down"
+                data-test="import-move-error"
             >
-                <p
-                    class="text-[13px]/5 font-medium"
-                    :class="switchLook[summary.switch.state].tone"
-                >
-                    {{ $t(switchLook[summary.switch.state].label) }}
-                </p>
-                <p
-                    v-if="switchStuck"
-                    class="text-[12.5px]/5 text-status-down"
-                    data-test="switch-stuck"
-                >
-                    {{
-                        $t(
-                            'It stopped partway. Switch back, or switch the domains again.',
-                        )
-                    }}
-                </p>
-                <p
-                    v-if="summary.switch.note"
-                    class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
-                >
-                    {{ summary.switch.note }}
-                </p>
-            </div>
-            <div
-                v-if="showHandoffProblems"
-                class="flex flex-col gap-0.5 pt-1"
-                data-test="handoff-problems"
+                {{ $t('Moving stopped. :error', { error: summary.error }) }}
+            </p>
+            <p
+                v-else-if="summary.status === 'ready' && summary.error"
+                class="max-w-prose text-[13px]/5 text-status-down"
+                data-test="import-read-error"
             >
-                <p class="text-[13px]/5 font-medium text-fg-muted">
-                    {{ $t('Before the ports can be handed over') }}
-                </p>
-                <p
-                    v-for="problem in handoffProblems"
-                    :key="problem"
-                    class="max-w-prose text-[12.5px]/5 text-fg-secondary"
-                >
-                    {{ problem }}
-                </p>
-            </div>
-            <div
-                v-if="summary.handoff"
-                class="flex flex-col gap-0.5 pt-1"
-                data-test="handoff-state"
-            >
-                <p
-                    class="text-[13px]/5 font-medium"
-                    :class="handoffLook[summary.handoff.state].tone"
-                >
-                    {{ $t(handoffLook[summary.handoff.state].label) }}
-                </p>
-                <p
-                    v-if="handoffStuck"
-                    class="text-[12.5px]/5 text-status-down"
-                    data-test="handoff-stuck"
-                >
-                    {{
-                        $t(
-                            'It stopped partway. Hand the ports back, or hand them over again.',
-                        )
-                    }}
-                </p>
-                <p
-                    v-if="summary.handoff.note"
-                    class="max-w-prose text-[12.5px]/5 whitespace-pre-line text-fg-secondary"
-                >
-                    {{ summary.handoff.note }}
-                </p>
-            </div>
+                {{
+                    $t(
+                        'Reading it again didn’t work, so this is what it read before. :error',
+                        { error: summary.error },
+                    )
+                }}
+            </p>
         </div>
 
         <div
@@ -672,15 +471,39 @@ function discard(): void {
             />
         </div>
 
+        <div
+            v-else-if="summary.cleared"
+            class="flex flex-col items-start gap-3 px-5 py-8"
+            data-test="import-cleared"
+        >
+            <p class="max-w-prose text-[13px]/5 text-fg-secondary">
+                {{
+                    $t(
+                        'What it read was cleared after :days days, since it holds every app’s secrets. Read it again, then move the rest.',
+                        { days: '30' },
+                    )
+                }}
+            </p>
+            <DashButton
+                variant="primary"
+                :label="$t('Read again')"
+                @click="readingAgain = true"
+            />
+        </div>
+
         <template v-else-if="preview">
             <div
                 class="flex flex-col gap-3 border-b-[0.5px] border-edge-tabs px-5 py-4 sm:flex-row sm:items-center sm:justify-between"
             >
                 <p class="max-w-prose text-[13px]/5 text-fg-secondary">
                     {{
-                        $t(
-                            'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: Copy data brings their data over.',
-                        )
+                        canCopyData
+                            ? $t(
+                                  'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: Copy data brings their data over.',
+                              )
+                            : $t(
+                                  'Move puts each ready service on the machine next to Dokploy, without its domains, so Dokploy keeps serving. Databases start empty: their data moves in a later step.',
+                              )
                     }}
                 </p>
                 <div class="flex shrink-0 flex-wrap items-center gap-2">
@@ -712,66 +535,19 @@ function discard(): void {
                                       count: String(movable),
                                   })
                         "
-                        :disabled="!movable || !summary.machine"
+                        :disabled="
+                            !movable || !summary.machine || summary.moving
+                        "
                         data-test="move-import"
                         @click="confirmingMove = true"
                     />
                     <DashButton
-                        v-if="movedDatabases > 0"
+                        v-if="canCopyData && movedDatabases > 0"
                         icon="database-fill"
                         :label="$t('Copy data')"
-                        :disabled="
-                            moving || switchedOver || switchStuck || handedOver
-                        "
+                        :disabled="moving"
                         data-test="copy-data"
                         @click="confirmingCopy = true"
-                    />
-                    <DashButton
-                        v-if="
-                            switchable > 0 &&
-                            summary.switch?.state !== 'switched' &&
-                            !handedOver
-                        "
-                        icon="globe-fill"
-                        :label="$t('Switch domains')"
-                        :disabled="moving"
-                        data-test="switch-domains"
-                        @click="confirmingSwitch = 'switch'"
-                    />
-                    <DashButton
-                        v-if="
-                            summary.switch &&
-                            !handedOver &&
-                            (switchStuck ||
-                                ['switched', 'failed'].includes(
-                                    summary.switch.state,
-                                ))
-                        "
-                        :label="$t('Switch back')"
-                        :disabled="moving"
-                        data-test="switch-back"
-                        @click="confirmingSwitch = 'back'"
-                    />
-                    <DashButton
-                        v-if="
-                            handable > 0 &&
-                            (summary.switch?.state === 'switched' ||
-                                switchable === 0) &&
-                            !handedOver &&
-                            (handoffStuck || !handingOff)
-                        "
-                        icon="globe-fill"
-                        :label="$t('Hand over ports')"
-                        :disabled="moving"
-                        data-test="hand-over"
-                        @click="confirmingHandoff = 'over'"
-                    />
-                    <DashButton
-                        v-if="handedOver || handoffStuck"
-                        :label="$t('Hand back')"
-                        :disabled="moving"
-                        data-test="hand-back"
-                        @click="confirmingHandoff = 'back'"
                     />
                 </div>
             </div>
@@ -799,16 +575,16 @@ function discard(): void {
                     <DashTh icon="layers-fill" :width="220" first>{{
                         $t('Service')
                     }}</DashTh>
-                    <DashTh icon="projects-fill" :width="180">{{
+                    <DashTh icon="projects-fill" :width="150">{{
                         $t('Project')
                     }}</DashTh>
-                    <DashTh icon="branch-fill" :width="220">{{
+                    <DashTh icon="branch-fill" :width="190">{{
                         $t('From')
                     }}</DashTh>
                     <DashTh icon="package-fill" :width="160">{{
                         $t('Becomes')
                     }}</DashTh>
-                    <DashTh icon="globe-fill" :width="180">{{
+                    <DashTh icon="globe-fill" :width="170">{{
                         $t('Domains')
                     }}</DashTh>
                     <DashTh icon="list-checks" fill class="border-r-0!">{{
@@ -849,7 +625,7 @@ function discard(): void {
                         <DashTd>
                             <span
                                 v-if="row.from"
-                                class="block max-w-[220px] truncate text-[12.5px]/5 text-fg-secondary"
+                                class="block max-w-[170px] truncate text-[12.5px]/5 text-fg-secondary"
                                 :title="row.from"
                                 >{{ row.from }}</span
                             >
@@ -940,8 +716,14 @@ function discard(): void {
                                 class="sticky left-5 flex w-[min(65ch,calc(100vw-2.5rem))] flex-col gap-1"
                             >
                                 <li
-                                    v-if="moves[row.key]?.state === 'failed'"
-                                    class="text-[12.5px]/5 text-pretty text-status-down"
+                                    v-if="moves[row.key]?.error"
+                                    class="text-[12.5px]/5 text-pretty"
+                                    :class="
+                                        moves[row.key].state === 'failed'
+                                            ? 'text-status-down'
+                                            : 'text-status-pending'
+                                    "
+                                    data-test="move-error"
                                 >
                                     {{ moves[row.key].error }}
                                 </li>
@@ -998,113 +780,7 @@ function discard(): void {
         </template>
     </div>
 
-    <Dialog
-        :open="confirmingSwitch !== null"
-        @update:open="(open: boolean) => !open && (confirmingSwitch = null)"
-    >
-        <DialogContent
-            class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
-        >
-            <div class="flex flex-col gap-4 p-5">
-                <div class="flex flex-col gap-1">
-                    <DialogTitle class="text-base/6 font-semibold">{{
-                        confirmingSwitch === 'back'
-                            ? $t('Switch the domains back to Dokploy?')
-                            : $t('Switch the domains to ServerOS?')
-                    }}</DialogTitle>
-                    <DialogDescription
-                        class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
-                    >
-                        {{
-                            confirmingSwitch === 'back'
-                                ? $t(
-                                      'ServerOS takes its routes out of Dokploy’s Traefik, so Dokploy’s apps serve every domain again, straight away.',
-                                  )
-                                : $t(
-                                      'Each moved app’s domains go to ServerOS’s copy, through Dokploy’s Traefik, which keeps the certificates. ServerOS checks each one answers, and if one doesn’t, all of them stay on Dokploy. Copy the data again first: Dokploy’s apps took writes until now. Apps with basic auth stay on Dokploy.',
-                                  )
-                        }}
-                    </DialogDescription>
-                </div>
-                <div class="flex justify-end gap-2">
-                    <DashButton
-                        :label="$t('Cancel')"
-                        @click="confirmingSwitch = null"
-                    />
-                    <DashButton
-                        variant="primary"
-                        :label="
-                            confirmingSwitch === 'back'
-                                ? $t('Switch back')
-                                : $t('Switch domains')
-                        "
-                        :disabled="switchBusy"
-                        data-test="confirm-switch"
-                        @click="switchDomains"
-                    />
-                </div>
-            </div>
-        </DialogContent>
-    </Dialog>
-
-    <Dialog
-        :open="confirmingHandoff !== null"
-        @update:open="(open: boolean) => !open && (confirmingHandoff = null)"
-    >
-        <DialogContent
-            class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
-        >
-            <div class="flex flex-col gap-4 p-5">
-                <div class="flex flex-col gap-1">
-                    <DialogTitle class="text-base/6 font-semibold">{{
-                        confirmingHandoff === 'back' && cancelsCheck
-                            ? $t('Stop the check?')
-                            : confirmingHandoff === 'back'
-                              ? $t('Hand the ports back to Dokploy?')
-                              : $t('Hand ports 80 and 443 to ServerOS?')
-                    }}</DialogTitle>
-                    <DialogDescription
-                        class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
-                    >
-                        {{
-                            confirmingHandoff === 'back' && cancelsCheck
-                                ? $t(
-                                      'Nothing has changed yet: Dokploy’s Traefik keeps the ports, and nothing runs on the machine.',
-                                  )
-                                : confirmingHandoff === 'back'
-                                  ? $t(
-                                        'ServerOS’s proxy stops, and Dokploy’s Traefik starts again and restarts with the machine, as before. Switched domains stay on ServerOS’s apps, through Traefik. Apps behind basic auth go back to their Dokploy copies.',
-                                    )
-                                  : $t(
-                                        'Dokploy’s Traefik stops, and stays stopped when the machine restarts. Each moved app gets its domains on ServerOS’s own proxy, which gets fresh certificates: an HTTPS domain can fail for a few seconds on its first visit. Apps behind basic auth keep their login. If Traefik serves a domain no moved app has, nothing changes. If an app doesn’t take its domains, Traefik gets the ports back.',
-                                    )
-                        }}
-                    </DialogDescription>
-                </div>
-                <div class="flex justify-end gap-2">
-                    <DashButton
-                        :label="$t('Cancel')"
-                        @click="confirmingHandoff = null"
-                    />
-                    <DashButton
-                        variant="primary"
-                        :label="
-                            confirmingHandoff === 'back' && cancelsCheck
-                                ? $t('Stop the check')
-                                : confirmingHandoff === 'back'
-                                  ? $t('Hand back')
-                                  : $t('Hand over ports')
-                        "
-                        :disabled="handoffBusy"
-                        data-test="confirm-handoff"
-                        @click="handOver"
-                    />
-                </div>
-            </div>
-        </DialogContent>
-    </Dialog>
-
-    <Dialog v-model:open="confirmingCopy">
+    <Dialog v-if="canCopyData" v-model:open="confirmingCopy">
         <DialogContent
             class="workspace-panel ds-modal gap-0 p-0 font-ui text-foreground sm:max-w-md"
         >
@@ -1118,7 +794,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS copies each moved database from Dokploy, replacing what its copy holds, then checks every table has the same number of rows. Dokploy keeps running and taking writes, so copy again right before switching domains.',
+                                'Each moved database’s copy on ServerOS is emptied and filled with Dokploy’s data. Anything written to those copies on ServerOS is lost. A database whose apps have a domain on ServerOS is skipped. The rows are then checked against the dump, as it was when it was taken, not against Dokploy’s live database: Dokploy keeps taking writes, so copy again right before switching domains.',
                             )
                         }}
                     </DialogDescription>
@@ -1129,8 +805,8 @@ function discard(): void {
                         @click="confirmingCopy = false"
                     />
                     <DashButton
-                        variant="primary"
-                        :label="$t('Copy data')"
+                        variant="danger"
+                        :label="$t('Replace their data')"
                         :disabled="copyBusy"
                         data-test="confirm-copy"
                         @click="copyData"
@@ -1153,9 +829,13 @@ function discard(): void {
                         class="text-[13px]/5 text-pretty text-(--ds-text-muted)"
                     >
                         {{
-                            $t(
-                                'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: copy their data once they’ve moved.',
-                            )
+                            canCopyData
+                                ? $t(
+                                      'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: copy their data once they’ve moved.',
+                                  )
+                                : $t(
+                                      'ServerOS makes the projects and deploys each ready service next to Dokploy, with its env but not its domains. Dokploy keeps serving, and nothing in Dokploy changes. Databases start empty: their data moves in a later step.',
+                                  )
                         }}
                     </DialogDescription>
                 </div>
@@ -1175,6 +855,11 @@ function discard(): void {
             </div>
         </DialogContent>
     </Dialog>
+    <DokployReadAgainDialog
+        v-model:open="readingAgain"
+        :workspace-slug="workspace.slug"
+        :summary="summary"
+    />
 
     <Dialog v-model:open="discarding">
         <DialogContent
@@ -1190,7 +875,7 @@ function discard(): void {
                     >
                         {{
                             $t(
-                                'ServerOS forgets what it read from Dokploy, along with the API key. Dokploy and your apps stay as they are.',
+                                'ServerOS forgets what it read from Dokploy. Dokploy and your apps stay as they are.',
                             )
                         }}
                     </DialogDescription>

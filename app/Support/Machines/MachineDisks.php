@@ -10,6 +10,11 @@ final class MachineDisks
 {
     public const MAX = 8;
 
+    /** Sizes from 1 EiB up come from FUSE and network mounts that report no real limit (df shows 16E). */
+    public const ABSURD = 1 << 60;
+
+    private const REMOTE = ['nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'ceph', 'glusterfs'];
+
     private const PSEUDO = [
         'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'cgroup', 'cgroup2', 'pstore', 'bpf', 'securityfs',
         'debugfs', 'tracefs', 'configfs', 'fusectl', 'mqueue', 'hugetlbfs', 'autofs', 'overlay', 'squashfs',
@@ -24,6 +29,11 @@ final class MachineDisks
     private const FILE_EXTENSIONS = '/\.(conf|cnf|cfg|ini|json|ya?ml|toml|env|pem|crt|key|sock|log|txt|xml|properties|lock|pid)$/i';
 
     /**
+     * One entry per filesystem. Mounts of the same device count once under the clearest mount, and the
+     * datasets of one ZFS pool count as that pool: each dataset reports its own used bytes plus the pool's
+     * shared free space, so the pool is the sum of their used bytes plus that free space, counted once.
+     * Network and FUSE mounts are left out: they aren't this machine's disks, and some report sizes like 16 EiB.
+     *
      * @param  array<mixed>  $disks
      * @return list<Disk>
      */
@@ -37,24 +47,34 @@ final class MachineDisks
             }
             $entry = ['mount' => $disk['mount'], 'used' => (int) $disk['used'], 'total' => (int) $disk['total']];
             $fact = $known[$entry['mount']] ?? null;
-            if ($entry['total'] < 1 << 30 || self::skipped($entry['mount'], $fact['fs_type'] ?? null)) {
+            if ($entry['total'] < 1 << 30 || $entry['total'] >= self::ABSURD || self::skipped($entry['mount'], $fact['fs_type'] ?? null)) {
                 continue;
             }
-            $entries[] = [$entry, ($fact['device'] ?? '') !== '' ? $fact['device'] : null];
+            $entries[] = [$entry, ($fact['device'] ?? '') !== '' ? $fact['device'] : null, $fact['fs_type'] ?? ''];
         }
         usort($entries, fn (array $a, array $b) => ($a[1] === null) <=> ($b[1] === null));
 
-        $devices = $sizes = $picked = [];
-        foreach ($entries as [$entry, $device]) {
-            $size = [$entry['used'], $entry['total']];
-            $at = $device === null ? array_search($size, $sizes, true) : array_search($device, $devices, true);
-            if ($at === false) {
-                $devices[] = $device;
-                $sizes[] = $size;
-                $picked[] = $entry;
-            } elseif (self::clearer($entry['mount'], $picked[$at]['mount'])) {
-                $picked[$at] = $entry;
+        /** @var array<string, array{mount: string, parts: array<string, array{0: int, 1: int}>}> $filesystems */
+        $filesystems = [];
+        $sizes = [];
+        foreach ($entries as [$entry, $device, $fsType]) {
+            $size = $entry['used'].':'.$entry['total'];
+            [$key, $part] = $device === null ? ($sizes[$size] ?? ['size:'.$size, 'size:'.$size]) : [self::backing($device, $fsType), $device];
+            $sizes[$size] ??= [$key, $part];
+
+            if (! isset($filesystems[$key])) {
+                $filesystems[$key] = ['mount' => $entry['mount'], 'parts' => []];
+            } elseif (self::clearer($entry['mount'], $filesystems[$key]['mount'])) {
+                $filesystems[$key]['mount'] = $entry['mount'];
             }
+            $filesystems[$key]['parts'][$part] ??= [$entry['used'], max(0, $entry['total'] - $entry['used'])];
+        }
+
+        $picked = [];
+        foreach ($filesystems as $filesystem) {
+            $used = array_sum(array_column($filesystem['parts'], 0));
+            $free = max([0, ...array_column($filesystem['parts'], 1)]);
+            $picked[] = ['mount' => $filesystem['mount'], 'used' => $used, 'total' => $used + $free];
         }
         usort($picked, fn (array $a, array $b) => [$b['used'] / $b['total'], $a['mount']] <=> [$a['used'] / $a['total'], $b['mount']]);
 
@@ -66,7 +86,7 @@ final class MachineDisks
     {
         $devices = [];
         foreach (self::known($facts) as $fact) {
-            if (self::skipped($fact['mount'], $fact['fs_type'])) {
+            if ($fact['total_bytes'] >= self::ABSURD || self::skipped($fact['mount'], $fact['fs_type'])) {
                 continue;
             }
             $device = $fact['device'] !== '' ? $fact['device'] : $fact['mount'];
@@ -94,7 +114,7 @@ final class MachineDisks
                     'mount' => $disk['mount'],
                     'device' => is_string($disk['device'] ?? null) ? $disk['device'] : '',
                     'fs_type' => is_string($disk['fs_type'] ?? null) ? $disk['fs_type'] : '',
-                    'total_bytes' => is_numeric($disk['total_bytes'] ?? null) ? (int) $disk['total_bytes'] : 0,
+                    'total_bytes' => is_numeric($disk['total_bytes'] ?? null) ? (int) min((float) $disk['total_bytes'], (float) self::ABSURD) : 0,
                 ];
             }
         }
@@ -105,9 +125,17 @@ final class MachineDisks
     private static function skipped(string $mount, ?string $fsType): bool
     {
         return in_array($fsType, self::PSEUDO, true)
+            || in_array($fsType, self::REMOTE, true)
+            || str_starts_with((string) $fsType, 'fuse.')
             || in_array($mount, self::FILES, true)
             || preg_match(self::FILE_EXTENSIONS, $mount) === 1
             || preg_match('#^/(snap|boot/efi|run|dev|sys|proc)(/|$)#', $mount) === 1;
+    }
+
+    /** What a mount's space comes from: its device, or for a ZFS dataset its pool (the name before the first slash). */
+    private static function backing(string $device, string $fsType): string
+    {
+        return $fsType === 'zfs' ? 'zfs:'.strstr($device.'/', '/', true) : $device;
     }
 
     private static function clearer(string $mount, string $than): bool

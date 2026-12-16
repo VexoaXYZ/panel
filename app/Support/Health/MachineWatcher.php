@@ -7,6 +7,7 @@ use App\Models\Activity;
 use App\Models\Machine;
 use App\Support\Integrations\Incidents\IncidentRouter;
 use App\Support\Monitors\MonitorAlerts;
+use Throwable;
 
 class MachineWatcher
 {
@@ -37,8 +38,14 @@ class MachineWatcher
             ->whereNotNull('last_seen_at')
             ->chunkById(200, function ($machines) use (&$sent): void {
                 foreach ($machines as $machine) {
-                    if ($machine->workspace->isActive()) {
-                        $sent += $this->check($machine);
+                    // One machine's check failing (a report it sent in a shape nothing expects,
+                    // say) must never stop the machines after it, in other workspaces too.
+                    try {
+                        if ($machine->workspace->isActive()) {
+                            $sent += $this->check($machine);
+                        }
+                    } catch (Throwable $e) {
+                        report($e);
                     }
                 }
             });
@@ -103,8 +110,14 @@ class MachineWatcher
 
         if ($online) {
             $services = $state['services'] ?? [];
-            $sent += $this->services->check($machine, $services, $maintenance);
-            $state['services'] = $services;
+            // What it reported about its services is the machine's own to write; its offline,
+            // disk and memory alerts above are still kept if reading that fails.
+            try {
+                $sent += $this->services->check($machine, $services, $maintenance);
+                $state['services'] = $services;
+            } catch (Throwable $e) {
+                report($e);
+            }
         }
 
         if ($state !== $before) {

@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashCheckbox from '@/components/dash/DashCheckbox.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
+import DashUnitField from '@/components/dash/DashUnitField.vue';
 import FilterPills from '@/components/dash/FilterPills.vue';
 import { SelectMenu } from '@/components/ui/select';
 import type { SelectMenuGroup, SelectMenuOption } from '@/components/ui/select';
@@ -334,19 +335,14 @@ const startPlaceholder = computed(() => {
                     <label for="deploy-start-period" :class="label">{{
                         $t('Time to boot')
                     }}</label>
-                    <div :class="field">
-                        <input
-                            id="deploy-start-period"
-                            v-model.number="build.health.startPeriod"
-                            type="number"
-                            min="0"
-                            max="900"
-                            class="tabular-nums"
-                        />
-                        <span class="shrink-0 text-fg-muted">{{
-                            $t('sec')
-                        }}</span>
-                    </div>
+                    <DashUnitField
+                        id="deploy-start-period"
+                        v-model.number="build.health.startPeriod"
+                        :unit="$t('seconds')"
+                        type="number"
+                        min="0"
+                        max="900"
+                    />
                 </div>
                 <p
                     v-if="

@@ -8,28 +8,32 @@
 #   serveros-panel logs [service]       follow the logs (web, queue, scheduler, gateway, db, redis)
 #   serveros-panel upgrade [version]    back up, pull the new image and restart on it
 #   serveros-panel backup               the database, storage and .env, into backups/
-#   serveros-panel restore <backup>     put a backup back (replaces what's there now)
+#   serveros-panel restore <backup>     put a backup back (replaces what's there now); a <when>.tar.enc from a destination is opened first
+#   serveros-panel decrypt <file>       open a <when>.tar.enc from a destination into backups/, with the recovery key
 #   serveros-panel gateway-certificate  renew the gateway's certificate if it runs out within 30 days
-#   serveros-panel nightly              both of those, as the install's cron runs it every night
+#   serveros-panel nightly              both of those, as the install's cron runs it (03:17 every night unless changed in Settings › General)
 #   serveros-panel updater              run an update asked for in Settings › General (cron, every minute)
-#   serveros-panel schedule             write the cron for nightly and updater
+#   serveros-panel schedule             write the cron for nightly and updater, at the time chosen in Settings › General
 #   serveros-panel setup-code           the code the web installer asks for, until it's set up
+#   serveros-panel domain <name> [email]  move the panel to another domain (point its A record here first)
 #   serveros-panel artisan <command>    run an artisan command in the panel
 #   serveros-panel restart | stop | start
 set -euo pipefail
 
 DIR="${SERVEROS_DIR:-/opt/serveros}"
-KEEP="${SERVEROS_BACKUP_KEEP:-14}"
+CRON=/etc/cron.d/serveros-panel
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 fail() { printf 'serveros-panel: %s\n' "$*" >&2; exit 1; }
 
 # Help works before anything is installed.
 case "${1:-}" in
-    help|-h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 [ -f "$DIR/compose.yaml" ] || fail "no install in $DIR (set SERVEROS_DIR if it's elsewhere)."
+# Where it was run from, for a file named relative to it.
+HERE="$PWD"
 cd "$DIR"
 
 compose() { docker compose --project-directory "$DIR" "$@"; }
@@ -38,6 +42,8 @@ image() {
     # The image the install runs, from .env (or compose.yaml's default).
     local value
     value="$(grep -E '^SERVEROS_IMAGE=' .env 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+    # Compose takes a quoted value too; an image's name has no quotes of its own.
+    value="${value//[\"\']/}"
     printf '%s' "${value:-ghcr.io/serveroshq/panel:latest}"
 }
 
@@ -60,8 +66,23 @@ wait_healthy() {
     done
 }
 
+valid_schedule() {
+    # "minute hour weekday keep", the weekday a cron field.
+    printf '%s' "$1" | grep -qE '^([0-9]|[1-5][0-9]) ([0-9]|1[0-9]|2[0-3]) ([0-6]|\*) ([1-9][0-9]{0,2})$'
+}
+
+backup_schedule() {
+    # When to back up and how many to keep, as chosen in Settings › General.
+    # Nothing when the panel doesn't answer.
+    local line
+    line="$(compose exec -T web php artisan panel:backup-schedule 2>/dev/null | tr -d '\r' | tail -n1)" || return 0
+    if valid_schedule "$line"; then printf '%s' "$line"; fi
+}
+
 backup() {
-    local quiet="${1:-}" stamp target
+    local quiet="${1:-}" stamp target settings keep="${SERVEROS_BACKUP_KEEP:-}"
+    settings="$(backup_schedule)"
+    [ -z "$settings" ] || keep="${settings##* }"
     stamp="$(date -u +%Y%m%d-%H%M%S)"
     target="$DIR/backups/$stamp"
     mkdir -p "$target"
@@ -72,16 +93,70 @@ backup() {
     compose exec -T web tar czf - --exclude=storage/framework --exclude=storage/logs -C /app storage > "$target/storage.tar.gz"
     cp .env "$target/env"
     chmod 600 "$target"/*
-    # The newest $KEEP backups stay.
-    ls -1d "$DIR"/backups/*/ 2>/dev/null | sort -r | tail -n +"$((KEEP + 1))" | while read -r old; do
-        rm -rf "$old"
-    done
+    # The newest $keep backups stay. Without a number (the panel didn't
+    # answer and the cron didn't say), none are removed.
+    case "$keep" in
+        ''|*[!0-9]*|0) ;;
+        *) ls -1d "$DIR"/backups/*/ 2>/dev/null | sort -r | tail -n +"$((keep + 1))" | while read -r old; do
+            rm -rf "$old"
+        done ;;
+    esac
     [ -n "$quiet" ] || say "Done: $(du -sh "$target" | cut -f1)"
+}
+
+decrypt() {
+    # A <when>.tar.enc fetched from the destination, opened into
+    # backups/<when>. The recovery key is asked for, or comes from
+    # SERVEROS_BACKUP_KEY; it goes to the panel on stdin, never on a
+    # command line. It's opened beside, and only moved into place whole.
+    local source="${1:-}" name out key="${SERVEROS_BACKUP_KEY:-}"
+    case "$source" in
+        /*|'') ;;
+        *) [ -f "$HERE/$source" ] && source="$HERE/$source" ;;
+    esac
+    [ -f "$source" ] || fail "say which file: serveros-panel decrypt /path/to/<when>.tar.enc"
+    name="$(basename "$source" .tar.enc)"
+    printf '%s' "$name" | grep -qE '^[0-9]{8}-[0-9]{6}$' || fail "$source isn't a backup from a destination (<when>.tar.enc)."
+    out="$DIR/backups/$name"
+    [ ! -e "$out" ] || fail "$out is already there: serveros-panel restore $name"
+    if [ -z "$key" ]; then
+        [ -t 0 ] || fail "set SERVEROS_BACKUP_KEY to the recovery key, or run this in a terminal."
+        read -r -s -p "Recovery key: " key
+        echo
+    fi
+    mkdir -p "$DIR/backups"
+    chmod 700 "$DIR/backups"
+    PARTIAL="$out.partial"
+    rm -rf "$PARTIAL"
+    mkdir -m 700 "$PARTIAL"
+    trap 'rm -rf "$PARTIAL"' EXIT
+    trap 'exit 130' INT TERM
+    # Every piece is checked before it's written; if any isn't, or the file
+    # is cut short, this fails. PHP's warnings go to stderr, not into the tar.
+    { printf '%s\n' "$key"; cat "$source"; } \
+        | compose exec -T web php -d display_errors=stderr artisan panel:backup-decrypt > "$PARTIAL/backup.tar" \
+        || fail "couldn't open $source (the line above says why). Nothing changed."
+    # Only the three files, each a plain file.
+    [ "$(tar tf "$PARTIAL/backup.tar" | sort | tr '\n' ' ')" = "database.dump env storage.tar.gz " ] \
+        && ! tar tvf "$PARTIAL/backup.tar" | grep -qv '^-' \
+        || fail "$source opened, but doesn't hold just database.dump, storage.tar.gz and env. Nothing changed."
+    tar xf "$PARTIAL/backup.tar" --no-same-owner -C "$PARTIAL" database.dump storage.tar.gz env
+    rm -f "$PARTIAL/backup.tar"
+    find "$PARTIAL" -type f -exec chmod 600 {} +
+    mv "$PARTIAL" "$out"
+    trap - EXIT INT TERM
+    say "Opened into $out"
 }
 
 restore() {
     local source="${1:-}"
     [ -n "$source" ] || fail "say which backup: serveros-panel restore $DIR/backups/<when>"
+    case "$source" in
+        *.tar.enc)
+            decrypt "$source"
+            source="$DIR/backups/$(basename "$source" .tar.enc)"
+            ;;
+    esac
     [ -d "$source" ] || source="$DIR/backups/$source"
     [ -f "$source/database.dump" ] && [ -f "$source/storage.tar.gz" ] || fail "$source isn't a backup (no database.dump and storage.tar.gz)."
     say "Restoring $source: this replaces the database and storage now in use."
@@ -123,14 +198,31 @@ nightly() {
 
 schedule() {
     [ -d /etc/cron.d ] && [ -w /etc/cron.d ] || return 0
-    cat > /etc/cron.d/serveros-panel.new <<EOF
+    local settings minute hour weekday keep
+    settings="$(backup_schedule)"
+    if [ -z "$settings" ] && [ -f "$CRON" ]; then
+        # The panel didn't answer: keep the time and number the cron has now.
+        settings="$(awk '/serveros-panel nightly/ && $3 == "*" && $4 == "*" { m = $1; h = $2; d = $5 }
+            /^SERVEROS_BACKUP_KEEP=/ { k = substr($0, 22) }
+            END { if (m != "") print m, h, d, (k != "" ? k : 14) }' "$CRON")"
+        valid_schedule "$settings" || settings=""
+    fi
+    [ -n "$settings" ] || settings="17 3 * 14"
+    read -r minute hour weekday keep <<< "$settings"
+    cat > "$CRON.new" <<EOF
 # ServerOS: the gateway's certificate checked, then a backup into $DIR/backups (serveros-panel nightly),
-# and updates asked for in Settings › General (serveros-panel updater).
+# and updates asked for in Settings › General (serveros-panel updater). The backup's time and how many
+# are kept are chosen in Settings › General; the updater writes this file again when they change.
 SERVEROS_DIR=$DIR
-17 3 * * * root /usr/local/bin/serveros-panel nightly >> /var/log/serveros-panel-nightly.log 2>&1
+SERVEROS_BACKUP_KEEP=$keep
+$minute $hour * * $weekday root /usr/local/bin/serveros-panel nightly >> /var/log/serveros-panel-nightly.log 2>&1
 * * * * * root /usr/local/bin/serveros-panel updater >> /var/log/serveros-panel-update.log 2>&1
 EOF
-    mv /etc/cron.d/serveros-panel.new /etc/cron.d/serveros-panel
+    if cmp -s "$CRON.new" "$CRON"; then
+        rm -f "$CRON.new"
+    else
+        mv "$CRON.new" "$CRON"
+    fi
 }
 
 finish_update() {
@@ -142,7 +234,11 @@ updater() {
     exec 9>"$DIR/.updater.lock"
     flock -n 9 || return 0
     claim="$(compose exec -T web php artisan panel:update-claim 2>/dev/null | tr -d '\r' | tail -n1)" || return 0
-    [ -n "$claim" ] || return 0
+    if [ -z "$claim" ]; then
+        # Nothing to update: bring the backup's time up to date instead.
+        schedule
+        return 0
+    fi
     id="${claim%% *}"
     version="${claim#* }"
     case "$id$version" in
@@ -162,22 +258,44 @@ updater() {
         finish_update "$id"
         return 0
     fi
-    if [ "$#" -eq 2 ] && ! docker image inspect "${current%:*}:${version#v}" >/dev/null 2>&1; then
-        set_env SERVEROS_IMAGE "$current"
-    fi
     finish_update "$id" --failed="The update stopped partway. See /var/log/serveros-panel-update.log on the server."
 }
 
+pull_images() {
+    # pull_images IMAGE: what the install runs, with IMAGE as the panel's.
+    # The shell's SERVEROS_IMAGE comes before .env's, so .env needn't change yet.
+    local target="$1" status=0 here
+    say "Pulling $target"
+    SERVEROS_IMAGE="$target" compose pull || status=$?
+    [ "$status" -ne 0 ] || return 0
+    # Stopped by Ctrl-C or a signal, not a pull that failed.
+    [ "$status" -lt 128 ] || exit "$status"
+    # As in the install script: an image built on this server (docker build)
+    # has nowhere to come from, so the one already here will do.
+    status=0
+    docker pull -q "$target" >/dev/null 2>&1 || status=$?
+    [ "$status" -lt 128 ] || exit "$status"
+    [ "$status" -ne 0 ] || fail "couldn't pull every image. Nothing changed: try again."
+    here="$(docker image inspect -f '{{.Id}}' "$target" 2>/dev/null)" \
+        || fail "couldn't pull $target, and there's no image by that name here. Nothing changed: .env still names $(image)."
+    # Unless it's what runs now: a registry that's down mustn't look like an upgrade.
+    [ "$here" != "$(docker inspect -f '{{.Image}}' "$(compose ps -q web)" 2>/dev/null)" ] \
+        || fail "couldn't pull $target, and the one here is already running, so there's nothing to upgrade to. Nothing changed."
+    say "couldn't pull $target: using the one already here."
+    # The others (the database, Redis) too, as far as they can be: starting
+    # the panel pulls any that's missing.
+    SERVEROS_IMAGE="$target" compose pull --ignore-pull-failures
+}
+
 upgrade() {
-    local version="${1:-}" current
-    if [ -n "$version" ]; then
-        current="$(image)"
-        set_env SERVEROS_IMAGE "${current%:*}:${version#v}"
-    fi
+    local version="${1:-}" target
+    target="$(image)"
+    [ -z "$version" ] || target="${target%:*}:${version#v}"
     say "Backing up first"
     backup quiet
-    say "Pulling $(image)"
-    compose pull
+    pull_images "$target"
+    # Only now that the image is here, so a failed upgrade leaves .env as it was.
+    [ -z "$version" ] || set_env SERVEROS_IMAGE "$target"
     # The compose file and this script come with the image, so they match it.
     docker run --rm --entrypoint cat "$(image)" /app/docker/self-hosted/compose.yaml > compose.yaml.new && mv compose.yaml.new compose.yaml
     docker run --rm --entrypoint cat "$(image)" /app/docker/self-hosted/serveros-panel > /usr/local/bin/serveros-panel.new \
@@ -192,6 +310,30 @@ upgrade() {
     say "Upgraded to $(compose exec -T web cat /app/VERSION 2>/dev/null || image)."
 }
 
+domain() {
+    # Moves the panel to another name: the new one in .env, then a restart,
+    # which makes the gateway a certificate for it. The panel's own comes
+    # from Let's Encrypt the first time someone visits.
+    local name email="${2:-}" old found
+    name="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed -E -e 's#^https?://##' -e 's#/.*$##' -e 's#:[0-9]*$##')"
+    printf '%s' "$name" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+        || fail "give the new domain, like: serveros-panel domain panel.example.com"
+    [ -z "$email" ] || printf '%s' "$email" | grep -q '@' || fail "\"$email\" isn't an email address."
+    old="$(grep -E '^SERVEROS_DOMAIN=' .env | tail -n1 | cut -d= -f2- || true)"
+    [ "$name" != "$old" ] || [ -n "$email" ] || fail "the panel is already on $name."
+    if command -v getent >/dev/null 2>&1; then
+        found="$(getent ahosts "$name" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+        [ -n "$found" ] || fail "$name doesn't point anywhere yet. Add an A record for it with this server's address, then run this again."
+    fi
+    set_env SERVEROS_DOMAIN "$name"
+    [ -z "$email" ] || set_env ACME_EMAIL "$email"
+    say "Restarting on $name"
+    compose up -d --remove-orphans
+    wait_healthy
+    say "The panel is at https://$name now${old:+, not $old}."
+    printf '%s\n' "Everyone signs in again there. Machines connected before this used the old name: if one shows offline, connect it again from Machines > Connect machine."
+}
+
 command="${1:-status}"
 shift || true
 case "$command" in
@@ -200,12 +342,16 @@ case "$command" in
     upgrade) upgrade "$@" ;;
     backup) backup "${1:+quiet}" ;;
     restore) restore "$@" ;;
+    decrypt) decrypt "$@" ;;
     gateway-certificate) gateway_certificate ;;
     nightly) nightly ;;
     updater) updater ;;
     schedule) schedule ;;
     setup-code) compose exec -T web php artisan install:code "$@" ;;
-    artisan) compose exec web php artisan "$@" ;;
+    domain) domain "$@" ;;
+    artisan)
+        # With something piped in (a password, say) there's no terminal to give it.
+        if [ -t 0 ] && [ -t 1 ]; then compose exec web php artisan "$@"; else compose exec -T web php artisan "$@"; fi ;;
     restart) compose restart ;;
     stop) compose stop ;;
     start) compose up -d ;;

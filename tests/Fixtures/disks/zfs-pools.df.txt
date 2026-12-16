@@ -1,0 +1,19 @@
+# df -h -x tmpfs -x devtmpfs -x efivarfs -x squashfs -x overlay, from a machine with two ZFS pools (appdata, pool),
+# three plain disks and a FUSE cloud mount. The last column is the filesystem type from /proc/mounts; the four
+# pool/Media children df printed without a mount point are mounted under /mnt/pool/Media.
+Filesystem           Size  Used Avail Mounted on                 Type
+/dev/nvme0n1p1       300M  8.1M  292M /boot/efi                  vfat
+/dev/nvme0n1p2       916G  679G  191G /                          ext4
+/dev/nvme2n1         1.8T  241G  1.6T /mnt/fast                  ext4
+/dev/sdi1            7.3T  2.1M  7.2T /mnt/backup                ext4
+9drive:              16E      0  16E  /home/me/9drive-cloud   fuse.rclone
+appdata              1.4T  447G  914G /mnt/appdata               zfs
+appdata/apps         946G   32G  914G /mnt/appdata/apps          zfs
+appdata/ftp          1.2T  288G  914G /mnt/appdata/ftp           zfs
+pool                  21T  7.4G   21T /mnt/pool                  zfs
+pool/Media            23T  2.0T   21T /mnt/pool/Media            zfs
+pool/Media/download   22T  862G   21T /mnt/pool/Media/download   zfs
+pool/Media/ganymede   21T   16G   21T /mnt/pool/Media/ganymede   zfs
+pool/Media/movies     34T   14T   21T /mnt/pool/Media/movies     zfs
+pool/Media/shows      21T  1.1T   21T /mnt/pool/Media/shows      zfs
+pool/Photos           21T  407G   21T /mnt/pool/Photos           zfs

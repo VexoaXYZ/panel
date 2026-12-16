@@ -13,10 +13,17 @@ import FilledIcon from '@/components/icons/FilledIcon.vue';
 import SettingsNavIcon from '@/components/workspace/settings/SettingsNavIcon.vue';
 import type { Group, Result } from '@/components/workspace/settingsNav';
 
-const { groups, backHref, backLabel } = defineProps<{
+const {
+    groups,
+    backHref,
+    backLabel,
+    inline = false,
+} = defineProps<{
     groups: Group[];
     backHref: string;
     backLabel: string;
+    /** In the page on the new dashboard, beside the settings: no way back, the sidebar is still there. */
+    inline?: boolean;
 }>();
 
 const query = ref('');
@@ -114,17 +121,22 @@ onBeforeUnmount(() => {
 const row =
     'flex h-[30px] w-full shrink-0 items-center gap-[11px] rounded-[8px] px-2.5 text-[13px]/5 tracking-[-0.01em] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--ds-ring)';
 
+// Pages whose load changes something: GitHub App writes a one-time setup state into the session,
+// so a prefetched copy could carry a state the session no longer holds.
 const NO_PREFETCH = new Set([
     'workspace/settings/Domains',
+    'workspace/settings/GitHubApp',
     'workspace/settings/Security',
 ]);
 </script>
 
 <template>
     <div
-        class="flex h-full min-h-0 flex-col gap-0.5 overflow-y-auto px-3 pb-4 font-ui"
+        class="flex min-h-0 flex-col gap-0.5 font-ui"
+        :class="inline ? '' : 'h-full overflow-y-auto px-3 pb-4'"
     >
         <Link
+            v-if="!inline"
             :href="backHref"
             prefetch
             :cache-for="['15s', '60s']"

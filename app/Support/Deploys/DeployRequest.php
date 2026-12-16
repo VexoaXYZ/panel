@@ -129,20 +129,48 @@ final class DeployRequest
         if (blank($domain)) {
             return;
         }
-        $owner = self::domainOwner($machine, (string) $domain, $service);
-        if ($owner !== null) {
-            throw ValidationException::withMessages([$field => "{$domain} is already {$owner}’s domain on {$machine->name}. Give this one another, or move {$owner} first."]);
+        self::assertDomainsFree($machine, [(string) $domain => $field], $service);
+    }
+
+    /**
+     * assertDomainFree for several domains, reading the machine's deploys once.
+     *
+     * @param  array<string, string>  $fields  each domain and the field its error goes on
+     *
+     * @throws ValidationException
+     */
+    public static function assertDomainsFree(Machine $machine, array $fields, string $service): void
+    {
+        if ($fields === []) {
+            return;
+        }
+        $owners = self::domainOwners($machine, $service);
+        foreach ($fields as $domain => $field) {
+            $owner = $owners[strtolower((string) $domain)] ?? null;
+            if ($owner !== null) {
+                throw ValidationException::withMessages([$field => "{$domain} is already {$owner}’s domain on {$machine->name}. Give this one another, or move {$owner} first."]);
+            }
         }
     }
 
     /** The other app on the machine that serves a domain now, if any. */
     public static function domainOwner(Machine $machine, string $domain, string $except): ?string
     {
-        $domain = strtolower($domain);
+        return self::domainOwners($machine, $except)[strtolower($domain)] ?? null;
+    }
+
+    /**
+     * Every domain the other live apps on the machine serve, and which app.
+     *
+     * @return array<string, string>
+     */
+    public static function domainOwners(Machine $machine, string $except): array
+    {
         $jobs = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')
             ->where('service', '!=', $except)->whereNotNull('service')
             ->whereIn('state', ['queued', 'running', 'succeeded'])
             ->latest()->get();
+        $owners = [];
         foreach ($jobs->groupBy('service') as $app => $deploys) {
             $app = (string) $app;
             $latest = $deploys->first();
@@ -150,13 +178,21 @@ final class DeployRequest
             if (! $live) {
                 continue;
             }
-            $domains = array_map('strtolower', array_filter((array) ($latest->command['job']['domains'] ?? []), 'is_string'));
-            if (in_array($domain, $domains, true)) {
-                return $app;
+            foreach (array_filter((array) ($latest->command['job']['domains'] ?? []), 'is_string') as $domain) {
+                $owners[strtolower($domain)] ??= $app;
             }
         }
 
-        return null;
+        return $owners;
+    }
+
+    /**
+     * Where a domain is named as a whole host in a value: in
+     * https://acme.io/x or user@acme.io, but not in www.acme.io or acme.io.example.com.
+     */
+    public static function hostPattern(string $domain): string
+    {
+        return '/(?<![a-z0-9.-])'.preg_quote($domain, '/').'(?![a-z0-9-]|\.[a-z0-9])/i';
     }
 
     public static function assertBaseDir(Machine $machine, ?string $baseDir): void
@@ -276,9 +312,30 @@ final class DeployRequest
      */
     private static function assertPortsFree(Machine $machine, string $proxy, string $current): void
     {
+        $held = self::portsHeld($machine, $proxy, $current);
+        if ($held === []) {
+            return;
+        }
+
+        $who = collect($held)->map(fn (string $name, int $port) => "{$name} is using port {$port}")->implode(' and ');
+        $next = DaemonJobQueue::canUseExternalProxy($machine)
+            ? 'Choose None as the reverse proxy and point your tunnel or proxy at the app’s port, or free ports 80 and 443.'
+            : 'Free ports 80 and 443, or update this machine’s daemon and choose None. It updates itself, or run “sudo serverosd update” on the server.';
+
+        throw ValidationException::withMessages(['proxy' => $who.'. ServerOS will not stop it. '.$next]);
+    }
+
+    /**
+     * What listens on 80 and 443, by port, other than the proxy asked for
+     * and the one the machine has.
+     *
+     * @return array<int, string>
+     */
+    public static function portsHeld(Machine $machine, string $proxy, string $current): array
+    {
         $listeners = $machine->inventory['listeners'] ?? null;
         if (! is_array($listeners)) {
-            return;
+            return [];
         }
 
         $held = [];
@@ -292,16 +349,8 @@ final class DeployRequest
             }
             $held[(int) $listener['port']] = $name;
         }
-        if ($held === []) {
-            return;
-        }
 
-        $who = collect($held)->map(fn (string $name, int $port) => "{$name} is using port {$port}")->implode(' and ');
-        $next = DaemonJobQueue::canUseExternalProxy($machine)
-            ? 'Choose None as the reverse proxy and point your tunnel or proxy at the app’s port, or free ports 80 and 443.'
-            : 'Free ports 80 and 443, or update this machine’s daemon and choose None. It updates itself, or run “sudo serverosd update” on the server.';
-
-        throw ValidationException::withMessages(['proxy' => $who.'. ServerOS will not stop it. '.$next]);
+        return $held;
     }
 
     /** @param  array<string, mixed>  $listener */

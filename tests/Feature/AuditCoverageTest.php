@@ -3,6 +3,9 @@
 use App\Mcp\Scopes;
 use App\Mcp\Tool;
 use App\Mcp\ToolRegistry;
+use App\Models\Activity;
+use App\Models\Machine;
+use App\Models\Workspace;
 use App\Support\Audit\AuditContext;
 use App\Support\Audit\AuditCoverage;
 use App\Support\Audit\Audited;
@@ -45,12 +48,24 @@ test('every reason given for not auditing says something', function () {
     expect($blank->all())->toBe([]);
 });
 
+test('downloading a machine file is audited, though it only reads', function () {
+    expect(AuditCoverage::declaration(Route::getRoutes()->getByName('workspace.machines.machine-file')))->toBeInstanceOf(Audited::class);
+
+    $workspace = Workspace::factory()->create();
+    $machine = Machine::factory()->for($workspace)->create();
+    $this->actingAs($workspace->owner)->get($workspace->url("machines/{$machine->id}/machine-file"))->assertOk();
+
+    $activity = Activity::query()->where('action', 'machine.file')->sole();
+    expect($activity->machine_id)->toBe($machine->id)
+        ->and($activity->user_id)->toBe($workspace->owner_id);
+});
+
 test('the not audited list stays short', function () {
     $declared = collect(auditedScope())->mapWithKeys(fn (RoutingRoute $route) => [$route->getActionName() => AuditCoverage::declaration($route)]);
     $skipped = $declared->filter(fn ($d, string $action) => $d instanceof NotAudited && str_starts_with($action, 'App\\'));
 
     expect($declared->filter(fn ($d) => $d instanceof Audited)->count())->toBeGreaterThan($declared->filter(fn ($d) => $d instanceof NotAudited)->count())
-        ->and($skipped->count())->toBeLessThanOrEqual(41, 'A new #[NotAudited] write? Record it instead if you can; if not, raise this on purpose.');
+        ->and($skipped->count())->toBeLessThanOrEqual(42, 'A new #[NotAudited] write? Record it instead if you can; if not, raise this on purpose.');
 });
 
 test('every MCP tool that can change things records it, unless it says why not', function () {

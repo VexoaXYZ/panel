@@ -7,8 +7,9 @@ import SectionLabel from '@/components/dash/SectionLabel.vue';
 import FilledIcon from '@/components/icons/FilledIcon.vue';
 import AccountMenu from '@/components/workspace/AccountMenu.vue';
 import SidebarItem from '@/components/workspace/shell/SidebarItem.vue';
+import SidebarNewDashboard from '@/components/workspace/shell/SidebarNewDashboard.vue';
 import SidebarSubItem from '@/components/workspace/shell/SidebarSubItem.vue';
-import SidebarUpgrade from '@/components/workspace/shell/SidebarUpgrade.vue';
+import { useAssistant } from '@/composables/useAssistant';
 import { useCommandPalette } from '@/composables/useCommandPalette';
 import {
     openGroupFor,
@@ -34,6 +35,7 @@ const emit = defineEmits<{ toggle: []; close: [] }>();
 const page = usePage();
 const items = useWorkspaceNav();
 const palette = useCommandPalette();
+const { open: assistantOpen, toggle: toggleAssistant } = useAssistant();
 
 const menu = computed(() =>
     items.value.filter((item) => item.section === 'menu'),
@@ -224,6 +226,17 @@ const focusRing =
             >
                 <SectionLabel v-if="!collapsed">{{ $t('Other') }}</SectionLabel>
                 <SidebarItem
+                    v-if="page.props.workspace"
+                    :label="$t('Ask AI')"
+                    icon="sparkle-fill"
+                    :current="assistantOpen"
+                    :expanded="assistantOpen"
+                    :collapsed="collapsed"
+                    :class="{ 'w-8!': collapsed }"
+                    data-test="sidebar-ask-ai"
+                    @select="toggleAssistant"
+                />
+                <SidebarItem
                     v-for="item in other"
                     :key="item.key"
                     :label="item.label"
@@ -237,9 +250,9 @@ const focusRing =
             </div>
 
             <div class="min-h-4 grow" />
-
-            <SidebarUpgrade v-if="!collapsed" />
         </nav>
+
+        <SidebarNewDashboard v-if="!collapsed" />
 
         <div
             class="shrink-0 border-t-[0.5px] border-edge"

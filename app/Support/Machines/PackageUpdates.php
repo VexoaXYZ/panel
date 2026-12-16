@@ -50,10 +50,13 @@ final class PackageUpdates
         $now = now();
 
         DB::transaction(function () use ($machine, $rows, $complete, $result, $job, $now) {
+            // Two checks finishing together would each delete, then each insert: every row twice.
+            Machine::query()->whereKey($machine->id)->lockForUpdate()->first();
             MachinePackageUpdate::query()->where('machine_id', $machine->id)->delete();
             foreach (array_chunk($rows, 500) as $chunk) {
                 MachinePackageUpdate::query()->insert(array_map(fn (array $row) => [
                     ...$row,
+                    'services' => $row['services'] === null ? null : json_encode($row['services']),
                     'machine_id' => $machine->id,
                     'created_at' => $now,
                     'updated_at' => $now,
@@ -97,16 +100,22 @@ final class PackageUpdates
     /** @param  array<string, mixed>  $result */
     private static function summarise(Machine $machine, array $result): void
     {
-        $counts = MachinePackageUpdate::query()->where('machine_id', $machine->id)
-            ->selectRaw('count(*) as total, sum(case when security then 1 else 0 end) as security')
-            ->first();
+        $packages = self::merge(MachinePackageUpdate::query()->where('machine_id', $machine->id)
+            ->get(['name', 'arch', 'installed', 'candidate', 'security'])
+            ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'arch' => $p->arch, 'installed' => $p->installed, 'candidate' => $p->candidate, 'security' => $p->security, 'services' => null])
+            ->all());
 
         $changes = [
-            'updates_count' => (int) ($counts->total ?? 0),
-            'security_updates_count' => (int) ($counts->security ?? 0),
+            'updates_count' => count($packages),
+            'security_updates_count' => count(array_filter($packages, fn (array $p) => $p['security'])),
         ];
         if (array_key_exists('reboot_required', $result)) {
             $changes['reboot_required'] = (bool) $result['reboot_required'];
+        }
+        // A report without `restarts` is from a daemon before it (or one rolled
+        // back): drop the kept list, so its own reboot answer counts again.
+        if (($restarts = StaleServices::fromResult($result)) !== null || array_key_exists('reboot_required', $result)) {
+            $changes['restarts'] = $restarts;
         }
         if (is_array($result['held'] ?? null)) {
             $held = array_values(array_unique(array_map(fn (string $n) => mb_substr($n, 0, 200), array_filter($result['held'], 'is_string'))));
@@ -124,7 +133,7 @@ final class PackageUpdates
 
     /**
      * @param  array<string, mixed>  $result
-     * @return array{0: list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool}>, 1: bool}
+     * @return array{0: list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool, services: list<array{unit: string, running: bool, via: string}>|null}>, 1: bool}
      */
     public static function rows(array $result): array
     {
@@ -141,10 +150,11 @@ final class PackageUpdates
                     'installed' => is_string($package['installed'] ?? null) && $package['installed'] !== '' ? mb_substr($package['installed'], 0, 128) : null,
                     'candidate' => mb_substr($package['candidate'], 0, 128),
                     'security' => (bool) ($package['security'] ?? false),
+                    'services' => UpdateRestarts::fromPackage($package['services'] ?? null),
                 ];
             }
 
-            return [$rows, true];
+            return [self::unique($rows), true];
         }
 
         $security = array_values(array_filter(is_array($result['security'] ?? null) ? $result['security'] : [], 'is_string'));
@@ -161,10 +171,82 @@ final class PackageUpdates
                 'installed' => $package['from'] === null ? null : mb_substr($package['from'], 0, 128),
                 'candidate' => mb_substr($package['to'], 0, 128),
                 'security' => $package['security'],
+                'services' => null,
             ];
         }
 
-        return [$rows, false];
+        return [self::unique($rows), false];
+    }
+
+    /**
+     * One row per package and architecture, as apt and dnf list them.
+     *
+     * @param  list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool, services: list<array{unit: string, running: bool, via: string}>|null}>  $rows
+     * @return list<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool, services: list<array{unit: string, running: bool, via: string}>|null}>
+     */
+    private static function unique(array $rows): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $key = $row['name']."\0".($row['arch'] ?? '');
+            if (isset($out[$key])) {
+                $out[$key]['security'] = $out[$key]['security'] || $row['security'];
+                $out[$key]['services'] = self::services($out[$key]['services'], $row['services']);
+
+                continue;
+            }
+            $out[$key] = $row;
+        }
+
+        return array_values($out);
+    }
+
+    /**
+     * One entry per package name. A multiarch machine lists a package once per
+     * architecture (libc6 for amd64 and i386); installing by name moves them
+     * together, so they're one update to pick, not several with the same name.
+     *
+     * @param  iterable<array{name: string, arch: string|null, installed: string|null, candidate: string, security: bool, services: list<array{unit: string, running: bool, via: string}>|null}>  $rows
+     * @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>
+     */
+    public static function merge(iterable $rows): array
+    {
+        $out = [];
+        foreach ($rows as $row) {
+            $name = $row['name'];
+            if (! isset($out[$name])) {
+                $out[$name] = ['name' => $name, 'from' => $row['installed'], 'to' => $row['candidate'], 'security' => false, 'archs' => [], 'services' => null];
+            }
+            $out[$name]['security'] = $out[$name]['security'] || $row['security'];
+            $out[$name]['services'] = self::services($out[$name]['services'], $row['services'] ?? null);
+            if ($row['arch'] !== null && ! in_array($row['arch'], $out[$name]['archs'], true)) {
+                $out[$name]['archs'][] = $row['arch'];
+            }
+        }
+
+        return array_values($out);
+    }
+
+    /**
+     * Two lists of services as one, each unit once; null only when both are.
+     *
+     * @param  list<array{unit: string, running: bool, via: string}>|null  $a
+     * @param  list<array{unit: string, running: bool, via: string}>|null  $b
+     * @return list<array{unit: string, running: bool, via: string}>|null
+     */
+    private static function services(?array $a, ?array $b): ?array
+    {
+        if ($a === null || $b === null) {
+            return $a ?? $b;
+        }
+        $units = array_column($a, 'unit');
+        foreach ($b as $service) {
+            if (! in_array($service['unit'], $units, true)) {
+                $a[] = $service;
+            }
+        }
+
+        return $a;
     }
 
     /**
@@ -183,20 +265,63 @@ final class PackageUpdates
         return $out;
     }
 
-    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, arch: string|null}>} */
+    /** @return array{checkedAt: string|null, complete: bool, rebootRequired: bool, restarts: array<string, mixed>|null, held: list<string>, os: string|null, packages: list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>} */
     public static function snapshot(Machine $machine): array
     {
         return [
             'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
             'complete' => $machine->updates_complete,
-            'rebootRequired' => $machine->reboot_required,
+            'rebootRequired' => $machine->needsReboot(),
+            'restarts' => $machine->restarts,
             'held' => $machine->held_packages ?? [],
             'os' => self::osName($machine),
-            'packages' => array_values(MachinePackageUpdate::query()->where('machine_id', $machine->id)
-                ->orderByDesc('security')->orderBy('name')->get()
-                ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'from' => $p->installed, 'to' => $p->candidate, 'security' => $p->security, 'arch' => $p->arch])
-                ->all()),
+            'packages' => self::sorted(self::stored($machine)),
         ];
+    }
+
+    /**
+     * What installing the waiting updates may restart, what this machine
+     * protects and so leaves out of automatic installs, and the installs
+     * planned for later. A daemon that doesn't say what restarts gives
+     * known false and nothing else, as before.
+     *
+     * @param  list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>|null  $packages
+     * @return array{restartsKnown: bool, mayRestart: list<array{unit: string, running: bool, certain: bool, kind: string|null, packages: list<string>}>, protected: list<string>, heldBack: list<array{name: string, security: bool, units: list<string>}>, scheduled: list<array<string, mixed>>}
+     */
+    public static function plan(Machine $machine, ?array $packages = null): array
+    {
+        $packages ??= self::stored($machine);
+        $protected = UpdateRestarts::protected($machine);
+
+        return [
+            'restartsKnown' => UpdateRestarts::known($packages),
+            'mayRestart' => UpdateRestarts::summarise($packages),
+            'protected' => $protected,
+            'heldBack' => UpdateRestarts::heldBack($packages, $protected),
+            'scheduled' => PackageRollouts::scheduledOn($machine),
+        ];
+    }
+
+    /** @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}> */
+    public static function stored(Machine $machine): array
+    {
+        return self::merge(MachinePackageUpdate::query()->where('machine_id', $machine->id)
+            ->orderBy('name')->orderBy('id')->get()
+            ->map(fn (MachinePackageUpdate $p) => ['name' => $p->name, 'arch' => $p->arch, 'installed' => $p->installed, 'candidate' => $p->candidate, 'security' => $p->security, 'services' => $p->services])
+            ->all());
+    }
+
+    /**
+     * Security updates first, then by name.
+     *
+     * @param  list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>  $packages
+     * @return list<array{name: string, from: string|null, to: string, security: bool, archs: list<string>, services: list<array{unit: string, running: bool, via: string}>|null}>
+     */
+    public static function sorted(array $packages): array
+    {
+        usort($packages, fn (array $a, array $b) => [$b['security'], $a['name']] <=> [$a['security'], $b['name']]);
+
+        return $packages;
     }
 
     public static function osName(Machine $machine): ?string

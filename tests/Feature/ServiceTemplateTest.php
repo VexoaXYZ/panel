@@ -1,20 +1,24 @@
 <?php
 
 use App\Mcp\ToolError;
+use App\Mcp\Tools\Deploy\ListTemplates;
 use App\Mcp\Tools\Deploy\RefResolver;
 use App\Models\AppInstall;
 use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Monitors\HostResolver;
+use App\Support\ServiceTemplates\RepositoryDetector;
 use App\Support\ServiceTemplates\ServiceTemplate;
 use App\Support\ServiceTemplates\ServiceTemplateCatalog;
+use App\Support\ServiceTemplates\TemplateDeployment;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Symfony\Component\Yaml\Yaml;
 
 /** @return array{0: Workspace, 1: Machine, 2: string} */
 function templateMachine(): array
@@ -43,10 +47,10 @@ function sentJob(): array
     return json_decode($command->body(), true)['command']['job'];
 }
 
-test('the catalog has four hundred and fifty-one valid templates and every compose variable is provided', function () {
+test('the catalog has four hundred and fifty-five valid templates and every compose variable is provided', function () {
     $templates = app(ServiceTemplateCatalog::class)->all();
 
-    expect($templates)->toHaveCount(451);
+    expect($templates)->toHaveCount(455);
 
     foreach ($templates as $template) {
         expect(in_array($template->category, ServiceTemplate::CATEGORIES, true))->toBeTrue();
@@ -73,7 +77,7 @@ test('the catalog has four hundred and fifty-one valid templates and every compo
             continue;
         }
 
-        preg_match_all('/\$\{([A-Z0-9_]+)\}/', $template->files['compose.yaml'], $m);
+        preg_match_all('/\$\{([A-Z0-9_]+)(?::?-[^}]*)?\}/', $template->files['compose.yaml'], $m);
         // Compose fills the project name in, so a template can key its names off it.
         $provided = [...array_column($template->env, 'key'), 'PORT', 'DOCKER_BRIDGE', 'COMPOSE_PROJECT_NAME'];
 
@@ -108,6 +112,70 @@ test('a database template deploys its compose file with a generated password', f
 
     expect($response->json('generated.0.key'))->toBe('POSTGRES_PASSWORD')
         ->and($response->json('generated.0.value'))->toBe($job['env']['POSTGRES_PASSWORD']);
+});
+
+test('a database template runs another tag of its image when one is asked for, and is the same deploy as before without one', function () {
+    $template = app(ServiceTemplateCatalog::class)->find('postgres');
+    $machine = Machine::factory()->create();
+    $plain = new TemplateDeployment($template, $machine, ['service' => 'db']);
+    $tagged = new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '16-alpine']);
+    $sent = fn (TemplateDeployment $d) => json_decode(json_encode($d->job()), true);
+
+    expect($plain->commit())->toBe(sha1("postgres\n".json_encode($template->files)))
+        ->and($sent($plain)['files']['compose.yaml'])->toBe($template->files['compose.yaml'])
+        ->and($tagged->commit())->not->toBe($plain->commit())
+        ->and($sent($tagged)['files']['compose.yaml'])->toContain("image: postgres:16-alpine\n")->toContain("- data:/var/lib/postgresql/data\n")
+        // What a deploy ran on is read back from it, so a copy of it runs the same.
+        ->and(TemplateDeployment::tagOf($template, $sent($tagged)))->toBe('16-alpine')
+        ->and(TemplateDeployment::tagOf($template, $sent($plain)))->toBeNull()
+        // PostgreSQL 18 keeps its data a folder up.
+        ->and($sent(new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '18']))['files']['compose.yaml'])
+        ->toContain("image: postgres:18\n")->toContain("- data:/var/lib/postgresql\n")->not->toContain('/var/lib/postgresql/data')
+        // Not a tag Docker takes.
+        ->and($sent(new TemplateDeployment($template, $machine, ['service' => 'db', 'tag' => '16 && rm']))['files']['compose.yaml'])->toBe($template->files['compose.yaml']);
+});
+
+test('OrangePost offers Cloudflare setup and deploys a persistent local SMTP installation', function () {
+    [$workspace, , $url] = templateMachine();
+    $template = app(ServiceTemplateCatalog::class)->find('orangepost');
+
+    expect($template->toPageProps()['cloudflareUrl'])
+        ->toBe('https://deploy.workers.cloudflare.com/?url=https://github.com/0xpratzyy/orangepost/tree/60ce0d9d5a2f8b56d92c9594efed2cffd8364480')
+        ->and($template->toPageProps()['cloudflareNotes'])->toContain('OrangePost', 'D1')
+        ->and(implode(' ', $template->toPageProps()['setupWarnings']))->toContain('No published image', '1 to 2 GB', 'public HTTPS domain', 'email links will not work')
+        ->and(app(ServiceTemplateCatalog::class)->search('orangepost')[0]['slug'])->toBe('orangepost');
+
+    $response = $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'orangepost',
+        'service' => 'email',
+        'domain' => 'email.example.com',
+        'port' => 8788,
+        'env' => ['SMTP_HOST' => 'smtp.example.com', 'SMTP_USER' => 'mailer', 'SMTP_PASSWORD' => 'smtp-secret'],
+    ])->assertAccepted();
+
+    $job = sentJob();
+
+    expect($job['env']['ADMIN_TOKEN'])->toHaveLength(64)
+        ->and($job['env']['PUBLIC_URL'])->toBe('https://email.example.com')
+        ->and($job['env']['SMTP_HOST'])->toBe('smtp.example.com')
+        ->and($job['env']['SMTP_PASSWORD'])->toBe('smtp-secret')
+        ->and($job['env']['SMTP_REQUIRE_TLS'])->toBe('true')
+        ->and($job['env']['PORT'])->toBe('8788')
+        ->and($job['health']['path'])->toBe('/health')
+        ->and($job['files']['compose.yaml'])->toContain('build: .', 'data:/data', '127.0.0.1:${PORT}:8787')
+        ->and($job['files']['Dockerfile'])->toContain('60ce0d9d5a2f8b56d92c9594efed2cffd8364480', 'USER node')
+        ->and($job['files'])->toHaveKeys(['runtime/server.mjs', 'runtime/database.mjs', 'runtime/queue.mjs', 'runtime/smtp.mjs', 'runtime/package-lock.json'])
+        ->and($response->json('generated.0.value'))->toBe($job['env']['ADMIN_TOKEN']);
+});
+
+test('OrangePost requires an SMTP host before queuing a local installation', function () {
+    [$workspace, , $url] = templateMachine();
+
+    $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'orangepost', 'service' => 'email',
+    ])->assertUnprocessable()->assertJsonValidationErrors(['env.SMTP_HOST']);
+
+    Http::assertNothingSent();
 });
 
 test('Stalwart 1 keeps its config and publishes the domain as its public URL', function () {
@@ -166,6 +234,52 @@ test('a typed Stalwart public URL is kept', function () {
     expect(sentJob()['env']['STALWART_PUBLIC_URL'])->toBe('https://mail.acme.io:8443');
 });
 
+test('ChainOS takes its https domain as its address, and the tunnel address when it has none', function () {
+    [$workspace, , $url] = templateMachine();
+
+    $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'chainos',
+        'service' => 'flows',
+        'domain' => 'flows.acme.io',
+    ])->assertAccepted();
+
+    $job = sentJob();
+    $compose = $job['files']['compose.yaml'];
+
+    expect($job['env']['APP_URL'])->toBe('https://flows.acme.io')
+        ->and($job['env']['PORT'])->toBe('5690')
+        ->and($job['health']['path'])->toBe('/api/auth/ok')
+        ->and($compose)->toContain('image: ghcr.io/ahm0xc/chainos:latest')
+        ->and($compose)->toContain('BETTER_AUTH_URL: ${APP_URL}')
+        ->and($compose)->toContain('export BETTER_AUTH_URL="http://127.0.0.1:${PORT}"')
+        ->and($compose)->toContain('127.0.0.1:${PORT}:5690')
+        ->and($compose)->toContain('data:/data');
+});
+
+test('OpenBao keeps its data in raft on the 2.7 image, since OpenBao 2.7.0 has no file storage', function () {
+    [$workspace, , $url] = templateMachine();
+
+    $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'openbao',
+        'service' => 'openbao',
+        'port' => 8200,
+    ])->assertAccepted();
+
+    $job = sentJob();
+    $compose = $job['files']['compose.yaml'];
+    $config = $job['files']['openbao.hcl'];
+
+    expect($compose)->toContain('image: openbao/openbao:2.7')
+        ->and($compose)->not->toContain(':latest')
+        // The image makes /openbao/file and lets OpenBao write to it, so the volume stays there.
+        ->and($compose)->toContain('data:/openbao/file')
+        ->and($config)->toContain('storage "raft"')
+        ->and($config)->toContain('path    = "/openbao/file/raft"')
+        ->and($config)->toContain('node_id = "openbao"')
+        ->and($config)->toContain('cluster_addr  = "http://127.0.0.1:8201"')
+        ->and($config)->not->toContain('storage "file"');
+});
+
 test('Supabase gets its anon and service role keys signed with the JWT secret it generates', function () {
     [$workspace, , $url] = templateMachine();
 
@@ -184,6 +298,33 @@ test('Supabase gets its anon and service role keys signed with the JWT secret it
         ->and($claims($env['ANON_KEY']))->toMatchArray(['role' => 'anon', 'iss' => 'supabase'])
         ->and($claims($env['SERVICE_ROLE_KEY']))->toMatchArray(['role' => 'service_role'])
         ->and($claims($env['ANON_KEY'])['exp'])->toBeGreaterThan(now()->addYears(9)->timestamp);
+});
+
+test('Supabase passes Google, GitHub and Discord sign-in settings to the auth service, off when left blank', function () {
+    [$workspace, , $url] = templateMachine();
+
+    $this->actingAs($workspace->owner)->postJson($url, [
+        'template' => 'supabase',
+        'service' => 'supabase',
+        'env' => ['GITHUB_ENABLED' => 'true', 'GITHUB_CLIENT_ID' => 'gh-id', 'GITHUB_SECRET' => 'gh-secret'],
+    ])->assertAccepted();
+
+    $job = sentJob();
+    $auth = Yaml::parse($job['files']['compose.yaml'])['services']['auth']['environment'];
+
+    foreach (['GOOGLE', 'GITHUB', 'DISCORD'] as $provider) {
+        // Defaults in the compose file, so an env file from before these settings still starts.
+        expect($auth["GOTRUE_EXTERNAL_{$provider}_ENABLED"])->toBe("\${{$provider}_ENABLED:-false}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_CLIENT_ID"])->toBe("\${{$provider}_CLIENT_ID:-}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_SECRET"])->toBe("\${{$provider}_SECRET:-}")
+            ->and($auth["GOTRUE_EXTERNAL_{$provider}_REDIRECT_URI"])->toBe('${SUPABASE_PUBLIC_URL}/auth/v1/callback');
+    }
+
+    expect($job['env'])->toMatchArray([
+        'GITHUB_ENABLED' => 'true', 'GITHUB_CLIENT_ID' => 'gh-id', 'GITHUB_SECRET' => 'gh-secret',
+        'GOOGLE_ENABLED' => 'false', 'GOOGLE_CLIENT_ID' => '', 'GOOGLE_SECRET' => '',
+        'DISCORD_ENABLED' => 'false', 'DISCORD_CLIENT_ID' => '', 'DISCORD_SECRET' => '',
+    ]);
 });
 
 test('Appwrite gets its console and API on the domain, with its own keys and health check', function () {
@@ -577,4 +718,52 @@ test('a template that doesn\'t run a Compose file from the repository still turn
         'service' => 'excalidraw',
         'compose_file' => 'docker/compose.yaml',
     ])->assertUnprocessable()->assertJsonValidationErrors('compose_file');
+});
+
+test('Laravel Rust and Laravel Go apps are told apart from plain Rust and Go', function () {
+    $detector = app(RepositoryDetector::class);
+
+    $rust = $detector->match(['Cargo.toml', 'package.json'], [
+        'Cargo.toml' => "[package]\nname = \"example-app\"\n\n[dependencies]\nlaravel-rust = { version = \"0.1\", features = [\"database-postgres\"] }\ntokio = \"1\"\n",
+    ]);
+    $go = $detector->match(['go.mod', 'package.json'], [
+        'go.mod' => "module app\n\ngo 1.27\n\nrequire go.laravel.com v0.1.1\n",
+    ]);
+
+    expect($rust)->toMatchArray(['template' => 'laravel-rust', 'framework' => 'Laravel Rust', 'type' => RepositoryDetector::TYPE_WEB])
+        ->and($go)->toMatchArray(['template' => 'laravel-go', 'framework' => 'Laravel Go', 'type' => RepositoryDetector::TYPE_WEB])
+        ->and($detector->match(['Cargo.toml'], ['Cargo.toml' => "[dependencies]\naxum = \"0.8\"\n"])['template'])->toBe('rust')
+        ->and($detector->match(['go.mod'], ['go.mod' => "module shop\n\ngo 1.23\n"])['template'])->toBe('go');
+
+    foreach (['laravel-rust', 'laravel-go'] as $slug) {
+        $template = app(ServiceTemplateCatalog::class)->find($slug);
+
+        expect($template->port)->toBe(8000)
+            ->and($template->health)->toBe('/up')
+            ->and(array_column($template->env, 'key'))->toContain('APP_KEY', 'APP_URL', 'DATABASE_URL')
+            ->and($template->files['.serveros/Dockerfile'])->toContain('SERVER_HOST=0.0.0.0', 'migrate --force');
+    }
+});
+
+test('Cloudflare setup copy belongs to its template and is optional for other apps', function () {
+    $data = require resource_path('service-templates/orangepost.php');
+    $data['name'] = 'Another app';
+    $data['cloudflare_notes'] = 'Deploy Another app with its own bindings.';
+    $data['setup_warnings'] = ['This app needs its own public domain.'];
+    $template = ServiceTemplate::fromArray('another-app', $data);
+    expect($template->toPageProps())
+        ->cloudflareNotes->toBe('Deploy Another app with its own bindings.')
+        ->setupWarnings->toBe(['This app needs its own public domain.']);
+    expect(ListTemplates::full($template))
+        ->cloudflareNotes->toBe($template->cloudflareNotes)
+        ->setupWarnings->toBe($template->setupWarnings);
+    unset($data['cloudflare_notes'], $data['setup_warnings']);
+    expect(ServiceTemplate::fromArray('plain-app', $data)->toPageProps())
+        ->cloudflareNotes->toBeNull()->setupWarnings->toBe([]);
+});
+
+test('both OrangePost deployment destinations use the same immutable upstream revision', function () {
+    $data = require resource_path('service-templates/orangepost.php');
+    preg_match('#orangepost/tar.gz/([a-f0-9]{40})#', $data['files']['Dockerfile'], $revision);
+    expect($data['cloudflare_url'])->toEndWith('/tree/'.$revision[1]);
 });

@@ -26,22 +26,13 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string $source api or file
  * @property string $label the address it was read from, or the file's name
  * @property string $status reading, ready or failed
- * @property string|null $error
- * @property string|null $error_field the form field to fix (url, api_key, file, passphrase)
+ * @property string|null $error why reading it failed, or (error_field move) why the last move stopped
+ * @property string|null $error_field the form field to fix (url, api_key, file, passphrase), or move
  * @property string|null $version the platform's version, when it said
- * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs: kept for an API, dropped once a file is read
+ * @property array{url?: string, key?: string, bundle?: string, passphrase?: string}|null $credentials what reading it needs, dropped once it's read
  * @property Snapshot|null $snapshot
  * @property CarbonImmutable|null $read_at
  * @property CarbonImmutable|null $moved_at when moving its services last started
- * @property string|null $switch_state its domains: preparing, adopting, switching, switched, failed, reverting or reverted
- * @property string|null $switch_job_id the job switching them (or adopting Dokploy's Traefik first)
- * @property string|null $switch_note what the switch said: each domain, or why it stopped
- * @property CarbonImmutable|null $switched_at
- * @property string|null $handoff_state ports 80 and 443: checking, freeing, routing, handed, failed, restoring or restored
- * @property string|null $handoff_job_id the job handing them over (or back)
- * @property string|null $handoff_attempt changes each time a request takes the handoff on, so a stalled one knows it's no longer its own
- * @property string|null $handoff_note what the handoff said, or why it stopped
- * @property CarbonImmutable|null $handed_at when Dokploy's Traefik stopped for ServerOS's proxy, until it has the ports back
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Workspace $workspace
@@ -58,6 +49,9 @@ class Import extends Model
 
     public const FAILED = 'failed';
 
+    /** error_field when error is why a move stopped before it was through, not why a read failed. */
+    public const MOVE_FAILED = 'move';
+
     protected $guarded = ['id'];
 
     protected function casts(): array
@@ -67,8 +61,6 @@ class Import extends Model
             'snapshot' => 'encrypted:array',
             'read_at' => 'datetime',
             'moved_at' => 'datetime',
-            'switched_at' => 'datetime',
-            'handed_at' => 'datetime',
         ];
     }
 

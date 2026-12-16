@@ -4,6 +4,8 @@ namespace App\Models;
 
 use App\Casts\WorkflowGraph;
 use App\Models\Concerns\CreditsWhoStartedIt;
+use App\Support\Workflows\AgentRuns;
+use App\Support\Workflows\AgentUndo;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -14,7 +16,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int|null $user_id
  * @property int|null $impersonation_session_id
  * @property string $state
+ * @property bool $host_control
  * @property array{kind: string, summary: string, data?: array<string, mixed>} $trigger
+ * @property array<string, mixed>|null $agent
  * @property array{nodes: list<array<string, mixed>>, edges: list<array<string, mixed>>} $graph
  * @property array<string, array<string, mixed>> $steps
  * @property list<string> $frontier
@@ -39,6 +43,8 @@ class WorkflowRun extends Model
     {
         return [
             'trigger' => 'array',
+            'agent' => 'array',
+            'host_control' => 'boolean',
             'graph' => WorkflowGraph::class,
             'steps' => 'array',
             'frontier' => 'array',
@@ -81,6 +87,8 @@ class WorkflowRun extends Model
             'id' => $this->id,
             'state' => $this->state,
             'trigger' => $this->trigger,
+            'agent' => AgentRuns::props($this),
+            'undo' => AgentUndo::options($this),
             'user' => $this->startedByName(),
             'steps' => (object) $shown['steps'],
             'logs' => $shown['logs'],

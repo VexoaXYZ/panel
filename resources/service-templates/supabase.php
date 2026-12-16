@@ -11,7 +11,7 @@ return [
     'port_editable' => true,
     'health' => '/auth/v1/.well-known/jwks.json',
     'health_retries' => 40,
-    'notes' => 'Open the address for Studio and sign in with the Studio user and password. Apps use the public URL with the anon key; the service role key is for your servers only. Postgres is at 127.0.0.1 on the Postgres port, user postgres.supabase, and apps on this machine reach it through {bridge}. Idle it uses about 350 MB of memory, more under load, and edge functions can use up to 2 GB. The first start pulls eleven images and sets up the database, so give it a few minutes.',
+    'notes' => 'Open the address for Studio and sign in with the Studio user and password. Apps use the public URL with the anon key; the service role key is for your servers only. Postgres is at 127.0.0.1 on the Postgres port, user postgres.supabase, and apps on this machine reach it through {bridge}. Idle it uses about 350 MB of memory, more under load, and edge functions can use up to 2 GB. The first start pulls eleven images and sets up the database, so give it a few minutes. Sign-in with Google, GitHub or Discord is set in the settings below, since self-hosted Studio has no page for it.',
     'env' => [
         ['key' => 'SUPABASE_PUBLIC_URL', 'label' => 'Public URL', 'default' => '{url}', 'hint' => 'Where the API and Studio are reached. Your apps point their Supabase client here.'],
         ['key' => 'SITE_URL', 'label' => 'Site URL', 'default' => '{url}', 'hint' => 'Your app’s address. Sign-in emails send people back here.'],
@@ -37,6 +37,15 @@ return [
         ['key' => 'SMTP_PASS', 'label' => 'SMTP password', 'default' => '', 'secret' => true],
         ['key' => 'SMTP_ADMIN_EMAIL', 'label' => 'Sender email', 'default' => 'admin@example.com'],
         ['key' => 'SMTP_SENDER_NAME', 'label' => 'Sender name', 'default' => 'Supabase'],
+        ['key' => 'GOOGLE_ENABLED', 'label' => 'Google sign-in', 'default' => 'false', 'hint' => 'true or false. In Google, set the redirect URI to the public URL followed by /auth/v1/callback.'],
+        ['key' => 'GOOGLE_CLIENT_ID', 'label' => 'Google client ID', 'default' => ''],
+        ['key' => 'GOOGLE_SECRET', 'label' => 'Google client secret', 'default' => '', 'secret' => true],
+        ['key' => 'GITHUB_ENABLED', 'label' => 'GitHub sign-in', 'default' => 'false', 'hint' => 'true or false. In GitHub, set the callback URL to the public URL followed by /auth/v1/callback.'],
+        ['key' => 'GITHUB_CLIENT_ID', 'label' => 'GitHub client ID', 'default' => ''],
+        ['key' => 'GITHUB_SECRET', 'label' => 'GitHub client secret', 'default' => '', 'secret' => true],
+        ['key' => 'DISCORD_ENABLED', 'label' => 'Discord sign-in', 'default' => 'false', 'hint' => 'true or false. In Discord, add the public URL followed by /auth/v1/callback as a redirect.'],
+        ['key' => 'DISCORD_CLIENT_ID', 'label' => 'Discord client ID', 'default' => ''],
+        ['key' => 'DISCORD_SECRET', 'label' => 'Discord client secret', 'default' => '', 'secret' => true],
         ['key' => 'OPENAI_API_KEY', 'label' => 'OpenAI key for Studio', 'default' => '', 'secret' => true, 'hint' => 'Optional. Turns on the SQL assistant in Studio.'],
     ],
     'files' => [
@@ -167,6 +176,19 @@ services:
       GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
       GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
       GOTRUE_SMS_AUTOCONFIRM: "false"
+      # Defaults keep installs from before these settings starting as they did.
+      GOTRUE_EXTERNAL_GOOGLE_ENABLED: ${GOOGLE_ENABLED:-false}
+      GOTRUE_EXTERNAL_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOTRUE_EXTERNAL_GOOGLE_SECRET: ${GOOGLE_SECRET:-}
+      GOTRUE_EXTERNAL_GOOGLE_REDIRECT_URI: ${SUPABASE_PUBLIC_URL}/auth/v1/callback
+      GOTRUE_EXTERNAL_GITHUB_ENABLED: ${GITHUB_ENABLED:-false}
+      GOTRUE_EXTERNAL_GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GOTRUE_EXTERNAL_GITHUB_SECRET: ${GITHUB_SECRET:-}
+      GOTRUE_EXTERNAL_GITHUB_REDIRECT_URI: ${SUPABASE_PUBLIC_URL}/auth/v1/callback
+      GOTRUE_EXTERNAL_DISCORD_ENABLED: ${DISCORD_ENABLED:-false}
+      GOTRUE_EXTERNAL_DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      GOTRUE_EXTERNAL_DISCORD_SECRET: ${DISCORD_SECRET:-}
+      GOTRUE_EXTERNAL_DISCORD_REDIRECT_URI: ${SUPABASE_PUBLIC_URL}/auth/v1/callback
 
   rest:
     image: postgrest/postgrest:v14.18

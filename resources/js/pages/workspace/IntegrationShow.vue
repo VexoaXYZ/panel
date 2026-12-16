@@ -21,12 +21,16 @@ import type {
     PagerDutyRouting,
 } from '@/components/integrations/incidents';
 import IntegrationEventList from '@/components/integrations/IntegrationEventList.vue';
+import OpenBaoAddress from '@/components/integrations/OpenBaoAddress.vue';
+import OpenBaoPaths from '@/components/integrations/OpenBaoPaths.vue';
 import OpenIncidents from '@/components/integrations/OpenIncidents.vue';
 import SentryApps from '@/components/integrations/SentryApps.vue';
 import GitLabProjects from '@/components/integrations/GitLabProjects.vue';
 import type { GitLabProject } from '@/components/integrations/GitLabProjects.vue';
 import type { TailscaleAccount } from '@/components/integrations/tailscale';
 import TailscaleDevices from '@/components/integrations/TailscaleDevices.vue';
+import type { NetbirdAccount } from '@/components/integrations/netbird';
+import NetbirdPeers from '@/components/integrations/NetbirdPeers.vue';
 import GrafanaAccount from '@/components/integrations/GrafanaAccount.vue';
 import type { GrafanaAccount as GrafanaAccountProps } from '@/components/integrations/grafana';
 import N8nAccount from '@/components/integrations/N8nAccount.vue';
@@ -83,6 +87,7 @@ const props = defineProps<{
         logo: string;
         label: string;
         status: string;
+        attention: boolean;
         summary: string;
         facts: { label: string; value: string }[];
         lastCheckedAt: string | null;
@@ -102,6 +107,7 @@ const props = defineProps<{
     projects?: GitLabProject[] | null;
     regions?: { list: CloudRegion[]; error: string | null } | null;
     tailscale?: TailscaleAccount | null;
+    netbird?: NetbirdAccount | null;
     dockerHub?: DockerHubAccount | null;
     operations: Operation[];
     routing?: PagerDutyRouting | LinearRouting | null;
@@ -109,6 +115,12 @@ const props = defineProps<{
     incidents?: OpenIncident[] | null;
     linkedApps?: LinkedApp[] | null;
     account?: Record<string, unknown> | null;
+    openBaoPaths?: {
+        paths: string[];
+        stale: string[];
+        mount: string;
+        kv: number;
+    } | null;
 }>();
 
 const args = computed(() => ({
@@ -119,6 +131,9 @@ const integrationsUrl = computed(
     () => onWorkspace(workspaceRoutes.integrations(props.workspace.slug)).url,
 );
 const failing = computed(() => props.integration.status === 'failing');
+const plainHttp = computed(
+    () => !!props.openBaoPaths && props.integration.attention,
+);
 const hasHooks = computed(
     () =>
         props.projects?.some((project) => project.hook.state !== 'none') ??
@@ -326,6 +341,12 @@ const fieldClass =
                 {{ integration.label }}
             </h1>
             <StatusBadge
+                v-if="integration.attention"
+                status="down"
+                :label="$t('Needs attention')"
+            />
+            <StatusBadge
+                v-else
                 :status="failing ? 'down' : 'live'"
                 :label="failing ? $t('Needs a new token') : $t('Connected')"
             />
@@ -343,10 +364,10 @@ const fieldClass =
         >
             <div class="flex min-w-0 flex-1 flex-col gap-2.5 px-6 py-4">
                 <div
-                    v-if="failing || integration.lastError"
+                    v-if="plainHttp || failing || integration.lastError"
                     class="flex items-start gap-2.5 rounded-[10px] border-[0.5px] px-3.5 py-3 text-[13px]/5"
                     :class="
-                        failing
+                        failing || plainHttp
                             ? 'border-[rgba(240,105,90,0.25)] bg-[rgba(240,105,90,0.07)]'
                             : 'border-[rgba(240,148,60,0.25)] bg-[rgba(240,148,60,0.07)]'
                     "
@@ -357,21 +378,33 @@ const fieldClass =
                         :size="15"
                         class="mt-0.5"
                         :class="
-                            failing ? 'text-status-down' : 'text-status-pending'
+                            failing || plainHttp
+                                ? 'text-status-down'
+                                : 'text-status-pending'
                         "
                     />
                     <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span class="font-medium text-fg-primary">{{
-                            failing
-                                ? $t(':provider stopped taking this token', {
-                                      provider: integration.providerName,
-                                  })
-                                : $t('The last check didn’t work')
+                            plainHttp
+                                ? $t('This OpenBao address uses http')
+                                : failing
+                                  ? $t(':provider stopped taking this token', {
+                                        provider: integration.providerName,
+                                    })
+                                  : $t('The last check didn’t work')
                         }}</span>
                         <span class="text-fg-tertiary">{{
-                            integration.lastError
+                            plainHttp
+                                ? $t(
+                                      'ServerOS connects to OpenBao only over https, so it no longer signs in here or fetches secrets for deploys. Give OpenBao’s https:// address and paste the secret ID or token again: it’s only sent once the new address answers over https, and the account keeps its allowed paths.',
+                                  )
+                                : integration.lastError
                         }}</span>
-                        <span v-if="failing" class="text-fg-tertiary">{{
+                        <OpenBaoAddress
+                            v-if="plainHttp"
+                            :integration-id="integration.id"
+                        />
+                        <span v-else-if="failing" class="text-fg-tertiary">{{
                             $t(
                                 'Make a new token, then disconnect this account and connect it again with the new one.',
                             )
@@ -556,6 +589,8 @@ const fieldClass =
                     :integration-id="integration.id"
                     :disabled="failing"
                 />
+
+                <NetbirdPeers v-if="netbird !== null" :account="netbird" />
 
                 <DockerHubAccountTrays
                     v-if="dockerHub !== null"
@@ -764,6 +799,15 @@ const fieldClass =
                         >
                     </div>
                 </section>
+
+                <OpenBaoPaths
+                    v-if="openBaoPaths"
+                    :paths="openBaoPaths.paths"
+                    :stale="openBaoPaths.stale"
+                    :mount="openBaoPaths.mount"
+                    :kv="openBaoPaths.kv"
+                    :integration-id="integration.id"
+                />
 
                 <section
                     v-if="usage.length"

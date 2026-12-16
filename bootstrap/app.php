@@ -21,6 +21,7 @@ use App\Http\Middleware\TrustCloudflare;
 use App\Support\Edition;
 use App\Support\ErrorPage;
 use App\Support\Extensions\Extensions;
+use App\Support\Mail\MailHealth;
 use Illuminate\Contracts\Auth\Middleware\AuthenticatesRequests;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -31,6 +32,7 @@ use Illuminate\Support\Facades\Route;
 use Sentry\Laravel\Integration;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -83,9 +85,14 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->prependToPriorityList(AuthenticatesRequests::class, BindCustomDomainSession::class);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        // The Grafana token, AI keys, a GitHub App's secrets and monitor alerts' Telegram token and webhook link
+        // stay out of the session when a form is turned down, like the credentials below.
+        $exceptions->dontFlash(['token', 'key', 'client_secret', 'private_key', 'webhook_secret', 'telegram_token', 'webhook']);
         Integration::handles($exceptions);
-        // Import credentials stay out of the session when a form is turned down.
-        $exceptions->dontFlash(['api_key', 'passphrase']);
+        // Import, storage and integration credentials stay out of the session when a form is turned down.
+        $exceptions->dontFlash(['api_key', 'passphrase', 'access_key', 'secret_key', 'secret', 'credentials']);
+
+        $exceptions->report(fn (TransportExceptionInterface $e) => MailHealth::record($e));
 
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*', 'scim/*') || $request->expectsJson(),

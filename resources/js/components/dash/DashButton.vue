@@ -13,6 +13,8 @@ type Props = {
     label?: string;
     href?: string;
     external?: boolean;
+    /** The link is a file to save (a ZIP, a CSV), not a page to visit. */
+    download?: boolean;
     type?: 'button' | 'submit' | 'reset';
     disabled?: boolean;
     loading?: boolean;
@@ -26,6 +28,7 @@ const {
     label,
     href,
     external = false,
+    download = false,
     type = 'button',
     disabled = false,
     loading = false,
@@ -39,6 +42,12 @@ const iconComponent = computed(() =>
     icon && typeof icon !== 'string' ? icon : null,
 );
 const inactive = computed(() => disabled || loading);
+// Inertia's Link only visits the panel's own pages: a mail or phone link it would
+// turn into a page address under the workspace, and a file it fetches in the
+// background and drops instead of saving, so those are plain anchors.
+const plain = computed(
+    () => !!href && (download || /^(mailto|tel):/i.test(href)),
+);
 const classes = computed(() => [
     'dash-button',
     `dash-button--${variant}`,
@@ -52,10 +61,11 @@ const classes = computed(() => [
 
 <template>
     <a
-        v-if="href && external"
+        v-if="href && (external || plain)"
         :href="href"
-        target="_blank"
-        rel="noopener"
+        :target="external ? '_blank' : undefined"
+        :rel="external ? 'noopener' : undefined"
+        :download="download ? '' : undefined"
         :class="classes"
         :aria-disabled="inactive || undefined"
     >

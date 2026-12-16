@@ -139,6 +139,11 @@ class Workspace extends Model
 
     protected static function booted(): void
     {
+        // Its service accounts are only ever its own: they go with it.
+        static::deleting(function (Workspace $workspace): void {
+            User::query()->where('service_for_workspace_id', $workspace->id)->delete();
+        });
+
         static::saving(function (Workspace $workspace): void {
             if (! $workspace->isDirty('trial_ends_at') || $workspace->trial_ends_at === null) {
                 return;
@@ -210,9 +215,25 @@ class Workspace extends Model
         return $custom;
     }
 
+    /**
+     * Why a sign-in rule added to the panel (single sign-on, say) keeps this person out, or null. With a request it
+     * is about that session, as the dashboard asks it. Without one it is about a key or token used for them.
+     */
+    public function signInRefusal(User $user, ?Request $request = null): ?string
+    {
+        foreach (app(Extensions::class)->signInHooks() as $hooks) {
+            if (($why = $hooks->refuseWorkspace($this, $user, $request)) !== null) {
+                return $why;
+            }
+        }
+
+        return null;
+    }
+
     public function satisfiesTwoFactor(User $user, ?Request $request = null): bool
     {
-        if (! $this->require_two_factor || $user->two_factor_confirmed_at !== null) {
+        // A service account never signs in, so there's no sign-in to protect: its keys are its only way in.
+        if (! $this->require_two_factor || $user->two_factor_confirmed_at !== null || $user->service_for_workspace_id === $this->id) {
             return true;
         }
 
@@ -265,6 +286,12 @@ class Workspace extends Model
     public function hasScim(): bool
     {
         return $this->hasFeature(Feature::Scim);
+    }
+
+    /** @return HasMany<ServerlessApp, $this> */
+    public function serverlessApps(): HasMany
+    {
+        return $this->hasMany(ServerlessApp::class);
     }
 
     /**
@@ -607,7 +634,8 @@ class Workspace extends Model
 
         return [
             'plan' => $this->effectivePlan()?->value,
-            'planLabel' => $this->effectivePlan()?->label(),
+            // With no plan, whoever bills the workspace can still name what it's on.
+            'planLabel' => $this->effectivePlan()?->label() ?? ($billing['planLabel'] ?? null),
             'interval' => $this->billing_interval?->value,
             'subscriptionStatus' => $billing['subscriptionStatus'],
             'graceUntil' => $this->plan !== null ? $this->plan_grace_until?->toIso8601String() : null,
@@ -618,6 +646,8 @@ class Workspace extends Model
             'machineCount' => $machineCount,
             'machineLimit' => $limit,
             'canAddMachine' => $limit === null || $machineCount < $limit,
+            // Open: it can deploy, run commands and change things. Not the same as having a plan.
+            'active' => $this->isActive(),
             'contract' => $billing['contract'],
             ...(Edition::selfHosted() ? ['selfHosted' => true] : []),
         ];

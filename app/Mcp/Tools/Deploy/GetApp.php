@@ -10,6 +10,7 @@ use App\Mcp\Tool;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Deploys\AppDomainChange;
 use App\Support\Deploys\AppReleases;
 use App\Support\Deploys\AppSchedules;
 use App\Support\Deploys\AppVersions;
@@ -93,7 +94,7 @@ final class GetApp extends Tool
             'settings' => array_map('strval', array_keys((array) ($spec['env'] ?? []))),
             'settingsMentioningDomain' => $live !== null && $fromCode ? AppVersionController::mentions($live) : [],
             'canDeployNewVersion' => $fromCode && $live !== null,
-            'canChangeDomain' => $fromCode && $live !== null && (filled($repo) && ! Deploys::fromUpload($repo) || $upload !== null && $upload->workspace_id === $context->workspace->id && $upload->usable()),
+            'canChangeDomain' => $live !== null && AppDeploys::isApp($live->command['job'] ?? null) && AppDomainChange::possible((array) $live->command['job'], $context->workspace->id),
             'services' => $this->services($context, $machine, $app, $fromCode),
             'versions' => $fromCode ? $this->versions($machine, $app, $live) : [],
             'snapshotBeforeDeploy' => $machine->snapshotsBeforeDeploy($app),

@@ -19,8 +19,11 @@ use App\Notifications\WorkflowMessage;
 use App\Support\Audit\AuditContext;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppVersions;
+use App\Support\Deploys\HostControl;
 use App\Support\Edition;
 use App\Support\Extensions\Extensions;
+use App\Support\Fixes\FixRunner;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\N8n\N8nStep;
 use App\Support\Monitors\HostResolver;
@@ -39,7 +42,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use RuntimeException;
 use Throwable;
 
-/** @phpstan-type StepResult array{state: string, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
+/** @phpstan-type StepResult array{state: string, app?: string, backup?: int, snapshot?: int|null, before?: string|null, message?: string, port?: string, jobs?: list<string>, until?: int, deadline?: int, releaseBy?: int, timeout?: int, summary?: string, pr?: string|null, model?: string|null, phase?: string|null, expired?: string, response?: mixed, status?: int} */
 class WorkflowEngine
 {
     public const MAX_STEPS = 50;
@@ -47,6 +50,11 @@ class WorkflowEngine
     public const JOB_TIMEOUT_MINUTES = 45;
 
     public const LOG_LIMIT = 400;
+
+    /** Steps an agent's run snapshots the service's data before. */
+    public const SNAPSHOT_BEFORE = ['stop', 'command', 'release'];
+
+    public const SNAPSHOT_TIMEOUT_MINUTES = 120;
 
     public function __construct(
         private readonly DaemonJobQueue $queue,
@@ -61,8 +69,9 @@ class WorkflowEngine
     /**
      * @param  array<string, mixed>  $data
      * @param  bool  $paid  the run is paid for some other way (an agent on a package's machine), so it needs no plan
+     * @param  array<string, mixed>|null  $agent  the AI agent that asked for it (AgentRuns); a pending approval holds the run until a person decides
      */
-    public function start(Workflow $workflow, string $kind, string $summary, array $data = [], ?User $user = null, bool $limited = true, bool $paid = false): ?WorkflowRun
+    public function start(Workflow $workflow, string $kind, string $summary, array $data = [], ?User $user = null, bool $limited = true, bool $paid = false, ?array $agent = null): ?WorkflowRun
     {
         $workspace = $workflow->workspace;
         if (! $paid && ! $workspace->hasAutomations()) {
@@ -75,10 +84,14 @@ class WorkflowEngine
         }
 
         $trigger = $workflow->triggerNode();
+        $waiting = ($agent['approval']['state'] ?? null) === 'pending';
         $run = $workflow->runs()->create([
             'user_id' => $user?->id,
             'impersonation_session_id' => AuditContext::viewAsSession($user),
-            'state' => 'running',
+            'state' => $waiting ? AgentRuns::STATE : 'running',
+            'agent' => $agent,
+            // Started through a connection that can't run commands, it deploys nothing that controls a machine.
+            'host_control' => $workflow->host_control && HostControl::allowed(),
             'trigger' => ['kind' => $kind, 'summary' => mb_substr($summary, 0, 200), 'data' => $data],
             'graph' => $workflow->graph,
             'steps' => [],
@@ -88,8 +101,17 @@ class WorkflowEngine
         ]);
         $workflow->forceFill(['last_run_at' => now()])->saveQuietly();
 
+        $who = AgentRuns::meta(AgentRuns::of($run));
+        if ($waiting) {
+            $this->log($run, null, 'info', ($agent['name'] ?? 'An agent').' asked to run it. It waits for someone to approve it.');
+            $run->save();
+            Activity::record($workspace, 'workflow.ask', $workflow->name, null, $user, ['run' => $run->id, ...$who]);
+
+            return $run->refresh();
+        }
+
         $this->log($run, null, 'info', "Run #{$run->id} started: {$summary}");
-        Activity::record($workspace, 'workflow.run', $workflow->name, null, $user, ['run' => $run->id, 'trigger' => $kind]);
+        Activity::record($workspace, 'workflow.run', $workflow->name, null, $user, ['run' => $run->id, 'trigger' => $kind, ...$who]);
 
         $this->advance($run);
 
@@ -123,7 +145,7 @@ class WorkflowEngine
                 $run->steps = $steps;
 
                 try {
-                    $result = $this->execute($run, $node);
+                    $result = $this->snapshotFirst($run, $node) ?? $this->execute($run, $node);
                 } catch (Throwable $e) {
                     report($e);
                     $result = ['state' => 'failed', 'message' => self::failure($e)];
@@ -139,6 +161,16 @@ class WorkflowEngine
             $this->finishIfDone($run);
             $run->save();
         });
+
+        $this->afterFinish($run);
+    }
+
+    /** What waits on a run: a fix whose step started it. */
+    private function afterFinish(WorkflowRun $run): void
+    {
+        if ($run->finished() && isset($run->agent['fix'])) {
+            app(FixRunner::class)->workflowFinished($run);
+        }
     }
 
     public function jobFinished(DaemonJob $job): void
@@ -162,6 +194,18 @@ class WorkflowEngine
                 return;
             }
 
+            if (($step['phase'] ?? null) === 'snapshot') {
+                $backup = Backup::query()->find((int) ($step['backup'] ?? 0));
+                if ($backup !== null && in_array($backup->state, ['queued', 'running'], true) && ($finished = $jobs->firstWhere('id', $backup->daemon_job_id)) !== null) {
+                    BackupRunner::record($finished);
+                    $backup->refresh();
+                }
+                $this->snapshotTaken($run, $node, $backup);
+                $run->save();
+
+                return;
+            }
+
             $copyFailed = fn (DaemonJob $j) => in_array($node['kind'], ['copy_data', 'command', 'agent'], true) && (int) ($j->result['exit_code'] ?? 0) !== 0;
             $failed = $jobs->first(fn (DaemonJob $j) => $j->state !== 'succeeded' || $copyFailed($j));
             if ($node['kind'] === 'agent') {
@@ -169,6 +213,12 @@ class WorkflowEngine
                     return;
                 }
                 $this->settle($run, $node, $this->agentFinished($run, $node, $jobs->first(), $failed !== null));
+                $run->save();
+
+                return;
+            }
+            if ($failed && $node['kind'] === 'release' && self::alreadyReleasing($failed)) {
+                $this->settle($run, $node, $this->held($run, (int) ($step['releaseBy'] ?? now()->addMinutes(self::JOB_TIMEOUT_MINUTES)->getTimestamp())));
                 $run->save();
 
                 return;
@@ -248,7 +298,8 @@ class WorkflowEngine
         $by = AuditContext::viewAsSession($user) === null ? $user->name : AuditContext::SUPPORT;
         $this->log($run, null, 'warning', "Cancelled by {$by}.");
         $run->forceFill(['state' => 'cancelled', 'finished_at' => now(), 'wake_at' => null])->save();
-        Activity::record($run->workflow->workspace_id, 'workflow.cancel', $run->workflow->name, null, $user, ['run' => $run->id]);
+        Activity::record($run->workflow->workspace_id, 'workflow.cancel', $run->workflow->name, null, $user, ['run' => $run->id, ...AgentRuns::meta(AgentRuns::of($run))]);
+        $this->afterFinish($run);
     }
 
     /**
@@ -260,7 +311,8 @@ class WorkflowEngine
         $rules = (array) ($node['rules'] ?? []);
         $workflow = $run->workflow;
 
-        return AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
+        // A run keeps the access it started with: what it deploys is held to it in the job queue (HostControl).
+        return HostControl::within($run->host_control, fn (): array => AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
             'trigger' => ['state' => 'succeeded', 'message' => $run->trigger['summary']],
             'redeploy' => $this->redeploy($run, $node, $rules),
             'release' => $this->release($run, $node, $rules),
@@ -277,7 +329,78 @@ class WorkflowEngine
             'wait' => ['state' => 'waiting', 'until' => now()->getTimestamp() + 60 * max(1, min(1440, (int) ($rules['minutes'] ?? 1))), 'message' => 'Waiting '.max(1, (int) ($rules['minutes'] ?? 1)).' min'],
             'branch' => $this->branch($run, $rules),
             default => ['state' => 'failed', 'message' => "{$workflow->name} has a step this version doesn’t know."],
-        });
+        }));
+    }
+
+    /**
+     * An agent's run snapshots a service's data before a step that stops or
+     * changes it, when the machine has somewhere to keep backups. The step
+     * runs once the snapshot is done, and never if it fails.
+     *
+     * @param  array<string, mixed>  $node
+     * @return StepResult|null null to run the step now
+     */
+    private function snapshotFirst(WorkflowRun $run, array $node): ?array
+    {
+        if (! is_array($run->agent) || ! in_array($node['kind'], self::SNAPSHOT_BEFORE, true) || array_key_exists('snapshot', $run->steps[$node['id']] ?? [])) {
+            return null;
+        }
+        $rules = (array) ($node['rules'] ?? []);
+        [$machine, $user, $error] = $this->machineAndUser($run, $rules);
+        if ($error !== null || $machine === null || $user === null) {
+            return null;
+        }
+        [$key, $service, $error] = $this->service($run, $machine, $rules);
+        if ($error !== null || $service === null) {
+            return null;
+        }
+
+        $steps = $run->steps;
+        $steps[$node['id']]['snapshot'] = null;
+        $run->steps = $steps;
+        $label = $node['title'] !== '' ? $node['title'] : WorkflowText::kindLabel($node['kind']);
+        if (! collect($machine->backupableServices())->contains(fn (array $s) => $s['key'] === $key)) {
+            return null;
+        }
+        if (($why = $this->backups->unavailable($machine)) !== null) {
+            $this->log($run, $node['id'], 'warning', "{$label}: no snapshot first, as {$machine->name} can’t back up now: {$why}");
+
+            return null;
+        }
+
+        $since = now()->subSecond();
+        try {
+            $this->backups->run($machine, $user, 'workflow', $key);
+        } catch (RuntimeException $e) {
+            return ['state' => 'failed', 'message' => "Couldn’t take a snapshot of {$service['name']} first, so this step didn’t run: {$e->getMessage()}"];
+        }
+        $backup = Backup::query()->where('machine_id', $machine->id)->where('service', $key)->where('created_at', '>=', $since)->latest('id')->first();
+        if ($backup === null || $backup->daemon_job_id === null) {
+            return ['state' => 'failed', 'message' => "Couldn’t take a snapshot of {$service['name']} first, so this step didn’t run".($backup?->error !== null ? ": {$backup->error}" : '.')];
+        }
+        DaemonJob::query()->whereKey($backup->daemon_job_id)->update(['workflow_run_id' => $run->id, 'workflow_node' => $node['id']]);
+
+        return ['state' => 'running', 'phase' => 'snapshot', 'jobs' => [$backup->daemon_job_id], 'backup' => $backup->id, 'timeout' => self::SNAPSHOT_TIMEOUT_MINUTES,
+            'message' => "Taking a snapshot of {$service['name']} on {$machine->name} first"];
+    }
+
+    /** @param  array<string, mixed>  $node */
+    private function snapshotTaken(WorkflowRun $run, array $node, ?Backup $backup): void
+    {
+        if ($backup === null || ! in_array($backup->state, ['succeeded', 'skipped'], true)) {
+            $this->settle($run, $node, ['state' => 'failed', 'message' => 'The snapshot before this step failed, so it didn’t run'.($backup?->error !== null ? ": {$backup->error}" : '.')]);
+
+            return;
+        }
+
+        $label = $node['title'] !== '' ? $node['title'] : WorkflowText::kindLabel($node['kind']);
+        $steps = $run->steps;
+        $steps[$node['id']] = ['state' => 'pending', 'snapshot' => $backup->state === 'succeeded' ? $backup->id : null];
+        $run->steps = $steps;
+        $run->frontier = [...$run->frontier, $node['id']];
+        $this->log($run, $node['id'], 'info', $label.': '.($backup->state === 'succeeded'
+            ? "snapshot of {$backup->service_name} taken."
+            : "nothing to snapshot, {$backup->service_name} keeps no data outside its container."));
     }
 
     /** @param  array<string, mixed>  $node */
@@ -286,6 +409,23 @@ class WorkflowEngine
         $step = $run->steps[$node['id']];
         if ($node['kind'] === 'check_monitor') {
             $this->settle($run, $node, $this->checkMonitor($run, (array) $node['rules'], (int) ($step['deadline'] ?? 0)));
+
+            return;
+        }
+        if ($node['kind'] === 'release') {
+            $held = $this->held($run, (int) ($step['releaseBy'] ?? 0));
+            if ($held['state'] === 'waiting') {
+                $steps = $run->steps;
+                $steps[$node['id']]['startedAt'] = now()->getTimestamp();
+                $run->steps = $steps;
+                try {
+                    $held = $this->execute($run, $node);
+                } catch (Throwable $e) {
+                    report($e);
+                    $held = ['state' => 'failed', 'message' => self::failure($e)];
+                }
+            }
+            $this->settle($run, $node, $held);
 
             return;
         }
@@ -389,11 +529,31 @@ class WorkflowEngine
         $pushed = self::pushedCommit($last->command['job'] ?? [], (array) ($run->trigger['data'] ?? []));
         if ($pushed !== null) {
             $job = [...$last->command['job'], 'commit' => $pushed];
+            // Only a push GitHub told the panel about names a commit for an app that
+            // controls its machine: a webhook's or a test run's commit is anyone's.
+            if (HostControl::of($job) !== null && ($run->trigger['kind'] ?? null) !== 'git.push') {
+                return ['state' => 'failed', 'message' => "{$service} can control Docker on {$machine->name} (root access), so a workflow deploys a new commit of it only when it starts from a push to its repository."];
+            }
 
-            return $this->sent($run, $node, fn () => $this->queue->deploy($machine, $user, $job), 'Deploying '.substr($pushed, 0, 7)." of {$service} on {$machine->name}");
+            return [...$this->sent($run, $node, fn () => $this->queue->deploy($machine, $user, $job), 'Deploying '.substr($pushed, 0, 7)." of {$service} on {$machine->name}"), ...$this->liveBefore($run, $machine, (string) $service)];
         }
 
-        return $this->sent($run, $node, fn () => $this->queue->retry($last, $user), "Redeploying {$service} on {$machine->name}");
+        return [...$this->sent($run, $node, fn () => $this->queue->retry($last, $user), "Redeploying {$service} on {$machine->name}"), ...$this->liveBefore($run, $machine, (string) $service)];
+    }
+
+    /**
+     * The version an agent's redeploy replaced, so it can be undone.
+     *
+     * @return array{app?: string, before?: string}
+     */
+    private function liveBefore(WorkflowRun $run, Machine $machine, string $app): array
+    {
+        if (! is_array($run->agent)) {
+            return [];
+        }
+        $live = collect(AppVersions::for($machine, $app))->firstWhere('live', true);
+
+        return is_array($live) ? ['app' => $app, 'before' => (string) $live['commit']] : [];
     }
 
     /**
@@ -524,16 +684,22 @@ class WorkflowEngine
         }
 
         $minutes = AgentSpec::minutes($rules['minutes'] ?? null);
+        // A daemon that can gives each run a fresh container that reaches only the hosts it's allowed.
+        $isolated = DaemonJobQueue::canRunIsolatedAgents($machine);
         try {
-            $job = AgentSpec::job($run->workflow->workspace, $run, $node['id'], $key, $rules);
+            $job = AgentSpec::job($run->workflow->workspace, $run, $node['id'], $key, $rules, $isolated);
         } catch (RuntimeException $e) {
             return ['state' => 'failed', 'message' => $e->getMessage()];
         }
         $agent = AgentSpec::AGENTS[(string) (($rules['agent'] ?? '') ?: 'claude')];
 
-        $result = $this->sent($run, $node, fn () => $this->queue->queue($machine, $user, 'service_exec', $job, $key, $minutes * 60 + 60),
-            "{$agent} is working in {$service['name']} on {$machine->name}, for up to {$minutes} min");
-        $result['timeout'] = $minutes + 5;
+        // A fresh run clones the repository first, so it gets a few minutes more.
+        $result = $this->sent($run, $node, fn () => $this->queue->queue($machine, $user, $job['type'], $job, $key, $minutes * 60 + ($isolated ? 660 : 60)),
+            $isolated
+                ? "{$agent} is working in a fresh container on {$machine->name}, for up to {$minutes} min"
+                : "{$agent} is working in {$service['name']} on {$machine->name}, for up to {$minutes} min");
+        $result['timeout'] = $minutes + ($isolated ? 15 : 5);
+        $result['isolation'] = $isolated ? 'container' : 'shared';
 
         return $result;
     }
@@ -553,7 +719,7 @@ class WorkflowEngine
                 $this->log($run, $node['id'], 'info', mb_substr($line, 0, 300));
             }
         }
-        $kept = ['summary' => $outcome['summary'], 'pr' => $outcome['pr'], 'model' => $outcome['model']];
+        $kept = ['summary' => $outcome['summary'], 'pr' => $outcome['pr'], 'model' => $outcome['model'], 'blocked' => $outcome['blocked']];
         try {
             $shots = AgentShots::keep($run, $job);
             if ($shots !== []) {
@@ -1022,7 +1188,7 @@ class WorkflowEngine
             return ['state' => 'failed', 'message' => "{$from->name} wasn’t copied from {$to->name}, or the other way round, so their apps don’t pair up."];
         }
 
-        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user);
+        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user, unattended: true);
         if ($blocked !== []) {
             return ['state' => 'failed', 'message' => 'Nothing was promoted. '.collect($blocked)->map(fn (string $why, string $app) => "{$app}: {$why}")->implode(' ')];
         }
@@ -1126,6 +1292,49 @@ class WorkflowEngine
         return [$key, $service, null];
     }
 
+    /**
+     * The machine releases one commit to a folder at a time, and turns away a
+     * second that arrives meanwhile. That's a queue, not a failure.
+     */
+    private static function alreadyReleasing(DaemonJob $job): bool
+    {
+        return is_array($job->error)
+            && ($job->error['phase'] ?? null) === 'prepare'
+            && str_ends_with((string) ($job->error['message'] ?? ''), 'is already being released');
+    }
+
+    /**
+     * What a release does while another one has the folder: step aside for a
+     * newer push, give up after $releaseBy, or try again shortly.
+     *
+     * @return StepResult
+     */
+    private function held(WorkflowRun $run, int $releaseBy): array
+    {
+        if ($this->newerPush($run)) {
+            return ['state' => 'succeeded', 'port' => 'skipped', 'message' => 'Skipped. A newer push is being released instead.'];
+        }
+        if ($releaseBy <= now()->getTimestamp()) {
+            return ['state' => 'failed', 'message' => 'Another release was still running there after '.self::JOB_TIMEOUT_MINUTES.' minutes. Run this again when it’s finished.'];
+        }
+
+        return ['state' => 'waiting', 'until' => now()->getTimestamp() + 15, 'releaseBy' => $releaseBy, 'message' => 'Another release is running there. This one starts when it finishes.'];
+    }
+
+    /** Whether a later push to the same branch started this workflow after this run. */
+    private function newerPush(WorkflowRun $run): bool
+    {
+        $push = fn (WorkflowRun $r): ?string => ($r->trigger['kind'] ?? null) === 'git.push'
+            ? ($r->trigger['data']['repo'] ?? '').'@'.($r->trigger['data']['branch'] ?? '')
+            : null;
+        if (($mine = $push($run)) === null) {
+            return false;
+        }
+
+        return $run->workflow->runs()->where('id', '>', $run->id)->where('state', '!=', 'cancelled')->get(['id', 'trigger'])
+            ->contains(fn (WorkflowRun $r) => $push($r) === $mine);
+    }
+
     private function jobError(DaemonJob $job): string
     {
         $message = is_array($job->error) ? (string) ($job->error['message'] ?? '') : '';
@@ -1185,7 +1394,7 @@ class WorkflowEngine
         return $id;
     }
 
-    private function log(WorkflowRun $run, ?string $node, string $level, string $message): void
+    public function log(WorkflowRun $run, ?string $node, string $level, string $message): void
     {
         $logs = $run->logs ?? [];
         $logs[] = ['t' => (int) floor(microtime(true) * 1000), 'node' => $node, 'level' => $level, 'message' => $message];

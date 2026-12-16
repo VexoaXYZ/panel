@@ -3,7 +3,7 @@ import { usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import type { Component, ComputedRef } from 'vue';
 import type { FilledIconName } from '@/components/icons/filledIcons';
-import { docsUrl } from '@/lib/docs';
+import { usePageLoading } from '@/composables/usePageLoading';
 import { extensionIcon } from '@/lib/extensionIcons';
 import { onWorkspace, workspacePath } from '@/lib/workspaceRoute';
 import { help, home, integrations, setup } from '@/routes/workspace';
@@ -15,9 +15,11 @@ import fixes from '@/routes/workspace/fixes';
 import github from '@/routes/workspace/github';
 import logs from '@/routes/workspace/logs';
 import machines from '@/routes/workspace/machines';
+import marketplace from '@/routes/workspace/marketplace';
 import members from '@/routes/workspace/members';
 import monitors from '@/routes/workspace/monitors';
 import projects from '@/routes/workspace/projects';
+import serverless from '@/routes/workspace/serverless';
 import services from '@/routes/workspace/services';
 import settings from '@/routes/workspace/settings';
 import updates from '@/routes/workspace/updates';
@@ -75,12 +77,14 @@ export function remainingSetupSteps(guide: SetupGuide | null): number | null {
 }
 
 export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
+    const { pendingPath } = usePageLoading();
     const page = usePage<{
         workspace?: Workspace;
         setupGuide?: SetupGuide | null;
         setupStepsLeft?: number | null;
         docsUrl: string;
         agentsPreview?: boolean;
+        serverlessEnabled?: boolean;
         githubAppSetup?: boolean;
         extensions?: { nav: ExtensionNavItem[] } | null;
     }>();
@@ -201,6 +205,15 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                     'workspace/ProjectShow',
                 ),
             },
+            // Apps and automations to deploy or add here, and a place to share your own.
+            {
+                key: 'marketplace',
+                label: trans('Marketplace'),
+                icon: 'layout-grid',
+                href: url(onWorkspace(marketplace.index(slug))),
+                section: 'menu',
+                current: is(component, 'workspace/Marketplace'),
+            },
             {
                 key: 'machines',
                 label: trans('Machines'),
@@ -215,6 +228,19 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                     'workspace/MachineSettings',
                 ),
                 children: machineChildren,
+            },
+            {
+                key: 'serverless',
+                label: trans('Serverless'),
+                icon: 'globe-fill',
+                href: url(onWorkspace(serverless.index(slug))),
+                section:
+                    page.props.serverlessEnabled === false ? 'hidden' : 'menu',
+                current: is(
+                    component,
+                    'workspace/Serverless',
+                    'workspace/ServerlessShow',
+                ),
             },
             {
                 key: 'monitors',
@@ -282,15 +308,6 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                 section: 'menu',
                 current: false,
                 children: developerChildren,
-            },
-            {
-                key: 'docs',
-                label: trans('Docs'),
-                icon: 'docs-fill',
-                href: docsUrl(page.props.docsUrl),
-                external: true,
-                section: 'other',
-                current: false,
             },
             {
                 key: 'help',
@@ -369,6 +386,27 @@ export function useWorkspaceNav(): ComputedRef<WorkspaceNavItem[]> {
                       : -1;
 
             items.splice(anchor === -1 ? items.length : anchor, 0, item);
+        }
+
+        // While a page is on its way, light the one that was asked for, not the one being left.
+        // A page with no sidebar entry of its own (a machine, say) leaves the lights as they are.
+        const pending = pendingPath.value;
+        if (pending !== null) {
+            const opens = (href: string) =>
+                new URL(href, window.location.href).pathname === pending;
+            const asked = items.some(
+                (item) =>
+                    (!item.external && opens(item.href)) ||
+                    (item.children ?? []).some((child) => opens(child.href)),
+            );
+            if (asked) {
+                for (const item of items) {
+                    item.current = !item.external && opens(item.href);
+                    for (const child of item.children ?? []) {
+                        child.current = opens(child.href);
+                    }
+                }
+            }
         }
 
         return items;

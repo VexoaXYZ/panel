@@ -20,10 +20,24 @@ return [
     // unless SERVEROS_AGENTS is set.
     'agents' => (bool) env('SERVEROS_AGENTS', false),
 
+    // Moving a machine's apps onto another machine. Off unless SERVEROS_MOVES
+    // is set; the machine file and the move check work either way, and a
+    // move already under way can always be finished, rolled back or cancelled.
+    // true, false, or "staff": only the panel's admins, to try moves on real machines first.
+    'moves' => env('SERVEROS_MOVES', false),
+
+    // The new dashboard's phone layout (tab bar, phone header, pull to refresh, the offline
+    // bar), the groundwork for the iOS and Android apps. Off unless SERVEROS_MOBILE is set:
+    // true, false, or "staff" for the panel's admins only, to try it on real phones first.
+    'mobile' => env('SERVEROS_MOBILE', false),
+
     // Self-hosted behind a Cloudflare Tunnel (SERVEROS_TUNNEL=cloudflare):
     // cloudflared hands the panel plain HTTP from inside the server, so the
     // visitor's address comes from Cloudflare's headers.
     'tunnel' => env('SERVEROS_TUNNEL'),
+
+    // cloudflared's ready check, on its metrics port next to the panel.
+    'tunnel_ready_url' => env('SERVEROS_TUNNEL_READY_URL', 'http://cloudflared:20241/ready'),
 
     'brand' => [
         'company' => env('SERVEROS_COMPANY'),
@@ -47,11 +61,23 @@ return [
     ],
 
     // The card on a self-hosted install's home page asking its admins to
-    // donate or get a Business license. SERVEROS_SUPPORT_ASK=false hides it.
+    // donate or get a ServerOS license. SERVEROS_SUPPORT_ASK=false hides it.
     'support_ask' => [
         'enabled' => (bool) env('SERVEROS_SUPPORT_ASK', true),
         'donate_url' => env('SERVEROS_DONATE_URL', 'https://serveros.com/donate'),
-        'license_url' => env('SERVEROS_LICENSE_URL', 'https://serveros.com/pricing'),
+    ],
+
+    // Where a self-hosted install's admins buy a ServerOS license, and what it
+    // costs a year by the machines it covers (prices in pence). Every place
+    // the panel offers a license reads these.
+    'license' => [
+        'url' => env('SERVEROS_LICENSE_URL', 'https://serveros.com/settings/licenses'),
+        'currency' => env('SERVEROS_LICENSE_CURRENCY', 'GBP'),
+        'prices' => [
+            ['machines' => 10, 'price' => (int) env('SERVEROS_LICENSE_PRICE_10', 19_900)],
+            ['machines' => 50, 'price' => (int) env('SERVEROS_LICENSE_PRICE_50', 99_900)],
+            ['machines' => 250, 'price' => (int) env('SERVEROS_LICENSE_PRICE_250', 399_900)],
+        ],
     ],
 
     'telemetry' => [
@@ -69,6 +95,7 @@ return [
         'min_monitor_interval' => env('SERVEROS_SELF_HOSTED_MIN_MONITOR_INTERVAL', 30),
         'status_subscribers' => env('SERVEROS_SELF_HOSTED_STATUS_SUBSCRIBERS', 100_000),
         'api_requests_per_minute' => env('SERVEROS_SELF_HOSTED_API_REQUESTS_PER_MINUTE', 1_000),
+        'app_copies' => env('SERVEROS_SELF_HOSTED_APP_COPIES'),
     ],
 
     'workflow_outside_emails_per_day' => (int) env('SERVEROS_WORKFLOW_OUTSIDE_EMAILS_PER_DAY', 200),

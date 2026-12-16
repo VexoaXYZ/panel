@@ -73,7 +73,7 @@ final class AgentTasks
     ) {}
 
     /**
-     * @param  array{prompt: string, title?: string|null, machine_id: int, service: string, agent: string, model?: string|null, repo?: string|null, branch?: string|null, pull_request: bool, agents: int, setup?: string|null, check?: string|null, minutes?: int|null}  $input
+     * @param  array{prompt: string, title?: string|null, machine_id: int, service: string, agent: string, model?: string|null, repo?: string|null, branch?: string|null, pull_request: bool, agents: int, setup?: string|null, check?: string|null, allow_hosts?: string|null, minutes?: int|null}  $input
      * @param  array{ref: string, kind: string, label: string, text: string}|null  $context
      *
      * @throws RuntimeException
@@ -104,6 +104,8 @@ final class AgentTasks
             'pr_title' => $repo !== null ? $title : null,
             'setup' => $repo !== null ? (trim((string) ($input['setup'] ?? '')) ?: null) : null,
             'check' => $repo !== null ? (trim((string) ($input['check'] ?? '')) ?: null) : null,
+            // More hosts a fresh run's container may reach, on top of the model's API, GitHub and package registries.
+            'allow_hosts' => trim((string) ($input['allow_hosts'] ?? '')) ?: null,
             'minutes' => AgentSpec::minutes($input['minutes'] ?? null),
         ], fn ($v) => $v !== null);
 
@@ -493,6 +495,15 @@ final class AgentTasks
     private function kill(AgentTask $task, WorkflowRun $run, User $user): void
     {
         $machine = $task->machine;
+        // A run in a container of its own stops with its job: the daemon removes the container.
+        $job = DaemonJob::query()->where('workflow_run_id', $run->id)->where('workflow_node', self::NODE)->latest()->first();
+        if ($job !== null && $job->kind === 'agent_run') {
+            if (in_array($job->state, ['queued', 'running'], true)) {
+                $this->queue->stopWaiting($job);
+            }
+
+            return;
+        }
         if ($this->queue->unavailable($machine) !== null) {
             return;
         }
@@ -913,6 +924,9 @@ final class AgentTasks
                 'summary' => $full ? (string) ($run->steps[self::NODE]['summary'] ?? $outcome['summary'] ?? '') : '',
                 'model' => $run->steps[self::NODE]['model'] ?? $outcome['model'] ?? null,
                 'stat' => $outcome['stat'] ?? null,
+                // A fresh container that reached only the hosts it was allowed, or the Coding agent's shared one.
+                'isolation' => $run->steps[self::NODE]['isolation'] ?? ($job === null ? null : ($job->kind === 'agent_run' ? 'container' : 'shared')),
+                'blocked' => array_values((array) ($run->steps[self::NODE]['blocked'] ?? $outcome['blocked'] ?? [])),
                 'error' => $full ? ($outcome['error'] ?? null) : null,
                 'notes' => $run->trigger['data']['notes'] ?? null,
                 'followsOn' => isset($run->trigger['data']['previous']),
@@ -960,6 +974,7 @@ final class AgentTasks
             'agents' => $agents,
             'waiting' => $waiting,
             'capacity' => ['slots' => self::slots($task->machine), 'running' => self::running($task->machine)],
+            'isolates' => DaemonJobQueue::canRunIsolatedAgents($task->machine),
         ];
     }
 

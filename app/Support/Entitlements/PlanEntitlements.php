@@ -32,6 +32,7 @@ class PlanEntitlements implements Entitlements
             Feature::OwnLogStorage => $plan->hasOwnLogStorage(),
             Feature::FleetStatusPage => $plan->hasFleetStatusPage(),
             Feature::StatusPages, Feature::Automations => in_array($plan, [Plan::Pro, Plan::Business], true),
+            Feature::LoadBalancing, Feature::ElasticScaling, Feature::EvidencePacks => true,
         };
     }
 
@@ -53,6 +54,7 @@ class PlanEntitlements implements Entitlements
             Limit::MinMonitorInterval => $plan?->minMonitorInterval() ?? 300,
             Limit::StatusSubscribers => $plan?->statusSubscriberLimit() ?? 0,
             Limit::ApiRequestsPerMinute => $plan === null ? 60 : (int) (config('api.rate_limits')[$plan->value] ?? 60),
+            Limit::AppCopies => null,
         };
     }
 

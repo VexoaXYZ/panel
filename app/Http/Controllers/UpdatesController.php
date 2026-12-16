@@ -18,6 +18,7 @@ use App\Support\Images\ImageUpdates;
 use App\Support\Machines\PackageHolds;
 use App\Support\Machines\PackageRollouts;
 use App\Support\Machines\PackageUpdates;
+use App\Support\Machines\StaleServices;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -158,15 +159,18 @@ class UpdatesController extends Controller
     private static function summary(Collection $machines, Collection $rows): array
     {
         $checked = $machines->whereNotNull('updates_checked_at');
+        // A package listed once per architecture is still one update on that machine.
+        $perMachine = fn (MachinePackageUpdate $row) => $row->machine_id.'|'.$row->name;
 
         return [
-            'updates' => $rows->count(),
+            'updates' => $rows->unique($perMachine)->count(),
             'packages' => $rows->pluck('name')->unique()->count(),
-            'security' => $rows->where('security', true)->count(),
+            'security' => $rows->where('security', true)->unique($perMachine)->count(),
             'machines' => $rows->pluck('machine_id')->unique()->count(),
             'total' => $machines->count(),
             'unchecked' => $machines->count() - $checked->count(),
-            'rebootRequired' => $machines->where('reboot_required', true)->count(),
+            'rebootRequired' => $machines->filter(fn (Machine $m) => $m->needsReboot())->count(),
+            'restartNeeded' => $machines->filter(fn (Machine $m) => $m->needsReboot() || StaleServices::count($m) > 0)->count(),
             'held' => $machines->flatMap(fn (Machine $machine) => $machine->held_packages ?? [])->unique()->count(),
             'checkedAt' => $checked->min('updates_checked_at')?->toIso8601String(),
             'newestCheck' => $checked->max('updates_checked_at')?->toIso8601String(),
@@ -188,7 +192,8 @@ class UpdatesController extends Controller
             'tagIds' => $machine->tagIds(),
             'updates' => $machine->updates_count,
             'security' => $machine->security_updates_count,
-            'rebootRequired' => $machine->reboot_required,
+            'rebootRequired' => $machine->needsReboot(),
+            'staleServices' => StaleServices::count($machine),
             'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
             'complete' => $machine->updates_complete,
             'held' => $machine->held_packages ?? [],

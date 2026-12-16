@@ -180,7 +180,7 @@ test('workspace pages carry the sections and settings pages packages add, for wh
         component: 'workspace/settings/SsoExtension',
         keywords: 'saml oidc',
         sections: [['label' => 'Connections', 'anchor' => 'connections']],
-        visible: fn (Workspace $workspace) => $workspace->hasFeature(Feature::Sso),
+        visible: fn (Workspace $workspace) => $workspace->hasFeature(Feature::CustomDomains),
     ));
 
     $pro = Workspace::factory()->onPlan(Plan::Pro)->create();
@@ -436,4 +436,18 @@ test('a package’s website pages get its root view and their own asset version;
     $other = (new RoutingRoute('GET', 'elsewhere', fn () => null))->name('other');
     $request->setRouteResolver(fn () => $other);
     expect($middleware->rootView($request))->toBe('app');
+});
+
+test('two packages sharing a prop: the later one’s value, unless it lazily comes to nothing', function () {
+    $extensions = new Extensions;
+    $extensions->addSharedProps(fn (Request $request) => ['notice' => fn () => 'first', 'name' => 'first', 'only' => 'first']);
+    $extensions->addSharedProps(fn (Request $request) => ['notice' => fn () => null, 'name' => 'second']);
+
+    $props = $extensions->sharedPropsFor(Request::create('/'));
+    expect($props['notice']())->toBe('first')
+        ->and($props['name'])->toBe('second')
+        ->and($props['only'])->toBe('first');
+
+    $extensions->addSharedProps(fn (Request $request) => ['notice' => fn () => 'third']);
+    expect($extensions->sharedPropsFor(Request::create('/'))['notice']())->toBe('third');
 });

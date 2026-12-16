@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\User;
 use Illuminate\Contracts\Session\Session;
+use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\RateLimiter;
 use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
@@ -19,11 +20,18 @@ class ConsoleLock
     public function __construct(
         private readonly Session $session,
         private readonly TwoFactorAuthenticationProvider $provider,
+        private readonly Request $request,
     ) {}
 
     public function requiresSetup(User $user): bool
     {
-        return ! $user->hasEnabledTwoFactorAuthentication();
+        return ! $user->hasEnabledTwoFactorAuthentication() && ! $this->passkeyWorks($user);
+    }
+
+    // A passkey is tied to the panel's own domain, so it can't be used on a workspace's custom domain.
+    public function passkeyWorks(User $user): bool
+    {
+        return ! $this->request->attributes->has('custom_domain') && $user->passkeys()->exists();
     }
 
     public function unlockedUntil(): ?Carbon
@@ -57,9 +65,14 @@ class ConsoleLock
             return false;
         }
         RateLimiter::clear($attempts);
-        $this->session->put(self::KEY, now()->addMinutes(self::MINUTES)->getTimestamp());
+        $this->open();
 
         return true;
+    }
+
+    public function open(): void
+    {
+        $this->session->put(self::KEY, now()->addMinutes(self::MINUTES)->getTimestamp());
     }
 
     public function unlockedWith(User $user, mixed $code): bool
@@ -71,6 +84,11 @@ class ConsoleLock
     {
         if ($this->isUnlocked($user)) {
             return null;
+        }
+        if (! $user->hasEnabledTwoFactorAuthentication()) {
+            return $this->passkeyWorks($user)
+                ? 'Unlock the console with your passkey first, then try again.'
+                : 'Turn on two-factor authentication to use the console.';
         }
         if ($code === null || $code === '') {
             return 'Enter the 6-digit code from your authenticator app.';

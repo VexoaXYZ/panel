@@ -38,6 +38,7 @@ final class IntegrationCatalogue
             $entry('cloudflare', 'Cloudflare', 'developer', 'cloudflare', self::t('Points your apps’ domains at their machines and purges the cache after each deploy.'), ['DNS', 'Cache']),
             $entry('docker-hub', 'Docker Hub', 'developer', 'docker', self::t('Deploy your images, private ones too, redeploy when a new one is pushed, and see when an app is behind its tag.'), ['Deploys', 'Images', 'Webhooks']),
             $entry('sentry', 'Sentry', 'developer', 'sentry', self::t('A release for each deploy with its commit, rollbacks marked, and new issues on the Deploys card.'), ['Releases', 'Deploys']),
+            $entry('openbao', 'OpenBao', 'developer', 'openbao', self::t('Connect your own OpenBao with an AppRole or a token, and check it can see the mount your secrets are in.'), ['Secrets']),
 
             $entry('slack', 'Slack', 'communication', 'slack', self::t('Alerts with Check now, Restart and Mute buttons that change to fixed when it’s back, deploys with Roll back, and /serveros in any channel.'), ['Alerts', 'Deploys', 'Commands']),
             $entry('discord', 'Discord', 'communication', 'discord', self::t('Alerts with Check now, Restart and Mute buttons, edited when they’re fixed, deploy notices, and /status, /machine and /checknow in your server.'), ['Alerts', 'Deploys', 'Commands']),
@@ -53,6 +54,7 @@ final class IntegrationCatalogue
             $entry('vultr', 'Vultr', 'cloud', 'vultr', self::t('Make, import and upgrade servers, restart them and take snapshots.'), ['Machines', 'Snapshots']),
             $entry('proxmox', 'Proxmox', 'cloud', 'proxmox', self::t('Clone VMs from your templates with ServerOS on, import and resize them, restart them and take snapshots. Containers are listed read only.'), ['Machines', 'Snapshots']),
             $entry('tailscale', 'Tailscale', 'cloud', 'tailscale', self::t('Put machines on your tailnet with a one-off key, see each one’s tailnet address and take them off again.'), ['Network', 'Machines']),
+            $entry('netbird', 'NetBird', 'cloud', 'netbird', self::t('Connect a NetBird account and view its peers, addresses, and connection status.'), ['Network', 'Machines']),
             $entry('backblaze', 'Backblaze B2', 'cloud', 'backblaze', self::t('Make a private bucket for your backups with a key that can only write there, and see how much is stored and what it costs.'), ['Backups', 'Storage']),
             $entry('r2', 'Cloudflare R2', 'cloud', 'cloudflare', self::t('Make an R2 bucket for your backups with a key for just that bucket, using your Cloudflare token or a new one.'), ['Backups', 'Storage']),
 

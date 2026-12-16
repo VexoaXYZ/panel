@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $installed
  * @property string $candidate
  * @property bool $security
+ * @property list<array{unit: string, running: bool, via: string}>|null $services what installing it may restart, from daemons that report it
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Machine $machine
@@ -24,7 +25,7 @@ class MachinePackageUpdate extends Model
 
     protected function casts(): array
     {
-        return ['security' => 'boolean'];
+        return ['security' => 'boolean', 'services' => 'array'];
     }
 
     /** @return BelongsTo<Machine, $this> */

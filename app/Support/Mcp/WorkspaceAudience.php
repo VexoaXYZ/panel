@@ -52,6 +52,9 @@ final class WorkspaceAudience extends OAuthAudience
             if (! self::signedInAsRequired($workspace, $user)) {
                 return OAuthPage::problem("{$workspace->name} asks you to sign in with Google using your company account. Sign out, sign in that way, then connect again.");
             }
+            if (($why = $workspace->signInRefusal($user, $request)) !== null) {
+                return OAuthPage::problem("{$why} Sign out, sign in that way, then connect again.");
+            }
             $workspaces = $workspaces->where('id', $workspace->id)->values();
         }
         if ($workspaces->isEmpty()) {
@@ -60,6 +63,11 @@ final class WorkspaceAudience extends OAuthAudience
         $workspaces = $workspaces->filter(fn (Workspace $w) => self::signedInAsRequired($w, $user))->values();
         if ($workspaces->isEmpty()) {
             return OAuthPage::problem('Your workspaces ask you to sign in with Google using your company account. Sign out, sign in that way, then connect again.');
+        }
+        $refusals = $workspaces->map(fn (Workspace $w) => $w->signInRefusal($user, $request));
+        $workspaces = $workspaces->reject(fn (Workspace $w, int $i) => $refusals[$i] !== null)->values();
+        if ($workspaces->isEmpty()) {
+            return OAuthPage::problem($refusals->first().' Sign out, sign in that way, then connect again.');
         }
 
         $requested = Scopes::normalise((string) $request->query('scope', implode(' ', Scopes::ALL)));
@@ -100,6 +108,9 @@ final class WorkspaceAudience extends OAuthAudience
         }
         if (! self::signedInAsRequired($workspace, $user)) {
             return back()->withErrors(['workspace' => "{$workspace->name} asks you to sign in with Google using your company account."]);
+        }
+        if (($why = $workspace->signInRefusal($user, request())) !== null) {
+            return back()->withErrors(['workspace' => $why]);
         }
 
         $scopes = [Scopes::READ];

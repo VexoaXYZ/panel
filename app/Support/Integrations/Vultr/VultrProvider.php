@@ -7,6 +7,10 @@ use App\Support\Integrations\Capability;
 use App\Support\Integrations\ConnectedAccount;
 use App\Support\Integrations\ConnectField;
 use App\Support\Integrations\IntegrationFailed;
+use App\Support\Integrations\LoadBalancers\LoadBalancerSpec;
+use App\Support\Integrations\LoadBalancers\LoadBalancerTarget;
+use App\Support\Integrations\LoadBalancers\ManagesLoadBalancers;
+use App\Support\Integrations\LoadBalancers\ProvisionedLoadBalancer;
 use App\Support\Integrations\Provider;
 use App\Support\Integrations\Servers\ActionState;
 use App\Support\Integrations\Servers\ManagesServers;
@@ -26,7 +30,7 @@ use Illuminate\Support\Facades\Cache;
  * Vultr has no action objects: changes are followed by watching the
  * instance itself, so every method that starts something returns null.
  */
-final class VultrProvider extends Provider implements ManagesServers
+final class VultrProvider extends Provider implements ManagesLoadBalancers, ManagesServers
 {
     private const array SYSTEMS = ['ubuntu', 'debian'];
 
@@ -61,7 +65,7 @@ final class VultrProvider extends Provider implements ManagesServers
 
     public function capabilities(): array
     {
-        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers];
+        return [Capability::Servers, Capability::CreateServers, Capability::Resize, Capability::Power, Capability::Snapshots, Capability::DeleteServers, Capability::LoadBalancers];
     }
 
     public function describe(Capability $capability): string
@@ -411,5 +415,114 @@ final class VultrProvider extends Provider implements ManagesServers
             diskGb: $disk === null ? null : (int) ceil($disk),
             createdAt: isset($s['date_created']) ? (string) $s['date_created'] : null,
         );
+    }
+
+    public function loadBalancerRegions(Integration $integration): array
+    {
+        $rows = $this->client($integration)->all('regions', 'regions');
+
+        return array_values(array_filter(array_map(fn (array $r) => is_string($r['id'] ?? null)
+            ? ['id' => $r['id'], 'name' => trim(((string) ($r['city'] ?? $r['id'])).' ('.$r['id'].')')]
+            : null, $rows)));
+    }
+
+    public function createLoadBalancer(Integration $integration, LoadBalancerSpec $spec): ProvisionedLoadBalancer
+    {
+        $instances = $this->instanceIds($spec->targets);
+        if ($instances === []) {
+            throw new IntegrationFailed(self::t('Vultr Load Balancers attach to instances linked to this Vultr account. Link the serving machines first.'));
+        }
+        $body = $this->client($integration)->post('load-balancers', $this->vultrLoadBalancerPayload($spec, $instances));
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+        $id = is_string($lb['id'] ?? null) && $lb['id'] !== '' ? $lb['id'] : throw new IntegrationFailed(self::t('Vultr didn’t say which load balancer it made.'));
+
+        return new ProvisionedLoadBalancer(
+            id: $id,
+            region: $spec->region,
+            address: is_string($lb['ipv4'] ?? null) && $lb['ipv4'] !== '' ? $lb['ipv4'] : null,
+        );
+    }
+
+    public function syncLoadBalancer(Integration $integration, string $externalId, LoadBalancerSpec $spec, ?string $poolId = null, ?string $monitorId = null, array $meta = []): ProvisionedLoadBalancer
+    {
+        $instances = $this->instanceIds($spec->targets);
+        if ($instances === []) {
+            throw new IntegrationFailed(self::t('Vultr Load Balancers attach to instances linked to this Vultr account. Link the serving machines first.'));
+        }
+        $client = $this->client($integration);
+        try {
+            $client->patch('load-balancers/'.rawurlencode($externalId), $this->vultrLoadBalancerPayload($spec, $instances));
+            $body = $client->get('load-balancers/'.rawurlencode($externalId));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason === IntegrationFailed::NOT_FOUND) {
+                return $this->createLoadBalancer($integration, $spec);
+            }
+            throw $e;
+        }
+        $lb = is_array($body['load_balancer'] ?? null) ? $body['load_balancer'] : [];
+
+        return new ProvisionedLoadBalancer(
+            id: $externalId,
+            region: $spec->region,
+            address: is_string($lb['ipv4'] ?? null) && $lb['ipv4'] !== '' ? $lb['ipv4'] : null,
+        );
+    }
+
+    public function deleteLoadBalancer(Integration $integration, string $externalId, string $region, ?string $poolId = null, ?string $monitorId = null, array $meta = []): void
+    {
+        try {
+            $this->client($integration)->delete('load-balancers/'.rawurlencode($externalId));
+        } catch (IntegrationFailed $e) {
+            if ($e->reason !== IntegrationFailed::NOT_FOUND) {
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * @param  list<LoadBalancerTarget>  $targets
+     * @return list<string>
+     */
+    private function instanceIds(array $targets): array
+    {
+        $ids = [];
+        foreach ($targets as $target) {
+            if (is_string($target->providerServerId) && $target->providerServerId !== '') {
+                $ids[] = $target->providerServerId;
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * @param  list<string>  $instances
+     * @return array<string, mixed>
+     */
+    private function vultrLoadBalancerPayload(LoadBalancerSpec $spec, array $instances): array
+    {
+        $proto = $spec->protocol === 'tcp' ? 'tcp' : 'http';
+
+        return [
+            'region' => $spec->region,
+            'label' => $spec->name,
+            'balancing_algorithm' => 'roundrobin',
+            'health_check' => [
+                'protocol' => $proto,
+                'port' => $spec->healthPort,
+                'path' => $proto === 'http' ? $spec->healthPath : '',
+                'check_interval' => 15,
+                'response_timeout' => 5,
+                'unhealthy_threshold' => 3,
+                'healthy_threshold' => 2,
+            ],
+            'forwarding_rules' => [[
+                'frontend_protocol' => $proto,
+                'frontend_port' => $spec->listenPort,
+                'backend_protocol' => $proto,
+                'backend_port' => $spec->targetPort,
+            ]],
+            'instances' => $instances,
+        ];
     }
 }

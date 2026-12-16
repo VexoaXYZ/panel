@@ -68,6 +68,8 @@ test('until it’s set up, every page goes to the installer', function () {
 
     $this->get('/')->assertRedirect('/install');
     $this->get('/login')->assertRedirect('/install');
+    // The panel's own CA can be downloaded and trusted before the setup code is typed.
+    $this->get('/panel-ca.crt')->assertNotFound();
     $this->get('/dashboard')->assertRedirect('/install');
     $this->post('/register', ['name' => 'Mallory', 'email' => 'mallory@example.com', 'password' => 'password', 'password_confirmation' => 'password'])
         ->assertStatus(503);

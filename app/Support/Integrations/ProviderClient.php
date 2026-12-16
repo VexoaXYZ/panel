@@ -128,14 +128,15 @@ abstract class ProviderClient
             ->connectTimeout(static::CONNECT_TIMEOUT)
             ->retry(
                 static::TRIES,
-                fn (int $attempt, Throwable $e): int => $this->backoff($attempt, $e),
-                fn (Throwable $e, PendingRequest $request, ?string $method = null): bool => $this->retryable($e, $method),
+                fn (int $attempt, ?Throwable $e): int => $this->backoff($attempt, $e),
+                fn (?Throwable $e, PendingRequest $request, ?string $method = null): bool => $this->retryable($e, $method),
                 throw: false,
             );
     }
 
     // A POST is tried again only when the provider turned it away unread, so nothing is made twice.
-    protected function retryable(Throwable $e, ?string $method): bool
+    // A response that isn't a 2xx isn't a failure either (a redirect when they were turned off), so $e can be null.
+    protected function retryable(?Throwable $e, ?string $method): bool
     {
         $idempotent = in_array(strtoupper((string) $method), ['GET', 'HEAD', 'PUT', 'DELETE'], true);
         if (! $e instanceof RequestException) {
@@ -149,7 +150,7 @@ abstract class ProviderClient
         return $idempotent && $status >= 500;
     }
 
-    protected function backoff(int $attempt, Throwable $e): int
+    protected function backoff(int $attempt, ?Throwable $e): int
     {
         if ($e instanceof RequestException && $e->response->status() === 429) {
             return max(1, $this->retryAfter($e->response)) * 1000;

@@ -15,7 +15,7 @@ final class OpenApi
         $seen = [];
         foreach (ApiRoutes::all() as $route) {
             $tool = $tools->find($route['tool']);
-            if ($tool === null) {
+            if ($tool === null || ! $tool->enabled()) {
                 continue;
             }
             $schema = (array) json_decode((string) json_encode($tool->inputSchema()), true);

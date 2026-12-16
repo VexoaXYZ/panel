@@ -22,6 +22,8 @@ final class AuditContext
     /** @var list<array<string, mixed>> */
     private static array $via = [];
 
+    private static int $detached = 0;
+
     public static function viewAsSession(?User $user): ?int
     {
         $request = self::request();
@@ -87,10 +89,32 @@ final class AuditContext
         }
     }
 
+    /**
+     * Runs `$work` as if no request were making it: for an entry about
+     * something the panel did later, which the request that happened to
+     * set it off (someone else's cancel) doesn't own. Nothing of it (its
+     * source, client, address, browser) goes in, and it isn't marked as
+     * what that request recorded.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $work
+     * @return T
+     */
+    public static function detached(callable $work): mixed
+    {
+        self::$detached++;
+        try {
+            return $work();
+        } finally {
+            self::$detached--;
+        }
+    }
+
     /** @return array<string, mixed> */
     public static function via(): array
     {
-        return self::$via === [] ? [] : self::$via[array_key_last(self::$via)];
+        return self::$detached > 0 || self::$via === [] ? [] : self::$via[array_key_last(self::$via)];
     }
 
     public static function sessionId(): ?int
@@ -170,7 +194,7 @@ final class AuditContext
 
     private static function request(): ?Request
     {
-        if (! app()->bound('request')) {
+        if (self::$detached > 0 || ! app()->bound('request')) {
             return null;
         }
         $request = app('request');

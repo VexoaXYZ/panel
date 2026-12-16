@@ -260,6 +260,38 @@ const packages = computed(() =>
                                         class="text-[13px]/5 text-(--ds-text-muted)"
                                         >{{ machine.outcome }}</span
                                     >
+                                    <template
+                                        v-if="machine.state === 'pending'"
+                                    >
+                                        <span
+                                            v-if="machine.mayRestart?.length"
+                                            class="text-[13px]/5 text-(--ds-text-muted)"
+                                            >{{
+                                                $t('May restart :units', {
+                                                    units: machine.mayRestart.join(
+                                                        ', ',
+                                                    ),
+                                                })
+                                            }}</span
+                                        >
+                                        <span
+                                            v-for="held in machine.heldBack ??
+                                            []"
+                                            :key="held.name"
+                                            class="text-[13px]/5 text-(--ds-amber)"
+                                            >{{
+                                                $t(
+                                                    'Held back: :name, because it may restart :units',
+                                                    {
+                                                        name: held.name,
+                                                        units: held.units.join(
+                                                            ' and ',
+                                                        ),
+                                                    },
+                                                )
+                                            }}</span
+                                        >
+                                    </template>
                                 </div>
                                 <span
                                     class="ml-auto flex shrink-0 items-center gap-3 text-[13px] tabular-nums"

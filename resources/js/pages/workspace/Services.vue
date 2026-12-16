@@ -11,6 +11,7 @@ import {
     useTemplateRef,
     watch,
 } from 'vue';
+import TablePagination from '@/components/dash/TablePagination.vue';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashHeader from '@/components/dash/DashHeader.vue';
 import DashTable from '@/components/dash/DashTable.vue';
@@ -56,9 +57,11 @@ import {
 } from '@/components/ui/dropdown-menu';
 import ConnectMachineButton from '@/components/workspace/ConnectMachineButton.vue';
 import type { ServiceTemplate } from '@/components/workspace/DeployServiceDialog.vue';
+import { usePagination } from '@/composables/usePagination';
 import { useWhenVisible } from '@/composables/useWhenVisible';
 import { describe, errorMessage, jobReason } from '@/lib/errors';
 import { toast } from '@/lib/toast';
+import IconTip from '@/components/workspace/IconTip.vue';
 import { onWorkspace } from '@/lib/workspaceRoute';
 import machinesRoutes from '@/routes/workspace/machines';
 import type { Workspace, WorkspaceAccess } from '@/types';
@@ -98,6 +101,34 @@ const deployTargets = computed(() =>
         ? props.machines.filter(isOnline)
         : [],
 );
+
+// Why Deploy service is off, so hovering it says what to do instead of nothing.
+const deployBlocked = computed<{ label: string; hint: string } | null>(() => {
+    if (deployTargets.value.length) return null;
+    if (!canManage.value) {
+        return {
+            label: trans('Your role can’t deploy here'),
+            hint: trans('Ask an owner or admin of the workspace.'),
+        };
+    }
+    if (!props.deployEnabled) {
+        return {
+            label: trans('Deploying isn’t set up on this panel yet'),
+            hint: trans('The panel needs its daemon gateway to send commands.'),
+        };
+    }
+    const machines = props.machines;
+
+    return {
+        label: trans('Deploying needs a machine that is online'),
+        hint:
+            machines.length === 1
+                ? trans(':name is offline', { name: machines[0].name })
+                : trans(':count are offline', {
+                      count: String(machines.length),
+                  }),
+    };
+});
 
 const waitingForScan = computed(() => props.machines.some((m) => !m.scanned));
 
@@ -347,6 +378,21 @@ const rows = computed<Row[]>(() => {
 
     return result;
 });
+
+// A group is one row here, so a page never splits one.
+const {
+    page: tablePage,
+    pageSize,
+    pages,
+    paged: pagedRows,
+    total: rowCount,
+} = usePagination(rows, 'services', [
+    search,
+    filter,
+    sort,
+    machineFilter,
+    grouping,
+]);
 
 const closedKey = 'serveros:services:closed-groups';
 
@@ -634,17 +680,32 @@ onBeforeUnmount(() => {
                     </DropdownMenuItem>
                 </DropdownMenuContent>
             </DropdownMenu>
+            <IconTip
+                v-else-if="deployBlocked"
+                :label="deployBlocked.label"
+                :hint="deployBlocked.hint"
+                align="end"
+            >
+                <span
+                    tabindex="0"
+                    class="inline-flex cursor-not-allowed rounded-[8px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--ds-ring)"
+                    :aria-label="`${$t('Deploy service')}: ${deployBlocked.label}`"
+                >
+                    <DashButton
+                        variant="primary"
+                        :icon="Plus"
+                        :label="$t('Deploy service')"
+                        class="pointer-events-none"
+                        disabled
+                        tabindex="-1"
+                    />
+                </span>
+            </IconTip>
             <DashButton
                 v-else
                 variant="primary"
                 :icon="Plus"
                 :label="$t('Deploy service')"
-                :disabled="deployTargets.length === 0"
-                :title="
-                    deployTargets.length === 0
-                        ? $t('Deploying needs a machine that is online')
-                        : undefined
-                "
                 @click="deployTargets[0] && deployTo(deployTargets[0].id)"
             />
         </template>
@@ -924,7 +985,7 @@ onBeforeUnmount(() => {
                 @open="openDeployLog(entry.machine.id, entry.jobId)"
             />
 
-            <template v-for="row in rows" :key="row.id">
+            <template v-for="row in pagedRows" :key="row.id">
                 <ServiceListRow
                     v-if="row.type === 'service'"
                     :service="row.service"
@@ -968,6 +1029,12 @@ onBeforeUnmount(() => {
                 </template>
             </template>
         </DashTable>
+        <TablePagination
+            v-model:page="tablePage"
+            v-model:page-size="pageSize"
+            :total="rowCount"
+            :pages="pages"
+        />
 
         <p
             v-if="visible.length === 0 && building.length === 0"

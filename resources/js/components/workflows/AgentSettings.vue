@@ -77,6 +77,15 @@ watch(
 
 const noAgentAnywhere = computed(() => agentBox() === null);
 
+// A daemon too old for fresh containers runs agents in the shared one.
+const sharedOn = computed(() => {
+    const machine = props.options.machines.find(
+        (m) => String(m.id) === value('machine_id'),
+    );
+
+    return machine && machine.isolates === false ? machine.name : null;
+});
+
 const presets = computed(() => [
     {
         id: 'fix',
@@ -368,6 +377,28 @@ const hint = 'text-[12px]/4 text-(--wf-faint)';
             </template>
 
             <label class="flex flex-col gap-1.5">
+                <span :class="label">{{ $t('Also allow') }}</span>
+                <input
+                    :class="[field, 'font-ui-mono text-[12px]!']"
+                    :value="value('allow_hosts')"
+                    :disabled="readOnly"
+                    placeholder="api.example.com, *.example.com"
+                    spellcheck="false"
+                    @input="
+                        set(
+                            'allow_hosts',
+                            ($event.target as HTMLInputElement).value,
+                        )
+                    "
+                />
+                <span :class="hint">{{
+                    $t(
+                        'Each run gets a fresh container that can reach only its model’s API, GitHub and the common package registries. Add other hosts it needs, separated by commas.',
+                    )
+                }}</span>
+            </label>
+
+            <label class="flex flex-col gap-1.5">
                 <span :class="label">{{ $t('Time limit') }}</span>
                 <SelectMenu
                     :class="field"
@@ -384,6 +415,15 @@ const hint = 'text-[12px]/4 text-(--wf-faint)';
             </label>
         </div>
     </details>
+
+    <span v-if="sharedOn" class="text-[12px]/4 text-(--ds-amber)">
+        {{
+            $t(
+                'Update the ServerOS daemon on :machine to give each run a fresh container. Until then, runs share the Coding agent container.',
+                { machine: sharedOn },
+            )
+        }}
+    </span>
 
     <span
         class="text-[12px]/4"

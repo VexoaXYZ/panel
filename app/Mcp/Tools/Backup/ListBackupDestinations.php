@@ -23,7 +23,7 @@ final class ListBackupDestinations extends Tool
     {
         return 'The places this workspace’s backups can go, as the Backups page’s Destinations tab lists them: an S3-compatible bucket (type s3, `where` like s3://bucket/prefix) or another of the workspace’s machines that receives them over SFTP (type machine, with receivingMachine). '
             .'Each has its id and name (update_backup_settings takes either), status (ready, setting_up or failed, with statusMessage saying why), the machines that send their backups there with each one’s schedule, and the latest backup sent there. '
-            .'Access keys, secrets, storage endpoints and SSH keys are never shown. Destinations are added, edited and removed on the Backups page, since they need credentials.';
+            .'Secret keys, storage endpoints and SSH keys are never shown; a bucket’s access key shows only its last 4 characters (accessKey). add_backup_destination, check_backup_destination and remove_backup_destination add, test and remove them; editing one is on the Backups page.';
     }
 
     public function handle(McpContext $context, array $arguments): array

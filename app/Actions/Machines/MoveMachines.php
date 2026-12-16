@@ -4,6 +4,8 @@ namespace App\Actions\Machines;
 
 use App\Models\Activity;
 use App\Models\AgentFix;
+use App\Models\AppElasticNode;
+use App\Models\AppLoadBalancer;
 use App\Models\BackupDestination;
 use App\Models\Machine;
 use App\Models\MaintenanceWindow;
@@ -17,10 +19,14 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceStatusPage;
 use App\Support\Backups\BackupReceivers;
+use App\Support\DaemonJobQueue;
+use App\Support\Deploys\AppNodes;
+use App\Support\Machines\MachineMoves;
 use App\Support\Machines\MachinePolicies;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Throwable;
 
 class MoveMachines
@@ -28,6 +34,7 @@ class MoveMachines
     public function __construct(
         private readonly ProjectNetwork $network,
         private readonly BackupReceivers $receivers,
+        private readonly AppNodes $nodes,
     ) {}
 
     /**
@@ -44,8 +51,17 @@ class MoveMachines
         /** @var array<int, true> $rotate destinations whose key a machine that's leaving them had */
         $rotate = [];
 
-        DB::transaction(function () use ($machines, $to, &$notes, &$networks, &$projects, &$rotate) {
+        DB::transaction(function () use ($machines, $to, $by, &$notes, &$networks, &$projects, &$rotate) {
             $movingIds = array_values($machines->map(fn (Machine $machine) => $machine->id)->all());
+            // A move of apps between machines stays with the workspace it was
+            // started in. The rows are locked first, as starting a move locks
+            // them, so one can't start while this checks.
+            Machine::query()->whereKey($movingIds)->orderBy('id')->lockForUpdate()->get();
+            foreach ($machines as $machine) {
+                if (($moving = MachineMoves::blocksWorkspaceMove($machine)) !== null) {
+                    throw ValidationException::withMessages(['machines' => $moving]);
+                }
+            }
             /** @var array<int, int> $copies */
             $copies = [];
             $notes = $this->moveReceivers($to, $movingIds, $rotate);
@@ -59,6 +75,10 @@ class MoveMachines
 
                 Monitor::query()->where('machine_id', $machine->id)->update(['workspace_id' => $to->id]);
 
+                // App copies never cross workspaces: its apps' copies on
+                // machines it leaves stop, and so do other apps' copies on it.
+                // Their jobs go to the machines once the move is committed.
+                DaemonJobQueue::afterCommit(fn () => $this->nodes->machineLeaving($machine, $by ?? $from->owner));
                 $left = $this->leaveProjects($machine);
                 if ($left !== []) {
                     $notes[] = "{$machine->name} left its projects in {$from->name}, as projects stay with their workspace.";
@@ -121,6 +141,32 @@ class MoveMachines
             ->update(['state' => 'skipped', 'outcome' => $moved, 'finished_at' => now()]);
         MaintenanceWindow::query()->where('machine_id', $machine->id)->whereIn('state', ['scheduled', 'active'])
             ->update(['state' => 'cancelled', 'phase' => null, 'outcome' => $moved, 'finished_at' => now()]);
+
+        // What its apps pay for at cloud providers was made with the accounts
+        // of the workspace it leaves, and is taken down from there, never
+        // forgotten: load balancers are marked for removal and its apps'
+        // cloud workers for deletion, both kept without the machine (as
+        // when it's deleted) for apps:cloud-cleanup to finish.
+        AppLoadBalancer::query()->where('machine_id', $machine->id)->get()
+            ->each(fn (AppLoadBalancer $row) => $row->forceFill([
+                'machine_id' => null,
+                'workspace_id' => $row->workspace_id ?? $machine->workspace_id,
+                'state' => AppLoadBalancer::REMOVING,
+                'error' => $moved,
+            ])->save());
+        AppElasticNode::query()->where('machine_id', $machine->id)
+            ->whereIn('state', AppElasticNode::ACTIVE)
+            ->update(['machine_id' => null, 'state' => AppElasticNode::CLEANUP_PENDING, 'error' => $moved]);
+        AppElasticNode::query()->where('machine_id', $machine->id)->update(['machine_id' => null]);
+        // A worker that moves is someone else's server now: it's only let go.
+        AppElasticNode::query()->where('node_machine_id', $machine->id)
+            ->whereNotIn('state', [AppElasticNode::TERMINATED])
+            ->update([
+                'state' => AppElasticNode::TERMINATED,
+                'node_machine_id' => null,
+                'error' => $moved,
+                'terminated_at' => now(),
+            ]);
     }
 
     /**

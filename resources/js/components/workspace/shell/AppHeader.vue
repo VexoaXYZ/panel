@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { Menu, Search } from '@lucide/vue';
+import { Link } from '@inertiajs/vue3';
+import { ChevronLeft, Menu, Search } from '@lucide/vue';
 import { computed } from 'vue';
 import DashBreadcrumb from '@/components/dash/DashBreadcrumb.vue';
 import WorkspaceMenu from '@/components/workspace/WorkspaceMenu.vue';
 import { useAutoCrumbs } from '@/components/workspace/shell/useAutoCrumbs';
 import { useCommandPalette } from '@/composables/useCommandPalette';
 import { useDashShell } from '@/composables/useDashShell';
+import { useMobileLayout } from '@/composables/useMobileLayout';
 
-const { menu = true } = defineProps<{ menu?: boolean }>();
+const { menu = true, inPanel = false } = defineProps<{
+    menu?: boolean;
+    /** At the top of the new dashboard's panel: the top bar has the workspace, menu and search. */
+    inPanel?: boolean;
+}>();
 
 const emit = defineEmits<{ menu: [] }>();
 
@@ -17,16 +23,29 @@ const palette = useCommandPalette();
 
 const crumbs = computed(() => shell.crumbs.value ?? auto.value);
 
+// The phone layout, under 768px: the page's name with a way back to the page above it, as a
+// phone app's header has, in place of the breadcrumb trail.
+const phone = useMobileLayout();
+const title = computed(() => crumbs.value.at(-1)?.label ?? '');
+const back = computed(
+    () => crumbs.value.slice(0, -1).findLast((crumb) => !!crumb.href) ?? null,
+);
+
 const iconButton =
     'flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] text-fg-tertiary transition-colors hover:bg-surface-hover hover:text-fg-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--ds-ring)';
 </script>
 
 <template>
     <header
-        class="flex h-14 shrink-0 items-center gap-2.5 border-b-[0.5px] border-edge bg-surface-main pr-4 pl-5 font-ui max-lg:pl-3"
+        class="flex shrink-0 items-center gap-2.5 border-b-[0.5px] border-edge bg-surface-main pr-4 font-ui"
+        :class="
+            inPanel
+                ? 'h-12 pl-5 max-lg:pl-4 max-sm:h-auto max-sm:min-h-12 max-sm:flex-wrap max-sm:gap-y-2 max-sm:py-2'
+                : 'h-14 pl-5 max-lg:pl-3'
+        "
     >
         <button
-            v-if="menu"
+            v-if="menu && !inPanel"
             type="button"
             class="-ml-1 lg:hidden"
             :class="iconButton"
@@ -35,12 +54,36 @@ const iconButton =
         >
             <Menu class="size-[18px]" :stroke-width="1.6" />
         </button>
+        <div
+            v-if="phone && inPanel && title"
+            class="-ml-2 flex min-w-0 items-center gap-0.5 md:hidden"
+            data-test="mobile-header"
+        >
+            <Link
+                v-if="back?.href"
+                :href="back.href"
+                class="flex size-9 shrink-0 items-center justify-center rounded-full text-fg-secondary transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--ds-ring) active:bg-surface-hover"
+                :aria-label="$t('Back to :page', { page: back.label })"
+            >
+                <ChevronLeft class="size-5" :stroke-width="1.9" />
+            </Link>
+            <span
+                class="min-w-0 truncate font-semibold tracking-[-0.02em] text-fg-primary"
+                :class="back?.href ? 'text-[17px]/6' : 'pl-2 text-[21px]/7'"
+                >{{ title }}</span
+            >
+        </div>
         <nav
             :aria-label="$t('Breadcrumb')"
             class="flex min-w-0 items-center gap-2.5 overflow-hidden"
+            :class="{ 'max-md:hidden': phone && inPanel && title }"
         >
-            <WorkspaceMenu variant="crumb" class="shrink-0" />
-            <DashBreadcrumb :crumbs="crumbs" class="max-sm:hidden" />
+            <WorkspaceMenu v-if="!inPanel" variant="crumb" class="shrink-0" />
+            <DashBreadcrumb
+                :crumbs="crumbs"
+                :leading="!inPanel"
+                :class="{ 'max-sm:hidden': !inPanel }"
+            />
         </nav>
         <div
             id="dash-header-meta"
@@ -49,9 +92,10 @@ const iconButton =
         <span class="min-w-0 flex-1" />
         <div
             id="dash-header-actions"
-            class="flex shrink-0 items-center gap-2 empty:hidden max-sm:min-w-0 max-sm:shrink max-sm:[scrollbar-width:none] max-sm:overflow-x-auto"
+            class="flex shrink-0 items-center gap-2 empty:hidden max-sm:min-w-0 max-sm:shrink max-sm:flex-wrap"
         />
         <button
+            v-if="!inPanel"
             type="button"
             class="md:hidden"
             :class="iconButton"

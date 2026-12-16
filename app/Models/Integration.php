@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
 
 /**
  * An account at another service that a workspace connected, like a Hetzner
@@ -113,5 +114,26 @@ class Integration extends Model
     public function setting(string $key, mixed $default = null): mixed
     {
         return $this->settings[$key] ?? $default;
+    }
+
+    /**
+     * Changes an account's settings with its row locked, from what's kept at
+     * that moment, so two writers that each change their own key (the
+     * allowed paths, the versions apps run with) never undo each other.
+     *
+     * @param  callable(self): array<string, mixed>  $change  given the account as it's kept now, returns all its settings
+     */
+    public static function changeSettings(int $id, callable $change): void
+    {
+        DB::transaction(function () use ($id, $change) {
+            $integration = self::query()->lockForUpdate()->find($id);
+            if ($integration === null) {
+                return;
+            }
+            $settings = $change($integration);
+            if ($settings !== ($integration->settings ?? [])) {
+                $integration->forceFill(['settings' => $settings])->save();
+            }
+        });
     }
 }

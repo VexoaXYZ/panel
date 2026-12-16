@@ -9,7 +9,7 @@ use App\Models\WorkflowRun;
 
 final class ListWorkflowRuns extends Tool
 {
-    private const STATES = ['running', 'succeeded', 'failed', 'cancelled'];
+    private const STATES = ['approval', 'running', 'succeeded', 'failed', 'cancelled'];
 
     public function name(): string
     {
@@ -23,7 +23,7 @@ final class ListWorkflowRuns extends Tool
 
     public function description(): string
     {
-        return 'Lists runs newest first: of one workflow (its Runs view), or of every workflow in the workspace when workflow is left out. Each has its id (for get_workflow_run), the workflow, state (running, succeeded, failed or cancelled), what started it (kind: manual, schedule, webhook or the event; and a summary), who ran it by hand, start and finish times, seconds, and for failed runs the step message that failed it. '
+        return 'Lists runs newest first: of one workflow (its Runs view), or of every workflow in the workspace when workflow is left out. Each has its id (for get_workflow_run), the workflow, state (approval: an agent’s run waiting for a person to approve it; running, succeeded, failed or cancelled), what started it (kind: manual, schedule, webhook or the event; and a summary), who ran it by hand, start and finish times, seconds, and for failed runs the step message that failed it. '
             .'Filter by state; page with before (a run id: only older runs). Runs are kept '.WorkflowRun::KEEP_DAYS.' days.';
     }
 

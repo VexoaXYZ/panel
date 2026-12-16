@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Head, router, usePage } from '@inertiajs/vue3';
+import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import { CirclePause, CircleX, Ellipsis, Lock, Plus } from '@lucide/vue';
 import { trans } from 'laravel-vue-i18n';
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue';
@@ -318,7 +318,7 @@ const planLine = computed(() =>
               length: String(props.monitors.length),
               limit: String(props.limit),
           })
-        : trans(':length of :limit monitors on your plan.', {
+        : trans(':length of :limit monitors used.', {
               length: String(props.monitors.length),
               limit: String(props.limit),
           }),
@@ -330,7 +330,7 @@ const fullTitle = computed(() =>
             ? trans('This install allows :limit monitors', {
                   limit: String(props.limit),
               })
-            : trans('Your plan includes :limit monitors', {
+            : trans('Your workspace can have :limit monitors', {
                   limit: String(props.limit),
               })
         : undefined,
@@ -576,7 +576,7 @@ onBeforeUnmount(() => {
                     v-else-if="limit === 0"
                     class="mt-4 text-[13px]/5 text-fg-muted"
                 >
-                    {{ $t('Monitors come with every plan.') }}
+                    {{ $t('Set up billing to add monitors.') }}
                 </p>
             </div>
 
@@ -971,9 +971,15 @@ onBeforeUnmount(() => {
                         <DashTd>
                             <template v-if="monitor.machine">
                                 <BrandLogo :name="monitor.machine.provider" />
-                                <span
-                                    class="truncate font-medium tracking-[-0.01em]"
-                                    >{{ monitor.machine.name }}</span
+                                <Link
+                                    :href="
+                                        workspacePath(
+                                            `/machines/${monitor.machine.id}`,
+                                        )
+                                    "
+                                    class="truncate font-medium tracking-[-0.01em] hover:underline hover:underline-offset-4"
+                                    @click.stop
+                                    >{{ monitor.machine.name }}</Link
                                 >
                             </template>
                             <span v-else class="font-medium text-fg-faint"

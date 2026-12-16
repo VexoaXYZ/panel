@@ -432,6 +432,8 @@ export const ALL_MACHINES = '@all';
 export type MachineOption = {
     id: number;
     name: string;
+    /** Its daemon gives each agent run a fresh container. */
+    isolates?: boolean;
     services: {
         key: string;
         name: string;
@@ -475,6 +477,10 @@ export type RunStep = {
     rolledBack?: boolean;
     summary?: string;
     pr?: string | null;
+    /** An agent's: a fresh container of its own, or the shared one. */
+    isolation?: 'container' | 'shared';
+    /** Hosts a fresh container's proxy turned down. */
+    blocked?: string[];
     response?: unknown;
     phase?: string | null;
 };
@@ -486,10 +492,33 @@ export type RunLog = {
     message: string;
 };
 
+export type AgentRun = {
+    kind: 'mcp' | 'api' | 'assistant' | 'fixes' | 'task';
+    name: string;
+    reason: string | null;
+    approval: {
+        state: 'pending' | 'approved' | 'declined' | 'expired';
+        by: string | null;
+        at: string | null;
+        why: string | null;
+    } | null;
+    expiresAt: string | null;
+    steps: { id: string; kind: string; title: string; destructive: boolean }[];
+};
+
+export type UndoOption = {
+    node: string;
+    title: string;
+    kind: 'start' | 'stop' | 'rollback' | 'redeploy' | 'restore';
+    commit?: string;
+};
+
 export type Run = {
     id: number;
-    state: 'running' | 'succeeded' | 'failed' | 'cancelled';
+    state: 'approval' | 'running' | 'succeeded' | 'failed' | 'cancelled';
     trigger: { kind: string; summary: string };
+    agent?: AgentRun | null;
+    undo?: UndoOption[];
     user: string | null;
     steps: Record<string, RunStep>;
     logs: RunLog[];

@@ -26,13 +26,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $data_job_id the job copying its data (adopting Dokploy's container first)
  * @property string|null $data_note what the copy said: its row check, or why it failed
  * @property CarbonImmutable|null $data_at when its data last copied
- * @property string|null $route_state for an app with domains: joining (Dokploy's network), ready or failed
- * @property string|null $route_job_id the deploy that joins it to Dokploy's network
+ * @property string|null $data_adopted the Dokploy container ServerOS adopted to copy from, until the machine says it let go of it
  * @property CarbonImmutable|null $created_at
- * @property string|null $handoff_state its domains on ServerOS's proxy: waiting, sending, guarding, locking, routing, routed or failed
- * @property string|null $handoff_job_id the job putting them there
- * @property string|null $handoff_note why it didn't
- * @property string|null $handoff_host the placeholder domain it waits on while its basic auth login is set
  * @property CarbonImmutable|null $updated_at
  * @property-read Import $import
  * @property-read DaemonJob|null $job

@@ -2,9 +2,11 @@
 
 namespace App\Support\Deploys;
 
+use App\Models\AppScalingEvent;
 use App\Models\DaemonJob;
 use App\Models\Machine;
 use App\Support\DaemonJobQueue;
+use App\Support\Projects\Placement;
 use Illuminate\Support\Collection;
 
 /**
@@ -46,14 +48,66 @@ final class AppDeploys
      */
     public static function current(Machine $machine, string $app): ?DaemonJob
     {
+        $removed = $machine->app_settings[$app]['removed_after'] ?? null;
+
         return DaemonJob::query()
             ->where('machine_id', $machine->id)
             ->where('kind', 'deploy')
             ->where('service', $app)
+            ->when(is_string($removed), fn ($query) => $query->where('created_at', '>', $removed))
             ->latest()
             ->limit(20)
             ->get()
             ->first(fn (DaemonJob $job) => $job->command !== null && self::isApp($job->command['job'] ?? null));
+    }
+
+    /**
+     * An app ServerOS deployed that never ran: its deploys all failed, so
+     * there's no live release and no container on the machine, only its page.
+     */
+    public static function neverRan(Machine $machine, string $app): bool
+    {
+        return self::current($machine, $app) !== null
+            && ! isset(AppReleases::live($machine)[$app])
+            && Placement::containers($machine, $app) === [];
+    }
+
+    /**
+     * Removes an app that never ran, unless it's deploying now (false then):
+     * push deploys held for it are cancelled,
+     * its settings and scaling log go, and its deploys up to now stop
+     * counting (by their own stored time, so one made the same second still
+     * goes), so its page and spec go with them. Deploying the same name
+     * again starts it fresh.
+     */
+    public static function forget(Machine $machine, string $app): bool
+    {
+        return DeployOnPush::lock($machine, $app, function () use ($machine, $app): bool {
+            // Checked under the lock, so a held deploy can't be released and start in between.
+            if (self::busy($machine, $app) !== null) {
+                return false;
+            }
+            DaemonJob::query()
+                ->where('machine_id', $machine->id)
+                ->where('service', $app)
+                ->where('kind', 'deploy')
+                ->where('state', 'queued')
+                ->where('held', true)
+                ->get()
+                ->each(fn (DaemonJob $job) => $job->forceFill([
+                    'state' => 'cancelled',
+                    'held' => false,
+                    'phase' => null,
+                    'error' => ['phase' => 'panel', 'message' => 'The app was removed before this deploy started.'],
+                    'finished_at' => now(),
+                ])->save());
+
+            $last = DaemonJob::query()->where('machine_id', $machine->id)->where('kind', 'deploy')->where('service', $app)->latest()->first();
+            AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
+            AppScaling::changeSettings($machine, $app, fn () => array_filter(['removed_after' => $last?->getRawOriginal('created_at')]));
+
+            return true;
+        });
     }
 
     /** @return array<string, mixed>|null the app's spec, without what's only for one deploy */

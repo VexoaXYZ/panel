@@ -129,7 +129,7 @@ final class ServiceView
     {
         $out = Present::job($job, $logLines);
         $spec = $job->command['job'] ?? [];
-        $private = $job->kind === 'service_exec' && ! $context->can(WorkspacePermission::ManageMachines);
+        $private = in_array($job->kind, DaemonJob::CONSOLE_KINDS, true) && ! $context->can(WorkspacePermission::ManageMachines);
 
         if ($private) {
             $out['log'] = [];

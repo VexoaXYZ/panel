@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { Link, usePage } from '@inertiajs/vue3';
 import { Check, X } from '@lucide/vue';
+import { trans } from 'laravel-vue-i18n';
 import { SolarCopy as Copy } from '@/lib/solarIcons';
 import { computed, ref } from 'vue';
 import {
     dismissSubscriptionNotice,
     useSubscriptionNotice,
 } from '@/composables/useSubscriptionNotice';
+import { useDashboardDesign } from '@/composables/useDashboardDesign';
 import { useUpgradeLink } from '@/composables/useUpgradeLink';
 import { appButtonClasses } from '@/lib/appButton';
 import type { Workspace, WorkspaceAccess } from '@/types';
@@ -17,6 +19,8 @@ const page = usePage<{
 }>();
 
 const message = useSubscriptionNotice();
+// The new dashboard: the notice sits on the ground like the top bar, with the site's pixels.
+const { isNew } = useDashboardDesign();
 const upgrade = useUpgradeLink();
 
 const copied = ref(false);
@@ -39,6 +43,12 @@ const billingHref = computed(() => {
         : url;
 });
 
+const hideLabel = computed(
+    () =>
+        message.value?.dismissLabel ??
+        (message.value?.dismiss ? trans('Hide') : trans('Hide until tomorrow')),
+);
+
 const canManageBilling = computed(
     () =>
         page.props.workspaceAccess?.permissions.includes('manage-billing') ??
@@ -51,14 +61,16 @@ const canManageBilling = computed(
         v-if="message"
         class="flex min-h-11 shrink-0 flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-1.5 font-ui text-[13px]/5"
         :class="
-            message.tone === 'brand'
-                ? 'bg-[linear-gradient(90deg,#1621D1,#2B45E3)] text-white'
-                : message.tone === 'urgent'
-                  ? 'bg-(--ds-amber-bg) text-(--ds-amber-strong)'
-                  : 'bg-(--ds-panel) text-(--ds-text-secondary)'
+            isNew
+                ? 'border-b-[0.5px] border-edge-strong/60 bg-surface-ground text-fg-secondary'
+                : message.tone === 'brand'
+                  ? 'bg-[linear-gradient(90deg,#1621D1,#2B45E3)] text-white'
+                  : message.tone === 'urgent'
+                    ? 'bg-(--ds-amber-bg) text-(--ds-amber-strong)'
+                    : 'bg-(--ds-panel) text-(--ds-text-secondary)'
         "
         :style="
-            message.image
+            message.image && !isNew
                 ? {
                       backgroundImage: `linear-gradient(rgb(10 16 110 / .35), rgb(10 16 110 / .35)), url(${message.image})`,
                       backgroundSize: 'cover',
@@ -68,6 +80,11 @@ const canManageBilling = computed(
         "
         role="status"
     >
+        <span v-if="isNew" class="flex shrink-0 gap-[3px]" aria-hidden="true">
+            <i class="size-[5px] rounded-[1px] bg-[#ff7cc4]" />
+            <i class="size-[5px] rounded-[1px] bg-[#b072ff]" />
+            <i class="size-[5px] rounded-[1px] bg-[#5fa6ff]" />
+        </span>
         <span>{{ message.text }}</span>
         <span
             v-if="message.promo && canManageBilling"
@@ -95,7 +112,13 @@ const canManageBilling = computed(
         <a
             v-if="message.external && message.href"
             :href="message.href"
-            class="inline-flex h-7 items-center rounded-md bg-white px-2.5 text-[13px] font-medium text-[#1621D1] shadow-[0_1px_2px_rgb(0_0_0/.2)] transition-colors hover:bg-white/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            :target="message.newTab ? '_blank' : undefined"
+            :rel="message.newTab ? 'noopener' : undefined"
+            :class="
+                isNew || message.tone !== 'brand'
+                    ? appButtonClasses('primary', 'sm')
+                    : 'inline-flex h-7 items-center rounded-md bg-white px-2.5 text-[13px] font-medium text-[#1621D1] shadow-[0_1px_2px_rgb(0_0_0/.2)] transition-colors hover:bg-white/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white'
+            "
         >
             {{ message.action }}
         </a>
@@ -104,7 +127,9 @@ const canManageBilling = computed(
             :href="billingHref"
             :class="
                 appButtonClasses(
-                    message.tone === 'urgent' ? 'primary' : 'secondary',
+                    isNew || message.tone === 'urgent'
+                        ? 'primary'
+                        : 'secondary',
                     'sm',
                 )
             "
@@ -112,16 +137,14 @@ const canManageBilling = computed(
             {{ message.action }}
         </Link>
         <span v-else-if="!canManageBilling" class="text-(--ds-text-muted)">
-            {{ ' ' + $t('Ask your workspace owner to choose a plan.') + ' ' }}
+            {{ ' ' + $t('Ask your workspace owner to update billing.') + ' ' }}
         </span>
         <button
             v-if="message.dismissible"
             type="button"
             class="flex size-6 cursor-pointer items-center justify-center rounded-md text-(--ds-text-faint) transition-colors hover:bg-(--ds-hover) hover:text-(--ds-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--ds-ring)"
-            :aria-label="
-                message.dismiss ? $t('Hide') : $t('Hide until tomorrow')
-            "
-            :title="message.dismiss ? $t('Hide') : $t('Hide until tomorrow')"
+            :aria-label="hideLabel"
+            :title="hideLabel"
             @click="
                 message.dismiss
                     ? message.dismiss()

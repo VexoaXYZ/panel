@@ -13,6 +13,7 @@ use App\Models\MachinePackageUpdate;
 use App\Models\MachineVulnerability;
 use App\Models\Monitor;
 use App\Models\Vulnerability;
+use App\Models\WorkflowRun;
 use App\Models\Workspace;
 use App\Support\Audit\AuditContext;
 use App\Support\Audit\Audited;
@@ -23,6 +24,7 @@ use App\Support\Extensions\Extensions;
 use App\Support\Health\WorkspaceHealth;
 use App\Support\Licensing\SupportAsk;
 use App\Support\Updates\PanelUpdates;
+use App\Support\Workflows\AgentRuns;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Collection;
@@ -35,6 +37,8 @@ use Inertia\Response;
 
 /**
  * @phpstan-type HomeIssue array{id: string, severity: string, title: string, detail: string, brief: string, href: string, action: string, since: string|null, machineId: int|null, ask: string|null, dismissible: bool, linked?: array{key: string, url: string}|null}
+ * @phpstan-type InfraService array{key: string, name: string, logo: string, icon: string|null}
+ * @phpstan-type InfraMachine array{id: int, name: string, provider: string|null, region: string|null, environment: string, connection: string, cpu: int|null, memory: int|null, disk: int|null, services: list<InfraService>, total: int, running: int, failing: int, securityUpdates: int, lastBackupAt: string|null}
  * @phpstan-type Security array{package: string|null, severity: string|null, cves: int, exploited: int, machines: list<array{id: int, name: string}>, affected: int, critical: int, high: int, updates: int, checkedAt: string|null}
  */
 class WorkspaceHomeController extends Controller
@@ -48,6 +52,11 @@ class WorkspaceHomeController extends Controller
     private const int GRAPH_DESTINATIONS = 3;
 
     private const int BACKUP_LOOKBACK_DAYS = 14;
+
+    /** Machines and services the new dashboard's Home draws; past these they're counted. */
+    private const int INFRA_MACHINES = 48;
+
+    private const int INFRA_SERVICES = 6;
 
     public function __invoke(Request $request, Workspace $workspace, WorkspaceHealth $health): Response|RedirectResponse
     {
@@ -121,11 +130,12 @@ class WorkspaceHomeController extends Controller
             'overview' => fn () => $this->overview($machines, $monitorsOf(), $issuesOf()),
             'issues' => $issuesOf,
             'busiest' => fn () => $this->busiest($machines),
+            // The new dashboard opens on everything you run: each machine and the services on it.
+            'infra' => fn () => $request->user()->dashboard_design === 'new' ? $this->infra($machines) : null,
             'security' => $securityOf,
             'backups' => fn () => $this->backups($machines, $recentBackupsOf()),
             'panelUpdate' => Edition::installAdmin($request->user(), $workspace) ? PanelUpdates::notice() : null,
             'supportAsk' => SupportAsk::for($workspace, $request->user(), $machines->count()),
-            'integrationsPromo' => IntegrationController::showsPromo($request->user(), $workspace),
             ...app(Extensions::class)->pagePropsFor('workspace/Home', $request, $workspace),
         ]);
     }
@@ -179,6 +189,84 @@ class WorkspaceHomeController extends Controller
         }
 
         return $checks === 0 ? null : round($ok / $checks * 100, 3);
+    }
+
+    /**
+     * Every machine with how it's doing and what runs on it, problems first on each.
+     *
+     * @param  Collection<int, Machine>  $machines
+     * @return array{machines: list<InfraMachine>, more: int}
+     */
+    private function infra(Collection $machines): array
+    {
+        $shownMachines = $machines->take(self::INFRA_MACHINES);
+        $securityUpdates = MachinePackageUpdate::query()
+            ->whereIn('machine_id', $shownMachines->modelKeys())
+            ->where('security', true)
+            ->selectRaw('machine_id, count(*) as waiting')
+            ->groupBy('machine_id')
+            ->pluck('waiting', 'machine_id');
+        $rank = ['failed' => 0, 'restarting' => 0, 'running' => 1];
+
+        $shown = $shownMachines->map(function (Machine $machine) use ($rank, $securityUpdates): array {
+            $reporting = $machine->isReporting();
+            $memoryBytes = is_numeric($machine->facts['memory_bytes'] ?? null) ? (int) $machine->facts['memory_bytes'] : 0;
+            $services = collect(AppReleases::visible($machine))
+                ->filter(fn (array $service) => is_string($service['key'] ?? null) && ! ($service['hidden'] ?? false))
+                ->sortBy(fn (array $service) => [$rank[$service['status'] ?? ''] ?? 2, self::infraName($service)])
+                ->values();
+
+            return [
+                'id' => $machine->id,
+                'name' => $machine->name,
+                'provider' => $machine->provider,
+                'region' => $machine->region,
+                'environment' => $machine->environment->value,
+                'connection' => MachineResource::connection($machine),
+                'cpu' => $reporting && $machine->cpu_percent !== null ? (int) round((float) $machine->cpu_percent) : null,
+                'memory' => $reporting && $machine->memory_used_mb !== null && $memoryBytes > 0
+                    ? (int) min(100, round($machine->memory_used_mb * 1048576 / $memoryBytes * 100))
+                    : null,
+                'disk' => $machine->fullestDisk(),
+                'services' => array_values($services->take(self::INFRA_SERVICES)->map(fn (array $service) => [
+                    'key' => (string) $service['key'],
+                    'name' => self::infraName($service),
+                    'logo' => is_string($service['details']['image'] ?? null) ? $service['details']['image'] : (string) ($service['name'] ?? $service['key']),
+                    'icon' => is_string($service['icon'] ?? null) ? $service['icon'] : null,
+                ])->all()),
+                'total' => $services->count(),
+                'running' => $services->where('status', 'running')->count(),
+                'failing' => $services->whereIn('status', ['failed', 'restarting'])->count(),
+                'securityUpdates' => (int) ($securityUpdates[$machine->id] ?? 0),
+                'lastBackupAt' => $machine->last_backup_at?->toIso8601String(),
+            ];
+        });
+
+        return [
+            'machines' => array_values($shown->all()),
+            'more' => max(0, $machines->count() - self::INFRA_MACHINES),
+        ];
+    }
+
+    /**
+     * A service's name as the Services page shows it: its label, its app, or the compose
+     * project ServerOS deployed it as, before the container's own name.
+     *
+     * @param  array<string, mixed>  $service
+     */
+    private static function infraName(array $service): string
+    {
+        foreach (['label', 'app', 'found'] as $field) {
+            if (is_string($service[$field] ?? null) && $service[$field] !== '') {
+                return $service[$field];
+            }
+        }
+        $project = $service['details']['compose_project'] ?? null;
+        if (is_string($project) && str_starts_with($project, 'serveros-') && strlen($project) > 9) {
+            return substr($project, 9);
+        }
+
+        return ltrim((string) ($service['name'] ?? $service['key'] ?? ''), '/');
     }
 
     /**
@@ -369,6 +457,28 @@ class WorkspaceHomeController extends Controller
                 'detail' => $title ?? $this->t('An agent found a fix and is waiting for you to approve it.'),
                 'brief' => $title ?? $this->t('An agent found a fix and is waiting for you to approve it.'),
                 'href' => route('workspace.fixes.index', ['workspace' => $workspace->slug, 'fix' => $fixes->first()->id]),
+                'action' => $this->t('Review'),
+                'since' => null,
+                'machineId' => null,
+                'ask' => null,
+                'dismissible' => false,
+            ];
+        }
+
+        $asks = WorkflowRun::query()->whereIn('workflow_id', $workspace->workflows()->select('id'))->where('state', AgentRuns::STATE)
+            ->with('workflow:id,name')->latest('id')->limit(20)->get();
+        if ($asks->isNotEmpty()) {
+            $first = $asks->first();
+            $detail = $this->t(':agent wants to run :workflow.', ['agent' => AgentRuns::of($first)['name'] ?? $this->t('An agent'), 'workflow' => $first->workflow->name]);
+            $issues[] = [
+                'id' => 'agent-runs-waiting',
+                'severity' => WorkspaceHealth::WARNING,
+                'title' => $asks->count() === 1
+                    ? $this->t('An agent is waiting for your approval')
+                    : $this->t(':count agent runs need your approval', ['count' => $asks->count()]),
+                'detail' => $detail,
+                'brief' => $detail,
+                'href' => route('workspace.workflows.show', ['workspace' => $workspace->slug, 'workflow' => $first->workflow_id, 'run' => $first->id]),
                 'action' => $this->t('Review'),
                 'since' => null,
                 'machineId' => null,

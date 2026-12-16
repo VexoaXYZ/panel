@@ -53,7 +53,7 @@ return new class extends Migration
             $table->timestamp('resolved_at')->nullable();
             $table->timestamp('notified_at')->nullable();
             $table->timestamps();
-            $table->unique(['machine_id', 'vulnerability_id', 'source']);
+            $table->unique(['machine_id', 'vulnerability_id', 'source'], 'machine_vulns_unique');
             $table->index(['resolved_at', 'notified_at']);
         });
 

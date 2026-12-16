@@ -84,6 +84,10 @@ final class AppLimits
      */
     public static function forJob(Machine $machine, array $job): array
     {
+        // Copies for another machine carry its app's limits already.
+        if ($job['elsewhere'] ?? false) {
+            return $job;
+        }
         unset($job['limits']);
         $setting = self::setting($machine, (string) ($job['service'] ?? ''));
         if ($setting === null || filled($job['compose_file'] ?? null) || ! DaemonJobQueue::canLimitResources($machine)) {

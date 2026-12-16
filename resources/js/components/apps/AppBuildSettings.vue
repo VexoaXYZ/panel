@@ -17,6 +17,7 @@ import {
 } from '@/components/apps/appTypes';
 import DashButton from '@/components/dash/DashButton.vue';
 import DashSwitch from '@/components/dash/DashSwitch.vue';
+import DashUnitField from '@/components/dash/DashUnitField.vue';
 import DashTray from '@/components/dash/DashTray.vue';
 import FieldSelect from '@/components/machines/settings/FieldSelect.vue';
 import type { FieldOption } from '@/components/machines/settings/FieldSelect.vue';
@@ -58,7 +59,7 @@ type Draft = {
     healthAny: boolean;
     healthStatus: string;
     startPeriod: string;
-    volumes: { name: string; path: string }[];
+    volumes: { name: string; path: string; read_only?: boolean }[];
     releaseCommand: string;
     postDeployCommand: string;
     submodules: boolean;
@@ -166,6 +167,7 @@ const changes = computed<Record<string, unknown>>(() => {
         .map((volume) => ({
             name: volume.name.trim(),
             path: volume.path.trim(),
+            ...(volume.read_only ? { read_only: true } : {}),
         }))
         .filter((volume) => volume.name !== '' || volume.path !== '');
     if (JSON.stringify(volumes) !== JSON.stringify(was.volumes)) {
@@ -767,18 +769,15 @@ const group =
                     :error="errors['health.start_period_secs']"
                     :stack="narrow"
                 >
-                    <div class="dash-field w-[120px]" :title="oldTitle">
-                        <input
-                            id="build-health-start"
-                            v-model="draft.startPeriod"
-                            :class="mono"
-                            inputmode="numeric"
-                            :disabled="!editable || old"
-                        />
-                        <span class="text-[12px] text-fg-muted">{{
-                            $t('s')
-                        }}</span>
-                    </div>
+                    <DashUnitField
+                        id="build-health-start"
+                        v-model="draft.startPeriod"
+                        :unit="$t('seconds')"
+                        :input-class="mono"
+                        :title="oldTitle"
+                        inputmode="numeric"
+                        :disabled="!editable || old"
+                    />
                 </SettingsRow>
             </template>
 

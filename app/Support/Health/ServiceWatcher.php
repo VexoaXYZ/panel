@@ -34,7 +34,10 @@ class ServiceWatcher
         $inventory = [];
         foreach ($machine->inventory['services'] ?? [] as $service) {
             if (is_array($service) && is_string($service['key'] ?? null) && preg_match('/^(docker|systemd):/', $service['key']) === 1
-                && ! AppReleases::retired($machine, $service) && ! ServiceLabels::isHidden($machine, $service)) {
+                && ! AppReleases::retired($machine, $service) && ! ServiceLabels::isHidden($machine, $service)
+                // A copy is the app: scaling stops and starts copies, and
+                // starts again any that stop by themselves.
+                && ! AppReleases::isCopy($service)) {
                 $inventory[$service['key']] = $service;
             }
         }

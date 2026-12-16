@@ -103,4 +103,28 @@ class AuthenticationTest extends TestCase
 
         $response->assertTooManyRequests();
     }
+
+    public function test_no_more_than_ten_sign_in_attempts_in_five_minutes()
+    {
+        $user = User::factory()->create();
+        $attempt = fn () => $this->post(route('login.store'), ['email' => $user->email, 'password' => 'wrong-password']);
+
+        // Five a minute is allowed, twice over.
+        for ($i = 0; $i < 5; $i++) {
+            $attempt()->assertSessionHasErrors('email');
+        }
+        $attempt()->assertTooManyRequests();
+        $this->travel(61)->seconds();
+        for ($i = 0; $i < 5; $i++) {
+            $attempt()->assertSessionHasErrors('email');
+        }
+
+        // The minute passing doesn't help once ten have been tried.
+        $this->travel(61)->seconds();
+        $attempt()->assertTooManyRequests();
+
+        // Five minutes after the first attempt, it's open again.
+        $this->travel(4)->minutes();
+        $attempt()->assertSessionHasErrors('email');
+    }
 }

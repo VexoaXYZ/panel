@@ -511,6 +511,13 @@ const textarea =
                                 )
                             }}
                         </li>
+                        <li v-if="owner === 'organisation'">
+                            {{
+                                $t(
+                                    'Organization permissions: Members set to Read-only, so the panel can confirm an organisation owner.',
+                                )
+                            }}
+                        </li>
                         <li v-if="webhooks">
                             {{
                                 $t(

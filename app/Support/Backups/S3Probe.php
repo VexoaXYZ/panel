@@ -43,15 +43,7 @@ class S3Probe
             return null;
         }
 
-        $code = preg_match('/<Code>([A-Za-z]{1,64})<\/Code>/', $response->body(), $m) === 1 ? $m[1] : null;
-
-        return match ($code) {
-            'NoSuchBucket' => "There's no bucket called {$s['bucket']} there.",
-            'InvalidAccessKeyId', 'SignatureDoesNotMatch' => 'Those keys were turned down. Check the access key and secret.',
-            'AccessDenied' => "The keys can't write to {$s['bucket']}.",
-            'AuthorizationHeaderMalformed', 'IllegalLocationConstraintException' => 'The region looks wrong for this bucket.',
-            default => "The storage answered HTTP {$response->status()}".($code ? " ({$code})" : '').'.',
-        };
+        return S3Bucket::explain($response, $s['bucket']);
     }
 
     /**
@@ -60,21 +52,6 @@ class S3Probe
      */
     public function sign(array $s, string $host, string $path, string $body, string $timestamp): array
     {
-        $date = substr($timestamp, 0, 8);
-        $hash = hash('sha256', $body);
-        $canonical = "PUT\n{$path}\n\nhost:{$host}\nx-amz-content-sha256:{$hash}\nx-amz-date:{$timestamp}\n\nhost;x-amz-content-sha256;x-amz-date\n{$hash}";
-        $scope = "{$date}/{$s['region']}/s3/aws4_request";
-        $toSign = "AWS4-HMAC-SHA256\n{$timestamp}\n{$scope}\n".hash('sha256', $canonical);
-
-        $key = hash_hmac('sha256', $date, 'AWS4'.$s['secret_key'], true);
-        $key = hash_hmac('sha256', $s['region'], $key, true);
-        $key = hash_hmac('sha256', 's3', $key, true);
-        $key = hash_hmac('sha256', 'aws4_request', $key, true);
-
-        return [
-            'x-amz-date' => $timestamp,
-            'x-amz-content-sha256' => $hash,
-            'Authorization' => "AWS4-HMAC-SHA256 Credential={$s['access_key']}/{$scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=".hash_hmac('sha256', $toSign, $key),
-        ];
+        return S3Bucket::sign($s, 'PUT', $host, $path, [], hash('sha256', $body), $timestamp);
     }
 }

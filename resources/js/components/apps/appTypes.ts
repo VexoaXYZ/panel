@@ -115,7 +115,7 @@ export type Health = {
     intervalSecs: number | null;
 };
 
-export type Volume = { name: string; path: string };
+export type Volume = { name: string; path: string; read_only?: boolean };
 
 export type AppVariableFlags = {
     name: string;
@@ -157,6 +157,9 @@ export type AppDeploy = {
     domains: string[];
     detectedPort: number | null;
     canDeployBuild: boolean;
+    canScale: boolean;
+    /** Set on a copy of another machine's app, which that app's page scales. */
+    copyOf: { app: string; machineId: number; machine: string } | null;
     update: string | null;
     build: BuildSettings;
     deploying: DeployRow | null;

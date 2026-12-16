@@ -272,6 +272,31 @@ const dot: Record<string, string> = {
                     </div>
                 </div>
                 <div
+                    v-if="node?.kind === 'agent' && runStep?.isolation"
+                    class="flex flex-col gap-1 text-[12.5px]/5 text-(--wf-muted)"
+                >
+                    <span>{{
+                        runStep.isolation === 'container'
+                            ? $t(
+                                  'Ran in a fresh container that could reach only the hosts it was allowed.',
+                              )
+                            : $t(
+                                  'Ran in the shared Coding agent container. Update the ServerOS daemon on the machine to give each run a fresh container.',
+                              )
+                    }}</span>
+                    <span
+                        v-if="runStep.blocked?.length"
+                        class="text-(--ds-amber)"
+                    >
+                        {{
+                            $t(
+                                'Blocked: :hosts. Add them under Also allow to let the next run reach them.',
+                                { hosts: runStep.blocked.join(', ') },
+                            )
+                        }}
+                    </span>
+                </div>
+                <div
                     v-if="
                         node?.kind === 'release' &&
                         runStep?.rollbackTo &&

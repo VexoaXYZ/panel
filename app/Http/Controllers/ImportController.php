@@ -11,13 +11,11 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
-use App\Support\Imports\Dokploy\DokployHandoff;
-use App\Support\Imports\Dokploy\DokploySwitch;
+use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -52,6 +50,10 @@ class ImportController extends Controller
             if ($url === null) {
                 throw ValidationException::withMessages(['url' => __('Enter the address you open Dokploy at, like https://dokploy.example.com.')]);
             }
+            // It's kept as the import's label, to read it again from.
+            if (mb_strlen($url) > 255) {
+                throw ValidationException::withMessages(['url' => __('That address is too long. Use the one Dokploy opens at, like https://dokploy.example.com.')]);
+            }
             $credentials = ['url' => $url, 'key' => trim((string) $data['api_key'])];
             $label = $url;
         } else {
@@ -65,6 +67,10 @@ class ImportController extends Controller
             $label = $file->getClientOriginalName();
         }
 
+        // One read at a time: each can be large.
+        if (Imports::reading($workspace)) {
+            throw ValidationException::withMessages(['source' => __('An import is still being read. Wait for it to finish, then start another.')]);
+        }
         $machine = isset($data['machine']) ? $workspace->machines()->whereKey($data['machine'])->first() : null;
         $import = Imports::start($workspace, $request->user(), $machine, $data['source'], $label, $credentials);
         Activity::record($workspace, 'import.create', $import->label, meta: ['platform' => 'dokploy', 'source' => $import->source]);
@@ -82,12 +88,7 @@ class ImportController extends Controller
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
-            // Moved apps whose domains Switch domains would send to ServerOS (not those behind basic auth).
-            'switchable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokploySwitch::class)->targets($import, $import->machine)),
-            // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
-            'handable' => fn () => $import->machine === null || $import->status !== Import::READY ? 0 : count(app(DokployHandoff::class)->plan($import, $import->machine)['targets']),
-            // What has to be sorted out before Hand over ports can run: shown with it, or instead of it.
-            'handoffProblems' => fn () => $import->machine === null || $import->status !== Import::READY ? [] : app(DokployHandoff::class)->plan($import, $import->machine)['problems'],
+            'canCopyData' => DokployData::enabled(),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -101,6 +102,9 @@ class ImportController extends Controller
         $data = $request->validate([
             'machine' => ['nullable', 'integer', Rule::exists('machines', 'id')->where('workspace_id', $workspace->id)],
         ]);
+        if ($import->status === Import::READING) {
+            throw ValidationException::withMessages(['machine' => __('Wait until it’s read, then change it.')]);
+        }
         // What's moved is on that machine: the rest has to go there too.
         if ($import->items()->whereNotNull('service')->exists() && ($data['machine'] ?? null) !== $import->machine_id) {
             throw ValidationException::withMessages(['machine' => __('Services have moved to this machine already, so the rest move there too.')]);
@@ -113,20 +117,73 @@ class ImportController extends Controller
         return back();
     }
 
+    /**
+     * Reads it again, from the same Dokploy or a new export of the same
+     * project: what's read isn't kept with what it was read with, so the key,
+     * or the file and its passphrase, come again.
+     */
+    #[Audited]
+    public function read(Request $request, Workspace $workspace, Import $import): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        $data = $request->validate($import->source === 'api' ? [
+            'api_key' => ['required', 'string', 'max:500'],
+        ] : [
+            'file' => ['required', 'file', 'max:'.DokployBundle::MAX_UPLOAD_KB],
+            'passphrase' => ['required', 'string', 'min:12', 'max:500'],
+        ], [
+            'passphrase.min' => __('Dokploy’s export passphrases are at least 12 characters.'),
+        ]);
+        if ($import->status === Import::READING || Imports::reading($workspace)) {
+            throw ValidationException::withMessages(['import' => __('An import is still being read. Wait for it to finish, then start another.')]);
+        }
+
+        if ($import->source === 'api') {
+            $url = DokployApi::normalise($import->label) ?? throw ValidationException::withMessages(['import' => __('ServerOS can’t read that address again. Import it again from the Projects page.')]);
+            $credentials = ['url' => $url, 'key' => trim((string) $data['api_key'])];
+        } else {
+            /** @var UploadedFile $file */
+            $file = $data['file'];
+            $contents = (string) file_get_contents($file->getRealPath());
+            if (! DokployBundle::looksLikeOne($contents)) {
+                throw ValidationException::withMessages(['file' => __('That isn’t a Dokploy export. In Dokploy, open the project and choose Export to get a .dokploy file.')]);
+            }
+            $credentials = ['bundle' => $contents, 'passphrase' => (string) $data['passphrase']];
+        }
+        Imports::readAgain($import, $credentials);
+        Activity::record($workspace, 'import.read', $import->label, meta: ['source' => $import->source]);
+
+        return back();
+    }
+
     #[Audited]
     public function move(Request $request, Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // It deploys onto a machine, which takes what deploying does.
+        Gate::authorize('manageMachines', $workspace);
         if ($import->status !== Import::READY) {
             throw ValidationException::withMessages(['import' => __('Wait until it’s read, then move it.')]);
+        }
+        if (Imports::cleared($import)) {
+            throw ValidationException::withMessages(['import' => Imports::clearedMessage()]);
         }
         if ($import->machine === null) {
             throw ValidationException::withMessages(['machine' => __('Choose the machine to move it to first.')]);
         }
+        try {
+            DokployMove::assertOwnMachine($import, $import->machine);
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['machine' => $e->getMessage()]);
+        }
 
+        // On the page it's the person's own Compose file going onto their own machine.
+        if (! MoveImport::start($import, $request->user(), compose: true)) {
+            throw ValidationException::withMessages(['import' => __('It’s already moving. Move it again once that’s done.')]);
+        }
         Activity::record($workspace, 'import.move', $import->label, $import->machine);
-        MoveImport::dispatch($import->id, (int) $request->user()?->id);
 
         return back();
     }
@@ -134,8 +191,11 @@ class ImportController extends Controller
     #[Audited]
     public function copyData(Request $request, Workspace $workspace, Import $import, DokployData $data): RedirectResponse
     {
+        abort_unless(DokployData::enabled(), 404);
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // It runs in containers on the machine, which takes what managing machines does.
+        Gate::authorize('manageMachines', $workspace);
         if (! $import->items()->where('state', 'done')->whereNotNull('service')->exists()) {
             throw ValidationException::withMessages(['import' => __('Move the services first, then copy their data.')]);
         }
@@ -155,64 +215,18 @@ class ImportController extends Controller
     }
 
     #[Audited]
-    public function switchDomains(Request $request, Workspace $workspace, Import $import, DokploySwitch $switch): RedirectResponse
-    {
-        $this->owned($workspace, $import);
-        Gate::authorize('manageSettings', $workspace);
-        $back = $request->boolean('back');
-
-        try {
-            $back ? $switch->back($import, $request->user()) : $switch->start($import, $request->user());
-        } catch (\RuntimeException $e) {
-            throw ValidationException::withMessages(['import' => $e->getMessage()]);
-        }
-        Activity::record($workspace, $back ? 'import.switch_back' : 'import.switch', $import->label, $import->machine);
-
-        return back();
-    }
-
-    #[Audited]
-    public function handoff(Request $request, Workspace $workspace, Import $import, DokployHandoff $handoff): RedirectResponse
-    {
-        $this->owned($workspace, $import);
-        Gate::authorize('manageSettings', $workspace);
-        // It stops and starts containers and the machine's proxy, as root on the machine.
-        Gate::authorize('manageMachines', $workspace);
-        $back = $request->boolean('back');
-
-        try {
-            $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
-        } catch (\RuntimeException $e) {
-            throw ValidationException::withMessages(['import' => $e->getMessage()]);
-        }
-        // Stopping a stuck check gives nothing back: it hadn't changed anything.
-        Activity::record($workspace, match (true) {
-            $done === 'cancelled' => 'import.handoff_cancel',
-            $back => 'import.handoff_back',
-            default => 'import.handoff',
-        }, $import->label, $import->machine);
-
-        return back();
-    }
-
-    #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
-        // Its routes in Traefik can only be taken out from here. Checked under the row's lock, so a switch can't start in between.
-        $discarded = DB::transaction(function () use ($import) {
-            $locked = Import::query()->whereKey($import->id)->lockForUpdate()->first();
-            if ($locked !== null && DokploySwitch::live($locked)) {
-                return false;
-            }
-            $locked?->delete();
-
-            return true;
-        });
-        if (! $discarded) {
-            throw ValidationException::withMessages(['import' => __('Its domains are switched to ServerOS. Switch them back before discarding it.')]);
+        // Its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay ServerOS's.
+        // Without its machine, there's nothing left to let go of.
+        if ($import->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
+            ->when($import->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
+            throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
         }
+
+        $import->delete();
         Activity::record($workspace, 'import.delete', $import->label);
 
         return to_route('workspace.projects.index', $workspace);

@@ -35,6 +35,7 @@ export type ProjectLink = {
     resource: number;
     state: 'pending' | 'applied' | 'failed';
     error: string | null;
+    note: string | null;
     env: string[];
 };
 
