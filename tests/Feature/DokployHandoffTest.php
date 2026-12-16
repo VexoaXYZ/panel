@@ -2870,7 +2870,7 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
     $restore = composeInterpolated(Yaml::parse(collect(dokployHandoffJobsSent())->last()['files']['compose.yaml'])['services']['handoff']['command'][2]);
     $storefront = "for c in $(docker ps -q --filter 'label=com.serveros.app=storefront'); do docker network connect --alias 'storefront' dokploy-network \"\$c\" 2>/dev/null || true; done";
-    $edgeWeb = "for c in $(docker ps -q --filter 'label=com.docker.compose.project=serveros-edge' --filter 'label=com.docker.compose.service=web'); do docker network connect --alias 'serveros-{$import->id}-edge-web' dokploy-network \"\$c\" 2>/dev/null || true; done";
+    $edgeWeb = "for c in $(docker ps -q --filter 'label=com.docker.compose.project=serveros-edge' --filter 'label=com.docker.compose.service=web'); do docker network connect --alias '".DokploySwitch::composeAlias($import->id, 'edge', 'web')."' dokploy-network \"\$c\" 2>/dev/null || true; done";
     expect($restore)->toContain($storefront)->toContain($edgeWeb)
         ->and(strpos($restore, $edgeWeb))->toBeLessThan(strpos($restore, 'docker start dokploy-traefik'));
     // Then, once Traefik has the ports, each is deployed on Dokploy's network, under the name its route there uses, and
