@@ -7606,6 +7606,7 @@
     "The package cache takes :size": "Package cache :size लेता है",
     "The paid features are on. It expires on :date.": "Paid features चालू हैं। यह :date को expire होता है।",
     "The panel came back on :running, not :version. The image for :version may not be out yet, so try again in a few minutes.": "पैनल :running पर वापस आया, :version पर नहीं। हो सकता है :version की इमेज अभी नहीं आई हो, इसलिए कुछ मिनट बाद फिर कोशिश करें।",
+    "The panel changed version since this was asked for. Choose a version again.": "अनुरोध के बाद पैनल का वर्शन बदल गया है। वर्शन फिर से चुनें।",
     "The panel couldn’t reach cloudflared’s ready check. Check the cloudflared container is running.": "पैनल cloudflared के रेडी चेक तक नहीं पहुंच पाया। देखें कि cloudflared कंटेनर चल रहा है।",
     "The panel didn’t answer. It may be restarting; try again in a moment.": "पैनल ने जवाब नहीं दिया। हो सकता है यह रीस्टार्ट हो रहा हो; थोड़ी देर में फिर से कोशिश करें।",
     "The panel hit an error and logged it. Try again in a moment.": "पैनल में एक error आया और उसे लॉग कर लिया गया। थोड़ी देर में फिर से कोशिश करें।",

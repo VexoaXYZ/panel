@@ -160,7 +160,16 @@ final class PanelUpdates
         $claimed = PanelUpdate::query()->whereKey($update->id)->where('status', PanelUpdate::REQUESTED)
             ->update(['status' => PanelUpdate::RUNNING, 'started_at' => now(), 'updated_at' => now()]);
 
-        return $claimed === 1 ? $update->refresh() : null;
+        if ($claimed !== 1) {
+            return null;
+        }
+        if ($update->from_version !== self::current()) {
+            self::failed($update, __('The panel changed version since this was asked for. Choose a version again.'));
+
+            return null;
+        }
+
+        return $update->refresh();
     }
 
     public function finish(PanelUpdate $update): int

@@ -7606,6 +7606,7 @@
     "The package cache takes :size": "패키지 캐시가 :size를 차지해요",
     "The paid features are on. It expires on :date.": "유료 기능이 켜져 있어요. :date에 만료돼요.",
     "The panel came back on :running, not :version. The image for :version may not be out yet, so try again in a few minutes.": "패널이 :version이 아니라 :running으로 돌아왔어요. :version용 이미지가 아직 나오지 않았을 수 있으니 몇 분 후 다시 시도하세요.",
+    "The panel changed version since this was asked for. Choose a version again.": "요청한 후 패널 버전이 변경되었어요. 버전을 다시 선택하세요.",
     "The panel couldn’t reach cloudflared’s ready check. Check the cloudflared container is running.": "패널이 cloudflared의 준비 상태 확인에 닿지 못했어요. cloudflared 컨테이너가 실행 중인지 확인하세요.",
     "The panel didn’t answer. It may be restarting; try again in a moment.": "패널이 응답하지 않았어요. 재시작 중일 수 있으니 잠시 후 다시 시도하세요.",
     "The panel hit an error and logged it. Try again in a moment.": "패널에서 오류가 발생해 로그에 남겼어요. 잠시 후 다시 시도하세요.",

@@ -209,6 +209,19 @@ test('an update can only start once the server runs the updater, and one at a ti
         ->and(ActivityLine::sentence(Activity::query()->where('action', 'panel.update')->sole()))->toContain('started updating ServerOS to 1.4.0');
 });
 
+test('the updater refuses a request that became a rollback before it was claimed', function () {
+    selfHostedPanel();
+    $workspace = Workspace::factory()->create();
+    PanelUpdates::check();
+    updaterRuns();
+    $update = PanelUpdates::request($workspace, $workspace->owner);
+    file_put_contents($this->versionFile, "1.5.0\n");
+
+    expect(PanelUpdates::claim())->toBeNull()
+        ->and($update->refresh()->status)->toBe(PanelUpdate::FAILED)
+        ->and($update->error)->toBe('The panel changed version since this was asked for. Choose a version again.');
+});
+
 test('the updater claims the update, and once the panel is back on it the workspace’s machines get the newest daemon', function () {
     selfHostedPanel();
     $workspace = Workspace::factory()->create();

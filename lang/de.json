@@ -7606,6 +7606,7 @@
     "The package cache takes :size": "Der Paket-Cache belegt :size",
     "The paid features are on. It expires on :date.": "Die kostenpflichtigen Funktionen sind aktiv. Die Lizenz läuft am :date ab.",
     "The panel came back on :running, not :version. The image for :version may not be out yet, so try again in a few minutes.": "Das Panel wurde mit :running statt mit :version wieder gestartet. Das Image für :version ist möglicherweise noch nicht verfügbar. Bitte versuchen Sie es in einigen Minuten erneut.",
+    "The panel changed version since this was asked for. Choose a version again.": "Die Panel-Version hat sich seit der Anfrage geändert. Wählen Sie erneut eine Version aus.",
     "The panel couldn’t reach cloudflared’s ready check. Check the cloudflared container is running.": "Das Panel hat die Bereitschaftsprüfung von cloudflared nicht erreicht. Prüfen Sie, ob der cloudflared-Container läuft.",
     "The panel didn’t answer. It may be restarting; try again in a moment.": "Das Panel hat nicht geantwortet. Möglicherweise wird es gerade neu gestartet; bitte versuchen Sie es in Kürze erneut.",
     "The panel hit an error and logged it. Try again in a moment.": "Im Panel ist ein Fehler aufgetreten, der protokolliert wurde. Bitte versuchen Sie es in Kürze erneut.",

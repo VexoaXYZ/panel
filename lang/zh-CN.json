@@ -7606,6 +7606,7 @@
     "The package cache takes :size": "软件包缓存占用 :size",
     "The paid features are on. It expires on :date.": "付费功能已开启。将于 :date 过期。",
     "The panel came back on :running, not :version. The image for :version may not be out yet, so try again in a few minutes.": "面板恢复后运行的是 :running，而不是 :version。:version 的镜像可能尚未发布，请几分钟后再试。",
+    "The panel changed version since this was asked for. Choose a version again.": "请求后面板版本已更改。请重新选择版本。",
     "The panel couldn’t reach cloudflared’s ready check. Check the cloudflared container is running.": "面板无法连接到 cloudflared 的就绪检查。请确认 cloudflared 容器正在运行。",
     "The panel didn’t answer. It may be restarting; try again in a moment.": "面板没有响应。它可能正在重启；请稍后再试。",
     "The panel hit an error and logged it. Try again in a moment.": "面板遇到错误并已记录。请稍后再试。",
