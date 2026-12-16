@@ -22,7 +22,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 
-const PANEL_RELEASES = 'https://api.github.com/repos/serveroshq/panel/releases/latest';
+const PANEL_RELEASES = 'https://api.github.com/repos/serveroshq/panel/releases';
 
 beforeEach(function () {
     $this->versionFile = tempnam(sys_get_temp_dir(), 'serveros-version');
@@ -297,4 +297,70 @@ test('the install’s first account sees an update on the home dashboard until o
 
     $this->actingAs($workspace->owner)->post(panelSettingsUrl($workspace, 'panel-update'))->assertSessionHasNoErrors();
     $this->actingAs($workspace->owner)->get($home)->assertInertia(fn (Assert $page) => $page->where('panelUpdate', null));
+});
+
+test('only recent stable releases can be selected and the host claims the exact choice', function () {
+    selfHostedPanel();
+    $workspace = Workspace::factory()->create();
+    updaterRuns();
+    file_put_contents($this->versionFile, '4.1.0');
+    Http::swap(new Factory);
+    Http::fake([PANEL_RELEASES => Http::response([
+        ['tag_name' => 'v2026.12.15'],
+        ['tag_name' => 'v4.1.0'],
+        ['tag_name' => '2026.12.15.1'],
+        ['tag_name' => 'v2026.12.16', 'draft' => true],
+        ['tag_name' => 'v2026.12.17', 'prerelease' => true],
+        ['tag_name' => "v2026.12.18\n"],
+        ['tag_name' => 'v2026.12.15'],
+    ])]);
+    PanelUpdates::check();
+    panelReleases('', reachable: false);
+    PanelUpdates::check();
+    $url = panelSettingsUrl($workspace, 'panel-update');
+    $this->actingAs($workspace->owner)->getJson($url)
+        ->assertJsonPath('latest.version', '2026.12.15.1')
+        ->assertJsonPath('upgrades', ['2026.12.15.1', '2026.12.15'])
+        ->assertJsonPath('reached', false);
+
+    foreach (['4.1.0', '2026.12.16', '2026.12.17', '2026.12.99', 'latest', '1.2.3;exit'] as $version) {
+        $this->post($url, ['version' => $version, 'confirm_rollback' => true])->assertSessionHasErrors('update');
+    }
+    $this->post($url, ['version' => ['2026.12.15']])->assertSessionHasErrors('version');
+    expect(PanelUpdate::count())->toBe(0);
+    $this->post($url, ['version' => '2026.12.15'])->assertSessionHasNoErrors();
+    $update = PanelUpdate::sole();
+    $this->artisan('panel:update-claim')->expectsOutput("{$update->id} 2026.12.15")->assertSuccessful();
+    file_put_contents($this->versionFile, '2026.12.15.1');
+    $this->artisan('panel:update-finished', ['update' => $update->id])->assertSuccessful();
+    expect($update->fresh()->status)->toBe('failed');
+});
+
+test('on the latest version only the previous release can be rolled back to, with confirmation', function () {
+    selfHostedPanel();
+    $workspace = Workspace::factory()->create();
+    updaterRuns();
+    file_put_contents($this->versionFile, '2026.12.15.1');
+    Http::swap(new Factory);
+    Http::fake([PANEL_RELEASES => Http::response([
+        ['tag_name' => 'v4.1.0'],
+        ['tag_name' => 'v2026.12.15'],
+        ['tag_name' => 'v2026.12.15.1'],
+    ])]);
+    PanelUpdates::check();
+    $url = panelSettingsUrl($workspace, 'panel-update');
+    $choice = ['version' => '2026.12.15', 'confirm_rollback' => true];
+    $admin = User::factory()->create();
+    $workspace->members()->attach($admin, ['role' => 'admin']);
+    $this->actingAs($admin)->post($url, $choice)->assertNotFound();
+    $this->actingAs($workspace->owner)->getJson($url)
+        ->assertJsonPath('available', false)
+        ->assertJsonPath('rollback', '2026.12.15');
+    $this->post($url)->assertSessionHasErrors('update');
+    $this->post($url, ['version' => '2026.12.15'])->assertSessionHasErrors('update');
+    $this->post($url, ['version' => '4.1.0', 'confirm_rollback' => true])->assertSessionHasErrors('update');
+    expect(PanelUpdate::count())->toBe(0);
+    $this->post($url, $choice)->assertSessionHasNoErrors();
+    $update = PanelUpdate::sole();
+    $this->artisan('panel:update-claim')->expectsOutput("{$update->id} 2026.12.15")->assertSuccessful();
 });

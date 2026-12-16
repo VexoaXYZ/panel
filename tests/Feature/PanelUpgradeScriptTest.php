@@ -35,6 +35,8 @@ beforeEach(function () {
         compose)
             shift 3
             case "$*" in
+                'exec -T web php artisan panel:update-claim') echo '17 2026.12.15.1' ;;
+                'exec -T web php artisan panel:update-finished 17') echo finished ;;
                 'ps -q web') echo web ;;
                 pull)
                     [ -z "$FAKE_DOCKER_PULL_STATUS" ] || exit "$FAKE_DOCKER_PULL_STATUS"
@@ -133,4 +135,19 @@ test('a quoted image in .env is read without the quotes', function () {
 
     expect($result->successful())->toBeTrue($result->errorOutput())
         ->and(File::get("{$this->install}/.env"))->toBe("SERVEROS_IMAGE=serveros/panel:3.12.0\n");
+})->onlyOnLinux();
+
+test('the updater pins the claimed version even when the install tracks latest', function () {
+    File::put("{$this->install}/.env", "SERVEROS_IMAGE=serveros/panel:latest\n");
+    chmod("{$this->install}/serveros-panel", 0755);
+    $result = Process::env([
+        'PATH' => "{$this->install}/bin:".getenv('PATH'),
+        'SERVEROS_DIR' => $this->install,
+        'SERVEROS_IMAGE' => false,
+        'FAKE_DOCKER_REGISTRY' => 'serveros/panel:2026.12.15.1',
+    ])->run(['bash', "{$this->install}/serveros-panel", 'updater']);
+
+    expect($result->successful())->toBeTrue($result->errorOutput())
+        ->and($result->output())->toContain('Backing up first', 'Pulling serveros/panel:2026.12.15.1', 'finished')
+        ->and(File::get("{$this->install}/.env"))->toContain('SERVEROS_IMAGE=serveros/panel:2026.12.15.1');
 })->onlyOnLinux();
