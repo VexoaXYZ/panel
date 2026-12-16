@@ -193,3 +193,78 @@ test('a workspace’s views go with it', function () {
 
     expect(SavedView::query()->count())->toBe(0);
 });
+
+test('a machine view opens with its filters and stays separate from project views', function () {
+    $workspace = Workspace::factory()->create();
+    $project = savedView($workspace, $workspace->owner);
+    $filters = [
+        'q' => 'web', 'env' => 'production', 'provider' => 'Hetzner', 'region' => 'fsn1', 'tier' => 'cx22',
+        'tags' => ['1', '2'], 'match' => 'all', 'group' => 'scope:team', 'sort' => 'memory',
+    ];
+
+    $response = $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
+        'page' => 'machines', 'name' => 'Web', 'filters' => [...$filters, 'tags' => ['2', '1', '2']],
+    ]);
+
+    $view = SavedView::query()->where('page', 'machines')->sole();
+    $response->assertRedirect($workspace->url("/machines?view={$view->id}"));
+    expect($view->filters)->toBe($filters)->and($view->position)->toBe(1);
+
+    $this->get($workspace->url("/machines?view={$view->id}"))
+        ->assertInertia(fn (Assert $page) => $page->component('workspace/Machines')
+            ->where('activeView', $view->id)
+            ->has('savedViews', 1)
+            ->where('savedViews.0.id', $view->id)
+            ->where('savedViews.0.name', 'Web')
+            ->where('savedViews.0.filters', $filters));
+
+    $this->get($workspace->url("/projects?view={$view->id}"))
+        ->assertInertia(fn (Assert $page) => $page->where('activeView', null)
+            ->has('savedViews', 1)->where('savedViews.0.id', $project->id));
+
+    $this->patch($workspace->url("/saved-views/{$view->id}"), ['filters' => ['sort' => 'newest']])
+        ->assertSessionHasErrors('filters.sort');
+    expect($view->refresh()->filters)->toBe($filters);
+
+    $this->delete($workspace->url("/saved-views/{$view->id}"))->assertRedirect();
+    expect(SavedView::query()->sole()->is($project))->toBeTrue();
+});
+
+test('machine views are private to their user and workspace', function () {
+    $workspace = Workspace::factory()->create();
+    $other = Workspace::factory()->create(['owner_id' => $workspace->owner_id]);
+    $viewer = User::factory()->create();
+    $workspace->members()->attach($viewer, ['role' => 'viewer']);
+
+    $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
+        'page' => 'machines', 'name' => 'Private', 'filters' => [],
+    ])->assertRedirect();
+    $view = SavedView::query()->sole();
+
+    foreach ([[$workspace, $viewer], [$other, $workspace->owner]] as [$space, $user]) {
+        $this->actingAs($user)->get($space->url("/machines?view={$view->id}"))
+            ->assertInertia(fn (Assert $page) => $page->where('activeView', null)->has('savedViews', 0));
+        $this->post($space->url("/saved-views/{$view->id}/duplicate"))->assertNotFound();
+        $this->delete($space->url("/saved-views/{$view->id}"))->assertNotFound();
+    }
+
+    expect($view->fresh())->not->toBeNull();
+});
+
+test('machine views reject invalid filters', function (array $filters, string $error) {
+    $workspace = Workspace::factory()->create();
+
+    $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
+        'page' => 'machines', 'name' => 'Invalid', 'filters' => $filters,
+    ])->assertSessionHasErrors($error);
+
+    expect(SavedView::query()->count())->toBe(0);
+})->with([
+    [['status' => ['down']], 'filters'],
+    [['env' => 'preview'], 'filters.env'],
+    [['provider' => ['Hetzner']], 'filters.provider'],
+    [['tags' => ['web']], 'filters.tags.0'],
+    [['match' => 'either'], 'filters.match'],
+    [['group' => 'status'], 'filters.group'],
+    [['sort' => 'newest'], 'filters.sort'],
+]);
