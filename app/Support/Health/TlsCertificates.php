@@ -8,7 +8,7 @@ namespace App\Support\Health;
 class TlsCertificates
 {
     /** @return array{expiresAt: int, issuer: string|null}|null */
-    public function fetch(string $host, int $port): ?array
+    public function fetch(string $host, int $port, ?string $connectHost = null): ?array
     {
         $context = stream_context_create(['ssl' => [
             'capture_peer_cert' => true,
@@ -17,7 +17,8 @@ class TlsCertificates
             'SNI_enabled' => true,
             'peer_name' => $host,
         ]]);
-        $socket = @stream_socket_client("ssl://{$host}:{$port}", $errno, $error, 5, STREAM_CLIENT_CONNECT, $context);
+        $connectHost ??= $host;
+        $socket = @stream_socket_client("ssl://{$connectHost}:{$port}", $errno, $error, 5, STREAM_CLIENT_CONNECT, $context);
         if ($socket === false) {
             return null;
         }
