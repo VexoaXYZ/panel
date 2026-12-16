@@ -170,7 +170,7 @@ function dokploySwitchJoined(Import $import): void
         $job = DaemonJob::query()->where('service', $service)->sole();
         $spec = $job->command['job'];
         $spec = $service === 'edge'
-            ? [...$spec, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      default: ~\n      dokploy-network:\n        aliases: [serveros-{$import->id}-edge-web]\nnetworks:\n  dokploy-network:\n    external: true\n"]]
+            ? [...$spec, 'files' => ['compose.yaml' => "services:\n  web:\n    image: nginx\n    networks:\n      default: ~\n      dokploy-network:\n        aliases: [".DokploySwitch::composeAlias($import->id, 'edge', 'web')."]\nnetworks:\n  dokploy-network:\n    external: true\n"]]
             : [...$spec, 'network' => 'dokploy-network'];
         $job->forceFill(['command' => ['job' => $spec]])->save();
     }
@@ -205,7 +205,7 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
     expect($deploys->keys()->all())->toBe(['storefront', 'edge'])
         ->and($deploys['storefront'])->toMatchArray(['network' => 'dokploy-network', 'image' => 'nginx', 'port' => 3000]);
     $compose = Yaml::parse($deploys['edge']['files']['compose.yaml']);
-    expect($compose['services']['web']['networks'])->toBe(['default' => null, 'dokploy-network' => ['aliases' => ["serveros-{$import->id}-edge-web"]]])
+    expect($compose['services']['web']['networks'])->toBe(['default' => null, 'dokploy-network' => ['aliases' => [DokploySwitch::composeAlias($import->id, 'edge', 'web')]]])
         ->and($compose['services']['cache'])->not->toHaveKey('networks')
         ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]])
         ->and($deploys['edge']['commit'])->not->toBe(str_repeat('b', 40));
@@ -227,7 +227,7 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
         ->and($check['env'])->not->toHaveKey('ROUTES')
         // Each with the names of the copy's own containers, which its name on Dokploy's network must lead to only.
         ->and($check['env']['PROBES'])->toBe("shop.example.com / https storefront 3000 serveros-import-{$import->id}-check-1 - ".'^serveros-storefront-[0-9a-f]{7,12}(-b)?\.dokploy-network\.?$'
-            ."\nedge.example.com / http serveros-{$import->id}-edge-web 80 serveros-import-{$import->id}-check-2 - ".'^serveros-edge-[a-z0-9_.-]+-[0-9]+\.dokploy-network\.?$')
+            ."\nedge.example.com / http ".DokploySwitch::composeAlias($import->id, 'edge', 'web')." 80 serveros-import-{$import->id}-check-2 - ".'^serveros-edge-[a-z0-9_.-]+-[0-9]+\.dokploy-network\.?$')
         ->and($import->fresh()->switch_adopted)->toBeTrue();
 
     // Then the routes go in, from inside Traefik's container.
@@ -254,7 +254,7 @@ test('switching joins the apps to Dokploy’s network, adopts Traefik, checks it
     expect($routes)->not->toHaveKey('middlewares')
         ->and($routes['services'])->toBe([
             "{$base}-1" => ['loadBalancer' => ['servers' => [['url' => 'http://storefront:3000']], 'passHostHeader' => true]],
-            "{$base}-2" => ['loadBalancer' => ['servers' => [['url' => "http://serveros-{$import->id}-edge-web:80"]], 'passHostHeader' => true]],
+            "{$base}-2" => ['loadBalancer' => ['servers' => [['url' => 'http://'.DokploySwitch::composeAlias($import->id, 'edge', 'web').':80']], 'passHostHeader' => true]],
         ])
         ->and($routes['routers']["{$base}-1-websecure"])->toBe(['rule' => 'Host(`shop.example.com`)', 'entryPoints' => ['websecure'], 'service' => "{$base}-1", 'priority' => 1000001, 'tls' => ['certResolver' => 'letsencrypt']])
         ->and($routes['routers']["{$base}-1-web"]['middlewares'])->toBe(['redirect-to-https@file'])
@@ -321,7 +321,7 @@ test('a Compose service already on Dokploy’s network without ServerOS’s name
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch");
     $edge = collect(dokploySwitchJobsSent())->firstWhere('service', 'edge');
     $compose = Yaml::parse($edge['files']['compose.yaml']);
-    expect($compose['services']['web']['networks'])->toBe(['dokploy-network' => ['aliases' => ["serveros-{$import->id}-edge-web"]]])
+    expect($compose['services']['web']['networks'])->toBe(['dokploy-network' => ['aliases' => [DokploySwitch::composeAlias($import->id, 'edge', 'web')]]])
         ->and($compose['networks'])->toBe(['dokploy-network' => ['external' => true]]);
 });
 
@@ -1178,12 +1178,12 @@ test('a Compose app switches each of its services with a domain, each under the 
 
     $edge = collect(app(DokploySwitch::class)->targets($import->fresh(), $import->machine))->firstWhere('item.service', 'edge');
     expect(collect($edge['domains'])->map(fn (array $d) => [$d['host'], $d['alias'], $d['port']])->all())->toBe([
-        ['cache.example.com', "serveros-{$import->id}-edge-cache", 6379],
-        ['edge.example.com', "serveros-{$import->id}-edge-web", 80],
+        ['cache.example.com', DokploySwitch::composeAlias($import->id, 'edge', 'cache'), 6379],
+        ['edge.example.com', DokploySwitch::composeAlias($import->id, 'edge', 'web'), 80],
     ]);
     $compose = Yaml::parse($edge['rejoin']['files']['compose.yaml']);
-    expect($compose['services']['cache']['networks']['dokploy-network']['aliases'])->toBe(["serveros-{$import->id}-edge-cache"])
-        ->and($compose['services']['web']['networks']['dokploy-network']['aliases'])->toBe(["serveros-{$import->id}-edge-web"]);
+    expect($compose['services']['cache']['networks']['dokploy-network']['aliases'])->toBe([DokploySwitch::composeAlias($import->id, 'edge', 'cache')])
+        ->and($compose['services']['web']['networks']['dokploy-network']['aliases'])->toBe([DokploySwitch::composeAlias($import->id, 'edge', 'web')]);
 
     // A domain on a service the file doesn't have keeps the whole app on Dokploy.
     dokploySwitchService($import, 'edge', fn (array $s) => [...$s, 'domains' => [...$s['domains'], ['host' => 'api.example.com', 'path' => '/', 'port' => 80, 'https' => false, 'service' => 'api']]]);
@@ -1514,7 +1514,7 @@ test('a copy that doesn’t answer straight from Traefik fails the switch before
     dokploySwitchJoined($import);
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/switch")->assertSessionHasNoErrors();
     finishSwitchCheck($import, function (array $said) use ($import) {
-        $said['direct']["serveros-{$import->id}-edge-web 80 edge.example.com /"] = 'none';
+        $said['direct'][DokploySwitch::composeAlias($import->id, 'edge', 'web').' 80 edge.example.com /'] = 'none';
         // Any answer no worse than the domain's now counts: a 401 where it answers 401 through Traefik too.
         $said['direct']['storefront 3000 shop.example.com /'] = '401';
         $said['before']['shop.example.com /'] = '401';
@@ -1542,7 +1542,7 @@ test('a switch that fails takes the apps it joined off Dokploy’s network again
     dokploySwitchJoinedForCheck($workspace, $import);
     $sent = count(dokploySwitchJobsSent());
     finishSwitchCheck($import, function (array $said) use ($import) {
-        $said['direct']["serveros-{$import->id}-edge-web 80 edge.example.com /"] = 'none';
+        $said['direct'][DokploySwitch::composeAlias($import->id, 'edge', 'web').' 80 edge.example.com /'] = 'none';
 
         return $said;
     });
@@ -1770,6 +1770,24 @@ test('while its domains are switched, a moved app can’t roll back, leave Dokpl
     finishSwitchJob($import->fresh()->switch_job_id, 'succeeded', ['exit_code' => 0], ['@live none', 'Dokploy serves every domain again.']);
     $queue->queue($machine, $owner, 'rollback', ['type' => 'rollback', 'service' => 'storefront', 'release' => 'cccccccccccc', 'restore' => []], 'storefront');
     expect(DaemonJob::query()->where('kind', 'rollback')->where('state', 'queued')->exists())->toBeTrue();
+});
+
+test('each Compose service has a name of its own on Dokploy’s network, though two look alike once they fit a DNS label', function () {
+    $names = [
+        DokploySwitch::composeAlias(7, 'shop', 'api_v1'),
+        DokploySwitch::composeAlias(7, 'shop', 'api-v1'),
+        DokploySwitch::composeAlias(7, 'shop', 'API-v1'),
+        // An app's name and its service's meet at a hyphen, which either may have too.
+        DokploySwitch::composeAlias(7, 'a-b', 'c'),
+        DokploySwitch::composeAlias(7, 'a', 'b-c'),
+    ];
+    expect(array_unique($names))->toHaveCount(5)
+        ->and(DokploySwitch::composeAlias(7, 'shop', 'api_v1'))->toStartWith('serveros-7-shop-api-v1-')
+        ->and(DokploySwitch::composeAlias(7, 'shop', 'api_v1'))->toBe(DokploySwitch::composeAlias(7, 'shop', 'api_v1'));
+    foreach ([...$names, DokploySwitch::composeAlias(7, str_repeat('long-app-', 6), 'web'), DokploySwitch::composeAlias(7, str_repeat('long-app-', 6), 'worker')] as $name) {
+        expect(strlen($name))->toBeLessThanOrEqual(63)->and($name)->toMatch('/^[a-z0-9-]+$/');
+    }
+    expect(DokploySwitch::composeAlias(7, str_repeat('long-app-', 6), 'web'))->not->toBe(DokploySwitch::composeAlias(7, str_repeat('long-app-', 6), 'worker'));
 });
 
 test('a switched Compose app that’s gone from what was read is still held to the Compose rule: it deploys while its service stays on Dokploy’s network under ServerOS’s name', function () {

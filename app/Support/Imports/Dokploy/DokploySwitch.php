@@ -1101,7 +1101,7 @@ final class DokploySwitch
             if (! is_int($domain['port'])) {
                 return self::say('Stays on Dokploy when the domains switch: ServerOS doesn’t know the port :host goes to.', ['host' => strtolower($domain['host'])]);
             }
-            $alias = self::composeAlias($import, $item, $web);
+            $alias = self::composeAlias($import->id, (string) $item->service, $web);
             $domains[] = self::routeOf($domain, $domain['port'], $alias);
             $networks = $compose['services'][$web]['networks'] ?? null;
             $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
@@ -1137,12 +1137,17 @@ final class DokploySwitch
         return addcslashes($name, '.[]()*+?{}|^$\\');
     }
 
-    /** A Compose service's name on Dokploy's network: the import's own, and a DNS label at most. */
-    private static function composeAlias(Import $import, ImportItem $item, string $web): string
+    /**
+     * A Compose service's name on Dokploy's network: the import's own, and a DNS label at most. Making the app's and
+     * the service's names fit a label can make two look alike (api_v1 and api-v1, or app a-b's service c and app a's
+     * service b-c), and Traefik would send either's domains to both, so a hash of the two as they are keeps each its own.
+     */
+    public static function composeAlias(int $import, string $app, string $web): string
     {
-        $alias = "serveros-{$import->id}-{$item->service}-".strtolower((string) preg_replace('/[^A-Za-z0-9-]+/', '-', $web));
+        $hash = sha1("{$app}/{$web}");
+        $alias = "serveros-{$import}-{$app}-".strtolower((string) preg_replace('/[^A-Za-z0-9-]+/', '-', $web)).'-'.substr($hash, 0, 8);
 
-        return strlen($alias) <= 63 ? $alias : "serveros-{$import->id}-".substr(sha1("{$item->service}/{$web}"), 0, 16);
+        return strlen($alias) <= 63 ? $alias : "serveros-{$import}-".substr($hash, 0, 16);
     }
 
     /**
@@ -2106,7 +2111,7 @@ final class DokploySwitch
         $networks = is_array($compose) ? ($compose['services'][$web]['networks'] ?? null) : null;
         $own = is_array($networks) ? (array_is_list($networks) ? array_fill_keys($networks, null) : $networks) : ['default' => null];
 
-        return in_array(self::composeAlias($import, $item, $web), (array) ($own[self::NETWORK]['aliases'] ?? []), true)
+        return in_array(self::composeAlias($import->id, (string) $item->service, $web), (array) ($own[self::NETWORK]['aliases'] ?? []), true)
             && is_array($compose) && ($compose['networks'][self::NETWORK]['external'] ?? false) === true;
     }
 
