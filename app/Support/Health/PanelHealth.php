@@ -34,19 +34,22 @@ final class PanelHealth
         return Cache::remember(self::CERTIFICATE, now()->addHour(), fn () => self::checkCertificate((string) config('app.url')));
     }
 
-    /** @return Certificate */
-    public static function gateway(bool $fresh = false): array
+    /** @return ($fresh is true ? Certificate|null : Certificate|array{status: 'pending'}|null) */
+    public static function gateway(bool $fresh = false): ?array
     {
-        if ($fresh) {
-            Cache::forget(self::GATEWAY);
+        if (! config('daemon.install_ready')) {
+            return null;
+        }
+        if (! $fresh) {
+            return Cache::get(self::GATEWAY, ['status' => 'pending']);
         }
 
-        /** @var Certificate */
-        return Cache::remember(self::GATEWAY, now()->addHour(), function () {
-            $address = config('daemon.gateway_host') ?: parse_url((string) config('app.url'), PHP_URL_HOST);
+        $address = config('daemon.gateway_host') ?: parse_url((string) config('app.url'), PHP_URL_HOST);
+        $result = self::checkCertificate('tls://'.$address, gateway: true);
+        // Keep the last result available while the next hourly check runs.
+        Cache::put(self::GATEWAY, $result, now()->addHours(2));
 
-            return self::checkCertificate('tls://'.$address, gateway: true);
-        });
+        return $result;
     }
 
     /** @return array{status: 'connected'|'down'|'unknown', connections: int|null, checkedAt: string}|null */
@@ -112,7 +115,7 @@ final class PanelHealth
     private static function checkCertificate(string $url, bool $gateway = false): array
     {
         $host = (string) parse_url($url, PHP_URL_HOST);
-        $port = (int) (parse_url($url, PHP_URL_PORT) ?? ($gateway ? 8443 : 443));
+        $port = (int) (parse_url($url, PHP_URL_PORT) ?? 443);
         $result = ['host' => $gateway ? "{$host}:{$port}" : $host, 'expiresAt' => null, 'daysLeft' => null, 'issuer' => null, 'checkedAt' => now()->toIso8601String()];
 
         // Behind a tunnel Cloudflare serves HTTPS and renews it; the panel
@@ -126,8 +129,7 @@ final class PanelHealth
 
         // Compose aliases the panel name to the web container. Reach the
         // published gateway port on the Docker host, keeping the name for SNI.
-        $connectHost = $gateway && $host === parse_url((string) config('app.url'), PHP_URL_HOST)
-            ? config('daemon.gateway_probe_host') : null;
+        $connectHost = $gateway ? (config('daemon.gateway_probe_host') ?: null) : null;
         $cert = $host === '' ? null : app(TlsCertificates::class)->fetch($host, $port, $connectHost);
         if ($cert === null) {
             return ['status' => 'unreachable', ...$result];
@@ -137,7 +139,7 @@ final class PanelHealth
         $status = match (true) {
             // Caddy's own authority (local installs) issues certificates for
             // hours at a time and renews them itself.
-            str_contains((string) $cert['issuer'], 'Caddy Local Authority') => 'local',
+            (! $gateway || $seconds > 0) && str_contains((string) $cert['issuer'], 'Caddy Local Authority') => 'local',
             $seconds <= 0 => 'expired',
             $seconds < self::WARN_DAYS * 86400 => 'expiring',
             default => 'ok',

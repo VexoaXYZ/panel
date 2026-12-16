@@ -31,7 +31,9 @@ class CheckPanelHealth extends Command
             'plain' => 'The panel isn’t on HTTPS.',
             'unreachable' => "Couldn’t read the certificate for {$cert['host']}.",
         });
-        $this->line("Gateway {$gateway['host']}: {$gateway['status']}".($gateway['expiresAt'] ? " (expires {$gateway['expiresAt']})" : '').'.');
+        if ($gateway !== null) {
+            $this->line("Gateway {$gateway['host']}: {$gateway['status']}".($gateway['expiresAt'] ? " (expires {$gateway['expiresAt']})" : '').'.');
+        }
         if ($tunnel !== null) {
             $this->line("Cloudflare Tunnel: {$tunnel['status']}.");
         }
@@ -44,7 +46,7 @@ class CheckPanelHealth extends Command
             $failed = true;
         }
 
-        $gatewayWarning = in_array($gateway['status'], ['expiring', 'expired', 'unreachable'], true);
+        $gatewayWarning = $gateway !== null && in_array($gateway['status'], ['expiring', 'expired', 'unreachable'], true);
         if ($gatewayWarning) {
             $unreachable = $gateway['status'] === 'unreachable';
             $action = $unreachable ? 'panel.gateway_unreachable' : 'panel.gateway_certificate_expiring';

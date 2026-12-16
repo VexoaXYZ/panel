@@ -28,7 +28,7 @@ export type PanelHealthState = {
     scheduler: Heartbeat | null;
     worker: Heartbeat | null;
     certificate: Certificate;
-    gateway: Certificate;
+    gateway: Certificate | { status: 'pending' } | null;
     tunnel: {
         status: 'connected' | 'down' | 'unknown';
         connections: number | null;
@@ -195,11 +195,22 @@ function heartbeatRow(label: string, beat: Heartbeat): Row {
 
 const rows = computed<Row[]>(() => {
     const { disk, scheduler, worker } = props.state;
-    const gateway = certificateRow(props.state.gateway, true);
-    if (props.state.gateway.status !== 'unreachable') {
-        gateway.detail = [props.state.gateway.host, gateway.detail].join(' · ');
+    const result = [certificateRow(props.state.certificate)];
+    const gateway = props.state.gateway;
+    if (gateway?.status === 'pending') {
+        result.push({
+            label: trans('Gateway'),
+            value: trans('Not checked yet'),
+            detail: '',
+            tone: 'muted',
+        });
+    } else if (gateway) {
+        const row = certificateRow(gateway, true);
+        if (gateway.status !== 'unreachable') {
+            row.detail = [gateway.host, row.detail].join(' · ');
+        }
+        result.push(row);
     }
-    const result = [certificateRow(props.state.certificate), gateway];
     if (tunnelRow.value) {
         result.push(tunnelRow.value);
     }
@@ -247,7 +258,10 @@ const dotClass: Record<Tone, string> = {
                         />
                         {{ row.value }}
                     </span>
-                    <span class="text-[13px]/5 text-(--ds-text-muted)">
+                    <span
+                        v-if="row.detail"
+                        class="text-[13px]/5 text-(--ds-text-muted)"
+                    >
                         {{ row.detail }}
                     </span>
                 </dd>
