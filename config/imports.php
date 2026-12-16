@@ -23,5 +23,13 @@ return [
         // database, so the copy has to be from right before: long enough to
         // copy and then switch, short enough that little is written between.
         'switch_copied_within' => (int) env('IMPORTS_DOKPLOY_SWITCH_COPIED_WITHIN', 30),
+
+        // Handing ports 80 and 443 from Dokploy's Traefik to the machine's proxy: Hand over ports, its API endpoint and
+        // MCP tool. Off unless IMPORTS_DOKPLOY_HANDOFF is set. Turned off, a handoff already partway is still handed back.
+        'handoff' => (bool) env('IMPORTS_DOKPLOY_HANDOFF', false),
+
+        // The most HTTPS domains under one registered domain (example.com, example.co.uk) a handoff takes. ServerOS's
+        // proxy gets a new certificate for each, and Let's Encrypt gives at most 50 a week for one registered domain.
+        'handoff_certificates' => (int) env('IMPORTS_DOKPLOY_HANDOFF_CERTIFICATES', 20),
     ],
 ];

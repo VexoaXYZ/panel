@@ -19,6 +19,7 @@ use App\Support\ConsoleLock;
 use App\Support\Files\FileJobs;
 use App\Support\Firewall;
 use App\Support\Health\WorkspaceHealth;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployInstalls;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\Servers\CloudServers;
@@ -234,6 +235,12 @@ class MachineController extends Controller
         if (($moving = MachineMoves::blocksRemoval($machine)) !== null) {
             AuditContext::nothingChanged();
             Inertia::flash('toast', ['type' => 'error', 'message' => $moving]);
+
+            return back();
+        }
+        if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+            AuditContext::nothingChanged();
+            Inertia::flash('toast', ['type' => 'error', 'message' => $why]);
 
             return back();
         }

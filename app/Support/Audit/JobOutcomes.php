@@ -6,6 +6,7 @@ use App\Models\Activity;
 use App\Models\Backup;
 use App\Models\DaemonJob;
 use App\Models\Machine;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Machines\PackageUpdates;
 use Throwable;
 
@@ -36,6 +37,10 @@ final class JobOutcomes
     {
         // Stopped by a person, which they're in the record for already.
         if ($job->state === 'cancelled') {
+            return;
+        }
+        // A Dokploy handoff's one-off step deploys nothing of anyone's: the import records how the handoff ended.
+        if ($job->trigger === DokployHandoff::STEP_TRIGGER) {
             return;
         }
         $machine = $job->machine;

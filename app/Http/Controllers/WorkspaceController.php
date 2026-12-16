@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Audit\Audited;
 use App\Support\Edition;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Machines\MovableMachines;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -32,6 +33,11 @@ class WorkspaceController extends Controller
         $limit = self::moveLimit($request->user());
         if ($limit !== null && $machines->count() > $limit) {
             throw ValidationException::withMessages(['machines' => "A new workspace can take up to {$limit} machines during its trial. Pick fewer, or move more once it has a plan."]);
+        }
+        foreach ($machines as $machine) {
+            if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+                throw ValidationException::withMessages(['machines' => $why]);
+            }
         }
 
         [$workspace, $notes] = DB::transaction(function () use ($request, $createWorkspace, $moveMachines, $machines) {

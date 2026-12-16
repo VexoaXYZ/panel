@@ -10,6 +10,7 @@ use App\Support\Audit\Audited;
 use App\Support\Audit\NotAudited;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -34,6 +35,10 @@ class DaemonJobController extends Controller
     {
         $this->authorizeJob($workspace, $machine, $job);
 
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
+        if (DokployHandoff::isStep($machine, $job->service)) {
+            return response()->json(['error' => 'This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.'], 422);
+        }
         if (! $job->isRetryable()) {
             return response()->json(['error' => 'This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.'], 422);
         }

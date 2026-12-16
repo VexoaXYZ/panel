@@ -8,6 +8,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use RuntimeException;
 
 final class AppVersions
@@ -19,6 +20,10 @@ final class AppVersions
     /** @return list<array{job: DaemonJob, commit: string, live: bool, restore: list<array{service: string, snapshot: string}>, dataAt: string|null}> */
     public static function for(Machine $machine, string $app): array
     {
+        // A Dokploy handoff's one-off steps aren't versions of anything: going back to one (the stop) would stop Traefik.
+        if (DokployHandoff::isStep($machine, $app)) {
+            return [];
+        }
         $deploys = DaemonJob::query()
             ->where('machine_id', $machine->id)
             ->where('kind', 'deploy')
@@ -88,6 +93,9 @@ final class AppVersions
     /** @throws RuntimeException */
     public function rollback(Machine $machine, User $user, string $app, string $commit, bool $withData): DaemonJob
     {
+        if (DokployHandoff::isStep($machine, $app)) {
+            throw new RuntimeException('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
+        }
         $version = collect(self::for($machine, $app))->first(fn (array $v) => $v['commit'] === $commit);
 
         $reason = match (true) {

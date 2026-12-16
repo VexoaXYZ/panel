@@ -7,6 +7,7 @@ use App\Models\IntegrationServer;
 use App\Models\Machine;
 use App\Models\Workspace;
 use App\Support\Audit\Audited;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Integrations\Capability;
 use App\Support\Integrations\IntegrationFailed;
@@ -231,6 +232,9 @@ class MachineServerController extends Controller
         // Keeping the panel's record still deletes the server itself.
         if (($moving = MachineMoves::blocksRemoval($machine)) !== null) {
             throw ValidationException::withMessages(['confirm' => $moving]);
+        }
+        if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+            throw ValidationException::withMessages(['confirm' => $why]);
         }
         $keep = (bool) ($data['keep'] ?? false);
         // Asked before the server goes, as the machine would go with it: an import that switched domains to it would lose it.

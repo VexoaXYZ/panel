@@ -12,6 +12,7 @@ use App\Models\Machine;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\DaemonJobQueue;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployPreview;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Projects\Placement;
@@ -113,7 +114,9 @@ final class Imports
         if (in_array($import->switch_state, DokploySwitch::BUSY, true)) {
             return __('The domains are switching. Wait for it to finish, then read it again.');
         }
-
+        if (in_array($import->handoff_state, DokployHandoff::BUSY, true)) {
+            return __('It’s handing the ports over. Wait for it to finish, then read it again.');
+        }
         if (DokploySwitch::live($import)) {
             return __('Its domains are switched to ServerOS. Switch them back before reading it again.');
         }
@@ -132,7 +135,7 @@ final class Imports
             ->map(fn (Import $import) => self::present($import))->all());
     }
 
-    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool, silent: list<string>}|null, createdAt: string|null} */
+    /** @return array{id: int, platform: string, source: string, label: string, status: string, error: string|null, errorField: string|null, version: string|null, machine: int|null, cleared: bool, moving: bool, readAt: string|null, switch: array{state: string, note: string|null, at: string|null, stale: bool, joined: bool, leaving: bool, silent: list<string>}|null, handoff: array{state: string, note: string|null, at: string|null, stale: bool, rejoin: bool, rejoining: bool}|null, createdAt: string|null} */
     public static function present(Import $import): array
     {
         return [
@@ -161,6 +164,17 @@ final class Imports
                 'leaving' => app(DokploySwitch::class)->leaving($import),
                 // Domains Dokploy's apps didn't answer for at the last switch back, which didn't go ahead: Switch back anyway is offered.
                 'silent' => app(DokploySwitch::class)->silentOnBack($import),
+            ],
+            'handoff' => $import->handoff_state === null ? null : [
+                'state' => $import->handoff_state,
+                'note' => $import->handoff_note,
+                'at' => $import->handed_at?->toIso8601String(),
+                // Stuck partway: Hand over ports, or Hand back, takes it over.
+                'stale' => app(DokployHandoff::class)->stale($import),
+                // Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
+                'rejoin' => app(DokployHandoff::class)->unjoined($import),
+                // Handed back, with apps on their way back onto Dokploy's network: the page keeps looking until they're there.
+                'rejoining' => $import->items()->where('handoff_state', 'rejoining')->exists(),
             ],
             'createdAt' => $import->created_at?->toIso8601String(),
         ];

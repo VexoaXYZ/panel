@@ -26,6 +26,7 @@ use App\Support\Fixes\FixRunner;
 use App\Support\Health\JobAlerts;
 use App\Support\Images\ImageUpdates;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
 use App\Support\Integrations\GitLab\GitLabHooks;
@@ -153,6 +154,8 @@ class DaemonGatewayController extends Controller
             $reported['pinned_version'] = $data['hello']['pinned_version'] ?? null;
         }
         ApplyMachinePolicy::dispatch($machine->id, $reported)->delay(now()->addSeconds(5));
+        // A Dokploy handoff's restore that waited for the machine goes out now it's back.
+        rescue(fn () => app(DokployHandoff::class)->machineBack($machine));
 
         return response()->json([
             'machine_id' => $machine->uid,
@@ -458,6 +461,10 @@ class DaemonGatewayController extends Controller
         } elseif (isset($changes['inventory']) || isset($changes['facts'])) {
             MachineReadmes::changed($machine);
         }
+        // A Dokploy handoff's step that's done leaves its container, which shows up here: it's removed.
+        if (isset($changes['inventory'])) {
+            rescue(fn () => app(DokployHandoff::class)->tidy($machine));
+        }
 
         return response()->json(['ok' => true]);
     }
@@ -716,6 +723,9 @@ class DaemonGatewayController extends Controller
                 } catch (Throwable $e) {
                     report($e);
                 }
+            }
+            if (in_array($job->kind, ['deploy', 'service_exec', 'site_options', 'adopt'], true)) {
+                app(DokployHandoff::class)->jobFinished($job);
             }
             PointCloudflareDomains::afterJob($job);
             app(SentryReleases::class)->jobFinished($job);

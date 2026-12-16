@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppReleases;
 use App\Support\Projects\Placement;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -38,7 +39,8 @@ use Symfony\Component\Yaml\Yaml;
  *
  * @phpstan-type Route array{host: string, path: string, port: int, https: bool, alias: string, tls: array<string, string>|null}
  * @phpstan-type From array{network?: string|null, services?: array<string, list<mixed>>, top?: list<mixed>}
- * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string, from: From}
+ * @phpstan-type Reach array{labels: list<string>, alias: string}
+ * @phpstan-type Target array{item: ImportItem, domains: list<Route>, joined: bool, rejoin: array<string, mixed>, own: string, from: From, reach: list<Reach>}
  */
 final class DokploySwitch
 {
@@ -110,6 +112,9 @@ final class DokploySwitch
     public function start(Import $import, User $user): array
     {
         $machine = $this->machine($import);
+        if (in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null) {
+            throw new RuntimeException(__('ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.'));
+        }
         $stale = $this->stale($import);
         if (in_array($import->switch_state, self::BUSY, true) && ! $stale) {
             throw new RuntimeException(__('It’s switching already. Wait for it to finish.'));
@@ -207,6 +212,9 @@ final class DokploySwitch
     public function back(Import $import, User $user, bool $anyway = false): void
     {
         $machine = $this->machine($import);
+        if (in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null) {
+            throw new RuntimeException(__('ServerOS’s proxy has ports 80 and 443. Hand them back to Dokploy’s Traefik first.'));
+        }
         // One stuck partway can be switched back too: taking the routes out is always safe.
         $stale = $this->stale($import);
         // And one switched back already, whose apps didn't all leave Dokploy's network.
@@ -377,6 +385,9 @@ final class DokploySwitch
         // A switch, or a switch back, stuck partway may have left its routes in Traefik: it counts as switched until a switch back says they're gone.
         $mayBeLive = $stale && in_array($state, [...self::WRITING, 'reverting'], true);
         $claimed = Import::query()->whereKey($import->id)
+            // Never while ServerOS's proxy has, or is taking, the ports: a handoff starting at the same moment wins or loses as a whole.
+            ->where(fn ($q) => $q->whereNull('handoff_state')->orWhereNotIn('handoff_state', [...DokployHandoff::BUSY, 'handed']))
+            ->whereNull('handed_at')
             ->where(function ($q) use ($none, $from, $stale, $state, $job, $seen) {
                 $q->whereIn('switch_state', $from);
                 if ($none !== false) {
@@ -612,15 +623,7 @@ final class DokploySwitch
         $snapshot = $import->snapshot ?? [];
         $services = self::services($snapshot);
         $names = self::dokployNames($services);
-        $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
-        $databases = self::movedDatabases($items->all());
-        // The databases that apps whose domains are on ServerOS use: their copies there take the writes now.
-        $inUse = [];
-        foreach ($items->where('routed', true) as $item) {
-            foreach (self::databasesOf($snapshot, $item->key, $databases) as $database) {
-                $inUse[$database->id] = true;
-            }
-        }
+        [$items, $databases, $inUse] = self::moved($import);
         $candidates = [];
         $held = [];
         $copy = [];
@@ -725,6 +728,49 @@ final class DokploySwitch
     }
 
     /**
+     * The moved services, the moved databases among them, and the databases
+     * that apps whose domains are on ServerOS use: their copies there take
+     * the writes now.
+     *
+     * @return array{0: Collection<int, ImportItem>, 1: list<ImportItem>, 2: array<int, true>}
+     */
+    private static function moved(Import $import): array
+    {
+        $snapshot = $import->snapshot ?? [];
+        $items = $import->items()->where('state', ImportItem::DONE)->whereNotNull('service')->orderBy('id')->get();
+        $databases = self::movedDatabases($items->all());
+        $inUse = [];
+        foreach ($items->where('routed', true) as $item) {
+            foreach (self::databasesOf($snapshot, $item->key, $databases) as $database) {
+                $inUse[$database->id] = true;
+            }
+        }
+
+        return [$items, $databases, $inUse];
+    }
+
+    /**
+     * Of the moved databases these apps may use, the ones to copy before
+     * their domains leave Dokploy, by their names on the machine: the rule
+     * plan() holds apps back by (uncopied()). The handoff asks it of every
+     * app it gives domains, those behind basic auth too, which never switch.
+     *
+     * @param  list<ImportItem>  $apps
+     * @return list<string>
+     */
+    public function uncopiedFor(Import $import, array $apps): array
+    {
+        $snapshot = $import->snapshot ?? [];
+        [, $databases, $inUse] = self::moved($import);
+        $copy = [];
+        foreach ($apps as $app) {
+            array_push($copy, ...self::uncopied(self::databasesOf($snapshot, $app->key, $databases), $inUse));
+        }
+
+        return array_values(array_unique($copy));
+    }
+
+    /**
      * The moved databases an app may use: those in its project in Dokploy,
      * and any other its env names (an app can use another project's), in
      * its own settings or the ones its project and environment share.
@@ -790,19 +836,22 @@ final class DokploySwitch
     }
 
     /**
-     * Why nothing switches while databases' data needs copying: copy it
-     * first. With domains on ServerOS, its databases take the writes, so
-     * copying waits for a switch back.
+     * Why nothing switches, or hands over, while databases' data needs
+     * copying: copy it first. With domains on ServerOS, its databases take
+     * the writes, so copying waits for a switch back.
      *
      * @param  list<string>  $names
      */
-    private function copyFirst(Import $import, array $names): string
+    public function copyFirst(Import $import, array $names, bool $handoff = false): string
     {
         $replace = ['names' => implode(', ', $names), 'minutes' => (string) self::copiedWithin()];
 
-        return $this->kept($import)
-            ? self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace)
-            : self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace);
+        return match (true) {
+            $handoff && $this->kept($import) => self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch and hand the ports over again.', $replace),
+            $handoff => self::say('Copy the data of :names first, then hand the ports over. Dokploy’s apps take writes until then, so a copy counts for :minutes minutes.', $replace),
+            $this->kept($import) => self::say('Copy the data of :names first. Some domains are on ServerOS now, so switch them back, copy the data, then switch again.', $replace),
+            default => self::say('Copy the data of :names first, then switch. Dokploy’s apps take writes until the switch, so a copy counts for :minutes minutes.', $replace),
+        };
     }
 
     /**
@@ -983,7 +1032,7 @@ final class DokploySwitch
      * @param  list<Domain>  $domains
      * @return list<Domain>
      */
-    private static function enabled(array $domains): array
+    public static function enabled(array $domains): array
     {
         return array_values(array_filter($domains, fn (array $d) => $d['enabled'] ?? true));
     }
@@ -1068,6 +1117,8 @@ final class DokploySwitch
             'own' => '^serveros-'.self::ere($alias).'-[0-9a-f]{7,12}(-b)?\.'.self::ere(self::NETWORK).'\.?$',
             // Docker's bridge when it had none set.
             'from' => ['network' => is_string($spec['network'] ?? null) ? $spec['network'] : null],
+            // Its containers, by the daemon's label, and the name its routes use on Dokploy's network.
+            'reach' => [['labels' => ['com.serveros.app='.$alias], 'alias' => $alias]],
         ];
     }
 
@@ -1090,6 +1141,7 @@ final class DokploySwitch
         }
         $domains = [];
         $joined = true;
+        $reach = [];
         $original = $compose;
         // Each service's networks as they were, and Dokploy's network at the top, as a list of the one value or none.
         $from = ['services' => [], 'top' => is_array($original['networks'] ?? null) && array_key_exists(self::NETWORK, $original['networks']) ? [$original['networks'][self::NETWORK]] : []];
@@ -1110,6 +1162,7 @@ final class DokploySwitch
                 continue;
             }
             $joined = false;
+            $reach[$web] = ['labels' => ['com.docker.compose.project=serveros-'.$item->service, 'com.docker.compose.service='.$web], 'alias' => $alias];
             $from['services'][$web] ??= is_array($original) && array_key_exists('networks', $original['services'][$web]) ? [$original['services'][$web]['networks']] : [];
             $aliases = array_values(array_unique([...(array) ($own[self::NETWORK]['aliases'] ?? []), $alias]));
             $compose['services'][$web]['networks'] = [...$own, self::NETWORK => [...(is_array($own[self::NETWORK] ?? null) ? $own[self::NETWORK] : []), 'aliases' => $aliases]];
@@ -1128,6 +1181,8 @@ final class DokploySwitch
             // Compose names the stack's containers serveros-<app>-<service>-<n>.
             'own' => '^serveros-'.self::ere((string) $item->service).'-[a-z0-9_.-]+-[0-9]+\.'.self::ere(self::NETWORK).'\.?$',
             'from' => $from,
+            // Each service with a domain that isn't on Dokploy's network, by Compose's labels, and its name there.
+            'reach' => array_values($reach),
         ];
     }
 
@@ -1756,12 +1811,14 @@ final class DokploySwitch
     /**
      * A deploy spec with the network an app had before a switch joined it
      * to Dokploy's ($from), or null when it isn't on Dokploy's network now.
+     * Also what a handoff deploys each app with: ServerOS's proxy doesn't
+     * reach it through Dokploy's network.
      *
      * @param  array<string, mixed>  $from
      * @param  array<string, mixed>  $spec
      * @return array<string, mixed>|null
      */
-    private static function unjoined(array $from, array $spec): ?array
+    public static function unjoined(array $from, array $spec): ?array
     {
         if (! isset($from['services'])) {
             if (($spec['network'] ?? null) !== self::NETWORK) {
@@ -2031,6 +2088,9 @@ final class DokploySwitch
         $imports = Import::query()->where('machine_id', $machine->id)
             ->where(fn ($q) => $q->whereNotNull('switched_at')->orWhereIn('switch_state', [...self::BUSY, 'switched']))->get();
         foreach ($imports as $import) {
+            // Once the machine's proxy has the ports (handed_at: Traefik stopped, or about to), Traefik's routes reach nothing, so
+            // its apps needn't stay on Dokploy's network, nor on releases that are: a hand back puts them back on it first.
+            $handedOver = $import->handed_at !== null;
             // Routed, or in routes being written now.
             $items = $import->items()->whereNotNull('service')->where(fn ($q) => $q->where('routed', true)->orWhere('route_state', 'sent'))->get()
                 ->filter(fn (ImportItem $item) => $item->routed || in_array($import->switch_state, self::WRITING, true));
@@ -2038,9 +2098,10 @@ final class DokploySwitch
             foreach ($items as $item) {
                 $app = (string) $item->service;
                 if ($kind === 'deploy' && $service === $app) {
-                    if (! self::keepsNetwork($machine, $import, $item, $job, $id)) {
+                    if (! $handedOver && ! self::keepsNetwork($machine, $import, $item, $job, $id)) {
                         return __(':app serves domains switched from Dokploy, so it has to stay on Dokploy’s network. Switch the domains back on the import first.', ['app' => $app]);
                     }
+                    // Kept once handed over too: a hand back puts the app back behind Traefik's routes, which still name that port.
                     if (($port = self::portLeft($machine, $import, $item, $job, $id)) !== null) {
                         return __(':app serves domains switched from Dokploy, which Traefik reaches on port :port, and this deploy moves it off that port. Switch the domains back on the import first, then switch them again once it’s deployed.', ['app' => $app, 'port' => (string) $port]);
                     }
@@ -2049,7 +2110,7 @@ final class DokploySwitch
                         return __(':app serves domains switched from Dokploy, and :key in its env names :name, which on Dokploy’s network leads to Dokploy’s own service. Change it, or switch the domains back on the import first.', ['app' => $app, 'key' => $reached[0], 'name' => $reached[1]]);
                     }
                 }
-                if ($kind === 'rollback' && $service === $app) {
+                if ($kind === 'rollback' && $service === $app && ! $handedOver) {
                     return __(':app serves domains switched from Dokploy, and the release before isn’t on Dokploy’s network, so it can’t roll back now. Switch the domains back on the import first.', ['app' => $app]);
                 }
                 if ($kind === 'service_remove' && collect(Placement::containers($machine, $app))->contains(fn (array $c) => ($c['key'] ?? null) === $service && ! AppReleases::retired($machine, $c))) {
@@ -2633,7 +2694,7 @@ final class DokploySwitch
      *
      * @param  array{host: string, path: string}  $domain
      */
-    private static function host(array $domain): ?string
+    public static function host(array $domain): ?string
     {
         $host = strtolower($domain['host']);
 
@@ -2647,7 +2708,8 @@ final class DokploySwitch
      */
     public static function live(Import $import): bool
     {
-        return in_array($import->switch_state, [...self::BUSY, 'switched'], true) || $import->switched_at !== null;
+        return in_array($import->switch_state, [...self::BUSY, 'switched'], true) || $import->switched_at !== null
+            || in_array($import->handoff_state, [...DokployHandoff::BUSY, 'handed'], true) || $import->handed_at !== null;
     }
 
     private function machine(Import $import): Machine

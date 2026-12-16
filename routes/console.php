@@ -24,6 +24,7 @@ Schedule::command('traffic:roll-up')->everyTenMinutes()->withoutOverlapping(10);
 Schedule::command('logs:flush-buffers')->everyMinute()->withoutOverlapping(5);
 Schedule::command('view-as:close-stale')->everyFiveMinutes()->withoutOverlapping();
 Schedule::command('imports:tidy')->everyFiveMinutes()->withoutOverlapping();
+Schedule::command('imports:watch-handoffs')->everyMinute()->withoutOverlapping(5);
 // Serverless apps' custom domains on AWS: a certificate ACM has issued goes on CloudFront.
 Schedule::job(new CheckServerlessDomains)->everyTwoMinutes()->name('serverless-domains')->withoutOverlapping(10);
 Schedule::command('monitors:run')->everyThirtySeconds()->withoutOverlapping(5)->runInBackground();

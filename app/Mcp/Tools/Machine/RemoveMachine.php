@@ -9,6 +9,7 @@ use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Models\BackupDestination;
 use App\Models\Machine;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Machines\MachineMoves;
 use Illuminate\Support\Facades\DB;
@@ -69,6 +70,9 @@ final class RemoveMachine extends Tool
         $warning = 'This can’t be undone.'.($destinations->isEmpty() ? '' : ' It also removes the backup destination '
             .$destinations->map(fn (BackupDestination $d) => "“{$d->name}”")->implode(', ').' it receives backups for'
             .($senders->isEmpty() ? '.' : ', so '.$senders->pluck('name')->implode(', ').' will stop backing up until given another.'));
+        if (($why = DokployHandoff::keepsMachine($machine)) !== null) {
+            throw new ToolError($why);
+        }
         ServerWork::confirm($data, $machine->name, 'machine', $warning);
 
         $name = $machine->name;

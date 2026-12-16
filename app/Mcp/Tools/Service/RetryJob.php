@@ -9,6 +9,7 @@ use App\Mcp\Tool;
 use App\Mcp\ToolError;
 use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppDeploys;
+use App\Support\Imports\Dokploy\DokployHandoff;
 
 final class RetryJob extends Tool
 {
@@ -53,6 +54,10 @@ final class RetryJob extends Tool
 
         if ($job->kind !== 'deploy') {
             throw new ToolError("Only deploys can be retried. This is a {$job->kind} job: do the action again instead.");
+        }
+        // A handoff's one-off step only runs as part of the handoff, which checks Traefik first.
+        if (DokployHandoff::isStep($job->machine_id, $job->service)) {
+            throw new ToolError('This step belongs to a Dokploy import’s handoff. Use Hand over ports or Hand back on the import instead.');
         }
         if (! $job->isRetryable()) {
             throw new ToolError('This deploy was sent before ServerOS kept deploy settings, so it can’t be retried. Deploy it again from the library.');

@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\CreditsWhoStartedIt;
 use App\Support\Deploys\DeployFailure;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -126,7 +127,8 @@ class DaemonJob extends Model
 
     public function isRetryable(): bool
     {
-        return $this->kind === 'deploy' && $this->command !== null;
+        // A Dokploy handoff's one-off step only goes out from the handoff, so nothing offers to send it again.
+        return $this->kind === 'deploy' && $this->command !== null && ! DokployHandoff::isStep($this->machine_id, $this->service);
     }
 
     /** @return BelongsTo<Machine, $this> */

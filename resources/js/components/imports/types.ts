@@ -33,6 +33,27 @@ export type ImportSummary = {
         // Domains Dokploy's apps didn't answer for at the last switch back, which didn't go ahead.
         silent: string[];
     } | null;
+    // Ports 80 and 443, from Dokploy's Traefik to ServerOS's proxy.
+    handoff: {
+        state:
+            | 'checking'
+            | 'freeing'
+            | 'routing'
+            | 'verifying'
+            | 'handed'
+            | 'failed'
+            | 'restoring'
+            | 'awaiting'
+            | 'restored';
+        note: string | null;
+        at: string | null;
+        // Stuck partway: Hand over ports, or Hand back, takes it over.
+        stale: boolean;
+        // Handed back, with apps that didn't get back on Dokploy's network: Hand back again puts them back.
+        rejoin: boolean;
+        // Handed back, with apps on their way back onto Dokploy's network.
+        rejoining: boolean;
+    } | null;
     createdAt: string | null;
 };
 

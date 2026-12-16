@@ -281,6 +281,23 @@ test('a server isn’t deleted with its machine while an import’s domains are 
         ->and(IntegrationServer::query()->count())->toBe(1);
 });
 
+test('deleting the server waits until a Dokploy import has given its ports back', function () {
+    [$workspace, $machine, , $vultr] = vultrLinkedMachine();
+    $import = Import::query()->forceCreate(['workspace_id' => $workspace->id, 'user_id' => $workspace->owner_id, 'machine_id' => $machine->id, 'platform' => 'dokploy',
+        'source' => 'api', 'label' => 'https://dokploy.example.com', 'status' => Import::READY, 'handoff_state' => 'handed', 'handed_at' => now()]);
+
+    foreach ([false, true] as $keep) {
+        $this->actingAs($workspace->owner)->delete(vultrUrl($machine, ''), ['confirm' => 'web-1', 'keep' => $keep])
+            ->assertSessionHasErrors(['confirm' => 'web-1’s ports 80 and 443 are handed over, or being handed over, for the import from https://dokploy.example.com. Hand them back on the import first.']);
+    }
+    expect($vultr->called('DELETE'))->toBe([])
+        ->and($machine->fresh())->not->toBeNull();
+
+    $import->forceFill(['handoff_state' => 'restored', 'handed_at' => null])->save();
+    $this->actingAs($workspace->owner)->delete(vultrUrl($machine, ''), ['confirm' => 'web-1'])->assertRedirect();
+    expect($machine->fresh())->toBeNull();
+});
+
 test('busy Vultr reads are tried again, but a POST is never sent twice after a server error', function () {
     [$workspace, $machine, $integration, $vultr, $id] = vultrLinkedMachine();
 

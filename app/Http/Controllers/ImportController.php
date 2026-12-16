@@ -11,6 +11,7 @@ use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
 use App\Support\Imports\Dokploy\DokployData;
+use App\Support\Imports\Dokploy\DokployHandoff;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Dokploy\DokploySwitch;
 use App\Support\Imports\Imports;
@@ -32,6 +33,9 @@ use Inertia\Response;
  */
 class ImportController extends Controller
 {
+    /** The props the import page asks for every few seconds while something runs: cheap ones only. */
+    public const POLLED = ['summary', 'moves'];
+
     #[Audited]
     public function store(Request $request, Workspace $workspace): RedirectResponse
     {
@@ -84,6 +88,20 @@ class ImportController extends Controller
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // What Hand over ports would do, worked out once for the props that show it.
+        $handoff = null;
+        $plan = function () use ($import, &$handoff): array {
+            if ($handoff !== null) {
+                return $handoff;
+            }
+            $machine = $import->machine;
+            if ($machine === null || $import->status !== Import::READY || ! DokployHandoff::enabled()) {
+                return $handoff = ['targets' => [], 'problems' => [], 'warnings' => [], 'minutes' => 0];
+            }
+            $plan = app(DokployHandoff::class)->plan($import, $machine);
+
+            return $handoff = [...$plan, 'minutes' => app(DokployHandoff::class)->minutes($machine, $plan['targets'])];
+        };
 
         return Inertia::render('workspace/ImportShow', [
             'workspace' => $workspace->toPageProps(),
@@ -104,6 +122,19 @@ class ImportController extends Controller
             },
             // Each moved app that stays on Dokploy when the domains switch, and why, or whose domains are on ServerOS.
             'routes' => fn () => (! DokploySwitch::on() && $import->switch_state === null) || $import->status !== Import::READY ? (object) [] : (object) app(DokploySwitch::class)->rows($import),
+            // Moved apps Hand over ports would give their domains to ServerOS's proxy (with those behind basic auth).
+            'handable' => fn () => count($plan()['targets']),
+            // What has to be sorted out before Hand over ports can run: shown with it, or instead of it.
+            'handoffProblems' => fn () => $plan()['problems'],
+            // What to know before: Dokploy's own page going offline with Traefik, say.
+            'handoffWarnings' => fn () => $plan()['warnings'],
+            // About how long the sites are down while the apps are deployed again.
+            'handoffMinutes' => fn () => $plan()['minutes'],
+            // Whether Hand over ports is turned on for this panel. Off, Hand back stays while ServerOS's proxy may have the ports.
+            'handoffEnabled' => DokployHandoff::enabled(),
+            // What the page asks for again while something runs: what changes as it runs, and none of what's worked out
+            // from what was read (each move, switch or handoff plan). Those come again when a state changes.
+            'polled' => self::POLLED,
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -259,6 +290,32 @@ class ImportController extends Controller
     }
 
     #[Audited]
+    public function handoff(Request $request, Workspace $workspace, Import $import, DokployHandoff $handoff): RedirectResponse
+    {
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        // It stops and starts containers and the machine's proxy, as root on the machine.
+        Gate::authorize('manageMachines', $workspace);
+        $back = $request->boolean('back');
+        // Turned off, it isn't there, but for handing back what may be on ServerOS's proxy still.
+        abort_unless(DokployHandoff::enabled() || ($back && $handoff->givesBack($import)), 404);
+
+        try {
+            $done = $back ? $handoff->back($import, $request->user()) : $handoff->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        // Stopping a stuck check gives nothing back: it hadn't changed anything.
+        Activity::record($workspace, match (true) {
+            $done === 'cancelled' => 'import.handoff_cancel',
+            $back => 'import.handoff_back',
+            default => 'import.handoff',
+        }, $import->label, $import->machine);
+
+        return back();
+    }
+
+    #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
@@ -275,6 +332,10 @@ class ImportController extends Controller
             if ($locked !== null && $locked->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
                 ->when($locked->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
                 throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
+            }
+            // A take-over of Traefik its handoff sent may still take: only the import knows to let go of it.
+            if ($locked !== null && ($why = app(DokployHandoff::class)->unfinished($locked)) !== null) {
+                throw ValidationException::withMessages(['import' => $why]);
             }
             if ($locked !== null && ($why = DokploySwitch::unfinished($locked)) !== null) {
                 throw ValidationException::withMessages(['import' => $why]);

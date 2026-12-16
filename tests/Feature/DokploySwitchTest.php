@@ -3020,3 +3020,18 @@ test('a switch stops at the first domain that doesn’t answer, and puts the rou
         ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
     exec('rm -rf '.escapeshellarg($run['dir']));
 });
+
+test('once the ports are handed over, a switched app still may not move off the port Traefik’s routes use, as a hand back puts it behind them again', function () {
+    [$workspace, $machine, $import] = dokploySwitchImport(traefikManaged: true);
+    dokploySwitchJoined($import);
+    dokploySwitchSpec('storefront', fn (array $spec) => [...$spec, 'build' => ['method' => 'image', 'image' => 'nginx']]);
+    dokploySwitchAll($workspace, $import);
+    $storefront = DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->sole()->command['job'];
+
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    expect(fn () => app(DaemonJobQueue::class)->deploy($machine, $workspace->owner, [...$storefront, 'port' => 4000]))
+        ->toThrow(RuntimeException::class, 'storefront serves domains switched from Dokploy, which Traefik reaches on port 3000, and this deploy moves it off that port.');
+    // Anything else about it still deploys.
+    app(DaemonJobQueue::class)->deploy($machine, $workspace->owner, [...$storefront, 'env' => ['LOG_LEVEL' => 'debug']]);
+    expect(DaemonJob::query()->where('service', 'storefront')->where('kind', 'deploy')->where('state', 'queued')->count())->toBe(1);
+});
