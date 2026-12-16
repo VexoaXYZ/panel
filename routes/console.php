@@ -15,7 +15,7 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::call(Heartbeat::Scheduler->record(...))->everyMinute()->name('scheduler-heartbeat');
-if (Edition::selfHosted()) {
+if (Edition::selfHosted() && Heartbeat::queueNeedsWorker()) {
     Schedule::job(new RecordQueueHeartbeat)->everyMinute()->name('queue-heartbeat')
         ->before(fn () => Heartbeat::Worker->startMonitoring());
 }

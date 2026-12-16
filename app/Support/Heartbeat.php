@@ -31,6 +31,16 @@ enum Heartbeat: string
         return $this === self::Worker ? 45 : 3;
     }
 
+    public static function queueNeedsWorker(): bool
+    {
+        $connection = config('queue.connections.'.config('queue.default'));
+        if (($connection['driver'] ?? null) === 'failover') {
+            $connection = config('queue.connections.'.$connection['connections'][0]);
+        }
+
+        return ! in_array($connection['driver'] ?? null, [null, 'sync', 'deferred', 'background', 'null'], true);
+    }
+
     public function startMonitoring(): void
     {
         Cache::add($this->value.':started', now()->timestamp);
@@ -39,6 +49,10 @@ enum Heartbeat: string
     /** @return array{ok: bool, last_run: string|null}|null */
     public function monitoredStatus(): ?array
     {
+        if ($this === self::Worker && ! self::queueNeedsWorker()) {
+            return null;
+        }
+
         $status = $this->status();
         if ($status['ok']) {
             return $status;

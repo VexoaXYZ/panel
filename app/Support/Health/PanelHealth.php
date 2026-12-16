@@ -50,7 +50,7 @@ final class PanelHealth
     {
         $host = self::host();
         // A stopped scheduler cannot run its own hourly check.
-        if ($host['scheduler'] !== null && ! $host['scheduler']['ok']) {
+        if (! request()->prefetch() && $host['scheduler'] !== null && ! $host['scheduler']['ok']) {
             self::warnAdmins('panel.scheduler_stopped');
         }
 

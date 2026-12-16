@@ -256,7 +256,8 @@ test('a live worker and scheduler do not warn, including when disk usage is unav
         ->and(Activity::query()->whereLike('action', 'panel.%')->exists())->toBeFalse();
 })->with([89, null]);
 
-test('the scheduler dispatches a queue heartbeat every minute on self-hosted installs', function () {
+test('minute ticks leave one pending queue heartbeat while the worker is stopped', function () {
+    config(['queue.default' => 'database']);
     $events = fn () => collect(app(Schedule::class)->events())->where('description', 'queue-heartbeat');
     expect($events())->toBeEmpty();
     require base_path('routes/console.php');
@@ -264,7 +265,36 @@ test('the scheduler dispatches a queue heartbeat every minute on self-hosted ins
     $job = $events()->sole();
     expect($job->expression)->toBe('* * * * *');
     $job->run(app());
-    expect(Cache::get(Heartbeat::Worker->value))->toBe(now()->timestamp);
+    $this->travel(1)->minute();
+    $job->run(app());
+    $this->travel(2)->hours();
+    $job->run(app());
+    expect(json_decode(DB::table('jobs')->sole()->payload, true)['displayName'])->toBe(RecordQueueHeartbeat::class);
+});
+
+test('queues without a worker skip probes and ignore stale worker heartbeats', function (string $connection) {
+    config(['queue.default' => $connection, 'queue.connections.failover.connections' => ['sync', 'database']]);
+    Workspace::factory()->create();
+    Heartbeat::Worker->record();
+    $this->travel(1)->hour();
+    Heartbeat::Scheduler->record();
+
+    require base_path('routes/console.php');
+    expect(collect(app(Schedule::class)->events())->where('description', 'queue-heartbeat'))->toBeEmpty()
+        ->and(PanelHealth::host()['worker'])->toBeNull();
+    $this->artisan('panel:check-health')->assertSuccessful();
+    expect(Activity::query()->where('action', 'panel.worker_stopped')->exists())->toBeFalse();
+})->with(['sync', 'deferred', 'background', 'failover']);
+
+test('prefetching General returns scheduler health without warning admins', function () {
+    $owner = Workspace::factory()->create();
+    $this->travel(1)->hour();
+    $this->actingAs($owner->owner)->get(healthUrl($owner), ['Purpose' => 'prefetch'])
+        ->assertInertia(fn (Assert $page) => $page->where('panelHealth.scheduler.ok', false));
+    expect(Activity::query()->where('action', 'panel.scheduler_stopped')->exists())->toBeFalse();
+
+    $this->get(healthUrl($owner))->assertOk();
+    expect(Activity::query()->where('action', 'panel.scheduler_stopped')->count())->toBe(1);
 });
 
 test('a busy worker gets 45 minutes and is only assessed while the scheduler is running', function () {
