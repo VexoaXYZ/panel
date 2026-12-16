@@ -4,6 +4,7 @@ use App\Models\SavedView;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Support\Tags\Tags;
+use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia as Assert;
 
 /** @param  array<string, mixed>  $filters */
@@ -280,6 +281,18 @@ test('machine views only accept tags from this workspace on create and update', 
     expect(SavedView::query()->sole()->filters)->toBe($view->filters);
 });
 
+test('machine views accept tags with ids past 20', function () {
+    $workspace = Workspace::factory()->create();
+    $tag = Tags::create($workspace, 'web');
+    DB::table('tags')->where('id', $tag->id)->update(['id' => 4821]);
+
+    $this->actingAs($workspace->owner)->post($workspace->url('/saved-views'), [
+        'page' => 'machines', 'name' => 'Web', 'filters' => ['tags' => ['4821']],
+    ])->assertSessionHasNoErrors()->assertRedirect();
+
+    expect(SavedView::query()->sole()->filters['tags'])->toBe(['4821']);
+});
+
 test('machine views reject invalid filters', function (array $filters, string $error) {
     $workspace = Workspace::factory()->create();
 
@@ -293,6 +306,8 @@ test('machine views reject invalid filters', function (array $filters, string $e
     [['env' => 'preview'], 'filters.env'],
     [['provider' => ['Hetzner']], 'filters.provider'],
     [['tags' => ['web']], 'filters.tags.0'],
+    [['tags' => ['01']], 'filters.tags.0'],
+    [['tags' => [str_repeat('9', 25)]], 'filters.tags.0'],
     [['match' => 'either'], 'filters.match'],
     [['group' => 'status'], 'filters.group'],
     [['sort' => 'newest'], 'filters.sort'],

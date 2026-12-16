@@ -67,8 +67,9 @@ final class SavedViews
         }
 
         if ($page === 'machines') {
+            // A tag id as text. No `integer` rule: with it, `max:20` would cap the id's value, not its length.
             $rules['filters.tags.*'] = [
-                'bail', ...$rules['filters.tags.*'], 'integer', 'regex:/^[1-9][0-9]*$/D',
+                'bail', 'string', 'regex:/^[1-9][0-9]{0,17}$/D',
                 Rule::exists('tags', 'id')->where('workspace_id', $workspace->id),
             ];
             $rules['filters.group'][] = 'regex:/^(provider|region|tier|scope:[^:]+)$/D';
