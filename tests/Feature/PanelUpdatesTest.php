@@ -22,7 +22,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 
-const PANEL_RELEASES = 'https://api.github.com/repos/serveroshq/panel/releases';
+const PANEL_RELEASES = 'https://api.github.com/repos/serveroshq/panel/releases?per_page=100';
 
 beforeEach(function () {
     $this->versionFile = tempnam(sys_get_temp_dir(), 'serveros-version');
@@ -152,6 +152,22 @@ test('checking finds a newer release on GitHub, and an unreachable GitHub keeps 
     panelReleases('v9.0.0');
     $this->artisan('panel:check-updates')->assertSuccessful();
     expect(PanelUpdates::available())->toBeNull();
+});
+
+test('a page of prereleases keeps the last stable release and version choices', function () {
+    $previous = PanelUpdates::check();
+
+    Http::swap(new Factory);
+    Http::fake([PANEL_RELEASES => Http::response([
+        ['tag_name' => 'v1.5.0', 'prerelease' => true],
+    ])]);
+    PanelUpdates::check();
+
+    expect(PanelUpdates::lastCheck())->toMatchArray([
+        'reached' => true,
+        'release' => $previous['release'],
+        'versions' => ['1.4.0'],
+    ]);
 });
 
 test('releases named for their day come after the numbered ones, and a second one that day after the first', function () {

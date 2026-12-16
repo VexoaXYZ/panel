@@ -38,10 +38,10 @@ final class PanelUpdates
     public static function check(): array
     {
         $releases = self::fetch();
-        $previous = $releases === false ? self::lastCheck() : null;
+        $previous = is_array($releases) ? null : self::lastCheck();
         $check = [
             'release' => $releases[0] ?? $previous['release'] ?? null,
-            'versions' => $releases === false ? ($previous['versions'] ?? []) : array_column($releases, 'version'),
+            'versions' => is_array($releases) ? array_column($releases, 'version') : ($previous['versions'] ?? []),
             'checkedAt' => now()->getTimestamp(),
             'reached' => $releases !== false,
         ];
@@ -258,8 +258,8 @@ final class PanelUpdates
         return is_string($version) && strlen($version) <= 40 && preg_match('/^\d+\.\d+\.\d+(?:\.\d+)?$/D', $version) === 1;
     }
 
-    /** @return list<Release>|false */
-    private static function fetch(): array|false
+    /** @return list<Release>|false|null */
+    private static function fetch(): array|false|null
     {
         $feed = (string) config('serveros.updates.feed_url');
         if (! filter_var($feed, FILTER_VALIDATE_URL)) {
@@ -298,6 +298,10 @@ final class PanelUpdates
                 'url' => is_string($url) && str_starts_with($url, 'https://') ? $url : null,
                 'publishedAt' => is_string($published) ? $published : null,
             ];
+        }
+        // A page of prereleases can push the last stable release out of view.
+        if ($releases === [] && array_is_list($data)) {
+            return null;
         }
         uksort($releases, fn (string $a, string $b): int => version_compare($b, $a));
 

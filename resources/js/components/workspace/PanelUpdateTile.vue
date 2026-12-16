@@ -96,7 +96,7 @@ const UPDATE_COMMAND = 'serveros-panel upgrade && serveros-panel schedule';
 
 const needsUpdater = computed(
     () =>
-        state.value.available &&
+        versions.value.length > 0 &&
         state.value.docker &&
         !state.value.updater &&
         !pending.value,
@@ -128,8 +128,7 @@ const headline = computed(() => {
 });
 
 const details = computed(() => {
-    const { current, latest, update, checkedAt, reached, docker, updater } =
-        state.value;
+    const { current, latest, update, checkedAt, reached, docker } = state.value;
     if (pending.value) {
         return [
             update?.status === 'running'
@@ -170,7 +169,7 @@ const details = computed(() => {
                 'Update it the way it was installed, as in Upgrading in the self-hosting guide.',
             ),
         );
-    } else if (state.value.available && !updater) {
+    } else if (needsUpdater.value) {
         lines.push(
             trans(
                 'To update now, run this on the server as root. It also turns on the Update button here, which otherwise turns on by itself after the nightly backup.',
@@ -316,7 +315,11 @@ onBeforeUnmount(() => clearInterval(timer));
                     {{ $t('What’s new') }}
                 </a>
                 <SelectMenu
-                    v-if="canUpdate && (versions.length > 1 || state.rollback)"
+                    v-if="
+                        (canUpdate &&
+                            (versions.length > 1 || state.rollback)) ||
+                        (needsUpdater && state.rollback)
+                    "
                     :model-value="target"
                     :options="versions"
                     :aria-label="$t('Version')"
@@ -344,7 +347,10 @@ onBeforeUnmount(() => clearInterval(timer));
                     {{ $t('Copy command') }}
                 </AppButton>
                 <AppButton
-                    v-if="!state.available && state.current !== 'dev'"
+                    v-if="
+                        (!state.available || !state.reached) &&
+                        state.current !== 'dev'
+                    "
                     size="sm"
                     :disabled="busy"
                     @click="checkNow"
