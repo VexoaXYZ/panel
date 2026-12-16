@@ -10,12 +10,13 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
-/** @phpstan-type Certificate array{status: 'ok'|'expiring'|'expired'|'local'|'cloudflare'|'plain'|'unreachable', host: string, expiresAt: string|null, daysLeft: int|null, issuer: string|null, checkedAt: string} */
+/**
+ * @phpstan-type Certificate array{status: 'ok'|'expiring'|'expired'|'local'|'cloudflare'|'plain'|'unreachable', host: string, expiresAt: string|null, daysLeft: int|null, issuer: string|null, checkedAt: string}
+ * @phpstan-type Gateway array{status: 'ok'|'expiring'|'expired'|'local'|'unreachable'|'mismatch', host: string, expiresAt: string|null, daysLeft: int|null, issuer: string|null, checkedAt: string}
+ */
 final class PanelHealth
 {
     public const CERTIFICATE = 'panel-health:certificate';
-
-    public const GATEWAY = 'panel-health:gateway';
 
     public const TUNNEL = 'panel-health:tunnel';
 
@@ -34,20 +35,21 @@ final class PanelHealth
         return Cache::remember(self::CERTIFICATE, now()->addHour(), fn () => self::checkCertificate((string) config('app.url')));
     }
 
-    /** @return ($fresh is true ? Certificate|null : Certificate|array{status: 'pending'}|null) */
+    /** @return ($fresh is true ? Gateway|null : Gateway|array{status: 'pending'}|null) */
     public static function gateway(bool $fresh = false): ?array
     {
         if (! config('daemon.install_ready')) {
             return null;
         }
+        $address = config('daemon.gateway_host') ?: parse_url((string) config('app.url'), PHP_URL_HOST);
+        $key = 'panel-health:gateway:'.sha1($address.'|'.config('daemon.gateway_probe_host'));
         if (! $fresh) {
-            return Cache::get(self::GATEWAY, ['status' => 'pending']);
+            return Cache::get($key, ['status' => 'pending']);
         }
 
-        $address = config('daemon.gateway_host') ?: parse_url((string) config('app.url'), PHP_URL_HOST);
         $result = self::checkCertificate('tls://'.$address, gateway: true);
         // Keep the last result available while the next hourly check runs.
-        Cache::put(self::GATEWAY, $result, now()->addHours(2));
+        Cache::put($key, $result, now()->addHours(2));
 
         return $result;
     }
@@ -111,7 +113,7 @@ final class PanelHealth
         return config('serveros.tunnel') === 'cloudflare';
     }
 
-    /** @return Certificate */
+    /** @return ($gateway is true ? Gateway : Certificate) */
     private static function checkCertificate(string $url, bool $gateway = false): array
     {
         $host = (string) parse_url($url, PHP_URL_HOST);
@@ -137,6 +139,7 @@ final class PanelHealth
 
         $seconds = $cert['expiresAt'] - now()->getTimestamp();
         $status = match (true) {
+            $gateway && ! $cert['matchesHost'] => 'mismatch',
             // Caddy's own authority (local installs) issues certificates for
             // hours at a time and renews them itself.
             (! $gateway || $seconds > 0) && str_contains((string) $cert['issuer'], 'Caddy Local Authority') => 'local',

@@ -15,6 +15,7 @@ type Certificate = {
         | 'local'
         | 'cloudflare'
         | 'plain'
+        | 'mismatch'
         | 'unreachable';
     host: string;
     expiresAt: string | null;
@@ -90,6 +91,13 @@ function certificateRow(cert: Certificate, gateway = false): Row {
                           ),
                     checked,
                 ].join(' '),
+                tone: 'bad',
+            };
+        case 'mismatch':
+            return {
+                label,
+                value: trans('Answers with a certificate for another name'),
+                detail: checked,
                 tone: 'bad',
             };
         case 'local':

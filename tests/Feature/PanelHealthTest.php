@@ -66,7 +66,7 @@ function fakeCertificate(?DateTimeInterface $expires, ?string $issuer = null): o
             $this->connectHost = $connectHost;
 
             if ($host !== 'panel.example.com' || $port !== 443) {
-                return $this->gateway;
+                return $this->gateway === null ? null : $this->gateway + ['matchesHost' => true];
             }
 
             return $this->answer;
@@ -506,9 +506,10 @@ test('the gateway uses the advertised name for TLS and the configured probe addr
 
 test('disabled enrollment skips gateway checks and hides even a cached outage', function () {
     $workspace = Workspace::factory()->create();
-    config(['daemon.install_ready' => false]);
-    cache()->put(PanelHealth::GATEWAY, ['status' => 'unreachable']);
     $this->certs->gateway = null;
+    expect(PanelHealth::gateway(fresh: true)['status'])->toBe('unreachable');
+    $this->certs->asked = [];
+    config(['daemon.install_ready' => false]);
 
     $this->artisan('panel:check-health')->doesntExpectOutputToContain('Gateway')->assertSuccessful();
     $this->actingAs($workspace->owner)->get(healthUrl($workspace))
@@ -556,22 +557,29 @@ test('gateway problems warn only install admins once a day and fail the check', 
     Workspace::factory()->create();
     $this->artisan('panel:check-health')->assertSuccessful();
     expect(PanelHealth::gateway()['status'])->toBe('ok');
-    $this->certs->gateway = $days === null ? null : ['expiresAt' => now()->addDays($days)->getTimestamp(), 'issuer' => 'ServerOS'];
+    $this->certs->gateway = $days === null ? null : ['expiresAt' => now()->addDays($days)->getTimestamp(), 'issuer' => 'ServerOS', 'matchesHost' => $status !== 'mismatch'];
+    $this->certs->answer['matchesHost'] = false;
 
     $this->artisan('panel:check-health')->expectsOutputToContain("Gateway panel.example.com:8443: {$status}")->assertFailed();
     $this->artisan('panel:check-health')->assertFailed();
 
-    $warnings = Activity::query()->whereIn('action', ['panel.gateway_unreachable', 'panel.gateway_certificate_expiring']);
+    $warnings = Activity::query()->whereIn('action', ['panel.gateway_unreachable', 'panel.gateway_certificate_expiring', 'panel.gateway_certificate_mismatch']);
     $warning = $warnings->sole();
     expect($warning->workspace_id)->toBe($workspace->id)
         ->and(ActivityLine::sentence($warning))->toBe('panel.example.com:8443 '.$sentence)
+        ->and(PanelHealth::gateway()['daysLeft'])->toBe($days === null ? null : max(0, $days))
         ->and(PanelHealth::gateway()['status'])->toBe($status)
         ->and(PanelHealth::certificate()['status'])->toBe('ok');
 
+    $admin = Workspace::factory()->create(['owner_id' => User::factory()->create(['is_admin' => true])]);
+    $this->artisan('panel:check-health')->assertFailed();
+    expect($warnings->pluck('workspace_id')->all())->toEqualCanonicalizing([$workspace->id, $admin->id]);
+
     $this->travel(25)->hours();
     $this->artisan('panel:check-health')->assertFailed();
-    expect($warnings->count())->toBe(2);
+    expect($warnings->count())->toBe(4);
 })->with([
+    [60, 'mismatch', 'answers with a certificate for another name'],
     [9, 'expiring', 'has a gateway certificate that expires in 9 days'],
     [-1, 'expired', 'has an expired gateway certificate'],
     [null, 'unreachable', 'is unreachable from the panel'],
@@ -585,3 +593,40 @@ test('a panel warning does not hide a gateway outage on the same host', function
     $this->artisan('panel:check-health')->assertFailed();
     expect(Activity::query()->pluck('action')->all())->toContain('panel.certificate_expiring', 'panel.gateway_unreachable');
 });
+
+test('gateway results belong to the configured target', function (string $setting, string $value) {
+    PanelHealth::gateway(fresh: true);
+    expect(PanelHealth::gateway()['status'])->toBe('ok');
+
+    config([$setting => $value]);
+    expect(PanelHealth::gateway())->toBe(['status' => 'pending']);
+})->with([
+    ['daemon.gateway_host', 'other.example.com:8443'],
+    ['daemon.gateway_host', 'panel.example.com:9443'],
+    ['daemon.gateway_probe_host', 'host.docker.internal'],
+]);
+
+test('gateway names match the leaf certificate', function (string $host, string $cn, ?string $san, bool $matches) {
+    $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+    $csr = openssl_csr_new(['commonName' => $cn], $key);
+    $config = tempnam(sys_get_temp_dir(), 'gateway');
+    try {
+        file_put_contents($config, "[server]\nbasicConstraints=CA:FALSE\n".($san ? "subjectAltName={$san}\n" : ''));
+        $leaf = openssl_csr_sign($csr, null, $key, 60, ['config' => $config, 'x509_extensions' => 'server']);
+        openssl_x509_export($leaf, $pem);
+        expect(TlsCertificates::matchesHost($pem, $host))->toBe($matches);
+    } finally {
+        unlink($config);
+    }
+})->with([
+    ['gw.example.com', 'other.test', 'DNS:other.test,DNS:GW.example.com', true],
+    ['gw.example.com', 'gw.example.com', 'DNS:other.test', false],
+    ['gw.example.com', 'other.test', 'DNS:*.example.com', true],
+    ['deep.gw.example.com', 'other.test', 'DNS:*.example.com', false],
+    ['example.com', 'other.test', 'DNS:*.example.com', false],
+    ['gw.example.com', '*.example.com', null, true],
+    ['gw.example.com', 'other.test', null, false],
+    ['192.0.2.1', 'other.test', 'IP:192.0.2.1', true],
+    ['192.0.2.1', '192.0.2.1', 'DNS:192.0.2.1', false],
+    ['192.0.2.1', '192.0.2.1', null, false],
+]);

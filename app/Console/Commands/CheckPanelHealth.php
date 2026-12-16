@@ -46,14 +46,16 @@ class CheckPanelHealth extends Command
             $failed = true;
         }
 
-        $gatewayWarning = $gateway !== null && in_array($gateway['status'], ['expiring', 'expired', 'unreachable'], true);
+        $gatewayWarning = $gateway !== null && in_array($gateway['status'], ['expiring', 'expired', 'unreachable', 'mismatch'], true);
         if ($gatewayWarning) {
-            $unreachable = $gateway['status'] === 'unreachable';
-            $action = $unreachable ? 'panel.gateway_unreachable' : 'panel.gateway_certificate_expiring';
-            $message = $unreachable ? 'The machine gateway is unreachable.' : 'The machine gateway’s TLS certificate expires soon or has expired.';
+            [$action, $message] = match ($gateway['status']) {
+                'unreachable' => ['panel.gateway_unreachable', 'The machine gateway is unreachable.'],
+                'mismatch' => ['panel.gateway_certificate_mismatch', 'The machine gateway answers with a certificate for another name.'],
+                default => ['panel.gateway_certificate_expiring', 'The machine gateway’s TLS certificate expires soon or has expired.'],
+            };
             $this->warn($message);
             Log::warning($message, ['host' => $gateway['host'], 'expires_at' => $gateway['expiresAt']]);
-            PanelHealth::warnAdmins($action, $gateway['host'], $unreachable ? [] : ['expires_at' => $gateway['expiresAt'], 'days' => $gateway['daysLeft'], 'expired' => $gateway['status'] === 'expired']);
+            PanelHealth::warnAdmins($action, $gateway['host'], $gateway['status'] === 'unreachable' ? [] : ['expires_at' => $gateway['expiresAt'], 'days' => $gateway['daysLeft'], 'expired' => $gateway['status'] === 'expired']);
             $failed = true;
         }
 
