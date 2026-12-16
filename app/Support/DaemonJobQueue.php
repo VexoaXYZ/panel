@@ -50,6 +50,9 @@ class DaemonJobQueue
     /** Set only while deployHandoffStep sends one of a Dokploy handoff's steps. */
     private bool $handoffStep = false;
 
+    /** Set only while deployHandoffStep sends a hand back's restore, which needs no plan: it's the way back. */
+    private bool $handingBack = false;
+
     public function __construct(private readonly DaemonGatewayClient $gateway) {}
 
     /**
@@ -134,6 +137,11 @@ class DaemonJobQueue
         if (in_array($trigger, [DokploySwitch::BACK, DokploySwitch::BACK_ANYWAY], true)) {
             return null;
         }
+        // So is handing a Dokploy import's ports back: the apps a hand back puts back on Dokploy's network, or takes
+        // the handoff's domains off. Its restore goes through deployHandoffStep. Only DokployHandoff marks them so.
+        if ($trigger === DokployHandoff::BACK) {
+            return null;
+        }
         // Fewer of an app's copies for another machine (stopping them, or
         // draining some) is clean-up, never new work.
         if ($kind === 'scale' && ($job['elsewhere'] ?? false) === true && is_int($job['replicas'] ?? null)
@@ -189,13 +197,15 @@ class DaemonJobQueue
      *
      * @throws RuntimeException
      */
-    public function deployHandoffStep(Machine $machine, User $user, array $job): DaemonJob
+    public function deployHandoffStep(Machine $machine, User $user, array $job, bool $back = false): DaemonJob
     {
         $this->handoffStep = true;
+        $this->handingBack = $back;
         try {
             return $this->deploy($machine, $user, $job, trigger: DokployHandoff::STEP_TRIGGER, snapshot: false);
         } finally {
             $this->handoffStep = false;
+            $this->handingBack = false;
         }
     }
 
@@ -250,7 +260,7 @@ class DaemonJobQueue
      */
     public function queue(Machine $machine, User $user, string $kind, array $job, ?string $service, int $timeoutSecs = 300, ?array $then = null, array $meta = [], bool $hold = false, ?string $trigger = null, bool $audit = true, array $secretEnv = []): DaemonJob
     {
-        if (($reason = self::needsPlan($machine, $kind, $job, $trigger)) !== null) {
+        if (! $this->handingBack && ($reason = self::needsPlan($machine, $kind, $job, $trigger)) !== null) {
             throw new RuntimeException($reason);
         }
         // Copies of another machine's app change only with that app.

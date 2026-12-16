@@ -89,6 +89,12 @@ final class DokployHandoff
     /** What a handoff's one-off step is sent as, so it's known for one once its import is discarded. */
     public const STEP_TRIGGER = 'dokploy-handoff';
 
+    /**
+     * What a hand back's app deploys are sent as (putting switched apps back on Dokploy's network, and taking the
+     * handoff's domains off apps behind basic auth): clean-up, so a workspace whose plan has lapsed can still hand back.
+     */
+    public const BACK = 'dokploy-hand-back';
+
     /** Dokploy's Traefik container. */
     public const TRAEFIK = 'dokploy-traefik';
 
@@ -1069,7 +1075,7 @@ final class DokployHandoff
             }
             try {
                 $this->machine($import);
-                $job = $this->queue->deploy($machine, $user, $spec);
+                $job = $this->queue->deploy($machine, $user, $spec, trigger: self::BACK);
             } catch (RuntimeException $e) {
                 $this->unjoinedStill($import, $item, null, $e->getMessage());
 
@@ -1205,6 +1211,13 @@ final class DokployHandoff
     public function givesBack(Import $import): bool
     {
         return $import->handed_at !== null || $this->unjoined($import);
+    }
+
+    /** Whether any import here has something Hand back could give back (givesBack()): its tool is there for it, turned off too. */
+    public static function anyToGiveBack(): bool
+    {
+        return Import::query()->whereNotNull('handed_at')->exists()
+            || Import::query()->where('handoff_state', 'restored')->whereHas('items', fn ($q) => $q->where('handoff_state', 'unjoined'))->exists();
     }
 
     /**
@@ -1878,7 +1891,7 @@ final class DokployHandoff
 
                 return $kept;
             }
-            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], self::proxyWas($import), $this->reach($import, $machine)), 'restore', host: true));
+            $job = $this->runHelper($machine, $user, $this->helper($import, $machine, self::restoreCommand($unit, self::facts($import)['restart'], self::proxyWas($import), $this->reach($import, $machine)), 'restore', host: true), back: true);
         } catch (RuntimeException $e) {
             $machine = $import->machine;
             // Nothing can reach it now: it waits for the machine, and goes out as soon as it's back.
@@ -2109,7 +2122,7 @@ final class DokployHandoff
      *
      * @param  array<string, mixed>  $spec
      */
-    private function runHelper(Machine $machine, User $user, array $spec): DaemonJob
+    private function runHelper(Machine $machine, User $user, array $spec, bool $back = false): DaemonJob
     {
         // Never over an app of someone's own that has the name.
         if (($taken = self::nameTaken($machine, (string) $spec['service'])) !== null) {
@@ -2120,7 +2133,7 @@ final class DokployHandoff
             throw new RuntimeException(self::t('ServerOS is removing the last step’s container on :machine. Try again in a minute.', ['machine' => $machine->name]));
         }
 
-        return $this->queue->deployHandoffStep($machine, $user, $spec);
+        return $this->queue->deployHandoffStep($machine, $user, $spec, $back);
     }
 
     /**

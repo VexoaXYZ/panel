@@ -2912,6 +2912,59 @@ test('the handoff takes the apps off Dokploy’s network, and a hand back puts t
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertNotFound();
 });
 
+test('a workspace whose plan has lapsed can still hand back: the restore goes out, and the apps go back on Dokploy’s network', function () {
+    [$workspace, $machine, $import] = dokployHandoffImport();
+    handoffJoined($import, $machine);
+    handoffVerifying($workspace, $import);
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('handed');
+
+    $workspace->forceFill(['plan' => null, 'billing_interval' => null, 'trial_ends_at' => now()->subDay()])->save();
+    $machine = $machine->fresh();
+    expect($machine->workspace->isActive())->toBeFalse()
+        // Anything else run in a container still needs a plan, and so does a handoff's own step going forward.
+        ->and(fn () => app(DaemonJobQueue::class)->queue($machine, $workspace->owner, 'service_exec', ['type' => 'service_exec', 'service' => 'docker:tr1', 'command' => 'true'], 'docker:tr1'))->toThrow(RuntimeException::class, 'needs a plan')
+        ->and(DaemonJobQueue::needsPlan($machine, 'deploy', [], DokployHandoff::STEP_TRIGGER))->not->toBeNull();
+
+    $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])->assertSessionHasNoErrors();
+    $restore = DaemonJob::query()->find($import->fresh()->handoff_job_id);
+    expect($import->fresh()->handoff_state)->toBe('restoring')
+        ->and($restore)->kind->toBe('deploy')->trigger->toBe(DokployHandoff::STEP_TRIGGER)
+        ->and(composeInterpolated(Yaml::parse($restore->command['job']['files']['compose.yaml'])['services']['handoff']['command'][2]))->toContain('docker start dokploy-traefik');
+
+    finishHandoffJob($restore->id, 'succeeded');
+    expect($import->fresh()->handoff_state)->toBe('restored')
+        ->and(DaemonJob::query()->where('kind', 'deploy')->where('trigger', DokployHandoff::BACK)->orderBy('service')->pluck('service')->all())->toBe(['admin', 'edge', 'storefront'])
+        ->and(ImportItem::query()->pluck('handoff_state', 'service')->all())->toBe(['storefront' => 'rejoining', 'edge' => 'rejoining', 'admin' => 'rejoining']);
+});
+
+test('turned off, an agent still hands back an import that has something to hand back, and nothing else', function () {
+    [$workspace, , $import] = dokployHandoffImport();
+    // Another import here that has nothing to hand back.
+    $other = Import::query()->forceCreate($import->only(['workspace_id', 'user_id', 'machine_id', 'platform', 'source', 'label', 'status', 'version', 'read_at', 'snapshot']));
+    config()->set('imports.dokploy.handoff', false);
+    $key = mcpKey($workspace);
+    [, $secret] = McpToken::issueKey($workspace, $workspace->owner, 'CI', Scopes::ALL, McpToken::API);
+    $tools = fn () => collect(mcpRequest($workspace, $key, 'tools/list')->json('result.tools'))->pluck('name');
+    expect($tools())->not->toContain('hand_over_import_ports');
+
+    $import->forceFill(['handoff_state' => 'handed', 'handed_at' => now()])->save();
+    expect($tools())->toContain('hand_over_import_ports');
+    $over = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $import->id, 'confirm' => 'old-box']);
+    expect($over['error'])->toBeTrue()->and($over['text'])->toContain('Only handing back (back: true) is');
+    $nothing = mcpCall($workspace, $key, 'hand_over_import_ports', ['import' => $other->id, 'confirm' => 'old-box', 'back' => true]);
+    expect($nothing['error'])->toBeTrue()->and($nothing['text'])->toContain('this import has nothing to hand back')
+        ->and($other->fresh()->handoff_state)->toBeNull();
+
+    $this->withHeader('Authorization', "Bearer {$secret}")->postJson("/api/v1/imports/{$import->id}/handoff", ['confirm' => 'old-box'])->assertClientError();
+    $this->withHeader('Authorization', "Bearer {$secret}")->postJson("/api/v1/imports/{$import->id}/handoff", ['confirm' => 'old-box', 'back' => true])->assertSuccessful();
+    expect($import->fresh()->handoff_state)->toBe('restoring');
+
+    finishHandoffJob($import->fresh()->handoff_job_id, 'succeeded');
+    expect($import->fresh())->handoff_state->toBe('restored')->handed_at->toBeNull()
+        ->and($tools())->not->toContain('hand_over_import_ports');
+});
+
 test('an app getting back on Dokploy’s network whose deploy’s word never came is settled by the watchdog, so Hand back tries it again', function () {
     [$workspace, $machine, $import] = dokployHandoffImport();
     handoffJoined($import, $machine);
