@@ -2543,7 +2543,7 @@ test('a switch Traefik doesn’t take puts everything back', function () {
     exec('rm -rf '.escapeshellarg($run['dir']));
 });
 
-test('a switch ends by itself before its time is up, however many domains hang', function () {
+test('a switch ends by itself before its time is up when its domains hang, at the first one', function () {
     $probes = implode("\n", array_map(fn (int $i) => "d{$i}.example.com / http storefront 3000 serveros-import-7-abc-{$i} - ^serveros-storefront-", range(1, 10)));
     $answers = [];
     foreach (range(1, 10) as $i) {
@@ -2552,10 +2552,11 @@ test('a switch ends by itself before its time is up, however many domains hang',
     }
     $run = runSwitchScript(DokploySwitch::switchCommand(), ['PROBES' => $probes, 'LIMIT' => '60'], $answers);
 
-    // At most one request (8 seconds) and a second's wait past its time, which the job's timeout leaves 30 seconds for.
+    // It stops at the first that hangs, well within its time, and doesn't ask the rest.
     expect($run['code'])->toBe(4)
         ->and($run['took'])->toBeLessThanOrEqual(60 + 9)
-        ->and($run['out'])->toContain('wasn’t checked in time.')->toContain('@live none')
+        ->and($run['out'])->toContain('d1.example.com/ didn’t answer through Traefik.')->toContain('@live none')
+        ->and($run['out'])->not->toContain('d2.example.com')
         ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
     exec('rm -rf '.escapeshellarg($run['dir']));
 });
@@ -2987,4 +2988,17 @@ test('an import isn’t read again while its domains are switched, as the routes
     dokploySwitchBack($workspace, $import);
     $this->actingAs($owner)->post($workspace->url()."/imports/{$import->id}/read", ['api_key' => 'dk_good'])->assertSessionHasNoErrors();
     expect($import->fresh()->status)->toBe(Import::READING);
+});
+
+test('a switch stops at the first domain that doesn’t answer, and puts the routes back without asking the rest', function () {
+    $answers = [...switchAnswers(), '127.0.0.1 80 shop.example.com' => 'HTTP/1.1 502 Bad Gateway'];
+    $run = runSwitchScript(DokploySwitch::switchCommand(), [], $answers);
+    $calls = (string) @file_get_contents("{$run['dir']}/calls");
+
+    expect($run['code'])->toBe(4)
+        ->and($run['out'])->toContain('shop.example.com/ answered 502 through Traefik, and 200 from ServerOS’s copy.')->toContain('@live none')
+        ->and($run['out'])->not->toContain('edge.example.com/api')
+        ->and($calls)->not->toContain('127.0.0.1 443 edge.example.com/api')
+        ->and(glob("{$run['dir']}/dyn/*"))->toBe([]);
+    exec('rm -rf '.escapeshellarg($run['dir']));
 });

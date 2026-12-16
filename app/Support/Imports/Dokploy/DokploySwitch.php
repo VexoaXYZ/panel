@@ -2433,6 +2433,7 @@ final class DokploySwitch
             said() { if [ -f "$FILE" ]; then echo '@live prev'; else echo '@live none'; fi; }
             mine() { [ -f "$FILE" ] && printf '%s\n' "$ROUTES" | cmp -s - "$FILE"; }
             # Waits for Traefik to take each route, then asks each domain through it until it answers as its copy does.
+            # It stops at the first that doesn't: the routes go back then, so asking the rest only keeps them in longer.
             verify() {
               waited=$(( $(date +%s) + 20 ))
               for r in $(printf '%s\n' "$PROBES" | awk '{print $6}'); do
@@ -2446,10 +2447,10 @@ final class DokploySwitch
               ok=0; failed=0
               while read -r h p s a o r b w; do
                 [ -n "$h" ] || continue
-                if [ "$(date +%s)" -ge "$end" ]; then echo "$h$p wasn’t checked in time."; failed=1; continue; fi
+                if [ "$(date +%s)" -ge "$end" ]; then echo "$h$p wasn’t checked in time."; failed=1; break; fi
                 # Its name is asked again with the routes in: Traefik sends the domain wherever it leads.
                 ours "$a" "$w"; dn=$?
-                if notours "$a" "$h$p" "$dn"; then failed=1; continue; fi
+                if notours "$a" "$h$p" "$dn"; then failed=1; break; fi
                 stop=$(( $(date +%s) + 15 )); pass=''; t=''; d=''
                 while :; do
                   d=$(plain "$a" "$o" "$h" "$p" "$s")
@@ -2465,8 +2466,8 @@ final class DokploySwitch
                   sleep 1
                 done
                 if [ -n "$pass" ]; then echo "$h$p answers from ServerOS ($t)."; ok=$((ok + 1))
-                elif [ -z "$t" ]; then echo "$h$p didn’t answer through Traefik."; failed=1
-                else echo "$h$p answered ${t} through Traefik, and ${d:-nothing} from ServerOS’s copy$(was "$b")."; failed=1; fi
+                elif [ -z "$t" ]; then echo "$h$p didn’t answer through Traefik."; failed=1; break
+                else echo "$h$p answered ${t} through Traefik, and ${d:-nothing} from ServerOS’s copy$(was "$b")."; failed=1; break; fi
               done <<EOF
             $PROBES
             EOF
