@@ -62,7 +62,7 @@ enum Heartbeat: string
         // heartbeat can predate that restart, and PHP boots on every request.
         $started = @filemtime(storage_path('framework/panel-started')) ?: 0;
         if ($this === self::Worker && $status['last_run'] === null) {
-            $started = Cache::get($this->value.':started', now()->timestamp);
+            $started = max($started, Cache::get($this->value.':started', now()->timestamp));
         }
 
         return $started > now()->subMinutes($this->window())->timestamp ? null : $status;

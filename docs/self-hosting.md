@@ -492,7 +492,7 @@ serveros-panel restart
 
 Open Settings › General › Panel health as an install admin. The panel warns admins in Activity once a day for each problem. It checks the volume holding the storage folder hourly and warns at 90% used.
 
-The scheduler checks in every minute and queues a small job to check the worker. If the scheduler misses three minutes, opening General records a warning. Check `serveros-panel logs scheduler`. The panel waits for the scheduler to resume before assessing the queue. The hourly check warns after 45 minutes without a completed heartbeat job, allowing time for long jobs. Check `serveros-panel logs queue`.
+The scheduler checks in every minute and queues a small job to check the worker. The queue worker checks the scheduler every five minutes. If the scheduler misses three minutes, the worker or anyone opening General as an install admin triggers a warning. Check `serveros-panel logs scheduler`. The panel waits for the scheduler to resume before assessing the queue. The hourly check warns after 45 minutes without a completed heartbeat job, allowing time for long jobs. Check `serveros-panel logs queue`.
 
 Run `serveros-panel artisan panel:check-health` to check manually.
 

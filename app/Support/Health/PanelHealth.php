@@ -73,25 +73,14 @@ final class PanelHealth
     /** @param array<string, mixed> $meta */
     public static function warnAdmins(string $action, ?string $subject = null, array $meta = []): void
     {
-        $key = $action === 'panel.certificate_expiring' ? 'panel-health:certificate-warned' : "panel-health:{$action}-warned";
-        if (Cache::has($key)) {
-            return;
-        }
-
+        $key = "panel-health:{$action}-warned";
         Cache::lock($key.':writing', 60)->get(function () use ($key, $action, $subject, $meta) {
-            if (Cache::has($key)) {
-                return;
-            }
-
             $admins = User::query()->where('is_admin', true)->pluck('id')->push(User::query()->min('id'))->filter()->unique();
-            $written = false;
             foreach (Workspace::query()->whereIn('owner_id', $admins)->get() as $workspace) {
-                if (Activity::system($workspace, $action, $subject, meta: $meta) !== null) {
-                    $written = true;
+                $delivery = $key.':'.$workspace->id;
+                if (! Cache::has($delivery) && Activity::system($workspace, $action, $subject, meta: $meta) !== null) {
+                    Cache::put($delivery, true, now()->addDay());
                 }
-            }
-            if ($written) {
-                Cache::put($key, true, now()->addDay());
             }
         });
     }

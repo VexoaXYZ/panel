@@ -14,6 +14,7 @@ use App\Support\Heartbeat;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -352,6 +353,70 @@ test('a worker that never processes its first heartbeat is detected after 45 min
     expect(Activity::query()->whereLike('action', 'panel.%')->sole()->action)->toBe('panel.worker_stopped');
 });
 
+test('idle workers check the scheduler once every five minutes across workers', function () {
+    $owner = Workspace::factory()->create();
+    $this->travel(1)->hour();
+    event(new Looping('database', 'default'));
+    $warnings = Activity::query()->where('action', 'panel.scheduler_stopped');
+    expect($warnings->sole()->workspace_id)->toBe($owner->id);
+
+    $admin = Workspace::factory()->create(['owner_id' => User::factory()->create(['is_admin' => true])]);
+    $this->travel(4)->minutes();
+    event(new Looping('database', 'other'));
+    expect($warnings->count())->toBe(1);
+
+    $this->travel(1)->minute();
+    event(new Looping('database', 'other'));
+    expect($warnings->pluck('workspace_id')->all())->toEqualCanonicalizing([$owner->id, $admin->id]);
+});
+
+test('hosted workers skip the scheduler check', function () {
+    Workspace::factory()->create();
+    config(['serveros.edition' => 'cloud']);
+    $this->travel(1)->hour();
+    event(new Looping('database', 'default'));
+
+    expect(Cache::has('panel-health:check-scheduler'))->toBeFalse()
+        ->and(Activity::query()->where('action', 'panel.scheduler_stopped')->exists())->toBeFalse();
+});
+
+test('only workspaces whose warning failed get a retry', function () {
+    $owner = Workspace::factory()->create();
+    $admin = Workspace::factory()->create(['owner_id' => User::factory()->create(['is_admin' => true])]);
+    $fail = true;
+    Activity::creating(function (Activity $activity) use ($admin, &$fail) {
+        if ($fail && $activity->workspace_id === $admin->id) {
+            $fail = false;
+            throw new RuntimeException('Activity insert failed');
+        }
+    });
+
+    PanelHealth::warnAdmins('panel.disk_full');
+    $warnings = Activity::query()->where('action', 'panel.disk_full');
+    expect($warnings->sole()->workspace_id)->toBe($owner->id);
+
+    PanelHealth::warnAdmins('panel.disk_full');
+    expect($warnings->pluck('workspace_id')->all())->toEqualCanonicalizing([$owner->id, $admin->id]);
+});
+
+test('a restart gives a worker time to send its first heartbeat even if monitoring started earlier', function () {
+    config(['queue.default' => 'database']);
+    Heartbeat::Worker->startMonitoring();
+    $this->travel(1)->hour();
+    $original = storage_path();
+    $disk = Storage::fake('panel-startup');
+    $disk->makeDirectory('framework');
+    app()->useStoragePath($disk->path(''));
+    try {
+        touch(storage_path('framework/panel-started'), now()->timestamp);
+        expect(Heartbeat::Worker->monitoredStatus())->toBeNull();
+        Heartbeat::Worker->record();
+        expect(Heartbeat::Worker->monitoredStatus()['ok'])->toBeTrue();
+    } finally {
+        app()->useStoragePath($original);
+    }
+});
+
 test('visiting General warns once about a stopped scheduler even without the hourly check', function () {
     $owner = Workspace::factory()->create();
     $this->travel(1)->hour();
@@ -389,7 +454,6 @@ test('a restart gives the scheduler three minutes even with an old cached heartb
 test('checking before setup does not consume the daily warning', function () {
     $this->disk->percent = 95;
     $this->artisan('panel:check-health')->assertFailed();
-    expect(Cache::has('panel-health:panel.disk_full-warned'))->toBeFalse();
 
     $workspace = Workspace::factory()->create();
     $this->artisan('panel:check-health')->assertFailed();
