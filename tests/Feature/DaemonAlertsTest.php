@@ -50,6 +50,35 @@ test('certificate retries stay quiet until the certificate expires', function ()
     Notification::assertCount(2);
 });
 
+test('a replacement leaf alerts even with the same path and expiry', function () {
+    $this->freezeTime();
+    $this->certificate['data']['not_after'] = (string) now()->addHour()->timestamp;
+    $this->certificate['data']['leaf_sha256'] = str_repeat('a', 64);
+    $copy = $this->certificate;
+    $copy['data']['path'] = '/fullchain.pem';
+    ingestAlerts($this->machine, $this->certificate, $copy);
+    Notification::assertCount(1);
+
+    $this->certificate['data']['leaf_sha256'] = str_repeat('b', 64);
+    ingestAlerts($this->machine, $this->certificate, $this->certificate);
+    expect(Activity::where('action', 'machine.certificate_expiring')->count())->toBe(2);
+    Notification::assertCount(2);
+
+    $this->travel(1)->hour();
+    ingestAlerts($this->machine, $this->certificate);
+    Notification::assertCount(3);
+});
+
+test('an out of memory kill uses the event name before inventory lists the container', function () {
+    $this->oom['service'] = 'docker:123456abcdef';
+    $this->oom['data']['name'] = 'worker-1';
+    ingestAlerts($this->machine, $this->oom);
+
+    expect(Activity::where('action', 'service.oom_kill')->sole()->subject)->toBe('worker-1');
+    Notification::assertSentTo($this->machine->workspace->owner, MonitorAlert::class,
+        fn ($alert) => $alert->subject === 'worker-1 ran out of memory on web-1');
+});
+
 test('an out of memory kill alerts once per container finish time', function () {
     ingestAlerts($this->machine, $this->oom, $this->oom);
     $kill = Activity::where('action', 'service.oom_kill')->sole();
@@ -65,6 +94,7 @@ test('an out of memory kill alerts once per container finish time', function () 
 });
 
 test('an inventory later in the batch names the certificate and service', function () {
+    $this->oom['data']['name'] = 'old-shop';
     $inventory = $this->machine->inventory;
     $inventory['certificates'][0]['names'] = ['new.test'];
     $inventory['services'][0]['name'] = 'new-shop';

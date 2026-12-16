@@ -22,14 +22,14 @@ final class DaemonAlerts
             }
 
             match ($event['kind']) {
-                'certificate_expiring' => $this->certificate($machine, $data['path'] ?? null, $data['not_after'] ?? null),
-                'oom_kill' => $this->oom($machine, $event['service'] ?? null, $data['finished_at'] ?? null),
+                'certificate_expiring' => $this->certificate($machine, $data['path'] ?? null, $data['not_after'] ?? null, $data['leaf_sha256'] ?? null),
+                'oom_kill' => $this->oom($machine, $event['service'] ?? null, $data['finished_at'] ?? null, $data['name'] ?? null),
                 default => null,
             };
         }
     }
 
-    private function certificate(Machine $machine, mixed $path, mixed $expiry): void
+    private function certificate(Machine $machine, mixed $path, mixed $expiry, mixed $leaf): void
     {
         if (! is_string($path) || ! str_starts_with($path, '/') || strlen($path) > 4096 || preg_match('/[[:cntrl:]]/', $path)
             || ! is_string($expiry) || ! preg_match('/^[1-9][0-9]{0,11}$/D', $expiry)) {
@@ -45,7 +45,10 @@ final class DaemonAlerts
         $days = max(0, (int) ceil($seconds / 86400));
         $severity = $expired ? 'critical' : 'warning';
         // A retry is quiet, but crossing the expiry time is a new problem.
-        if (! Cache::add("cert:{$machine->id}:{$expiry}:{$severity}:".hash('sha256', $path), true, now()->addDay())) {
+        $cacheKey = is_string($leaf) && preg_match('/^[a-f0-9]{64}$/D', $leaf)
+            ? "cert:{$machine->id}:{$leaf}:{$severity}"
+            : "cert:{$machine->id}:{$expiry}:{$severity}:".hash('sha256', $path);
+        if (! Cache::add($cacheKey, true, now()->addDay())) {
             return;
         }
 
@@ -71,7 +74,7 @@ final class DaemonAlerts
         ]);
     }
 
-    private function oom(Machine $machine, mixed $key, mixed $finished): void
+    private function oom(Machine $machine, mixed $key, mixed $finished, mixed $eventName): void
     {
         if (! is_string($key) || ! preg_match('/^docker:[a-zA-Z0-9_.-]{1,255}$/D', $key)
             || ! is_string($finished) || ! preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/D', $finished)) {
@@ -83,7 +86,7 @@ final class DaemonAlerts
             return;
         }
 
-        $name = $key;
+        $name = is_string($eventName) && preg_match('/^[a-zA-Z0-9_.-]{1,255}$/D', $eventName) ? $eventName : $key;
         foreach ($machine->inventory['services'] ?? [] as $service) {
             if (($service['key'] ?? null) === $key) {
                 $name = ServiceLabels::display($machine, $service) ?: $key;
