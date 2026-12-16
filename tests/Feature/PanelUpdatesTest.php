@@ -459,6 +459,48 @@ test('only an install admin can cancel a waiting schedule and release its slot',
         ->and(PanelUpdates::claim()?->id)->toBe($immediate->id);
 });
 
+test('only one install-wide request can be submitted and validation releases the lock', function () {
+    selfHostedPanel();
+    $workspace = Workspace::factory()->create();
+    $other = Workspace::factory()->create();
+    PanelUpdates::check();
+    updaterRuns();
+
+    $submit = fn () => PanelUpdates::request($other, $other->owner);
+    PanelUpdate::creating(function (PanelUpdate $pending) use ($submit, $workspace) {
+        if ($pending->workspace_id !== $workspace->id) {
+            return;
+        }
+        expect($submit)->toThrow(RuntimeException::class, 'An update is already on its way.');
+    });
+
+    $update = PanelUpdates::request($workspace, $workspace->owner, runAt: now()->addHour());
+    expect($submit)->toThrow(RuntimeException::class, 'An update is already on its way.');
+    expect(PanelUpdate::sole()->id)->toBe($update->id);
+    expect(PanelUpdates::cancel($update))->toBeTrue();
+    expect($submit()->workspace_id)->toBe($other->id);
+});
+
+test('expiry respects a cancellation made after selection', function () {
+    selfHostedPanel();
+    $workspace = Workspace::factory()->create();
+    PanelUpdates::check();
+    updaterRuns();
+    $update = PanelUpdates::request($workspace, $workspace->owner, runAt: now()->addHour());
+    $this->travel(91)->minutes();
+
+    PanelUpdate::retrieved(function (PanelUpdate $selected) {
+        if ($selected->status === PanelUpdate::REQUESTED) {
+            PanelUpdates::cancel($selected);
+        }
+    });
+    PanelUpdates::expireStale();
+
+    expect($update->refresh()->status)->toBe(PanelUpdate::CANCELLED)
+        ->and($update->error)->toBeNull()
+        ->and(Activity::where('action', 'panel.update_failed')->count())->toBe(0);
+});
+
 test('a missed schedule expires thirty minutes after its start', function () {
     selfHostedPanel();
     $workspace = Workspace::factory()->create();
