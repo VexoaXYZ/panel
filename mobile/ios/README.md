@@ -61,9 +61,9 @@ Real push needs the paid Apple Developer Program, so until then there are two wa
 - **In the Simulator, with a real push payload:** run the app in an iPhone simulator, allow
   notifications once, then:
 
-  ```sh
-  xcrun simctl push booted push/machine-offline.apns
-  ```
+    ```sh
+    xcrun simctl push booted push/machine-offline.apns
+    ```
 
-  `push/*.apns` are in Apple's push format. `path` is the page a tap opens; it has to be a path
-  on the panel the app is signed in to, or the app ignores it.
+    `push/*.apns` are in Apple's push format. `path` is the page a tap opens; it has to be a path
+    on the panel the app is signed in to, or the app ignores it.
