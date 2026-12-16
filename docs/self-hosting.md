@@ -391,10 +391,10 @@ Three other requests aren't part of the ping, and `SERVEROS_TELEMETRY=false` doe
 ## Upgrading
 
 ```sh
-serveros-panel upgrade
+serveros-panel upgrade latest
 ```
 
-That backs up first, pulls the newest image, and restarts on it. The database migrations run as the panel starts. `serveros-panel upgrade 1.2.0` moves to a version of your choosing (it's kept in `.env` as `SERVEROS_IMAGE`, so a later `serveros-panel upgrade` stays on it until you choose another).
+That backs up first, pulls the newest image, and restarts on it. The database migrations run as the panel starts. `serveros-panel upgrade 1.2.0` moves to a version of your choosing. Either one is kept in `.env` as `SERVEROS_IMAGE`, so a plain `serveros-panel upgrade` stays on it until you choose another. An update or rollback from the panel pins the version it installs the same way.
 
 An image you built yourself can't be pulled. Build it under the new tag first, then run `serveros-panel upgrade` with that version: it says the pull failed and uses the image on the server. With no image by that name, or only the one already running, it stops and leaves `.env` as it was.
 
@@ -409,7 +409,7 @@ If you need the earlier data, run `serveros-panel restore <backup>` manually on 
 The button needs the updater, which the install's cron runs every minute (`/etc/cron.d/serveros-panel`, logging to `/var/log/serveros-panel-update.log`). An install from before the updater gets it the night after its next `serveros-panel upgrade`, or right away with:
 
 ```sh
-serveros-panel upgrade && serveros-panel schedule
+serveros-panel upgrade latest && serveros-panel schedule
 ```
 
 Running the install command again brings it up to date too, keeping your settings, but without the backup first.

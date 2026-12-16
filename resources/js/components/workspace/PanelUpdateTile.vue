@@ -92,11 +92,13 @@ const canUpdate = computed(
 
 // The updater runs from the server's cron. An install upgraded from before
 // 1.4.0 gets it after its nightly backup, or straight away with this.
-const UPDATE_COMMAND = 'serveros-panel upgrade && serveros-panel schedule';
+// `latest`, since an update from the panel pins the version it installed.
+const UPDATE_COMMAND =
+    'serveros-panel upgrade latest && serveros-panel schedule';
 
 const needsUpdater = computed(
     () =>
-        versions.value.length > 0 &&
+        state.value.upgrades.length > 0 &&
         state.value.docker &&
         !state.value.updater &&
         !pending.value,
@@ -315,11 +317,7 @@ onBeforeUnmount(() => clearInterval(timer));
                     {{ $t('What’s new') }}
                 </a>
                 <SelectMenu
-                    v-if="
-                        (canUpdate &&
-                            (versions.length > 1 || state.rollback)) ||
-                        (needsUpdater && state.rollback)
-                    "
+                    v-if="canUpdate && (versions.length > 1 || state.rollback)"
                     :model-value="target"
                     :options="versions"
                     :aria-label="$t('Version')"
