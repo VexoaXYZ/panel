@@ -32,6 +32,8 @@ use App\Support\Extensions\NoTrialCards;
 use App\Support\Extensions\Prices;
 use App\Support\Extensions\TrialCards;
 use App\Support\GitHub\StoredGitHubApp;
+use App\Support\Health\PanelHealth;
+use App\Support\Heartbeat;
 use App\Support\Licensing\CommunityLicense;
 use App\Support\Mail\BrandMail;
 use App\Support\Mail\MailHealth;
@@ -47,6 +49,7 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Http\Request;
 use Illuminate\Mail\Events\MessageSent;
 use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -88,6 +91,26 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->configureDefaults();
+
+        Event::listen(Looping::class, function (Looping $event): void {
+            static $next = 0, $started = null;
+            if (! Edition::selfHosted() || $event->connectionName !== config('queue.default') || now()->timestamp < $next) {
+                return;
+            }
+            $started ??= now()->timestamp;
+            $next = now()->addMinute()->timestamp;
+
+            // A stopped scheduler can't run panel:check-health. Check it from
+            // the worker too, without letting a failed check stop queue work.
+            rescue(function () use ($started) {
+                Heartbeat::Worker->record();
+                $scheduler = Heartbeat::Scheduler->status();
+                if (! $scheduler['ok'] && ($scheduler['last_run'] !== null || $started <= now()->subMinutes(3)->timestamp)) {
+                    PanelHealth::warnAdmins('panel.scheduler_stopped');
+                }
+            });
+        });
+
         Relation::morphMap(['machine' => Machine::class, 'project' => Project::class]);
         $this->configureAccountEmails();
 

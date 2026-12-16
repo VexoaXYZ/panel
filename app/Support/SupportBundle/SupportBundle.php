@@ -3,10 +3,9 @@
 namespace App\Support\SupportBundle;
 
 use App\Support\Edition;
-use App\Support\SchedulerHeartbeat;
+use App\Support\Heartbeat;
 use App\Support\Updates\PanelUpdates;
 use Illuminate\Http\Client\ConnectionException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
@@ -61,7 +60,7 @@ final class SupportBundle
             ],
             'health' => [
                 'database' => $this->database(),
-                'scheduler' => $this->scheduler(),
+                'scheduler' => Heartbeat::Scheduler->status(),
                 'queue' => $this->queue(),
                 'disk' => $this->disk(),
                 'storage' => $this->storage(),
@@ -152,20 +151,6 @@ final class SupportBundle
     }
 
     /** @return array<string, mixed> */
-    private function scheduler(): array
-    {
-        $beat = rescue(fn () => Cache::get(SchedulerHeartbeat::KEY), null, false);
-        if (! is_numeric($beat)) {
-            return ['ok' => false, 'last_run' => null];
-        }
-
-        return [
-            'ok' => (int) $beat > now()->subMinutes(3)->getTimestamp(),
-            'last_run' => now()->setTimestamp((int) $beat)->toIso8601String(),
-        ];
-    }
-
-    /** @return array<string, mixed> */
     private function queue(): array
     {
         $count = fn (string $table) => rescue(fn () => Schema::hasTable($table) ? DB::table($table)->count() : null, null, false);
@@ -174,7 +159,7 @@ final class SupportBundle
             'driver' => (string) config('queue.default'),
             'waiting' => config('queue.default') === 'database' ? $count('jobs') : null,
             'failed' => $count('failed_jobs'),
-            'last_run' => 'not tracked',
+            'last_run' => Heartbeat::needsWorker() && Edition::selfHosted() ? Heartbeat::Worker->status()['last_run'] : 'not tracked',
         ];
     }
 

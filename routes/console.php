@@ -3,18 +3,17 @@
 use App\Jobs\Serverless\CheckServerlessDomains;
 use App\Models\ChatPost;
 use App\Support\Edition;
+use App\Support\Heartbeat;
 use App\Support\InstallPing;
-use App\Support\SchedulerHeartbeat;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schedule;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Schedule::call(fn () => Cache::forever(SchedulerHeartbeat::KEY, now()->timestamp))->everyMinute()->name('scheduler-heartbeat');
+Schedule::call(Heartbeat::Scheduler->record(...))->everyMinute()->name('scheduler-heartbeat');
 
 Schedule::command('backups:run-due')->hourly()->withoutOverlapping();
 Schedule::command('projects:tick')->everyMinute()->withoutOverlapping(5);

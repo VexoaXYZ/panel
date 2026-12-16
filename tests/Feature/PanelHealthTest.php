@@ -6,11 +6,15 @@ use App\Models\Workspace;
 use App\Support\Activity\ActivityLine;
 use App\Support\Entitlements\Entitlements;
 use App\Support\Entitlements\SelfHostedEntitlements;
+use App\Support\Health\PanelDisk;
 use App\Support\Health\PanelHealth;
 use App\Support\Health\TlsCertificates;
+use App\Support\Heartbeat;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Queue\Events\Looping;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -25,6 +29,17 @@ beforeEach(function () {
     DB::table('install_identity')->where('id', 1)->update(['set_up_at' => now()]);
     Http::swap(new Factory);
     Http::preventStrayRequests();
+    Heartbeat::Scheduler->record();
+    $this->disk = new class extends PanelDisk
+    {
+        public ?int $percent = 89;
+
+        public function usedPercent(): ?int
+        {
+            return $this->percent;
+        }
+    };
+    app()->instance(PanelDisk::class, $this->disk);
     $this->certs = fakeCertificate(now()->addDays(60), 'Let’s Encrypt');
 });
 
@@ -71,6 +86,10 @@ test('only the install’s admins see the panel’s health', function () {
             ->where('panelHealth.certificate.host', 'panel.example.com')
             ->where('panelHealth.certificate.daysLeft', 60)
             ->where('panelHealth.certificate.issuer', 'Let’s Encrypt')
+            ->where('panelHealth.disk.percent', 89)
+            ->where('panelHealth.disk.low', false)
+            ->where('panelHealth.scheduler.ok', true)
+            ->where('panelHealth.worker', null)
             ->where('panelHealth.tunnel', null));
     expect($this->certs->asked)->toBe([['panel.example.com', 443]]);
 
@@ -183,4 +202,108 @@ test('the check runs every hour on self-hosted installs only', function () {
 
     expect($scheduled())->toHaveCount(1)
         ->and($scheduled()->first()->expression)->toBe('47 * * * *');
+});
+
+test('each host warning reaches only install admins once a day, even with an expiring certificate', function () {
+    $owner = Workspace::factory()->create();
+    $admin = Workspace::factory()->create(['owner_id' => User::factory()->create(['is_admin' => true])]);
+    $other = Workspace::factory()->create();
+    config(['queue.default' => 'database']);
+    $this->disk->percent = 90;
+    fakeCertificate(now()->addDays(5));
+    $this->travel(3)->minutes();
+
+    $this->actingAs($owner->owner)->get(healthUrl($owner))
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('panelHealth.disk.percent', 90)
+            ->where('panelHealth.disk.low', true)
+            ->where('panelHealth.scheduler.ok', false)
+            ->where('panelHealth.scheduler.last_run', now()->subMinutes(3)->toIso8601String())
+            ->where('panelHealth.worker.ok', false)
+            ->where('panelHealth.worker.last_run', null));
+
+    $this->artisan('panel:check-health')->assertFailed();
+    $this->travel(23)->hours();
+    $this->artisan('panel:check-health')->assertFailed();
+
+    $warnings = [
+        'panel.disk_full' => 'ServerOS is running out of disk 90% full',
+        'panel.scheduler_stopped' => 'ServerOS has no recent scheduler heartbeat',
+        'panel.worker_stopped' => 'ServerOS has no recent queue worker heartbeat',
+    ];
+    foreach ($warnings as $action => $sentence) {
+        $entries = Activity::query()->where('action', $action)->get();
+        expect($entries->pluck('workspace_id')->all())->toEqualCanonicalizing([$owner->id, $admin->id])
+            ->and(ActivityLine::sentence($entries->first()))->toBe($sentence);
+    }
+    expect(Activity::query()->where('workspace_id', $other->id)->exists())->toBeFalse();
+
+    $this->travel(2)->hours();
+    $this->artisan('panel:check-health')->assertFailed();
+    foreach (array_keys($warnings) as $action) {
+        expect(Activity::query()->where('action', $action)->count())->toBe(4);
+    }
+});
+
+test('a live worker and scheduler do not warn, including when disk usage is unavailable', function (?int $percent) {
+    Workspace::factory()->create();
+    config(['queue.default' => 'database']);
+    $this->disk->percent = $percent;
+    event(new Looping('database', 'default'));
+    $this->travel(179)->seconds();
+
+    $this->artisan('panel:check-health')->assertSuccessful();
+    expect(PanelHealth::host()['worker']['ok'])->toBeTrue()
+        ->and(Activity::query()->whereLike('action', 'panel.%')->exists())->toBeFalse();
+})->with([89, null]);
+
+test('the worker can warn while the scheduler cannot run its own check', function () {
+    Workspace::factory()->create();
+    config(['queue.default' => 'database']);
+    $this->travel(3)->minutes();
+    event(new Looping('database', 'default'));
+    expect(Activity::query()->where('action', 'panel.scheduler_stopped')->count())->toBe(1);
+    $this->artisan('panel:check-health')->assertFailed();
+    expect(Activity::query()->whereLike('action', 'panel.%')->sole()->action)->toBe('panel.scheduler_stopped');
+});
+
+test('hosted installs skip the worker heartbeat and all panel warnings even on a manual run', function () {
+    Workspace::factory()->create();
+    config(['serveros.edition' => 'cloud', 'queue.default' => 'database']);
+    $this->disk->percent = 99;
+    Cache::forget(Heartbeat::Scheduler->value);
+    event(new Looping('database', 'default'));
+
+    $this->artisan('panel:check-health')->assertSuccessful();
+    expect($this->certs->asked)->toBe([])
+        ->and(Heartbeat::Worker->status()['last_run'])->toBeNull()
+        ->and(Activity::query()->whereLike('action', 'panel.%')->exists())->toBeFalse();
+});
+
+test('a missing scheduler gets three minutes to start while an idle worker keeps checking in', function () {
+    Workspace::factory()->create();
+    config(['queue.default' => 'database']);
+    Cache::forget(Heartbeat::Scheduler->value);
+    event(new Looping('database', 'default'));
+    expect(Activity::query()->where('action', 'panel.scheduler_stopped')->exists())->toBeFalse();
+
+    $this->travel(3)->minutes();
+    event(new Looping('database', 'default'));
+    expect(Heartbeat::Worker->status()['ok'])->toBeTrue()
+        ->and(Activity::query()->where('action', 'panel.scheduler_stopped')->count())->toBe(1);
+});
+
+test('a stale worker fails the check until it checks in on the configured connection', function () {
+    Workspace::factory()->create();
+    config(['queue.default' => 'database']);
+    event(new Looping('database', 'default'));
+    $this->travel(3)->minutes();
+    Heartbeat::Scheduler->record();
+    event(new Looping('redis', 'default'));
+
+    $this->artisan('panel:check-health')->expectsOutputToContain('No recent queue worker heartbeat.')->assertFailed();
+    expect(Activity::query()->whereLike('action', 'panel.%')->sole()->action)->toBe('panel.worker_stopped');
+
+    event(new Looping('database', 'default'));
+    $this->artisan('panel:check-health')->assertSuccessful();
 });
