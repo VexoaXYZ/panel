@@ -746,7 +746,7 @@ final class DokployHandoff
         $machine = $this->machine($import);
         // The ports go to one of them: Traefik doesn't know another app's domains, which would go offline with the proxy.
         if (($others = $this->otherDomains($import, $machine)) !== []) {
-            throw new RuntimeException(__('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]));
+            throw new RuntimeException(__('Apps on :machine have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: :domains. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]));
         }
         // A person trying again: the watchdog's tries start over too, should this one not finish.
         $facts = self::facts($import);
@@ -818,7 +818,7 @@ final class DokployHandoff
     {
         $others = $this->otherDomains($import, $machine);
 
-        return $others === [] ? null : self::t('Other apps on :machine have domains on ServerOS’s proxy: :domains. Dokploy’s Traefik has no route for them, so if the handoff failed it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
+        return $others === [] ? null : self::t('Apps on :machine have domains on ServerOS’s proxy that Dokploy’s Traefik has no route for: :domains. If the handoff failed, it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
     }
 
     /**
@@ -828,7 +828,7 @@ final class DokployHandoff
      */
     private static function keptNote(Machine $machine, array $others): string
     {
-        return self::t('Other apps on :machine have domains on ServerOS’s proxy now: :domains. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
+        return self::t('Apps on :machine have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: :domains. It wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.', ['machine' => $machine->name, 'domains' => implode(', ', $others)]);
     }
 
     /**

@@ -1999,7 +1999,7 @@ test('handing back is refused while other apps on the machine have domains on Se
         'state' => 'succeeded', 'finished_at' => now(), 'command' => ['job' => ['type' => 'deploy', 'service' => 'blog', 'repo' => '', 'files' => ['compose.yaml' => 'services: {}'], 'compose_file' => 'compose.yaml', 'domains' => ['Blog.Example.com'], 'port' => 8080]]]);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
-        ->assertSessionHasErrors(['import' => 'Other apps on old-box have domains on ServerOS’s proxy now: blog.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
+        ->assertSessionHasErrors(['import' => 'Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: blog.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
     expect($import->fresh()->handoff_state)->toBe('handed')
         ->and(dokployHandoffJobsSent())->toBe([]);
 
@@ -2147,7 +2147,7 @@ dataset('handoff goes back by itself', [
 test('a handoff that goes back by itself leaves the ports with ServerOS’s proxy while other apps have domains on it, and says so', function (Closure $path) {
     [$workspace, $machine, $import] = dokployHandoffImport();
     $cause = $path($workspace, $machine, $import, true);
-    $kept = 'Other apps on old-box have domains on ServerOS’s proxy now: blog.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.';
+    $kept = 'Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: blog.example.com. It wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.';
 
     // Traefik isn't started, so ServerOS's proxy keeps the ports and the other app's domain stays online.
     expect(handoffRestoresSent())->toBe(0)
@@ -2181,11 +2181,11 @@ test('a handoff that goes back by itself gives Traefik the ports again when no o
 
     expect(handoffRestoresSent())->toBe(1)
         ->and($import->fresh()->handoff_state)->toBe('restoring')
-        ->and($import->fresh()->handoff_note ?? '')->not->toContain('Other apps on');
+        ->and($import->fresh()->handoff_note ?? '')->not->toContain('has no route for');
 })->with('handoff goes back by itself');
 
 test('a handoff doesn’t start, or stop Traefik, while other apps have domains on ServerOS’s proxy', function () {
-    $refused = 'Other apps on old-box have domains on ServerOS’s proxy: blog.example.com. Dokploy’s Traefik has no route for them, so if the handoff failed it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.';
+    $refused = 'Apps on old-box have domains on ServerOS’s proxy that Dokploy’s Traefik has no route for: blog.example.com. If the handoff failed, it couldn’t give the ports back by itself. Take those domains off their apps, or give them to Dokploy, then hand the ports over.';
 
     // Before it starts: nothing is asked.
     [$workspace, $machine, $import] = dokployHandoffImport();
@@ -3764,7 +3764,7 @@ test('handing back is refused while another machine’s app has domains on this 
     handoffEdgeRoute($machine, ['Blog.Example.com'], 60);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
-        ->assertSessionHasErrors(['import' => 'Other apps on old-box have domains on ServerOS’s proxy now: blog.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
+        ->assertSessionHasErrors(['import' => 'Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: blog.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
     expect($import->fresh()->handoff_state)->toBe('handed')
         ->and(dokployHandoffJobsSent())->toBe([]);
 
@@ -3785,7 +3785,7 @@ test('a handoff that goes back by itself leaves the ports with ServerOS’s prox
     // Traefik isn't started, so the edge route stays online, and Hand back stays open.
     expect(handoffRestoresSent())->toBe(0)
         ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
-        ->and($import->fresh()->handoff_note)->toContain('Other apps on old-box have domains on ServerOS’s proxy now: blog.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back');
+        ->and($import->fresh()->handoff_note)->toContain('Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: blog.example.com. It wasn’t given the ports back');
 });
 
 test('a handoff’s one-off step isn’t recorded as a deploy that finished or failed, but a moved app’s deploy is', function () {
@@ -3825,7 +3825,7 @@ test('a domain one of the import’s own apps was given since the handoff keeps 
     $www = handoffOwnAppDomains($machine, 'storefront', ['shop.example.com', 'www.shop.example.com']);
 
     $this->actingAs($workspace->owner)->post($workspace->url()."/imports/{$import->id}/handoff", ['back' => true])
-        ->assertSessionHasErrors(['import' => 'Other apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
+        ->assertSessionHasErrors(['import' => 'Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: www.shop.example.com. Handing back would take them offline, since only one of the two can have ports 80 and 443. Take those domains off their apps first, then hand back.']);
     expect($import->fresh()->handoff_state)->toBe('handed')
         ->and(handoffRestoresSent())->toBe(0);
 
@@ -3835,7 +3835,7 @@ test('a domain one of the import’s own apps was given since the handoff keeps 
     $this->artisan('imports:watch-handoffs')->assertSuccessful();
     expect(handoffRestoresSent())->toBe(0)
         ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
-        ->and($import->fresh()->handoff_note)->toContain('Other apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back')
+        ->and($import->fresh()->handoff_note)->toContain('Apps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: www.shop.example.com. It wasn’t given the ports back')
         ->and($import->fresh()->handoff_facts['settled'] ?? null)->toBeTrue();
 
     // Taken off again, it hands back.
@@ -3857,7 +3857,7 @@ test('a handoff that stalls goes back by itself only while none of the import’
     $this->artisan('imports:watch-handoffs')->assertSuccessful();
     expect(handoffRestoresSent())->toBe(0)
         ->and($import->fresh())->handoff_state->toBe('failed')->handed_at->not->toBeNull()
-        ->and($import->fresh()->handoff_note)->toBe("It stalled partway.\nOther apps on old-box have domains on ServerOS’s proxy now: www.shop.example.com. Dokploy’s Traefik has no route for them, so it wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.")
+        ->and($import->fresh()->handoff_note)->toBe("It stalled partway.\nApps on old-box have domains on ServerOS’s proxy now that Dokploy’s Traefik has no route for: www.shop.example.com. It wasn’t given the ports back, to keep them online. Take those domains off their apps, or give them to Dokploy, then hand back.")
         ->and(Activity::query()->where('action', 'import.handoff_stalled')->exists())->toBeFalse();
 });
 
