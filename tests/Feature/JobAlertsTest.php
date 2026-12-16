@@ -216,3 +216,16 @@ test('a CPU dip between watcher runs restarts the high CPU window', function () 
     $this->travel(5)->minutes();
     expect($watch())->toBe(1);
 });
+
+test('a CPU dip later in the minute the window began restarts it', function () {
+    [$workspace, $machine] = alertingMachine();
+    $this->travelTo(now()->startOfMinute());
+    $machine->forceFill(['cpu_percent' => 95, 'last_seen_at' => now()])->save();
+    expect(app(MachineWatcher::class)->run())->toBe(0);
+
+    MachineSample::query()->create(['machine_id' => $machine->id, 'ts' => now()->getTimestamp(), 'samples' => 6, 'cpu' => 60]);
+    $this->travel(10)->minutes();
+    $machine->forceFill(['last_seen_at' => now()])->save();
+    expect(app(MachineWatcher::class)->run())->toBe(0);
+    expect(alertSubjects($workspace))->toBe([]);
+});
