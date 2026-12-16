@@ -23,6 +23,7 @@ use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\ServiceLabels;
 use App\Support\Files\FileJobs;
 use App\Support\Fixes\FixRunner;
+use App\Support\Health\DaemonAlerts;
 use App\Support\Health\JobAlerts;
 use App\Support\Images\ImageUpdates;
 use App\Support\Imports\Dokploy\DokployData;
@@ -201,6 +202,7 @@ class DaemonGatewayController extends Controller
         // After a gap in every machine's reports, all get time to come back.
         AppNodes::reported();
         $changes = ['last_seen_at' => now(), 'disconnected_at' => null];
+        $events = [];
         $traffic = [];
         $firstInventory = $machine->inventory === null;
         $vitals = MachineVitals::of($machine);
@@ -217,6 +219,7 @@ class DaemonGatewayController extends Controller
                     break;
                 case 'event':
                     match ($payload['kind'] ?? null) {
+                        'certificate_expiring', 'oom_kill' => $events[] = $payload,
                         SecretReferences::TOKEN_USED => SecretReferences::tokenUsed($machine, $payload),
                         SecretReferences::TOKEN_MISMATCH => SecretReferences::tokenMismatch($machine, $payload),
                         SecretReferences::TOKEN_INVALID => SecretReferences::tokenInvalid($machine, $payload),
@@ -441,6 +444,10 @@ class DaemonGatewayController extends Controller
             }
         }
         $machine->forceFill($changes)->save();
+        // An event can precede the inventory that names its service or certificate.
+        if ($events !== [] && ! $machine->inMaintenance() && $machine->workspace->isActive()) {
+            app(DaemonAlerts::class)->send($machine, $events);
+        }
         if ($traffic !== []) {
             TrafficRollup::ingest($machine, $traffic);
         }
